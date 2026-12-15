@@ -10404,6 +10404,14 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     user-select: none;
 }
 
+.term-workspace-body[data-preview-resizing="true"] .term-pane {
+    pointer-events: none;
+}
+
+.term-workspace-body[data-preview-animating="true"] .term-stage {
+    contain: layout style;
+}
+
 .term-workspace-body[data-preview-resizing="true"] .term-preview-drawer,
 .term-workspace-body[data-preview-resizing="true"] .term-preview-resizer {
     transition: none;

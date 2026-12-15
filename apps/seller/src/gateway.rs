@@ -228,7 +228,7 @@ where
                     let message = message.ok_or_else(|| anyhow::anyhow!("GW disconnected"))??;
                     match message {
                         Message::Text(data) => {
-                            ensure!(data.len() <= 16 << 20, "GW frame too large");
+                            ensure!(data.len() <= 64 << 20, "GW frame too large");
                             app.runtime.write().await.gw_bytes_in += data.len() as u64;
                             let frame: Value = serde_json::from_str(&data)?;
                             let id = frame["id"].as_str().unwrap_or("").to_string();

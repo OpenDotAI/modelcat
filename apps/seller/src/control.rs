@@ -438,7 +438,7 @@ pub fn local_router(app: Arc<App>) -> Router {
     local_api_routes_at("")
         .merge(scoped)
         .route_layer(middleware::from_fn_with_state(app.clone(), auth))
-        .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
+        .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
         .with_state(app)
 }
 
@@ -6487,7 +6487,7 @@ async fn local_request(
                         .and_then(|s| B64.decode(s).ok())
                     {
                         bytes.extend(chunk);
-                        if bytes.len() > 32 << 20 {
+                        if bytes.len() > 64 << 20 {
                             return error("回复过大");
                         }
                     }
@@ -10712,6 +10712,43 @@ mod terminal_proxy_policy_tests {
                 assert_eq!(slug_paid.model.as_deref(), Some("gemini-4-neon"));
 
                 server.abort();
+            });
+        });
+    }
+
+    #[test]
+    fn local_router_accepts_multi_image_payload_above_8mib() {
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("local-router-64mib-limit", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let app = App::open_for_mode(false).await.unwrap();
+                let api_token = app.api_token.clone();
+                let app_router = local_router(app);
+
+                // Build a ~9 MiB JSON body (simulating a multi-image Gemini turn > old 8 MiB limit)
+                let pad = "A".repeat(9 * 1024 * 1024);
+                let payload = format!(r#"{{"contents":[{{"parts":[{{"text":"{pad}"}}]}}]}}"#);
+                assert!(payload.len() > 8 << 20);
+
+                let resp = app_router
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/v1beta/models/nonexistent-model:generateContent")
+                            .header("authorization", format!("Bearer {api_token}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+
+                assert_ne!(
+                    resp.status(),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "9 MiB multi-image payload must not be rejected with 413"
+                );
             });
         });
     }

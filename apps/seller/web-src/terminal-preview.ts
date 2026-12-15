@@ -62,6 +62,18 @@ interface TerminalClipboardImageResponse {
     mime: string;
 }
 
+interface TerminalFileStatItem {
+    input: string;
+    path: string;
+    name: string;
+    size: number;
+    is_image: boolean;
+}
+
+interface TerminalFilesStatResponse {
+    existing?: TerminalFileStatItem[];
+}
+
 type LoadedPreviewPayload =
     | {
         mode: 'image';
@@ -94,8 +106,8 @@ export interface TerminalPreviewHost {
     insertInputToFocused: (data: string) => boolean;
     focusActiveTerminal: () => void;
     scrollFocusedToBottom: () => void;
+    onDrawerGeometryStart: (pinBottom?: boolean) => void;
     onDrawerGeometryChange: (forceResize: boolean, pinBottom?: boolean) => void;
-    onDrawerGeometryDrag: () => void;
 }
 
 export interface TerminalPreviewController {
@@ -120,6 +132,9 @@ const MIN_STAGE_WIDTH_PX = 240;
 const MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024;
 const MAX_ARTIFACTS_PER_SESSION = 50;
 const DRAWER_TRANSITION_FALLBACK_MS = 220;
+const MAX_PATH_SCAN_LINE_LEN = 512;
+const ARTIFACT_STAT_DEBOUNCE_MS = 300;
+const ARTIFACT_STAT_MAX_BATCH = 32;
 
 const PREVIEWABLE_EXTENSIONS = new Set([
     'png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico',
@@ -346,17 +361,36 @@ interface DetectedPathMatch {
 }
 
 export function detectTerminalFilePaths(lineText: string): DetectedPathMatch[] {
+    if (!lineText) return [];
+    const scanText = lineText.length > MAX_PATH_SCAN_LINE_LEN
+        ? lineText.slice(0, MAX_PATH_SCAN_LINE_LEN)
+        : lineText;
     const matches: DetectedPathMatch[] = [];
-    // Matches absolute paths, ~/ paths, relative paths, or bare filenames with extension
-    const tokenRe = /(?:~\/|\/(?:Users|Volumes|tmp|var|private|opt|etc|home|root)\/|\.\.?\/|[A-Za-z0-9._-]+\/)?[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)*\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?/g;
-    let m: RegExpExecArray | null;
-    while ((m = tokenRe.exec(lineText)) !== null) {
-        const raw = m[0];
-        const before = lineText.slice(Math.max(0, m.index - 24), m.index);
-        const path = isPreviewablePathCandidate(raw, before);
+    // Linear O(N) delimiter tokenization avoids catastrophic backtracking on long output lines
+    // and skips full http(s):// URL tokens cleanly so web links are never hijacked as file paths.
+    const chunkRe = /[^\s"'`<>()[\]{}|,;\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
+    let cm: RegExpExecArray | null;
+    while ((cm = chunkRe.exec(scanText)) !== null) {
+        const rawToken = cm[0];
+        if (!rawToken || rawToken.includes('://') || !rawToken.includes('.')) continue;
+
+        let startOffset = 0;
+        const eqIdx = rawToken.lastIndexOf('=');
+        if (eqIdx >= 0 && eqIdx + 1 < rawToken.length) {
+            startOffset = eqIdx + 1;
+        }
+        while (startOffset < rawToken.length && ':='.includes(rawToken[startOffset])) {
+            startOffset += 1;
+        }
+        const candidate = startOffset > 0 ? rawToken.slice(startOffset) : rawToken;
+        if (candidate.length < 3 || candidate.length > 512 || !candidate.includes('.')) continue;
+
+        const index = cm.index + startOffset;
+        const before = scanText.slice(Math.max(0, index - 24), index);
+        const path = isPreviewablePathCandidate(candidate, before);
         if (!path) continue;
         matches.push({
-            index: m.index,
+            index,
             length: path.length,
             path,
         });
@@ -860,6 +894,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     let persistedWidthPx: number | null = null;
     let transitionTimer = 0;
     let transitionGen = 0;
+    let transitionActive = false;
     let pendingTransitionPinBottom = false;
     let pendingCloseReset = false;
 
@@ -993,27 +1028,24 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     }
 
     function finishDrawerTransition(expectedGen: number): void {
-        if (expectedGen !== transitionGen) return;
+        if (!transitionActive || expectedGen !== transitionGen) return;
+        transitionActive = false;
         window.clearTimeout(transitionTimer);
         transitionTimer = 0;
         const pinBottom = pendingTransitionPinBottom;
         pendingTransitionPinBottom = false;
         const shouldReset = pendingCloseReset && !drawerOpen;
         pendingCloseReset = false;
+        delete host.workspaceBodyEl.dataset.previewAnimating;
         if (shouldReset) {
             resetDetailState();
         }
         host.onDrawerGeometryChange(true, pinBottom);
-        if (pinBottom) {
-            host.scrollFocusedToBottom();
-            requestAnimationFrame(() => {
-                host.scrollFocusedToBottom();
-            });
-        }
     }
 
     function scheduleDrawerTransitionCompletion(pinBottom: boolean): void {
         transitionGen += 1;
+        transitionActive = true;
         const gen = transitionGen;
         pendingTransitionPinBottom = pendingTransitionPinBottom || pinBottom;
         window.clearTimeout(transitionTimer);
@@ -1034,8 +1066,16 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         forceResize: boolean,
         opts?: { pinBottom?: boolean; immediateCleanup?: boolean }
     ): void {
+        const wasVisible = host.workspaceBodyEl.dataset.previewOpen === 'true';
         const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
+        const visibilityChanged = visible !== wasVisible;
         const pinBottom = Boolean(opts?.pinBottom);
+        const shouldAnimate = visibilityChanged && !opts?.immediateCleanup;
+
+        if (shouldAnimate) {
+            host.onDrawerGeometryStart(pinBottom);
+            host.workspaceBodyEl.dataset.previewAnimating = 'true';
+        }
         if (visible) {
             pendingCloseReset = false;
             applyDrawerWidth();
@@ -1064,11 +1104,16 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         }
         host.workspaceBodyEl.dataset.previewOpen = String(visible);
         syncToggleButton();
-        host.onDrawerGeometryChange(forceResize, pinBottom);
-        if (pinBottom) {
-            host.scrollFocusedToBottom();
+        if (shouldAnimate) {
+            scheduleDrawerTransitionCompletion(pinBottom);
+        } else {
+            delete host.workspaceBodyEl.dataset.previewAnimating;
+            if (visibilityChanged && forceResize) {
+                host.onDrawerGeometryChange(forceResize, pinBottom);
+            } else if (pinBottom) {
+                host.scrollFocusedToBottom();
+            }
         }
-        scheduleDrawerTransitionCompletion(pinBottom);
     }
 
     function setViewMode(next: 'browser' | 'detail'): void {
@@ -1158,7 +1203,9 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         }
 
         const existingIdx = list.findIndex(item =>
-            item.id === id || (isClip && isClipboardImagePath(item.path) && item.name === name)
+            item.id === id
+            || (item.source === 'pasted' && entry.source === 'output' && item.name === name)
+            || (isClip && isClipboardImagePath(item.path) && item.name === name)
         );
         if (existingIdx >= 0) {
             const existing = list[existingIdx];
@@ -2186,6 +2233,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         resizerEl.addEventListener('pointerdown', (ev: PointerEvent) => {
             if (ev.button !== 0 || !drawerOpen) return;
             ev.preventDefault();
+            host.onDrawerGeometryStart(false);
             activeDragPointerId = ev.pointerId;
             dragStartX = ev.clientX;
             dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
@@ -2205,13 +2253,13 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             const nextWidth = clampPreviewWidth(dragStartWidth + deltaX);
             savePersistedWidth(nextWidth);
             drawerEl.style.setProperty('--term-preview-width', `${nextWidth}px`);
-            host.onDrawerGeometryDrag();
         });
 
         resizerEl.addEventListener('pointerup', finishDrag);
         resizerEl.addEventListener('pointercancel', finishDrag);
 
         resizerEl.addEventListener('dblclick', () => {
+            host.onDrawerGeometryStart(false);
             savePersistedWidth(null);
             applyDrawerWidth();
             host.onDrawerGeometryChange(true);
@@ -2220,6 +2268,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         resizerEl.addEventListener('keydown', (ev: KeyboardEvent) => {
             if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
             ev.preventDefault();
+            host.onDrawerGeometryStart(false);
             const current = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
             const delta = ev.key === 'ArrowLeft' ? 24 : -24;
             const nextWidth = clampPreviewWidth(current + delta);
@@ -2246,7 +2295,19 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         }
         const imageFile = extractClipboardImageFile(ev.clipboardData);
-        if (!imageFile) return;
+        if (!imageFile) {
+            if (
+                target instanceof HTMLTextAreaElement
+                && target.classList.contains('xterm-helper-textarea')
+            ) {
+                window.setTimeout(() => {
+                    if (target.isConnected) {
+                        target.value = '';
+                    }
+                }, 0);
+            }
+            return;
+        }
 
         ev.preventDefault();
         ev.stopPropagation();
@@ -2312,6 +2373,80 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         void handleClipboardImageFile(imageFile);
     });
 
+    interface PendingArtifactBatch {
+        cwd: string | null;
+        paths: Set<string>;
+        timer: number;
+    }
+
+    const pendingArtifactBatches = new Map<string, PendingArtifactBatch>();
+    const closedSessionIds = new Set<string>();
+
+    function hasMatchingPastedArtifact(sessionId: string, candidatePath: string): boolean {
+        const list = sessionArtifacts.get(sessionId);
+        if (!list || list.length === 0) return false;
+        const base = basenameOf(candidatePath);
+        if (!base) return false;
+        const isBare = !candidatePath.includes('/');
+        const isClip = isClipboardImagePath(candidatePath);
+        return list.some(item =>
+            item.source === 'pasted'
+            && item.name === base
+            && (isBare || isClip || item.path === candidatePath)
+        );
+    }
+
+    function hasExistingArtifact(sessionId: string, candidatePath: string, cwd: string | null): boolean {
+        const list = sessionArtifacts.get(sessionId);
+        if (!list || list.length === 0) return false;
+        const resolved = resolveArtifactPath(candidatePath, cwd);
+        return list.some(item => item.id === resolved || item.path === resolved);
+    }
+
+    async function flushArtifactStatBatch(sessionId: string): Promise<void> {
+        const batch = pendingArtifactBatches.get(sessionId);
+        if (!batch) return;
+        batch.timer = 0;
+        const paths = Array.from(batch.paths).slice(0, ARTIFACT_STAT_MAX_BATCH);
+        const cwd = batch.cwd;
+        for (const p of paths) {
+            batch.paths.delete(p);
+        }
+        if (batch.paths.size === 0) {
+            pendingArtifactBatches.delete(sessionId);
+        } else {
+            batch.timer = window.setTimeout(() => {
+                void flushArtifactStatBatch(sessionId);
+            }, ARTIFACT_STAT_DEBOUNCE_MS);
+        }
+
+        if (paths.length === 0 || closedSessionIds.has(sessionId) || host.isRemoteMode()) return;
+        const api = host.getApi();
+        if (!api) return;
+
+        try {
+            const resp = await api<TerminalFilesStatResponse>('/api/terminal/files-stat', {
+                paths,
+                cwd,
+            });
+            if (closedSessionIds.has(sessionId)) return;
+            const existing = Array.isArray(resp?.existing) ? resp.existing : [];
+            for (const item of existing) {
+                if (!item?.path) continue;
+                if (hasMatchingPastedArtifact(sessionId, item.path)) continue;
+                upsertSessionArtifact(sessionId, {
+                    path: item.path,
+                    baseCwd: cwd,
+                    name: item.name || basenameOf(item.path),
+                    source: 'output',
+                    size: typeof item.size === 'number' ? item.size : undefined,
+                });
+            }
+        } catch {
+            // Silently ignore transient stat errors; never insert unverified ghost artifacts.
+        }
+    }
+
     return {
         isOpen: () => drawerOpen && host.hasSessions() && !host.isRemoteMode(),
         open: openDrawer,
@@ -2331,6 +2466,12 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         },
         onSessionClosed(sessionId: string): void {
+            closedSessionIds.add(sessionId);
+            const batch = pendingArtifactBatches.get(sessionId);
+            if (batch) {
+                window.clearTimeout(batch.timer);
+                pendingArtifactBatches.delete(sessionId);
+            }
             const viewingClosedSession = currentDetailSessionId === sessionId && viewMode === 'detail';
             revokeSessionObjectUrls(sessionId);
             const list = sessionArtifacts.get(sessionId);
@@ -2349,16 +2490,28 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         },
         recordTerminalOutputLine(sessionId: string, strippedLine: string, cwd: string | null): void {
-            if (!sessionId || !strippedLine) return;
+            if (!sessionId || !strippedLine || host.isRemoteMode()) return;
+            closedSessionIds.delete(sessionId);
             const found = detectTerminalFilePaths(strippedLine);
             if (!found.length) return;
+            let batch = pendingArtifactBatches.get(sessionId);
             for (const match of found) {
                 if (isNoisyOutputArtifactPath(match.path)) continue;
-                upsertSessionArtifact(sessionId, {
-                    path: match.path,
-                    baseCwd: cwd,
-                    source: 'output',
-                });
+                if (hasMatchingPastedArtifact(sessionId, match.path)) continue;
+                if (hasExistingArtifact(sessionId, match.path, cwd)) continue;
+                if (!batch) {
+                    batch = { cwd, paths: new Set<string>(), timer: 0 };
+                    pendingArtifactBatches.set(sessionId, batch);
+                }
+                batch.cwd = cwd ?? batch.cwd;
+                if (batch.paths.size < ARTIFACT_STAT_MAX_BATCH * 2) {
+                    batch.paths.add(match.path);
+                }
+            }
+            if (batch && batch.paths.size > 0 && !batch.timer) {
+                batch.timer = window.setTimeout(() => {
+                    void flushArtifactStatBatch(sessionId);
+                }, ARTIFACT_STAT_DEBOUNCE_MS);
             }
         },
         syncRemoteMode(isRemote: boolean): void {

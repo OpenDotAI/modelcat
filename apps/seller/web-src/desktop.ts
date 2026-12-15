@@ -802,7 +802,12 @@ function sendToGuest(message: Record<string, unknown>): void {
 
 function focusGuestFrame(onFocused?: () => void): void {
     if (!guest || !guestReady || !usesGuest(page)) return;
+    if (!document.body.hasAttribute('data-guest-visible')) {
+        document.body.toggleAttribute('data-guest-visible', true);
+    }
     guest.inert = false;
+    const stageMain = document.querySelector<HTMLElement>('.desktop-stage > main');
+    if (stageMain) stageMain.hidden = true;
     requestAnimationFrame(() => {
         if (!guest || !guestReady || !usesGuest(page)) return;
         guest.inert = false;
@@ -814,6 +819,26 @@ function focusGuestFrame(onFocused?: () => void): void {
         }
         onFocused?.();
     });
+}
+
+let pendingGuestShortcut: { targetPage: string; payload: Record<string, unknown>; timer: number } | null = null;
+
+function clearPendingGuestShortcut(): void {
+    if (!pendingGuestShortcut) return;
+    window.clearTimeout(pendingGuestShortcut.timer);
+    pendingGuestShortcut = null;
+}
+
+function flushPendingGuestShortcut(readyPage: string): boolean {
+    if (!pendingGuestShortcut || pendingGuestShortcut.targetPage !== readyPage) return false;
+    const pending = pendingGuestShortcut;
+    clearPendingGuestShortcut();
+    focusGuestFrame(() => {
+        if (guestReady && usesGuest(page) && page === readyPage) {
+            sendToGuest(pending.payload);
+        }
+    });
+    return true;
 }
 
 function sendEgressProfileToGuest(): void {
@@ -1544,16 +1569,28 @@ window.addEventListener('message', event => {
             doneCount: Number(message.doneCount || 0),
             workingCount: Number(message.workingCount || 0),
         });
+    } else if (guestReady && message?.type === 'open-external-url' && typeof message.url === 'string') {
+        const trimmedUrl = message.url.trim();
+        if (/^https?:\/\//i.test(trimmedUrl)) {
+            void invoke('host_open_external_url', { url: trimmedUrl }).catch(() => {});
+        }
     } else if (guestReady && message?.type === 'arrival-visible') {
         workspaceArrival?.cleanup();
     } else if (guestReady && usesGuest(page) && message?.type === 'page-ready' && message.page === page) {
         render();
+        const flushedShortcut = flushPendingGuestShortcut(page);
         if (message.focus) {
             const targetPage = page;
             const restore = message.restore;
             focusGuestFrame(() => {
                 if (guestReady && usesGuest(page) && page === targetPage) {
                     sendToGuest({ type: 'focus', page: targetPage, restore });
+                }
+            });
+        } else if (!flushedShortcut && page === 'terminal') {
+            focusGuestFrame(() => {
+                if (guestReady && usesGuest(page) && page === 'terminal') {
+                    sendToGuest({ type: 'focus', page: 'terminal' });
                 }
             });
         }
@@ -1856,10 +1893,12 @@ async function openPage(
     }
     savePage();
     if (usesGuest(page) && guestReady) {
-        if (guest && document.body.hasAttribute('data-guest-visible')) {
-            guest.inert = false;
+        if (!document.body.hasAttribute('data-guest-visible')) {
+            render();
+        } else {
+            if (guest) guest.inert = false;
+            renderNavigation();
         }
-        renderNavigation();
         const serializableRestore = restoreOrigin
             ? {
                 page: restoreOrigin.page,
@@ -8171,11 +8210,16 @@ function dispatchHostTerminalShortcut(action: string, tabIndex?: number): void {
 
     const needsTerminalPage = action !== 'jump_palette' || !usesGuest(page);
     if (needsTerminalPage && page !== 'terminal') {
-        void openPage('terminal', false).then(() => {
-            focusGuestFrame(() => {
-                sendToGuest(payload);
-            });
-        });
+        clearPendingGuestShortcut();
+        const fallbackTimer = window.setTimeout(() => {
+            flushPendingGuestShortcut('terminal');
+        }, 250);
+        pendingGuestShortcut = {
+            targetPage: 'terminal',
+            payload,
+            timer: fallbackTimer,
+        };
+        void openPage('terminal', false);
     } else {
         focusGuestFrame(() => {
             sendToGuest(payload);

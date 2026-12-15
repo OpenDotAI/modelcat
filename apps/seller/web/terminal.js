@@ -10,6 +10,9 @@
   var MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024;
   var MAX_ARTIFACTS_PER_SESSION = 50;
   var DRAWER_TRANSITION_FALLBACK_MS = 220;
+  var MAX_PATH_SCAN_LINE_LEN = 512;
+  var ARTIFACT_STAT_DEBOUNCE_MS = 300;
+  var ARTIFACT_STAT_MAX_BATCH = 32;
   var PREVIEWABLE_EXTENSIONS = /* @__PURE__ */ new Set([
     "png",
     "jpg",
@@ -245,16 +248,30 @@
     return null;
   }
   function detectTerminalFilePaths(lineText) {
+    if (!lineText) return [];
+    const scanText = lineText.length > MAX_PATH_SCAN_LINE_LEN ? lineText.slice(0, MAX_PATH_SCAN_LINE_LEN) : lineText;
     const matches = [];
-    const tokenRe = /(?:~\/|\/(?:Users|Volumes|tmp|var|private|opt|etc|home|root)\/|\.\.?\/|[A-Za-z0-9._-]+\/)?[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)*\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?/g;
-    let m;
-    while ((m = tokenRe.exec(lineText)) !== null) {
-      const raw = m[0];
-      const before = lineText.slice(Math.max(0, m.index - 24), m.index);
-      const path = isPreviewablePathCandidate(raw, before);
+    const chunkRe = /[^\s"'`<>()[\]{}|,;\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
+    let cm;
+    while ((cm = chunkRe.exec(scanText)) !== null) {
+      const rawToken = cm[0];
+      if (!rawToken || rawToken.includes("://") || !rawToken.includes(".")) continue;
+      let startOffset = 0;
+      const eqIdx = rawToken.lastIndexOf("=");
+      if (eqIdx >= 0 && eqIdx + 1 < rawToken.length) {
+        startOffset = eqIdx + 1;
+      }
+      while (startOffset < rawToken.length && ":=".includes(rawToken[startOffset])) {
+        startOffset += 1;
+      }
+      const candidate = startOffset > 0 ? rawToken.slice(startOffset) : rawToken;
+      if (candidate.length < 3 || candidate.length > 512 || !candidate.includes(".")) continue;
+      const index = cm.index + startOffset;
+      const before = scanText.slice(Math.max(0, index - 24), index);
+      const path = isPreviewablePathCandidate(candidate, before);
       if (!path) continue;
       matches.push({
-        index: m.index,
+        index,
         length: path.length,
         path
       });
@@ -682,6 +699,7 @@
     let persistedWidthPx = null;
     let transitionTimer = 0;
     let transitionGen = 0;
+    let transitionActive = false;
     let pendingTransitionPinBottom = false;
     let pendingCloseReset = false;
     function loadPersistedWidth() {
@@ -798,26 +816,23 @@
       host.toggleBtn.disabled = host.isRemoteMode();
     }
     function finishDrawerTransition(expectedGen) {
-      if (expectedGen !== transitionGen) return;
+      if (!transitionActive || expectedGen !== transitionGen) return;
+      transitionActive = false;
       window.clearTimeout(transitionTimer);
       transitionTimer = 0;
       const pinBottom = pendingTransitionPinBottom;
       pendingTransitionPinBottom = false;
       const shouldReset = pendingCloseReset && !drawerOpen;
       pendingCloseReset = false;
+      delete host.workspaceBodyEl.dataset.previewAnimating;
       if (shouldReset) {
         resetDetailState();
       }
       host.onDrawerGeometryChange(true, pinBottom);
-      if (pinBottom) {
-        host.scrollFocusedToBottom();
-        requestAnimationFrame(() => {
-          host.scrollFocusedToBottom();
-        });
-      }
     }
     function scheduleDrawerTransitionCompletion(pinBottom) {
       transitionGen += 1;
+      transitionActive = true;
       const gen = transitionGen;
       pendingTransitionPinBottom = pendingTransitionPinBottom || pinBottom;
       window.clearTimeout(transitionTimer);
@@ -833,8 +848,15 @@
       });
     }
     function syncDrawerVisibility(forceResize, opts) {
+      const wasVisible = host.workspaceBodyEl.dataset.previewOpen === "true";
       const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
+      const visibilityChanged = visible !== wasVisible;
       const pinBottom = Boolean(opts?.pinBottom);
+      const shouldAnimate = visibilityChanged && !opts?.immediateCleanup;
+      if (shouldAnimate) {
+        host.onDrawerGeometryStart(pinBottom);
+        host.workspaceBodyEl.dataset.previewAnimating = "true";
+      }
       if (visible) {
         pendingCloseReset = false;
         applyDrawerWidth();
@@ -863,11 +885,16 @@
       }
       host.workspaceBodyEl.dataset.previewOpen = String(visible);
       syncToggleButton();
-      host.onDrawerGeometryChange(forceResize, pinBottom);
-      if (pinBottom) {
-        host.scrollFocusedToBottom();
+      if (shouldAnimate) {
+        scheduleDrawerTransitionCompletion(pinBottom);
+      } else {
+        delete host.workspaceBodyEl.dataset.previewAnimating;
+        if (visibilityChanged && forceResize) {
+          host.onDrawerGeometryChange(forceResize, pinBottom);
+        } else if (pinBottom) {
+          host.scrollFocusedToBottom();
+        }
       }
-      scheduleDrawerTransitionCompletion(pinBottom);
     }
     function setViewMode(next) {
       viewMode = next;
@@ -936,7 +963,7 @@
         sessionArtifacts.set(sessionId, list);
       }
       const existingIdx = list.findIndex(
-        (item) => item.id === id || isClip && isClipboardImagePath(item.path) && item.name === name
+        (item) => item.id === id || item.source === "pasted" && entry.source === "output" && item.name === name || isClip && isClipboardImagePath(item.path) && item.name === name
       );
       if (existingIdx >= 0) {
         const existing = list[existingIdx];
@@ -1835,6 +1862,7 @@
       resizerEl.addEventListener("pointerdown", (ev) => {
         if (ev.button !== 0 || !drawerOpen) return;
         ev.preventDefault();
+        host.onDrawerGeometryStart(false);
         activeDragPointerId = ev.pointerId;
         dragStartX = ev.clientX;
         dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
@@ -1852,11 +1880,11 @@
         const nextWidth = clampPreviewWidth(dragStartWidth + deltaX);
         savePersistedWidth(nextWidth);
         drawerEl.style.setProperty("--term-preview-width", `${nextWidth}px`);
-        host.onDrawerGeometryDrag();
       });
       resizerEl.addEventListener("pointerup", finishDrag);
       resizerEl.addEventListener("pointercancel", finishDrag);
       resizerEl.addEventListener("dblclick", () => {
+        host.onDrawerGeometryStart(false);
         savePersistedWidth(null);
         applyDrawerWidth();
         host.onDrawerGeometryChange(true);
@@ -1864,6 +1892,7 @@
       resizerEl.addEventListener("keydown", (ev) => {
         if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
         ev.preventDefault();
+        host.onDrawerGeometryStart(false);
         const current = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
         const delta = ev.key === "ArrowLeft" ? 24 : -24;
         const nextWidth = clampPreviewWidth(current + delta);
@@ -1883,7 +1912,16 @@
         }
       }
       const imageFile = extractClipboardImageFile(ev.clipboardData);
-      if (!imageFile) return;
+      if (!imageFile) {
+        if (target instanceof HTMLTextAreaElement && target.classList.contains("xterm-helper-textarea")) {
+          window.setTimeout(() => {
+            if (target.isConnected) {
+              target.value = "";
+            }
+          }, 0);
+        }
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation();
       void handleClipboardImageFile(imageFile);
@@ -1939,6 +1977,65 @@
       host.focusSlotElement(ev.target);
       void handleClipboardImageFile(imageFile);
     });
+    const pendingArtifactBatches = /* @__PURE__ */ new Map();
+    const closedSessionIds = /* @__PURE__ */ new Set();
+    function hasMatchingPastedArtifact(sessionId, candidatePath) {
+      const list = sessionArtifacts.get(sessionId);
+      if (!list || list.length === 0) return false;
+      const base = basenameOf(candidatePath);
+      if (!base) return false;
+      const isBare = !candidatePath.includes("/");
+      const isClip = isClipboardImagePath(candidatePath);
+      return list.some(
+        (item) => item.source === "pasted" && item.name === base && (isBare || isClip || item.path === candidatePath)
+      );
+    }
+    function hasExistingArtifact(sessionId, candidatePath, cwd) {
+      const list = sessionArtifacts.get(sessionId);
+      if (!list || list.length === 0) return false;
+      const resolved = resolveArtifactPath(candidatePath, cwd);
+      return list.some((item) => item.id === resolved || item.path === resolved);
+    }
+    async function flushArtifactStatBatch(sessionId) {
+      const batch = pendingArtifactBatches.get(sessionId);
+      if (!batch) return;
+      batch.timer = 0;
+      const paths = Array.from(batch.paths).slice(0, ARTIFACT_STAT_MAX_BATCH);
+      const cwd = batch.cwd;
+      for (const p of paths) {
+        batch.paths.delete(p);
+      }
+      if (batch.paths.size === 0) {
+        pendingArtifactBatches.delete(sessionId);
+      } else {
+        batch.timer = window.setTimeout(() => {
+          void flushArtifactStatBatch(sessionId);
+        }, ARTIFACT_STAT_DEBOUNCE_MS);
+      }
+      if (paths.length === 0 || closedSessionIds.has(sessionId) || host.isRemoteMode()) return;
+      const api = host.getApi();
+      if (!api) return;
+      try {
+        const resp = await api("/api/terminal/files-stat", {
+          paths,
+          cwd
+        });
+        if (closedSessionIds.has(sessionId)) return;
+        const existing = Array.isArray(resp?.existing) ? resp.existing : [];
+        for (const item of existing) {
+          if (!item?.path) continue;
+          if (hasMatchingPastedArtifact(sessionId, item.path)) continue;
+          upsertSessionArtifact(sessionId, {
+            path: item.path,
+            baseCwd: cwd,
+            name: item.name || basenameOf(item.path),
+            source: "output",
+            size: typeof item.size === "number" ? item.size : void 0
+          });
+        }
+      } catch {
+      }
+    }
     return {
       isOpen: () => drawerOpen && host.hasSessions() && !host.isRemoteMode(),
       open: openDrawer,
@@ -1957,6 +2054,12 @@
         }
       },
       onSessionClosed(sessionId) {
+        closedSessionIds.add(sessionId);
+        const batch = pendingArtifactBatches.get(sessionId);
+        if (batch) {
+          window.clearTimeout(batch.timer);
+          pendingArtifactBatches.delete(sessionId);
+        }
         const viewingClosedSession = currentDetailSessionId === sessionId && viewMode === "detail";
         revokeSessionObjectUrls(sessionId);
         const list = sessionArtifacts.get(sessionId);
@@ -1975,16 +2078,28 @@
         }
       },
       recordTerminalOutputLine(sessionId, strippedLine, cwd) {
-        if (!sessionId || !strippedLine) return;
+        if (!sessionId || !strippedLine || host.isRemoteMode()) return;
+        closedSessionIds.delete(sessionId);
         const found = detectTerminalFilePaths(strippedLine);
         if (!found.length) return;
+        let batch = pendingArtifactBatches.get(sessionId);
         for (const match of found) {
           if (isNoisyOutputArtifactPath(match.path)) continue;
-          upsertSessionArtifact(sessionId, {
-            path: match.path,
-            baseCwd: cwd,
-            source: "output"
-          });
+          if (hasMatchingPastedArtifact(sessionId, match.path)) continue;
+          if (hasExistingArtifact(sessionId, match.path, cwd)) continue;
+          if (!batch) {
+            batch = { cwd, paths: /* @__PURE__ */ new Set(), timer: 0 };
+            pendingArtifactBatches.set(sessionId, batch);
+          }
+          batch.cwd = cwd ?? batch.cwd;
+          if (batch.paths.size < ARTIFACT_STAT_MAX_BATCH * 2) {
+            batch.paths.add(match.path);
+          }
+        }
+        if (batch && batch.paths.size > 0 && !batch.timer) {
+          batch.timer = window.setTimeout(() => {
+            void flushArtifactStatBatch(sessionId);
+          }, ARTIFACT_STAT_DEBOUNCE_MS);
         }
       },
       syncRemoteMode(isRemote) {
@@ -2682,8 +2797,6 @@
     const isSshHost = new URLSearchParams(location.search).get("ssh") === "1";
     let remoteMode = false;
     let resizeDebounceTimer = 0;
-    let dragFitRaf = 0;
-    let lastDragFitAt = 0;
     let pollTimer = 0;
     let pollIntervalMs = 0;
     let bannerTimer = 0;
@@ -3244,6 +3357,12 @@
       const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
       return available && !hasPolicyBlock;
     }
+    function isProxyStatusRunning(status) {
+      if (!status) return false;
+      const reason = String(status.egress_reason || "").trim().toLowerCase();
+      const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
+      return status.running === true && !hasPolicyBlock;
+    }
     function isProxyUnavailableError(err) {
       const info = asApiError(err);
       return info.code === "proxy_unavailable" || Boolean(info.egress_reason);
@@ -3542,16 +3661,54 @@
       if (!buf) return true;
       return buf.baseY - buf.viewportY <= toleranceLines;
     }
+    function isGeometrySuspended() {
+      return stageEl.dataset.resizing === "true" || workspaceBodyEl?.dataset.previewAnimating === "true" || workspaceBodyEl?.dataset.previewResizing === "true";
+    }
+    function captureDisplayedBottomState(forceFocusedBottom = false) {
+      const focusedId = getFocusedSessionIdForPreview();
+      for (const sid of displayedSessionIds()) {
+        const tab = tabs.get(sid);
+        if (!tab || tab.disposed || !tab.term) continue;
+        const atBottom = isTerminalAtBottom(tab.term, 2);
+        tab.wasAtBottomBeforeGeometry = atBottom || forceFocusedBottom && sid === focusedId;
+      }
+    }
+    function applyPostGeometryPinAndFit(forceResize, forceFocusedBottom = false) {
+      if (!isPageVisible) return;
+      const focusedId = getFocusedSessionIdForPreview();
+      const now = performance.now();
+      for (const sid of displayedSessionIds()) {
+        const tab = tabs.get(sid);
+        if (!tab || tab.disposed || !tab.term) continue;
+        const shouldPin = tab.wasAtBottomBeforeGeometry || forceFocusedBottom && sid === focusedId || isTerminalAtBottom(tab.term, 2);
+        tab.wasAtBottomBeforeGeometry = false;
+        if (shouldPin) {
+          tab.pinBottomUntil = Math.max(tab.pinBottomUntil, now + 450);
+        }
+      }
+      fitVisibleTabs(forceResize, true);
+      for (const sid of displayedSessionIds()) {
+        const tab = tabs.get(sid);
+        if (tab && !tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
+          tab.term.scrollToBottom();
+        }
+      }
+    }
     function fitTab(tab, sendResize = true, forceResize = false) {
       if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
       if (!isPageVisible || !isTabDisplayed(tab.id)) return;
+      if (isGeometrySuspended()) return;
       if (tab.paneEl.offsetWidth < 40 || tab.paneEl.offsetHeight < 40) return;
       try {
+        const innerRect = tab.paneInnerEl.getBoundingClientRect();
+        if (innerRect.width < 40 || innerRect.height < 40) return;
+        if (!forceResize && tab.lastInnerWidth > 0 && tab.lastInnerHeight > 0 && Math.abs(innerRect.width - tab.lastInnerWidth) < 1 && Math.abs(innerRect.height - tab.lastInnerHeight) < 1 && tab.lastCols === tab.term.cols && tab.lastRows === tab.term.rows) {
+          return;
+        }
         const proposed = tab.fitAddon.proposeDimensions();
         if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) return;
         let cols = Math.max(2, Math.floor(proposed.cols));
         const rows = Math.max(1, Math.floor(proposed.rows));
-        const innerRect = tab.paneInnerEl.getBoundingClientRect();
         const screenEl = tab.paneInnerEl.querySelector(".xterm-screen");
         const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
         const scrollbarWidth = viewportEl ? Math.max(0, viewportEl.offsetWidth - viewportEl.clientWidth) : 0;
@@ -3570,7 +3727,7 @@
           const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
           if (cols > maxFitCols) cols = maxFitCols;
         }
-        const wasAtBottom = isTerminalAtBottom(tab.term, 2);
+        const wasAtBottom = tab.wasAtBottomBeforeGeometry || tab.pinBottomUntil > performance.now() || isTerminalAtBottom(tab.term, 2);
         let didResize = false;
         if (tab.term.cols !== cols || tab.term.rows !== rows) {
           tab.term.resize(cols, rows);
@@ -3587,10 +3744,13 @@
             didResize = true;
           }
         }
+        tab.lastInnerWidth = innerRect.width;
+        tab.lastInnerHeight = innerRect.height;
         if (didResize && wasAtBottom) {
+          tab.pinBottomUntil = Math.max(tab.pinBottomUntil, performance.now() + 450);
           tab.term.scrollToBottom();
           requestAnimationFrame(() => {
-            if (!tab.disposed && tab.term) {
+            if (!tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
               tab.term.scrollToBottom();
             }
           });
@@ -3620,27 +3780,20 @@
       }
     }
     function fitVisibleTabs(forceResize = false, sendResize = true) {
-      if (!isPageVisible) return;
+      if (!isPageVisible || isGeometrySuspended()) return;
       for (const sid of displayedSessionIds()) {
         const tab = tabs.get(sid);
         if (tab) fitTab(tab, sendResize, forceResize);
       }
     }
     function scheduleFitVisible() {
+      if (isGeometrySuspended()) return;
       window.clearTimeout(resizeDebounceTimer);
       resizeDebounceTimer = window.setTimeout(() => {
-        fitVisibleTabs(false, true);
+        if (!isGeometrySuspended()) {
+          fitVisibleTabs(false, true);
+        }
       }, 70);
-    }
-    function scheduleDragFit() {
-      if (dragFitRaf) return;
-      dragFitRaf = requestAnimationFrame(() => {
-        dragFitRaf = 0;
-        const now = performance.now();
-        if (now - lastDragFitAt < 50) return;
-        lastDragFitAt = now;
-        fitVisibleTabs(false, true);
-      });
     }
     const GATEKEEPER_HINT_ANSI = "\r\n\x1B[33m提示：进程可能被 macOS 安全机制（Gatekeeper）拦截。若系统弹窗提示「无法验证开发者」，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在系统终端先运行一次确认放行后再重试。\x1B[0m\r\n";
     function isLikelyGatekeeperKill(tab, exitCode) {
@@ -3660,10 +3813,50 @@
         tab.term.write(GATEKEEPER_HINT_ANSI);
       }
     }
+    const KITTY_KEYBOARD_ENABLE_RE = /\x1b\[(?:>[1-9]\d*u|\?u|>4;[12]m)/;
+    function sendTerminalInputChunk(entry, chunk) {
+      if (!chunk || entry.disposed) return;
+      if (!isTerminalProtocolReport(chunk)) {
+        const curState = effectiveAgentState(entry.session);
+        if (curState === "done") {
+          acknowledgeSession(entry.id);
+        } else if (curState === "blocked") {
+          const nextLocal = chunk.includes("\r") || chunk.includes("\n") ? "working" : "idle";
+          entry.session.agent_state = nextLocal;
+          prevAgentStates.set(entry.id, nextLocal);
+          if (attentionToastSessionId === entry.id) {
+            hideAttentionToast();
+          }
+          renderSlotHeaders();
+          renderTabBar();
+          renderInfoBar();
+          emitBadgeUpdate();
+        }
+      }
+      if (flushPendingInput(entry) && sendWsJson(entry, { type: "input", data: chunk })) return;
+      if (entry.session.status !== "running" || entry.disposed) return;
+      if (entry.pendingInputOverflow) return;
+      const byteLen = utf8ByteLength(chunk);
+      if (entry.pendingInput.length < 64 && entry.pendingInputBytes + byteLen <= 16384) {
+        entry.pendingInput.push(chunk);
+        entry.pendingInputBytes += byteLen;
+        if (!remoteMode && (activeSessionId === entry.id || isTabDisplayed(entry.id))) {
+          setBanner("终端连接中…");
+        }
+      } else {
+        entry.pendingInput.length = 0;
+        entry.pendingInputBytes = 0;
+        entry.pendingInputOverflow = true;
+        setBanner("终端连接中，超长输入未发送，请待连接恢复后重试", "error");
+      }
+    }
     function ensureTab(session) {
       const existing = tabs.get(session.id);
       if (existing) {
         existing.session = { ...existing.session, ...session };
+        if (typeof session.kitty_keyboard_active === "boolean") {
+          existing.kittyKeyboardActive = session.kitty_keyboard_active;
+        }
         if (session.unread_since && (!isPageVisible || !isTabDisplayed(session.id))) {
           existing.unread = true;
         }
@@ -3700,16 +3893,61 @@
         }
         if (WebLinksCtor) {
           const linksAddon = new WebLinksCtor((_event, uri) => {
-            if (/^https?:\/\//i.test(uri)) {
+            if (!/^https?:\/\//i.test(uri)) return;
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ type: "open-external-url", url: uri }, "*");
+            } else {
               window.open(uri, "_blank", "noopener,noreferrer");
             }
           });
           term.loadAddon(linksAddon);
         }
         term.open(paneInnerEl);
+      }
+      const entry = {
+        id: session.id,
+        session: { ...session },
+        paneEl,
+        paneInnerEl,
+        term,
+        fitAddon,
+        ws: null,
+        connecting: false,
+        hasConnectedOnce: false,
+        suspended: false,
+        disconnected: false,
+        reconnectTimer: 0,
+        stableOpenTimer: 0,
+        reconnectAttempts: 0,
+        pendingInput: [],
+        pendingInputBytes: 0,
+        pendingInputOverflow: false,
+        lastCols: 0,
+        lastRows: 0,
+        lastInnerWidth: 0,
+        lastInnerHeight: 0,
+        kittyKeyboardActive: Boolean(session.kitty_keyboard_active),
+        pinBottomUntil: 0,
+        wasAtBottomBeforeGeometry: false,
+        outputBytes: 0,
+        outputDecoder: new TextDecoder("utf-8", { fatal: false }),
+        outputLineBuf: "",
+        outputLineFlushTimer: 0,
+        exitNoticeShown: false,
+        unread: Boolean(session.unread_since) && (!isPageVisible || !isTabDisplayed(session.id)),
+        disposed: false
+      };
+      if (term) {
         term.attachCustomKeyEventHandler?.((ev) => {
           if (ev.type !== "keydown") return true;
           if (ev.isComposing || ev.keyCode === 229) return true;
+          if (ev.key === "Enter" && ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const useCsiU = entry.session.tool_kind !== "shell" || entry.kittyKeyboardActive;
+            sendTerminalInputChunk(entry, useCsiU ? "\x1B[13;2u" : "\x1B\r");
+            return false;
+          }
           const key = ev.key.toLowerCase();
           if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
             if (key === "w") {
@@ -3762,36 +4000,30 @@
           }
           return true;
         });
-      }
-      const entry = {
-        id: session.id,
-        session: { ...session },
-        paneEl,
-        paneInnerEl,
-        term,
-        fitAddon,
-        ws: null,
-        connecting: false,
-        hasConnectedOnce: false,
-        suspended: false,
-        disconnected: false,
-        reconnectTimer: 0,
-        stableOpenTimer: 0,
-        reconnectAttempts: 0,
-        pendingInput: [],
-        pendingInputBytes: 0,
-        pendingInputOverflow: false,
-        lastCols: 0,
-        lastRows: 0,
-        outputBytes: 0,
-        outputDecoder: new TextDecoder("utf-8", { fatal: false }),
-        outputLineBuf: "",
-        outputLineFlushTimer: 0,
-        exitNoticeShown: false,
-        unread: Boolean(session.unread_since) && (!isPageVisible || !isTabDisplayed(session.id)),
-        disposed: false
-      };
-      if (term) {
+        paneInnerEl.addEventListener("wheel", (ev) => {
+          if (ev.deltaY < 0) {
+            entry.pinBottomUntil = 0;
+            entry.wasAtBottomBeforeGeometry = false;
+          }
+        }, { passive: true, capture: true });
+        paneInnerEl.addEventListener("keydown", (ev) => {
+          if (ev.key === "PageUp" || ev.key === "Home" && ev.shiftKey) {
+            entry.pinBottomUntil = 0;
+            entry.wasAtBottomBeforeGeometry = false;
+          }
+        }, true);
+        let pinScrolling = false;
+        term.onScroll?.(() => {
+          if (pinScrolling || entry.disposed) return;
+          if (entry.pinBottomUntil > performance.now() && !isTerminalAtBottom(term, 1)) {
+            pinScrolling = true;
+            try {
+              term.scrollToBottom();
+            } finally {
+              pinScrolling = false;
+            }
+          }
+        });
         paneEl.addEventListener("pointerdown", (ev) => {
           if (ev.target instanceof Element && ev.target.closest('button, a, input, select, textarea, [role="button"]')) {
             return;
@@ -3822,40 +4054,70 @@
             });
           })
         );
+        let xtermEmittedInTurn = false;
+        let xtermEmittedText = "";
+        let isTextareaComposing = false;
+        let lastCompositionEndAt = 0;
+        paneInnerEl.addEventListener("keydown", () => {
+          xtermEmittedInTurn = false;
+          xtermEmittedText = "";
+        }, true);
         term.onData((data) => {
           const chunk = String(data || "");
           if (!chunk) return;
-          if (!isTerminalProtocolReport(chunk)) {
-            const curState = effectiveAgentState(entry.session);
-            if (curState === "done") {
-              acknowledgeSession(entry.id);
-            } else if (curState === "blocked") {
-              const nextLocal = chunk.includes("\r") || chunk.includes("\n") ? "working" : "idle";
-              entry.session.agent_state = nextLocal;
-              prevAgentStates.set(entry.id, nextLocal);
-              if (attentionToastSessionId === entry.id) {
-                hideAttentionToast();
-              }
-              renderSlotHeaders();
-              renderTabBar();
-              renderInfoBar();
-              emitBadgeUpdate();
-            }
-          }
-          if (flushPendingInput(entry) && sendWsJson(entry, { type: "input", data: chunk })) return;
-          if (entry.session.status !== "running" || entry.disposed) return;
-          if (entry.pendingInputOverflow) return;
-          const byteLen = utf8ByteLength(chunk);
-          if (entry.pendingInput.length < 64 && entry.pendingInputBytes + byteLen <= 16384) {
-            entry.pendingInput.push(chunk);
-            entry.pendingInputBytes += byteLen;
-          } else {
-            entry.pendingInput.length = 0;
-            entry.pendingInputBytes = 0;
-            entry.pendingInputOverflow = true;
-            setBanner("终端连接中，超长输入未发送，请待连接恢复后重试", "error");
-          }
+          xtermEmittedInTurn = true;
+          xtermEmittedText = chunk;
+          sendTerminalInputChunk(entry, chunk);
         });
+        const ta = term.textarea ?? paneInnerEl.querySelector("textarea.xterm-helper-textarea");
+        if (ta) {
+          ta.addEventListener("compositionstart", () => {
+            isTextareaComposing = true;
+          });
+          ta.addEventListener("compositionend", () => {
+            isTextareaComposing = false;
+            lastCompositionEndAt = performance.now();
+            window.setTimeout(() => {
+              if (!isTextareaComposing && !entry.disposed && ta.isConnected) {
+                ta.value = "";
+              }
+            }, 20);
+          });
+          ta.addEventListener("blur", () => {
+            if (isTextareaComposing) {
+              isTextareaComposing = false;
+              lastCompositionEndAt = performance.now();
+              try {
+                ta.dispatchEvent(new CompositionEvent("compositionend", { data: "" }));
+              } catch {
+              }
+            }
+            ta.value = "";
+          });
+          ta.addEventListener("input", (ev) => {
+            const inputEv = ev;
+            if (inputEv.inputType !== "insertText") return;
+            const text = typeof inputEv.data === "string" ? inputEv.data : "";
+            if (!text || isTextareaComposing) return;
+            if (performance.now() - lastCompositionEndAt <= 30) return;
+            const alreadyEmitted = xtermEmittedInTurn && xtermEmittedText === text;
+            xtermEmittedInTurn = false;
+            xtermEmittedText = "";
+            if (alreadyEmitted) return;
+            queueMicrotask(() => {
+              if (entry.disposed || isTextareaComposing) return;
+              if (xtermEmittedInTurn && xtermEmittedText === text) {
+                xtermEmittedInTurn = false;
+                xtermEmittedText = "";
+                return;
+              }
+              sendTerminalInputChunk(entry, text);
+              if (ta.isConnected) ta.value = "";
+              xtermEmittedInTurn = false;
+              xtermEmittedText = "";
+            });
+          });
+        }
       }
       tabs.set(session.id, entry);
       if (entry.session.status === "exited") {
@@ -3867,7 +4129,7 @@
     }
     function shouldStreamTab(tab) {
       return Boolean(
-        tab && !tab.disposed && !remoteMode && tab.session.status === "running" && isPageVisible && isWindowVisible() && isSessionInGrid(tab.id)
+        tab && !tab.disposed && !remoteMode && tab.session.status === "running"
       );
     }
     function showReconnectBanner(tab) {
@@ -4013,7 +4275,7 @@
           tab.hasConnectedOnce = true;
           tab.disconnected = false;
           tab.pendingInputOverflow = false;
-          if (!remoteMode && activeSessionId === tab.id && statusBannerEl?.dataset.tone === "error") {
+          if (!remoteMode && activeSessionId === tab.id && (statusBannerEl?.dataset.tone === "error" || statusBannerEl?.textContent === "终端连接中…")) {
             setBanner("");
           }
           window.clearTimeout(tab.stableOpenTimer);
@@ -4037,24 +4299,23 @@
               scheduleOutputSettleSync();
               const decoded = tab.outputDecoder.decode(bytes, { stream: true });
               if (decoded) {
+                if (KITTY_KEYBOARD_ENABLE_RE.test(decoded)) {
+                  tab.kittyKeyboardActive = true;
+                }
                 feedTabOutputForArtifacts(tab, decoded);
               }
-              if (isPageVisible && isWindowVisible() && isSessionInGrid(tab.id)) {
-                tab.term?.write(bytes);
-                if (!isTabDisplayed(tab.id) && !tab.unread) {
-                  tab.unread = true;
-                  renderTabBar();
-                  renderSlotHeaders();
-                  emitBadgeUpdate();
+              tab.term?.write(bytes, () => {
+                if (!tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
+                  tab.term.scrollToBottom();
                 }
-              } else {
+              });
+              if (!isPageVisible || !isWindowVisible() || !isTabDisplayed(tab.id)) {
                 if (!tab.unread) {
                   tab.unread = true;
                   renderTabBar();
                   renderSlotHeaders();
                   emitBadgeUpdate();
                 }
-                suspendTabWs(tab);
               }
             }
             return;
@@ -4073,6 +4334,9 @@
               tab.term?.reset();
             } else if (msg?.type === "ready" && msg.session) {
               tab.session = { ...tab.session, ...msg.session };
+              if (typeof msg.session.kitty_keyboard_active === "boolean") {
+                tab.kittyKeyboardActive = msg.session.kitty_keyboard_active;
+              }
               renderTabBar();
               renderSlotHeaders();
               if (activeSessionId === tab.id) {
@@ -4229,6 +4493,7 @@
           splitter.el.setPointerCapture(pointerId);
         } catch {
         }
+        captureDisplayedBottomState(false);
         stageEl.dataset.resizing = "true";
         splitter.el.dataset.dragging = "true";
         document.documentElement.dataset.termResizing = splitter.kind;
@@ -4264,7 +4529,6 @@
           }
           if (changed) {
             applyGridTrackTemplates();
-            scheduleDragFit();
           }
         };
         const finishDrag = () => {
@@ -4282,8 +4546,7 @@
           delete document.documentElement.dataset.termResizing;
           persistLayout();
           renderLayoutMenuState();
-          fitVisibleTabs(true, true);
-          requestAnimationFrame(() => fitVisibleTabs(true, true));
+          applyPostGeometryPinAndFit(true, false);
         };
         window.addEventListener("pointermove", onPointerMove);
         window.addEventListener("pointerup", finishDrag);
@@ -5228,18 +5491,10 @@
       const tab = activeSessionId ? tabs.get(activeSessionId) : null;
       if (!tab) return;
       const s = tab.session;
-      const agentState = effectiveAgentState(s);
       if (infoStatePillEl) {
-        const pillText = agentStatePillText(agentState);
-        if (pillText) {
-          infoStatePillEl.hidden = false;
-          infoStatePillEl.dataset.agentState = agentState;
-          infoStatePillEl.textContent = pillText;
-          infoStatePillEl.title = s.last_line ? `${agentStateLabel(agentState)}：${s.last_line}` : agentStateLabel(agentState);
-        } else {
-          infoStatePillEl.hidden = true;
-          delete infoStatePillEl.dataset.agentState;
-        }
+        infoStatePillEl.hidden = true;
+        infoStatePillEl.textContent = "";
+        delete infoStatePillEl.dataset.agentState;
       }
       if (infoCwdEl) {
         infoCwdEl.textContent = s.cwd || "—";
@@ -5735,12 +5990,6 @@
       const result = await launcher.launchEmbeddedFromQuickLaunch({ targetSlotIndex: targetSlot });
       if (result.ok) {
         closeQuickLaunch(false);
-        if (result.session?.id) {
-          const launchedId = result.session.id;
-          requestAnimationFrame(() => {
-            tabs.get(launchedId)?.term?.focus();
-          });
-        }
       } else {
         renderQuickLaunch();
       }
@@ -6511,6 +6760,8 @@
         s.exit_code ?? "",
         s.title ?? "",
         s.unread_since ?? "",
+        s.last_output_at ?? "",
+        s.kitty_keyboard_active ? "1" : "0",
         s.proxy_enabled ? "1" : "0",
         s.proxy_region ?? "",
         s.proxy_tier ?? ""
@@ -6524,19 +6775,23 @@
         if (seq !== sessionListSeq) return;
         const list = Array.isArray(data?.sessions) ? data.sessions : [];
         const prevOrder = sessionsOrder;
-        let changed = list.length !== prevOrder.length;
-        if (!changed) {
+        let structuralChanged = list.length !== prevOrder.length;
+        let metadataChanged = false;
+        if (!structuralChanged) {
           for (let i = 0; i < list.length; i++) {
             const s = list[i];
             const prevId = prevOrder[i];
             const existing = prevId ? tabs.get(prevId) : void 0;
-            if (!s?.id || s.id !== prevId || !existing || sessionPollSignature(existing.session) !== sessionPollSignature(s)) {
-              changed = true;
+            if (!s?.id || s.id !== prevId || !existing || existing.session.status !== s.status) {
+              structuralChanged = true;
               break;
+            }
+            if (sessionPollSignature(existing.session) !== sessionPollSignature(s)) {
+              metadataChanged = true;
             }
           }
         }
-        if (fromPoll && !changed) {
+        if (fromPoll && !structuralChanged && !metadataChanged) {
           return;
         }
         const seen = /* @__PURE__ */ new Set();
@@ -6563,6 +6818,19 @@
           }
         }
         hasSeededInitialAgentStates = true;
+        if (fromPoll && !structuralChanged) {
+          renderTabBar();
+          renderSlotHeaders();
+          renderInfoBar();
+          emitBadgeUpdate();
+          if (jumpPaletteOpen) {
+            renderJumpPaletteList(false);
+          }
+          if (toastCandidate) {
+            showAttentionToast(toastCandidate.session, toastCandidate.kind);
+          }
+          return;
+        }
         for (const id of [...tabs.keys()]) {
           if (!seen.has(id)) {
             disposeTab(id);
@@ -6639,7 +6907,7 @@
     async function createShellSession(targetSlotIndex) {
       if (!api || creatingShell || remoteMode) return;
       setCreatingShellUi(true);
-      setBanner("");
+      setBanner("正在打开终端…");
       try {
         const focusedTab = activeSessionId ? tabs.get(activeSessionId) : null;
         const fallbackTab = focusedTab || (slotSessionIds.map((id) => id ? tabs.get(id) : null).find(Boolean) ?? null);
@@ -6650,11 +6918,12 @@
           try {
             const proxyStatus = await api("/api/terminal/proxy-status");
             cachedProxyStatus = proxyStatus || null;
-            useProxy = isProxyStatusAvailable(proxyStatus);
+            useProxy = isProxyStatusRunning(proxyStatus);
           } catch {
             useProxy = false;
           }
         }
+        sessionListSeq++;
         let session;
         try {
           session = await api("/api/terminal/sessions", {
@@ -6678,6 +6947,9 @@
             throw err;
           }
         }
+        if (statusBannerEl?.textContent === "正在打开终端…") {
+          setBanner("");
+        }
         attachSessionIntoSlot(session, targetSlotIndex);
       } catch (err) {
         const errInfo = asApiError(err);
@@ -6686,6 +6958,9 @@
         notify(msg);
       } finally {
         setCreatingShellUi(false);
+        if (statusBannerEl?.textContent === "正在打开终端…") {
+          setBanner("");
+        }
       }
     }
     function attachSessionIntoSlot(session, explicitSlotIndex) {
@@ -6908,7 +7183,7 @@
     }
     if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(() => {
-        if (isPageVisible) scheduleFitVisible();
+        if (isPageVisible && !isGeometrySuspended()) scheduleFitVisible();
       });
       ro.observe(stageEl);
     }
@@ -7091,20 +7366,12 @@
           tab.term?.focus();
         },
         scrollFocusedToBottom: scrollFocusedToBottomForPreview,
+        onDrawerGeometryStart: (pinBottom = false) => {
+          captureDisplayedBottomState(pinBottom);
+        },
         onDrawerGeometryChange: (forceResize, pinBottom = false) => {
           if (!isPageVisible) return;
-          requestAnimationFrame(() => {
-            fitVisibleTabs(forceResize, true);
-            if (pinBottom) scrollFocusedToBottomForPreview();
-            requestAnimationFrame(() => {
-              fitVisibleTabs(false, true);
-              if (pinBottom) scrollFocusedToBottomForPreview();
-            });
-          });
-        },
-        onDrawerGeometryDrag: () => {
-          if (!isPageVisible) return;
-          scheduleDragFit();
+          applyPostGeometryPinAndFit(forceResize, pinBottom);
         }
       });
     }
@@ -7157,6 +7424,14 @@
       setShortcutsConfig,
       setTerminalDefaultProxy,
       handleShortcutAction,
+      focusActive() {
+        if (!isPageVisible) return;
+        const targetId = getFocusedSessionIdForPreview();
+        const tab = targetId ? tabs.get(targetId) : null;
+        if (!tab || tab.disposed) return;
+        if (!document.hasFocus()) window.focus();
+        tab.term?.focus();
+      },
       estimateSize: (targetSlotIndex) => estimateSize(typeof targetSlotIndex === "number" ? targetSlotIndex : void 0),
       applyTheme: applyThemeToAll,
       sync: syncSessionsFromServer,

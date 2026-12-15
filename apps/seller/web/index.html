@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux52">
+<link rel="stylesheet" href="workspace.css?v=ux53">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -1587,7 +1587,7 @@ window.modelcatApiUrl = (path) => {
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux13"></script>
+<script src="terminal.js?v=ux14"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -6048,11 +6048,15 @@ if (embedded) {
         } else if (message?.type === 'runtime') {
             window.dispatchEvent(new CustomEvent('modelcat-runtime', { detail: message.health }));
         } else if (message?.type === 'focus' && message.page === currentPage) {
-            const origin = message.restore;
-            const trigger = document.getElementById(origin?.triggerId) ||
-                (origin?.node && document.querySelector('button[data-node="' + CSS.escape(origin.node) + '"]'));
-            (trigger || $('#page-title')).focus({ preventScroll: true });
-            if (origin) window.scrollTo(0, origin.scroll);
+            if (currentPage === 'terminal') {
+                window.modelcatTerminal?.focusActive?.();
+            } else {
+                const origin = message.restore;
+                const trigger = document.getElementById(origin?.triggerId) ||
+                    (origin?.node && document.querySelector('button[data-node="' + CSS.escape(origin.node) + '"]'));
+                (trigger || $('#page-title')).focus({ preventScroll: true });
+                if (origin) window.scrollTo(0, origin.scroll);
+            }
         } else if (message?.type === 'cat-relay-changed') {
             const kind = message.kind || 'config';
             lastOverviewCatSyncAt = 0;

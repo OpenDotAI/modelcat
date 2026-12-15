@@ -455,35 +455,57 @@ pub(crate) fn cat_platform_client_ipv4(origin: &str, streaming: bool) -> Result<
     Ok(Some(builder.build()?))
 }
 
+const CAT_PRECONNECT_RETRY_BACKOFFS: [Duration; 2] = [
+    Duration::from_millis(400),
+    Duration::from_millis(1000),
+];
+
+fn is_safe_cat_preconnect_error(err: &reqwest::Error, streaming: bool, elapsed: Duration) -> bool {
+    if err.is_connect() {
+        return true;
+    }
+    // Only treat pre-connect / connect-stage timeouts as retryable; strictly NEVER retry
+    // post-connect non-streaming read timeouts (120s) to avoid duplicate upstream billing.
+    err.is_timeout() && (streaming || elapsed < Duration::from_secs(12))
+}
+
 async fn send_cat_platform_request_with_ipv4_fallback(
     primary: &Client,
     ipv4_fallback: Option<&Client>,
     streaming: bool,
     build: impl Fn(&Client) -> reqwest::RequestBuilder,
 ) -> std::result::Result<reqwest::Response, reqwest::Error> {
-    let started = std::time::Instant::now();
-    match build(primary).send().await {
-        Ok(resp) => Ok(resp),
-        Err(err) => {
-            // Only retry pre-response connect/connect-timeout failures over IPv4 so we
-            // recover cleanly from IPv6 blackholes without double-submitting slow non-streaming
-            // completions that already reached upstream.
-            let can_retry_ipv4 = ipv4_fallback.is_some()
-                && (err.is_connect()
-                    || (err.is_timeout()
-                        && (streaming || started.elapsed() < Duration::from_secs(15))));
-            if can_retry_ipv4 {
-                if let Some(v4_client) = ipv4_fallback {
+    let mut attempt: usize = 0;
+    loop {
+        let client = if attempt == 0 {
+            primary
+        } else {
+            ipv4_fallback.unwrap_or(primary)
+        };
+        let started = std::time::Instant::now();
+        match build(client).send().await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                let elapsed = started.elapsed();
+                if attempt < CAT_PRECONNECT_RETRY_BACKOFFS.len()
+                    && is_safe_cat_preconnect_error(&err, streaming, elapsed)
+                {
+                    let backoff = CAT_PRECONNECT_RETRY_BACKOFFS[attempt];
+                    attempt += 1;
                     tracing::warn!(
                         error = %err,
+                        attempt,
+                        backoff_ms = backoff.as_millis() as u64,
+                        using_ipv4 = ipv4_fallback.is_some(),
                         is_connect = err.is_connect(),
                         is_timeout = err.is_timeout(),
-                        "CAT platform request failed before response; retrying via IPv4"
+                        "CAT platform request failed before connect; retrying"
                     );
-                    return build(v4_client).send().await;
+                    tokio::time::sleep(backoff).await;
+                    continue;
                 }
+                return Err(err);
             }
-            Err(err)
         }
     }
 }
@@ -7578,7 +7600,7 @@ pub(crate) async fn proxy_pooled(
                 let mut stream = upstream.bytes_stream();
                 while let Some(chunk) = stream.next().await {
                     let chunk = chunk.map_err(|_| failure(StatusCode::BAD_GATEWAY, "Codex 回复中断"))?;
-                    if bytes.len() + chunk.len() > 32 << 20 {
+                    if bytes.len() + chunk.len() > 64 << 20 {
                         return Err(failure(StatusCode::BAD_GATEWAY, "回复过大"));
                     }
                     bytes.extend_from_slice(&chunk);
@@ -8778,6 +8800,24 @@ fn failure(status: StatusCode, error: impl std::fmt::Display) -> Response {
     (status, Json(json!({"error":{"message":error.to_string()}}))).into_response()
 }
 
+fn gemini_rpc_error(
+    status: StatusCode,
+    rpc_status: &'static str,
+    message: impl std::fmt::Display,
+) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "code": status.as_u16(),
+                "message": message.to_string(),
+                "status": rpc_status,
+            }
+        })),
+    )
+        .into_response()
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct ActiveRequest {
     at: i64,
@@ -9012,25 +9052,25 @@ pub(crate) async fn forward_cat_platform_gemini(
     trace: Option<Uuid>,
 ) -> Response {
     if app.stopping.load(std::sync::atomic::Ordering::Relaxed) {
-        return failure(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
+        return gemini_rpc_error(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", "工作区正在停止");
     }
     if !connection.enabled {
-        return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型来源已停用");
+        return gemini_rpc_error(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", "该模型来源已停用");
     }
     let config = app.config.read().await.clone();
     let api_key = match resolve_cat_platform_key(&app, &connection, &config, None).await {
         Ok(k) => k,
-        Err(err) => return failure(StatusCode::UNAUTHORIZED, err),
+        Err(err) => return gemini_rpc_error(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED", err),
     };
     let origin = match crate::cat_relay::validate_gateway_url(&connection.base) {
         Ok(o) => o,
-        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+        Err(err) => return gemini_rpc_error(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", err),
     };
     let is_stream = method == "streamGenerateContent";
     let streaming = is_stream || want_sse;
     let http = match cat_platform_client(&origin, streaming) {
         Ok(c) => c,
-        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+        Err(err) => return gemini_rpc_error(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", err),
     };
     let ipv4_http = cat_platform_client_ipv4(&origin, streaming).ok().flatten();
     let upstream_invoke = if cat_model.source == CatModelSource::SelfFree
@@ -9054,7 +9094,7 @@ pub(crate) async fn forward_cat_platform_gemini(
     };
     let endpoint = match Url::parse(&url_str) {
         Ok(u) => u,
-        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+        Err(err) => return gemini_rpc_error(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", err),
     };
     let record = LocalRecord {
         model: cat_model.model.clone(),
@@ -9068,12 +9108,24 @@ pub(crate) async fn forward_cat_platform_gemini(
     };
     let mut auth_val = match HeaderValue::from_str(&format!("Bearer {api_key}")) {
         Ok(v) => v,
-        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT API Key 格式无效"),
+        Err(_) => {
+            return gemini_rpc_error(
+                StatusCode::BAD_REQUEST,
+                "INVALID_ARGUMENT",
+                "CAT API Key 格式无效",
+            )
+        }
     };
     auth_val.set_sensitive(true);
     let mut goog_val = match HeaderValue::from_str(&api_key) {
         Ok(v) => v,
-        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT API Key 格式无效"),
+        Err(_) => {
+            return gemini_rpc_error(
+                StatusCode::BAD_REQUEST,
+                "INVALID_ARGUMENT",
+                "CAT API Key 格式无效",
+            )
+        }
     };
     goog_val.set_sensitive(true);
     trace_response(app, record, trace, async move {
@@ -9100,7 +9152,11 @@ pub(crate) async fn forward_cat_platform_gemini(
         {
             Ok(upstream) => {
                 if upstream.status().is_redirection() {
-                    return Ok(failure(StatusCode::BAD_GATEWAY, "CAT 平台返回了重定向"));
+                    return Ok(gemini_rpc_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "UNAVAILABLE",
+                        "CAT 平台返回了重定向，请稍后重试",
+                    ));
                 }
                 let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
                 let cat_lane = upstream.headers().get("x-cat-lane").cloned();
@@ -9116,10 +9172,16 @@ pub(crate) async fn forward_cat_platform_gemini(
                 }
                 Ok(response)
             }
-            Err(err) if err.is_timeout() => {
-                Err(failure(StatusCode::GATEWAY_TIMEOUT, "等待 CAT 平台响应超时"))
-            }
-            Err(_) => Err(failure(StatusCode::BAD_GATEWAY, "无法连接 CAT 平台")),
+            Err(err) if err.is_timeout() => Err(gemini_rpc_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "等待 CAT 平台响应超时，请稍后重试",
+            )),
+            Err(_) => Err(gemini_rpc_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "无法连接 CAT 平台，请稍后重试",
+            )),
         }
     })
     .await
@@ -9344,7 +9406,7 @@ async fn forward(
                         while let Some(chunk) = ws_rx.recv().await {
                             let chunk = chunk
                                 .map_err(|_| failure(StatusCode::BAD_GATEWAY, "Codex 回复中断"))?;
-                            if collected.len() + chunk.len() > 32 << 20 {
+                            if collected.len() + chunk.len() > 64 << 20 {
                                 return Err(failure(StatusCode::BAD_GATEWAY, "回复过大"));
                             }
                             collected.extend_from_slice(&chunk);
@@ -11655,6 +11717,111 @@ mod tests {
             let body_text = resp.text().await.unwrap();
             assert!(body_text.contains("ipv4-fallback-ok"), "got: {body_text}");
             srv_live.abort();
+        });
+    }
+
+    #[test]
+    fn cat_platform_preconnect_retries_three_attempts_total_on_connect_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead_addr = dead_listener.local_addr().unwrap();
+            drop(dead_listener);
+
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+
+            let endpoint =
+                Url::parse(&format!("http://{dead_addr}/v1beta/models/test:generateContent"))
+                    .unwrap();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_ref = Arc::clone(&attempts);
+
+            let res = send_cat_platform_request_with_ipv4_fallback(
+                &client,
+                Some(&client),
+                false,
+                |c| {
+                    attempts_ref.fetch_add(1, Ordering::SeqCst);
+                    c.post(endpoint.clone()).body("{}")
+                },
+            )
+            .await;
+
+            assert!(res.is_err(), "unreachable port must ultimately fail");
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                3,
+                "expected 1 initial + 2 pre-connect retries (3 total attempts)"
+            );
+        });
+    }
+
+    #[test]
+    fn cat_platform_non_streaming_post_connect_read_timeout_does_not_retry() {
+        // Verify the safety predicate rejects post-connect non-streaming timeouts (>= 12s)
+        // while allowing connect-stage timeouts.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let slow_srv = tokio::spawn(async move {
+                loop {
+                    if let Ok((_sock, _)) = listener.accept().await {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_millis(80))
+                .build()
+                .unwrap();
+            let err = client
+                .get(format!("http://{addr}/slow"))
+                .send()
+                .await
+                .unwrap_err();
+            assert!(err.is_timeout());
+            assert!(!err.is_connect());
+            assert!(
+                !is_safe_cat_preconnect_error(&err, false, Duration::from_secs(120)),
+                "120s non-streaming post-connect timeout must NEVER be retried"
+            );
+            assert!(
+                is_safe_cat_preconnect_error(&err, true, Duration::from_secs(6)),
+                "streaming connect-only timeout is safe to retry"
+            );
+            slow_srv.abort();
+        });
+    }
+
+    #[test]
+    fn gemini_rpc_error_formats_standard_503_unavailable_payload() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let resp = gemini_rpc_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "无法连接 CAT 平台，请稍后重试",
+            );
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(parsed["error"]["code"], 503);
+            assert_eq!(parsed["error"]["status"], "UNAVAILABLE");
+            assert!(parsed["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("无法连接 CAT 平台"));
         });
     }
 }

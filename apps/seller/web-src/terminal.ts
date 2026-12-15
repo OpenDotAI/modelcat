@@ -60,6 +60,7 @@ interface TerminalSession extends TerminalSessionSummary {
     last_line?: string | null;
     last_output_at?: string;
     unread_since?: string | number | null;
+    kitty_keyboard_active?: boolean;
 }
 
 type JumpFilterId = 'all' | 'blocked' | 'done' | 'working';
@@ -82,6 +83,8 @@ type JumpPaletteEntry =
 
 interface TerminalProxyStatus {
     available?: boolean;
+    running?: boolean;
+    starting?: boolean;
     ready?: boolean;
     egress_reason?: string;
     tier?: string;
@@ -155,6 +158,11 @@ interface TabEntry {
     pendingInputOverflow: boolean;
     lastCols: number;
     lastRows: number;
+    lastInnerWidth: number;
+    lastInnerHeight: number;
+    kittyKeyboardActive: boolean;
+    pinBottomUntil: number;
+    wasAtBottomBeforeGeometry: boolean;
     outputBytes: number;
     outputDecoder: TextDecoder;
     outputLineBuf: string;
@@ -532,8 +540,6 @@ function initTerminal(): void {
     const isSshHost = new URLSearchParams(location.search).get('ssh') === '1';
     let remoteMode = false;
     let resizeDebounceTimer = 0;
-    let dragFitRaf = 0;
-    let lastDragFitAt = 0;
     let pollTimer = 0;
     let pollIntervalMs = 0;
     let bannerTimer = 0;
@@ -1162,6 +1168,13 @@ function initTerminal(): void {
         return available && !hasPolicyBlock;
     }
 
+    function isProxyStatusRunning(status: TerminalProxyStatus | null): boolean {
+        if (!status) return false;
+        const reason = String(status.egress_reason || '').trim().toLowerCase();
+        const hasPolicyBlock = Boolean(reason && reason !== 'unconfigured');
+        return status.running === true && !hasPolicyBlock;
+    }
+
     function isProxyUnavailableError(err: unknown): boolean {
         const info = asApiError(err);
         return info.code === 'proxy_unavailable' || Boolean(info.egress_reason);
@@ -1508,17 +1521,72 @@ function initTerminal(): void {
         return (buf.baseY - buf.viewportY) <= toleranceLines;
     }
 
+    function isGeometrySuspended(): boolean {
+        return stageEl.dataset.resizing === 'true'
+            || workspaceBodyEl?.dataset.previewAnimating === 'true'
+            || workspaceBodyEl?.dataset.previewResizing === 'true';
+    }
+
+    function captureDisplayedBottomState(forceFocusedBottom = false): void {
+        const focusedId = getFocusedSessionIdForPreview();
+        for (const sid of displayedSessionIds()) {
+            const tab = tabs.get(sid);
+            if (!tab || tab.disposed || !tab.term) continue;
+            const atBottom = isTerminalAtBottom(tab.term, 2);
+            tab.wasAtBottomBeforeGeometry = atBottom || (forceFocusedBottom && sid === focusedId);
+        }
+    }
+
+    function applyPostGeometryPinAndFit(forceResize: boolean, forceFocusedBottom = false): void {
+        if (!isPageVisible) return;
+        const focusedId = getFocusedSessionIdForPreview();
+        const now = performance.now();
+        for (const sid of displayedSessionIds()) {
+            const tab = tabs.get(sid);
+            if (!tab || tab.disposed || !tab.term) continue;
+            const shouldPin = tab.wasAtBottomBeforeGeometry
+                || (forceFocusedBottom && sid === focusedId)
+                || isTerminalAtBottom(tab.term, 2);
+            tab.wasAtBottomBeforeGeometry = false;
+            if (shouldPin) {
+                tab.pinBottomUntil = Math.max(tab.pinBottomUntil, now + 450);
+            }
+        }
+        fitVisibleTabs(forceResize, true);
+        for (const sid of displayedSessionIds()) {
+            const tab = tabs.get(sid);
+            if (tab && !tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
+                tab.term.scrollToBottom();
+            }
+        }
+    }
+
     function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
         if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
         if (!isPageVisible || !isTabDisplayed(tab.id)) return;
+        if (isGeometrySuspended()) return;
         if (tab.paneEl.offsetWidth < 40 || tab.paneEl.offsetHeight < 40) return;
         try {
+            const innerRect = tab.paneInnerEl.getBoundingClientRect();
+            if (innerRect.width < 40 || innerRect.height < 40) return;
+
+            if (
+                !forceResize
+                && tab.lastInnerWidth > 0
+                && tab.lastInnerHeight > 0
+                && Math.abs(innerRect.width - tab.lastInnerWidth) < 1
+                && Math.abs(innerRect.height - tab.lastInnerHeight) < 1
+                && tab.lastCols === tab.term.cols
+                && tab.lastRows === tab.term.rows
+            ) {
+                return;
+            }
+
             const proposed = tab.fitAddon.proposeDimensions();
             if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) return;
             let cols = Math.max(2, Math.floor(proposed.cols));
             const rows = Math.max(1, Math.floor(proposed.rows));
 
-            const innerRect = tab.paneInnerEl.getBoundingClientRect();
             const screenEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-screen');
             const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
             const scrollbarWidth = viewportEl
@@ -1543,7 +1611,9 @@ function initTerminal(): void {
                 if (cols > maxFitCols) cols = maxFitCols;
             }
 
-            const wasAtBottom = isTerminalAtBottom(tab.term, 2);
+            const wasAtBottom = tab.wasAtBottomBeforeGeometry
+                || tab.pinBottomUntil > performance.now()
+                || isTerminalAtBottom(tab.term, 2);
             let didResize = false;
 
             if (tab.term.cols !== cols || tab.term.rows !== rows) {
@@ -1563,10 +1633,14 @@ function initTerminal(): void {
                 }
             }
 
+            tab.lastInnerWidth = innerRect.width;
+            tab.lastInnerHeight = innerRect.height;
+
             if (didResize && wasAtBottom) {
+                tab.pinBottomUntil = Math.max(tab.pinBottomUntil, performance.now() + 450);
                 tab.term.scrollToBottom();
                 requestAnimationFrame(() => {
-                    if (!tab.disposed && tab.term) {
+                    if (!tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
                         tab.term.scrollToBottom();
                     }
                 });
@@ -1599,7 +1673,7 @@ function initTerminal(): void {
     }
 
     function fitVisibleTabs(forceResize = false, sendResize = true): void {
-        if (!isPageVisible) return;
+        if (!isPageVisible || isGeometrySuspended()) return;
         for (const sid of displayedSessionIds()) {
             const tab = tabs.get(sid);
             if (tab) fitTab(tab, sendResize, forceResize);
@@ -1607,21 +1681,13 @@ function initTerminal(): void {
     }
 
     function scheduleFitVisible(): void {
+        if (isGeometrySuspended()) return;
         window.clearTimeout(resizeDebounceTimer);
         resizeDebounceTimer = window.setTimeout(() => {
-            fitVisibleTabs(false, true);
+            if (!isGeometrySuspended()) {
+                fitVisibleTabs(false, true);
+            }
         }, 70);
-    }
-
-    function scheduleDragFit(): void {
-        if (dragFitRaf) return;
-        dragFitRaf = requestAnimationFrame(() => {
-            dragFitRaf = 0;
-            const now = performance.now();
-            if (now - lastDragFitAt < 50) return;
-            lastDragFitAt = now;
-            fitVisibleTabs(false, true);
-        });
     }
 
     const GATEKEEPER_HINT_ANSI =
@@ -1644,10 +1710,55 @@ function initTerminal(): void {
         }
     }
 
+    const KITTY_KEYBOARD_ENABLE_RE = /\x1b\[(?:>[1-9]\d*u|\?u|>4;[12]m)/;
+
+    function sendTerminalInputChunk(entry: TabEntry, chunk: string): void {
+        if (!chunk || entry.disposed) return;
+        if (!isTerminalProtocolReport(chunk)) {
+            const curState = effectiveAgentState(entry.session);
+            if (curState === 'done') {
+                acknowledgeSession(entry.id);
+            } else if (curState === 'blocked') {
+                const nextLocal: TerminalAgentState = (chunk.includes('\r') || chunk.includes('\n'))
+                    ? 'working'
+                    : 'idle';
+                entry.session.agent_state = nextLocal;
+                prevAgentStates.set(entry.id, nextLocal);
+                if (attentionToastSessionId === entry.id) {
+                    hideAttentionToast();
+                }
+                renderSlotHeaders();
+                renderTabBar();
+                renderInfoBar();
+                emitBadgeUpdate();
+            }
+        }
+        if (flushPendingInput(entry) && sendWsJson(entry, { type: 'input', data: chunk })) return;
+        if (entry.session.status !== 'running' || entry.disposed) return;
+        if (entry.pendingInputOverflow) return;
+        const byteLen = utf8ByteLength(chunk);
+        if (entry.pendingInput.length < 64 && entry.pendingInputBytes + byteLen <= 16384) {
+            entry.pendingInput.push(chunk);
+            entry.pendingInputBytes += byteLen;
+            if (!remoteMode && (activeSessionId === entry.id || isTabDisplayed(entry.id))) {
+                setBanner('终端连接中…');
+            }
+        } else {
+            // Fail safely: drop buffered input rather than replaying a partial paste + Enter.
+            entry.pendingInput.length = 0;
+            entry.pendingInputBytes = 0;
+            entry.pendingInputOverflow = true;
+            setBanner('终端连接中，超长输入未发送，请待连接恢复后重试', 'error');
+        }
+    }
+
     function ensureTab(session: TerminalSession): TabEntry {
         const existing = tabs.get(session.id);
         if (existing) {
             existing.session = { ...existing.session, ...session };
+            if (typeof session.kitty_keyboard_active === 'boolean') {
+                existing.kittyKeyboardActive = session.kitty_keyboard_active;
+            }
             if (session.unread_since && (!isPageVisible || !isTabDisplayed(session.id))) {
                 existing.unread = true;
             }
@@ -1690,18 +1801,66 @@ function initTerminal(): void {
             }
             if (WebLinksCtor) {
                 const linksAddon = new WebLinksCtor((_event, uri) => {
-                    if (/^https?:\/\//i.test(uri)) {
+                    if (!/^https?:\/\//i.test(uri)) return;
+                    if (window.parent && window.parent !== window) {
+                        window.parent.postMessage({ type: 'open-external-url', url: uri }, '*');
+                    } else {
                         window.open(uri, '_blank', 'noopener,noreferrer');
                     }
                 });
                 term.loadAddon(linksAddon);
             }
             term.open(paneInnerEl);
+        }
 
-            // Smooth macOS Cmd+C / Cmd+V / Cmd+W / Cmd+1..9 and customizable terminal shortcuts while preserving IME & Ctrl+key control codes.
+        const entry: TabEntry = {
+            id: session.id,
+            session: { ...session },
+            paneEl,
+            paneInnerEl,
+            term,
+            fitAddon,
+            ws: null,
+            connecting: false,
+            hasConnectedOnce: false,
+            suspended: false,
+            disconnected: false,
+            reconnectTimer: 0,
+            stableOpenTimer: 0,
+            reconnectAttempts: 0,
+            pendingInput: [],
+            pendingInputBytes: 0,
+            pendingInputOverflow: false,
+            lastCols: 0,
+            lastRows: 0,
+            lastInnerWidth: 0,
+            lastInnerHeight: 0,
+            kittyKeyboardActive: Boolean(session.kitty_keyboard_active),
+            pinBottomUntil: 0,
+            wasAtBottomBeforeGeometry: false,
+            outputBytes: 0,
+            outputDecoder: new TextDecoder('utf-8', { fatal: false }),
+            outputLineBuf: '',
+            outputLineFlushTimer: 0,
+            exitNoticeShown: false,
+            unread: Boolean(session.unread_since) && (!isPageVisible || !isTabDisplayed(session.id)),
+            disposed: false,
+        };
+
+        if (term) {
+            // Smooth Shift+Enter, Cmd+C / Cmd+V / Cmd+W / Cmd+1..9, and customizable shortcuts while preserving IME & Ctrl+key codes.
             term.attachCustomKeyEventHandler?.(ev => {
                 if (ev.type !== 'keydown') return true;
                 if (ev.isComposing || ev.keyCode === 229) return true;
+
+                if (ev.key === 'Enter' && ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    const useCsiU = entry.session.tool_kind !== 'shell' || entry.kittyKeyboardActive;
+                    sendTerminalInputChunk(entry, useCsiU ? '\x1b[13;2u' : '\x1b\r');
+                    return false;
+                }
+
                 const key = ev.key.toLowerCase();
 
                 if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
@@ -1758,38 +1917,35 @@ function initTerminal(): void {
 
                 return true;
             });
-        }
 
-        const entry: TabEntry = {
-            id: session.id,
-            session: { ...session },
-            paneEl,
-            paneInnerEl,
-            term,
-            fitAddon,
-            ws: null,
-            connecting: false,
-            hasConnectedOnce: false,
-            suspended: false,
-            disconnected: false,
-            reconnectTimer: 0,
-            stableOpenTimer: 0,
-            reconnectAttempts: 0,
-            pendingInput: [],
-            pendingInputBytes: 0,
-            pendingInputOverflow: false,
-            lastCols: 0,
-            lastRows: 0,
-            outputBytes: 0,
-            outputDecoder: new TextDecoder('utf-8', { fatal: false }),
-            outputLineBuf: '',
-            outputLineFlushTimer: 0,
-            exitNoticeShown: false,
-            unread: Boolean(session.unread_since) && (!isPageVisible || !isTabDisplayed(session.id)),
-            disposed: false,
-        };
+            // Cancel bottom-pin immediately if the user explicitly scrolls up.
+            paneInnerEl.addEventListener('wheel', (ev: WheelEvent) => {
+                if (ev.deltaY < 0) {
+                    entry.pinBottomUntil = 0;
+                    entry.wasAtBottomBeforeGeometry = false;
+                }
+            }, { passive: true, capture: true });
 
-        if (term) {
+            paneInnerEl.addEventListener('keydown', (ev: KeyboardEvent) => {
+                if (ev.key === 'PageUp' || (ev.key === 'Home' && ev.shiftKey)) {
+                    entry.pinBottomUntil = 0;
+                    entry.wasAtBottomBeforeGeometry = false;
+                }
+            }, true);
+
+            let pinScrolling = false;
+            term.onScroll?.(() => {
+                if (pinScrolling || entry.disposed) return;
+                if (entry.pinBottomUntil > performance.now() && !isTerminalAtBottom(term, 1)) {
+                    pinScrolling = true;
+                    try {
+                        term.scrollToBottom();
+                    } finally {
+                        pinScrolling = false;
+                    }
+                }
+            });
+
             paneEl.addEventListener('pointerdown', ev => {
                 if (
                     ev.target instanceof Element &&
@@ -1827,43 +1983,80 @@ function initTerminal(): void {
                 })
             );
 
+            // WKWebView IME fallback: macOS Chinese Pinyin emits single-shot full-width punctuation
+            // (e.g. `？`, `！`, `，`) via `input` (`inputType: 'insertText'`, `composed: true`) after
+            // keydown without compositionstart/end, which xterm.js `_inputEvent` drops. Also reset
+            // leaked composition state on blur so Pinyin IME never gets stuck across pane switches.
+            let xtermEmittedInTurn = false;
+            let xtermEmittedText = '';
+            let isTextareaComposing = false;
+            let lastCompositionEndAt = 0;
+
+            paneInnerEl.addEventListener('keydown', () => {
+                xtermEmittedInTurn = false;
+                xtermEmittedText = '';
+            }, true);
+
             term.onData(data => {
                 const chunk = String(data || '');
                 if (!chunk) return;
-                if (!isTerminalProtocolReport(chunk)) {
-                    const curState = effectiveAgentState(entry.session);
-                    if (curState === 'done') {
-                        acknowledgeSession(entry.id);
-                    } else if (curState === 'blocked') {
-                        const nextLocal: TerminalAgentState = (chunk.includes('\r') || chunk.includes('\n'))
-                            ? 'working'
-                            : 'idle';
-                        entry.session.agent_state = nextLocal;
-                        prevAgentStates.set(entry.id, nextLocal);
-                        if (attentionToastSessionId === entry.id) {
-                            hideAttentionToast();
-                        }
-                        renderSlotHeaders();
-                        renderTabBar();
-                        renderInfoBar();
-                        emitBadgeUpdate();
-                    }
-                }
-                if (flushPendingInput(entry) && sendWsJson(entry, { type: 'input', data: chunk })) return;
-                if (entry.session.status !== 'running' || entry.disposed) return;
-                if (entry.pendingInputOverflow) return;
-                const byteLen = utf8ByteLength(chunk);
-                if (entry.pendingInput.length < 64 && entry.pendingInputBytes + byteLen <= 16384) {
-                    entry.pendingInput.push(chunk);
-                    entry.pendingInputBytes += byteLen;
-                } else {
-                    // Fail safely: drop buffered input rather than replaying a partial paste + Enter.
-                    entry.pendingInput.length = 0;
-                    entry.pendingInputBytes = 0;
-                    entry.pendingInputOverflow = true;
-                    setBanner('终端连接中，超长输入未发送，请待连接恢复后重试', 'error');
-                }
+                xtermEmittedInTurn = true;
+                xtermEmittedText = chunk;
+                sendTerminalInputChunk(entry, chunk);
             });
+
+            const ta = term.textarea ?? paneInnerEl.querySelector<HTMLTextAreaElement>('textarea.xterm-helper-textarea');
+            if (ta) {
+                ta.addEventListener('compositionstart', () => {
+                    isTextareaComposing = true;
+                });
+                ta.addEventListener('compositionend', () => {
+                    isTextareaComposing = false;
+                    lastCompositionEndAt = performance.now();
+                    window.setTimeout(() => {
+                        if (!isTextareaComposing && !entry.disposed && ta.isConnected) {
+                            ta.value = '';
+                        }
+                    }, 20);
+                });
+                ta.addEventListener('blur', () => {
+                    if (isTextareaComposing) {
+                        isTextareaComposing = false;
+                        lastCompositionEndAt = performance.now();
+                        try {
+                            ta.dispatchEvent(new CompositionEvent('compositionend', { data: '' }));
+                        } catch {
+                            // Ignore synthetic CompositionEvent failure
+                        }
+                    }
+                    ta.value = '';
+                });
+                ta.addEventListener('input', (ev: Event) => {
+                    const inputEv = ev as InputEvent;
+                    if (inputEv.inputType !== 'insertText') return;
+                    const text = typeof inputEv.data === 'string' ? inputEv.data : '';
+                    if (!text || isTextareaComposing) return;
+                    if (performance.now() - lastCompositionEndAt <= 30) return;
+
+                    const alreadyEmitted = xtermEmittedInTurn && xtermEmittedText === text;
+                    xtermEmittedInTurn = false;
+                    xtermEmittedText = '';
+                    if (alreadyEmitted) return;
+
+                    queueMicrotask(() => {
+                        if (entry.disposed || isTextareaComposing) return;
+                        if (xtermEmittedInTurn && xtermEmittedText === text) {
+                            xtermEmittedInTurn = false;
+                            xtermEmittedText = '';
+                            return;
+                        }
+                        sendTerminalInputChunk(entry, text);
+                        if (ta.isConnected) ta.value = '';
+                        xtermEmittedInTurn = false;
+                        xtermEmittedText = '';
+                    });
+                });
+            }
         }
 
         tabs.set(session.id, entry);
@@ -1880,10 +2073,7 @@ function initTerminal(): void {
             tab &&
             !tab.disposed &&
             !remoteMode &&
-            tab.session.status === 'running' &&
-            isPageVisible &&
-            isWindowVisible() &&
-            isSessionInGrid(tab.id)
+            tab.session.status === 'running'
         );
     }
 
@@ -2036,7 +2226,11 @@ function initTerminal(): void {
                 tab.hasConnectedOnce = true;
                 tab.disconnected = false;
                 tab.pendingInputOverflow = false;
-                if (!remoteMode && activeSessionId === tab.id && statusBannerEl?.dataset.tone === 'error') {
+                if (
+                    !remoteMode
+                    && activeSessionId === tab.id
+                    && (statusBannerEl?.dataset.tone === 'error' || statusBannerEl?.textContent === '终端连接中…')
+                ) {
                     setBanner('');
                 }
                 // Only reset reconnectAttempts after the connection stays healthy for 4s.
@@ -2062,24 +2256,23 @@ function initTerminal(): void {
                         scheduleOutputSettleSync();
                         const decoded = tab.outputDecoder.decode(bytes, { stream: true });
                         if (decoded) {
+                            if (KITTY_KEYBOARD_ENABLE_RE.test(decoded)) {
+                                tab.kittyKeyboardActive = true;
+                            }
                             feedTabOutputForArtifacts(tab, decoded);
                         }
-                        if (isPageVisible && isWindowVisible() && isSessionInGrid(tab.id)) {
-                            tab.term?.write(bytes);
-                            if (!isTabDisplayed(tab.id) && !tab.unread) {
-                                tab.unread = true;
-                                renderTabBar();
-                                renderSlotHeaders();
-                                emitBadgeUpdate();
+                        tab.term?.write(bytes, () => {
+                            if (!tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
+                                tab.term.scrollToBottom();
                             }
-                        } else {
+                        });
+                        if (!isPageVisible || !isWindowVisible() || !isTabDisplayed(tab.id)) {
                             if (!tab.unread) {
                                 tab.unread = true;
                                 renderTabBar();
                                 renderSlotHeaders();
                                 emitBadgeUpdate();
                             }
-                            suspendTabWs(tab);
                         }
                     }
                     return;
@@ -2094,6 +2287,9 @@ function initTerminal(): void {
                         tab.term?.reset();
                     } else if (msg?.type === 'ready' && msg.session) {
                         tab.session = { ...tab.session, ...msg.session };
+                        if (typeof msg.session.kitty_keyboard_active === 'boolean') {
+                            tab.kittyKeyboardActive = msg.session.kitty_keyboard_active;
+                        }
                         renderTabBar();
                         renderSlotHeaders();
                         if (activeSessionId === tab.id) {
@@ -2256,6 +2452,7 @@ function initTerminal(): void {
                 // Synthetic tests may dispatch pointerdown without active pointer capture
             }
 
+            captureDisplayedBottomState(false);
             stageEl.dataset.resizing = 'true';
             splitter.el.dataset.dragging = 'true';
             document.documentElement.dataset.termResizing = splitter.kind;
@@ -2292,7 +2489,6 @@ function initTerminal(): void {
                 }
                 if (changed) {
                     applyGridTrackTemplates();
-                    scheduleDragFit();
                 }
             };
 
@@ -2312,8 +2508,7 @@ function initTerminal(): void {
                 delete document.documentElement.dataset.termResizing;
                 persistLayout();
                 renderLayoutMenuState();
-                fitVisibleTabs(true, true);
-                requestAnimationFrame(() => fitVisibleTabs(true, true));
+                applyPostGeometryPinAndFit(true, false);
             };
 
             window.addEventListener('pointermove', onPointerMove);
@@ -3393,21 +3588,13 @@ function initTerminal(): void {
         const tab = activeSessionId ? tabs.get(activeSessionId) : null;
         if (!tab) return;
         const s = tab.session;
-        const agentState = effectiveAgentState(s);
 
+        // Single-pane mode already renders the status pill on `.term-tab` right above `#term-infobar`;
+        // keep `#term-info-state-pill` hidden so `[已完成]` / `[待确认]` never duplicates.
         if (infoStatePillEl) {
-            const pillText = agentStatePillText(agentState);
-            if (pillText) {
-                infoStatePillEl.hidden = false;
-                infoStatePillEl.dataset.agentState = agentState;
-                infoStatePillEl.textContent = pillText;
-                infoStatePillEl.title = s.last_line
-                    ? `${agentStateLabel(agentState)}：${s.last_line}`
-                    : agentStateLabel(agentState);
-            } else {
-                infoStatePillEl.hidden = true;
-                delete infoStatePillEl.dataset.agentState;
-            }
+            infoStatePillEl.hidden = true;
+            infoStatePillEl.textContent = '';
+            delete infoStatePillEl.dataset.agentState;
         }
         if (infoCwdEl) {
             infoCwdEl.textContent = s.cwd || '—';
@@ -3991,12 +4178,6 @@ function initTerminal(): void {
         const result = await launcher.launchEmbeddedFromQuickLaunch({ targetSlotIndex: targetSlot });
         if (result.ok) {
             closeQuickLaunch(false);
-            if (result.session?.id) {
-                const launchedId = result.session.id;
-                requestAnimationFrame(() => {
-                    tabs.get(launchedId)?.term?.focus();
-                });
-            }
         } else {
             renderQuickLaunch();
         }
@@ -4884,6 +5065,8 @@ function initTerminal(): void {
             s.exit_code ?? '',
             s.title ?? '',
             s.unread_since ?? '',
+            s.last_output_at ?? '',
+            s.kitty_keyboard_active ? '1' : '0',
             s.proxy_enabled ? '1' : '0',
             s.proxy_region ?? '',
             s.proxy_tier ?? '',
@@ -4898,19 +5081,23 @@ function initTerminal(): void {
             if (seq !== sessionListSeq) return;
             const list = Array.isArray(data?.sessions) ? data.sessions : [];
             const prevOrder = sessionsOrder;
-            let changed = list.length !== prevOrder.length;
-            if (!changed) {
+            let structuralChanged = list.length !== prevOrder.length;
+            let metadataChanged = false;
+            if (!structuralChanged) {
                 for (let i = 0; i < list.length; i++) {
                     const s = list[i];
                     const prevId = prevOrder[i];
                     const existing = prevId ? tabs.get(prevId) : undefined;
-                    if (!s?.id || s.id !== prevId || !existing || sessionPollSignature(existing.session) !== sessionPollSignature(s)) {
-                        changed = true;
+                    if (!s?.id || s.id !== prevId || !existing || existing.session.status !== s.status) {
+                        structuralChanged = true;
                         break;
+                    }
+                    if (sessionPollSignature(existing.session) !== sessionPollSignature(s)) {
+                        metadataChanged = true;
                     }
                 }
             }
-            if (fromPoll && !changed) {
+            if (fromPoll && !structuralChanged && !metadataChanged) {
                 return;
             }
             const seen = new Set<string>();
@@ -4951,6 +5138,21 @@ function initTerminal(): void {
                 }
             }
             hasSeededInitialAgentStates = true;
+
+            if (fromPoll && !structuralChanged) {
+                renderTabBar();
+                renderSlotHeaders();
+                renderInfoBar();
+                emitBadgeUpdate();
+                if (jumpPaletteOpen) {
+                    renderJumpPaletteList(false);
+                }
+                if (toastCandidate) {
+                    showAttentionToast(toastCandidate.session, toastCandidate.kind);
+                }
+                return;
+            }
+
             for (const id of [...tabs.keys()]) {
                 if (!seen.has(id)) {
                     disposeTab(id);
@@ -5040,7 +5242,7 @@ function initTerminal(): void {
     async function createShellSession(targetSlotIndex?: number): Promise<void> {
         if (!api || creatingShell || remoteMode) return;
         setCreatingShellUi(true);
-        setBanner('');
+        setBanner('正在打开终端…');
         try {
             const focusedTab = activeSessionId ? tabs.get(activeSessionId) : null;
             const fallbackTab = focusedTab || (slotSessionIds.map(id => (id ? tabs.get(id) : null)).find(Boolean) ?? null);
@@ -5051,11 +5253,13 @@ function initTerminal(): void {
                 try {
                     const proxyStatus = await api<TerminalProxyStatus>('/api/terminal/proxy-status');
                     cachedProxyStatus = proxyStatus || null;
-                    useProxy = isProxyStatusAvailable(proxyStatus);
+                    // Only attach fixed-egress proxy when already running; never block Cmd+T 10-20s on cold warm-up.
+                    useProxy = isProxyStatusRunning(proxyStatus);
                 } catch {
                     useProxy = false;
                 }
             }
+            sessionListSeq++;
             let session: TerminalSession;
             try {
                 session = await api<TerminalSession>('/api/terminal/sessions', {
@@ -5079,6 +5283,9 @@ function initTerminal(): void {
                     throw err;
                 }
             }
+            if (statusBannerEl?.textContent === '正在打开终端…') {
+                setBanner('');
+            }
             attachSessionIntoSlot(session, targetSlotIndex);
         } catch (err: unknown) {
             const errInfo = asApiError(err);
@@ -5087,6 +5294,9 @@ function initTerminal(): void {
             notify(msg);
         } finally {
             setCreatingShellUi(false);
+            if (statusBannerEl?.textContent === '正在打开终端…') {
+                setBanner('');
+            }
         }
     }
 
@@ -5337,7 +5547,7 @@ function initTerminal(): void {
     // ResizeObserver for responsive xterm.js canvas sizing across all visible panes
     if (typeof ResizeObserver !== 'undefined') {
         const ro = new ResizeObserver(() => {
-            if (isPageVisible) scheduleFitVisible();
+            if (isPageVisible && !isGeometrySuspended()) scheduleFitVisible();
         });
         ro.observe(stageEl);
     }
@@ -5546,20 +5756,12 @@ function initTerminal(): void {
                 tab.term?.focus();
             },
             scrollFocusedToBottom: scrollFocusedToBottomForPreview,
+            onDrawerGeometryStart: (pinBottom = false) => {
+                captureDisplayedBottomState(pinBottom);
+            },
             onDrawerGeometryChange: (forceResize: boolean, pinBottom = false) => {
                 if (!isPageVisible) return;
-                requestAnimationFrame(() => {
-                    fitVisibleTabs(forceResize, true);
-                    if (pinBottom) scrollFocusedToBottomForPreview();
-                    requestAnimationFrame(() => {
-                        fitVisibleTabs(false, true);
-                        if (pinBottom) scrollFocusedToBottomForPreview();
-                    });
-                });
-            },
-            onDrawerGeometryDrag: () => {
-                if (!isPageVisible) return;
-                scheduleDragFit();
+                applyPostGeometryPinAndFit(forceResize, pinBottom);
             },
         });
     }
@@ -5615,6 +5817,14 @@ function initTerminal(): void {
         setShortcutsConfig,
         setTerminalDefaultProxy,
         handleShortcutAction,
+        focusActive(): void {
+            if (!isPageVisible) return;
+            const targetId = getFocusedSessionIdForPreview();
+            const tab = targetId ? tabs.get(targetId) : null;
+            if (!tab || tab.disposed) return;
+            if (!document.hasFocus()) window.focus();
+            tab.term?.focus();
+        },
         estimateSize: (targetSlotIndex?: number | null) =>
             estimateSize(typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined),
         applyTheme: applyThemeToAll,
