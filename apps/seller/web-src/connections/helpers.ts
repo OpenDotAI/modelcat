@@ -155,6 +155,29 @@ export function isCodexOauth(c: ExtendedConnectionItem | null | undefined): bool
   return Boolean(c?.oauth && c?.protocol !== 'antigravity' && !isClaudeOauth(c));
 }
 
+export function isLoopbackBaseUrl(base: string | undefined | null): boolean {
+  const raw = String(base || '').trim();
+  if (!raw) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.$/, '')
+    .toLowerCase();
+  return (
+    host === '127.0.0.1' ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '::1' ||
+    host === '0.0.0.0'
+  );
+}
+
 export function isLocalOllama(c: ExtendedConnectionItem | null | undefined): boolean {
   return c?.protocol === 'ollama';
 }
@@ -163,12 +186,20 @@ export function isCatPlatform(c: ExtendedConnectionItem | null | undefined): boo
   return c?.protocol === 'cat_platform';
 }
 
+export function isLocalModelConnection(c: ExtendedConnectionItem | null | undefined): boolean {
+  if (!c) return false;
+  if (c.protocol === 'ollama') return true;
+  if (isCatPlatform(c)) return false;
+  if (isAntigravity(c) || isCodexOauth(c) || isClaudeOauth(c)) return false;
+  return isLoopbackBaseUrl(c.base);
+}
+
 export function isSubscription(c: ExtendedConnectionItem | null | undefined): boolean {
-  return !isCatPlatform(c) && !isLocalOllama(c) && (isAntigravity(c) || isCodexOauth(c) || isClaudeOauth(c));
+  return !isCatPlatform(c) && !isLocalModelConnection(c) && (isAntigravity(c) || isCodexOauth(c) || isClaudeOauth(c));
 }
 
 export function isApiKey(c: ExtendedConnectionItem | null | undefined): boolean {
-  return !isCatPlatform(c) && !isSubscription(c) && !isLocalOllama(c);
+  return !isCatPlatform(c) && !isSubscription(c) && !isLocalModelConnection(c);
 }
 
 export function sourceFilterForConnection(
@@ -176,7 +207,7 @@ export function sourceFilterForConnection(
 ): Exclude<SourceFilter, 'all'> {
   if (isCatPlatform(c)) return 'cat_platform';
   if (isSubscription(c)) return 'subscription';
-  if (isLocalOllama(c)) return 'local';
+  if (isLocalModelConnection(c)) return 'local';
   return 'api_key';
 }
 
@@ -882,6 +913,11 @@ export function protocolInfo(connection: ExtendedConnectionItem): ProtocolInfo {
   if (isClaudeOauth(connection)) return { badge: 'Claude OAuth', tone: 'claude', icon: 'sparkle' };
   if (isCodexOauth(connection)) return { badge: 'Codex OAuth', tone: 'oauth', icon: 'terminal' };
   if (connection.protocol === 'ollama') return { badge: 'Ollama', tone: 'local', icon: 'chip' };
+  if (isLocalModelConnection(connection)) {
+    if (connection.protocol === 'messages') return { badge: '本地 Anthropic', tone: 'local', icon: 'chip' };
+    if (connection.protocol === 'responses') return { badge: '本地 Responses', tone: 'local', icon: 'chip' };
+    return { badge: '本地 OpenAI', tone: 'local', icon: 'chip' };
+  }
   if (connection.protocol === 'messages') return { badge: 'Anthropic', tone: 'cloud', icon: 'cloud' };
   if (connection.protocol === 'responses') return { badge: 'Responses', tone: 'cloud', icon: 'cloud' };
   return { badge: 'OpenAI API', tone: 'cloud', icon: 'cloud' };
@@ -891,7 +927,7 @@ export function resolveProviderBrand(connection: ExtendedConnectionItem): Provid
   if (isCatPlatform(connection)) {
     return { key: 'cat', glyph: 'providerCat', label: 'CAT 平台' };
   }
-  if (isLocalOllama(connection)) {
+  if (isLocalModelConnection(connection)) {
     return { key: 'local', glyph: 'providerLocal', label: '本地模型' };
   }
   if (isAntigravity(connection) || isGeminiKey(connection)) {

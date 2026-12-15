@@ -8,10 +8,17 @@ export type ShortcutActionId =
     | 'jump_palette'
     | 'clear_terminal'
     | 'toggle_zoom'
+    | 'split_right'
+    | 'split_down'
+    | 'zoom_in'
+    | 'zoom_out'
+    | 'zoom_reset'
     | 'prev_tab'
     | 'next_tab';
 
-export type ShortcutDispatchAction = ShortcutActionId | 'switch_tab_n';
+export type PaneFocusDirection = 'left' | 'right' | 'up' | 'down';
+
+export type ShortcutDispatchAction = ShortcutActionId | 'switch_tab_n' | 'focus_pane_dir';
 
 export interface ShortcutBinding {
     /** Primary shortcut modifier: Command (⌘) on macOS, Ctrl on Windows/Linux. */
@@ -36,7 +43,7 @@ export interface ShortcutActionMeta {
 }
 
 export interface BuiltInShortcutMeta {
-    id: 'close_pane' | 'switch_tab_n';
+    id: 'close_pane' | 'switch_tab_n' | 'focus_pane_dir';
     label: string;
     description: string;
     macKeys: readonly string[];
@@ -48,6 +55,35 @@ export type ShortcutValidationResult =
     | { ok: false; reason: string };
 
 export const SHORTCUTS_STORAGE_KEY = 'modelcat.shortcuts.v1';
+export const TERMINAL_FONT_SIZE_STORAGE_KEY = 'modelcat.terminal.fontSize';
+export const TERMINAL_FONT_SIZE_DEFAULT = 13;
+export const TERMINAL_FONT_SIZE_MIN = 10;
+export const TERMINAL_FONT_SIZE_MAX = 22;
+
+export function clampTerminalFontSize(raw: unknown): number {
+    const num = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(num)) return TERMINAL_FONT_SIZE_DEFAULT;
+    return Math.max(TERMINAL_FONT_SIZE_MIN, Math.min(TERMINAL_FONT_SIZE_MAX, Math.round(num)));
+}
+
+export function loadTerminalFontSize(): number {
+    try {
+        const raw = localStorage.getItem(TERMINAL_FONT_SIZE_STORAGE_KEY);
+        if (!raw) return TERMINAL_FONT_SIZE_DEFAULT;
+        return clampTerminalFontSize(Number(raw));
+    } catch {
+        return TERMINAL_FONT_SIZE_DEFAULT;
+    }
+}
+
+export function saveTerminalFontSize(size: number): void {
+    const clamped = clampTerminalFontSize(size);
+    try {
+        localStorage.setItem(TERMINAL_FONT_SIZE_STORAGE_KEY, String(clamped));
+    } catch {
+        // Ignore storage quota / private mode failures
+    }
+}
 
 export const SHORTCUT_ACTION_IDS: readonly ShortcutActionId[] = [
     'new_terminal_tab',
@@ -55,6 +91,11 @@ export const SHORTCUT_ACTION_IDS: readonly ShortcutActionId[] = [
     'jump_palette',
     'clear_terminal',
     'toggle_zoom',
+    'split_right',
+    'split_down',
+    'zoom_in',
+    'zoom_out',
+    'zoom_reset',
     'prev_tab',
     'next_tab',
 ];
@@ -86,6 +127,31 @@ export const SHORTCUT_ACTION_META: readonly ShortcutActionMeta[] = [
         description: '在分屏模式下放大当前窗格或恢复网格布局',
     },
     {
+        id: 'split_right',
+        label: '向右分栏',
+        description: '扩展为左右分栏并聚焦右侧新窗格',
+    },
+    {
+        id: 'split_down',
+        label: '向下分栏',
+        description: '扩展为上下分栏并聚焦下方新窗格',
+    },
+    {
+        id: 'zoom_in',
+        label: '放大终端字号',
+        description: '增大所有终端窗格的显示字号（10 至 22 像素）',
+    },
+    {
+        id: 'zoom_out',
+        label: '缩小终端字号',
+        description: '减小所有终端窗格的显示字号（10 至 22 像素）',
+    },
+    {
+        id: 'zoom_reset',
+        label: '重置终端字号',
+        description: '恢复终端默认显示字号（13 像素）',
+    },
+    {
         id: 'prev_tab',
         label: '上一个终端标签页',
         description: '切换到前一个已打开的终端会话',
@@ -112,6 +178,13 @@ export const BUILTIN_SHORTCUT_META: readonly BuiltInShortcutMeta[] = [
         macKeys: ['⌘', '1–9'],
         otherKeys: ['Ctrl', '1–9'],
     },
+    {
+        id: 'focus_pane_dir',
+        label: '按方向切换窗格焦点',
+        description: '在分屏网格中向左右或上下移动当前聚焦窗格',
+        macKeys: ['⌘', '⌥', '←/→/↑/↓'],
+        otherKeys: ['Ctrl', 'Alt', '←/→/↑/↓'],
+    },
 ];
 
 export function isMacPlatform(): boolean {
@@ -133,6 +206,16 @@ export function getDefaultBinding(actionId: ShortcutActionId, isMac = isMacPlatf
                 return { mod: true, ctrl: false, alt: false, shift: false, key: 'k' };
             case 'toggle_zoom':
                 return { mod: true, ctrl: false, alt: false, shift: true, key: 'Enter' };
+            case 'split_right':
+                return { mod: true, ctrl: false, alt: false, shift: false, key: 'd' };
+            case 'split_down':
+                return { mod: true, ctrl: false, alt: false, shift: true, key: 'd' };
+            case 'zoom_in':
+                return { mod: true, ctrl: false, alt: false, shift: false, key: '=' };
+            case 'zoom_out':
+                return { mod: true, ctrl: false, alt: false, shift: false, key: '-' };
+            case 'zoom_reset':
+                return { mod: true, ctrl: false, alt: false, shift: false, key: '0' };
             case 'prev_tab':
                 return { mod: true, ctrl: false, alt: false, shift: true, key: '[' };
             case 'next_tab':
@@ -150,6 +233,16 @@ export function getDefaultBinding(actionId: ShortcutActionId, isMac = isMacPlatf
             return { mod: true, ctrl: false, alt: false, shift: true, key: 'k' };
         case 'toggle_zoom':
             return { mod: true, ctrl: false, alt: false, shift: true, key: 'Enter' };
+        case 'split_right':
+            return { mod: true, ctrl: false, alt: false, shift: true, key: 'd' };
+        case 'split_down':
+            return { mod: true, ctrl: false, alt: true, shift: false, key: 'd' };
+        case 'zoom_in':
+            return { mod: true, ctrl: false, alt: false, shift: true, key: '=' };
+        case 'zoom_out':
+            return { mod: true, ctrl: false, alt: false, shift: true, key: '-' };
+        case 'zoom_reset':
+            return { mod: true, ctrl: false, alt: false, shift: true, key: '0' };
         case 'prev_tab':
             return { mod: true, ctrl: false, alt: false, shift: true, key: '[' };
         case 'next_tab':
@@ -167,6 +260,11 @@ export function getDefaultShortcutsConfig(isMac = isMacPlatform()): ShortcutsCon
             jump_palette: getDefaultBinding('jump_palette', isMac),
             clear_terminal: getDefaultBinding('clear_terminal', isMac),
             toggle_zoom: getDefaultBinding('toggle_zoom', isMac),
+            split_right: getDefaultBinding('split_right', isMac),
+            split_down: getDefaultBinding('split_down', isMac),
+            zoom_in: getDefaultBinding('zoom_in', isMac),
+            zoom_out: getDefaultBinding('zoom_out', isMac),
+            zoom_reset: getDefaultBinding('zoom_reset', isMac),
             prev_tab: getDefaultBinding('prev_tab', isMac),
             next_tab: getDefaultBinding('next_tab', isMac),
         },
@@ -183,6 +281,11 @@ export function cloneShortcutsConfig(config: ShortcutsConfig): ShortcutsConfig {
             jump_palette: { ...config.bindings.jump_palette },
             clear_terminal: { ...config.bindings.clear_terminal },
             toggle_zoom: { ...config.bindings.toggle_zoom },
+            split_right: { ...config.bindings.split_right },
+            split_down: { ...config.bindings.split_down },
+            zoom_in: { ...config.bindings.zoom_in },
+            zoom_out: { ...config.bindings.zoom_out },
+            zoom_reset: { ...config.bindings.zoom_reset },
             prev_tab: { ...config.bindings.prev_tab },
             next_tab: { ...config.bindings.next_tab },
         },
@@ -217,6 +320,9 @@ const CODE_TO_KEY: Readonly<Record<string, string>> = {
     Quote: '\'',
     Minus: '-',
     Equal: '=',
+    NumpadAdd: '=',
+    NumpadSubtract: '-',
+    Numpad0: '0',
     Backquote: '`',
     Enter: 'Enter',
     NumpadEnter: 'Enter',
@@ -435,6 +541,15 @@ export function validateShortcutBinding(
         if (binding.mod && binding.shift && !binding.ctrl && !binding.alt && key === 'z') {
             return { ok: false, reason: '⌘⇧Z 为系统重做快捷键，无法绑定' };
         }
+        if (
+            binding.mod
+            && binding.alt
+            && !binding.ctrl
+            && !binding.shift
+            && (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown')
+        ) {
+            return { ok: false, reason: '⌘⌥方向键已保留用于切换分屏窗格焦点' };
+        }
         return { ok: true };
     }
 
@@ -445,6 +560,14 @@ export function validateShortcutBinding(
     }
     if (hasCtrl && !binding.shift && !binding.alt) {
         return { ok: false, reason: '为避免拦截终端控制键（如 Ctrl+C / Ctrl+R），请同时配合 Shift 或 Alt' };
+    }
+    if (
+        hasCtrl
+        && binding.alt
+        && !binding.shift
+        && (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown')
+    ) {
+        return { ok: false, reason: 'Ctrl+Alt+方向键已保留用于切换分屏窗格焦点' };
     }
     return { ok: true };
 }
@@ -589,7 +712,49 @@ export function matchShortcutAction(
             return id;
         }
     }
+    // Allow shifted '+' (Cmd+Shift+=) to also match bindings on '=' without Shift (e.g. Cmd+ for zoom_in).
+    const eventKey = normalizeEventKey(ev);
+    if (eventKey === '=' && ev.shiftKey) {
+        for (const id of SHORTCUT_ACTION_IDS) {
+            const b = config.bindings[id];
+            if (b.key !== '=' || b.shift) continue;
+            if (isMac) {
+                if (Boolean(ev.metaKey) === b.mod && Boolean(ev.ctrlKey) === b.ctrl && Boolean(ev.altKey) === b.alt) {
+                    return id;
+                }
+            } else {
+                const expectsCtrl = b.mod || b.ctrl;
+                if (!ev.metaKey && Boolean(ev.ctrlKey) === expectsCtrl && Boolean(ev.altKey) === b.alt) {
+                    return id;
+                }
+            }
+        }
+    }
     return null;
+}
+
+export function matchPaneDirectionShortcut(
+    ev: KeyboardEvent,
+    isMac = isMacPlatform()
+): PaneFocusDirection | null {
+    if (isMac) {
+        if (!ev.metaKey || !ev.altKey || ev.ctrlKey || ev.shiftKey) return null;
+    } else {
+        if (!ev.ctrlKey || !ev.altKey || ev.metaKey || ev.shiftKey) return null;
+    }
+    const key = normalizeEventKey(ev);
+    switch (key) {
+        case 'ArrowLeft':
+            return 'left';
+        case 'ArrowRight':
+            return 'right';
+        case 'ArrowUp':
+            return 'up';
+        case 'ArrowDown':
+            return 'down';
+        default:
+            return null;
+    }
 }
 
 export function matchTabNumberShortcut(ev: KeyboardEvent, isMac = isMacPlatform()): number | null {
@@ -623,6 +788,8 @@ function formatKeyCap(key: string, isMac: boolean): string {
             return '←';
         case 'ArrowRight':
             return '→';
+        case '=':
+            return '+';
         default:
             return key.length === 1 ? key.toUpperCase() : key;
     }

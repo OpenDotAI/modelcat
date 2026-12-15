@@ -233,6 +233,9 @@ impl Protocol {
     ) -> reqwest::RequestBuilder {
         match self {
             Self::ChatCompletions | Self::Responses | Self::Antigravity | Self::CatPlatform => {
+                if key.is_empty() {
+                    return request;
+                }
                 let mut value = HeaderValue::from_str(&format!("Bearer {}", key))
                     .expect("valid authorization header");
                 value.set_sensitive(true);
@@ -240,6 +243,9 @@ impl Protocol {
             }
             Self::Ollama => request,
             Self::Messages => {
+                if key.is_empty() {
+                    return apply_anthropic_headers(request, incoming);
+                }
                 let mut value = HeaderValue::from_str(key).expect("validated API key");
                 value.set_sensitive(true);
                 apply_anthropic_headers(request.header("x-api-key", value), incoming)
@@ -2463,6 +2469,10 @@ async fn tested_connection(
     };
 
     let local = matches!(input.protocol, Protocol::Ollama);
+    let loopback_key_optional = matches!(
+        input.protocol,
+        Protocol::ChatCompletions | Protocol::Responses | Protocol::Messages
+    ) && is_loopback_base_url(&base);
     let key = if local {
         ""
     } else if input.key.trim().is_empty() {
@@ -2474,9 +2484,11 @@ async fn tested_connection(
     } else {
         input.key.trim()
     };
+    let key_valid = key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic());
     ensure!(
         local
-            || (!key.is_empty() && key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic())),
+            || (loopback_key_optional && (key.is_empty() || key_valid))
+            || (!key.is_empty() && key_valid),
         "请输入有效的 API Key"
     );
     let enabled = input
@@ -6001,9 +6013,20 @@ fn is_loopback_host(host: &str) -> bool {
         .trim_end_matches('.');
     bare.eq_ignore_ascii_case("localhost")
         || bare.to_ascii_lowercase().ends_with(".localhost")
+        || bare == "0.0.0.0"
         || bare
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_base_url(base: &str) -> bool {
+    let Ok(url) = Url::parse(base.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    url.host_str().is_some_and(is_loopback_host)
 }
 
 fn parse_loopback_host_port(raw_host: &str) -> Option<u16> {
@@ -11823,5 +11846,29 @@ mod tests {
                 .unwrap_or("")
                 .contains("无法连接 CAT 平台"));
         });
+    }
+
+    #[test]
+    fn loopback_base_url_detection_and_empty_key_auth_headers() {
+        assert!(is_loopback_base_url("http://127.0.0.1:8000/v1"));
+        assert!(is_loopback_base_url("https://localhost:1234/v1"));
+        assert!(is_loopback_base_url("http://[::1]:8080/v1"));
+        assert!(is_loopback_base_url("http://0.0.0.0:8000/v1"));
+        assert!(!is_loopback_base_url("https://api.openai.com/v1"));
+        assert!(!is_loopback_base_url("ftp://127.0.0.1/v1"));
+
+        let client = Client::new();
+        let req_chat = Protocol::ChatCompletions
+            .authenticate(client.get("http://127.0.0.1:8000/v1/models"), "")
+            .build()
+            .unwrap();
+        assert!(req_chat.headers().get(header::AUTHORIZATION).is_none());
+
+        let req_msg = Protocol::Messages
+            .authenticate(client.get("http://127.0.0.1:8000/v1/messages"), "")
+            .build()
+            .unwrap();
+        assert!(req_msg.headers().get("x-api-key").is_none());
+        assert!(req_msg.headers().get("anthropic-version").is_some());
     }
 }

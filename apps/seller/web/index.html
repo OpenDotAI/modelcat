@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux53">
+<link rel="stylesheet" href="workspace.css?v=ux54">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -1284,6 +1284,26 @@ window.modelcatApiUrl = (path) => {
             </div>
         </aside>
     </div>
+    <div id="term-image-lightbox" class="term-image-lightbox" role="dialog" aria-modal="true" aria-labelledby="term-lightbox-filename" hidden>
+        <div class="term-lightbox-bar">
+            <div class="term-lightbox-meta">
+                <span id="term-lightbox-filename" class="term-lightbox-filename"></span>
+                <span id="term-lightbox-dims" class="term-lightbox-dims" hidden></span>
+            </div>
+            <div class="term-lightbox-controls">
+                <button type="button" id="term-lightbox-zoom-out" class="quiet-button term-lightbox-btn" title="缩小" aria-label="缩小">−</button>
+                <button type="button" id="term-lightbox-zoom-pct" class="quiet-button term-lightbox-pct" title="重置为 100% 原尺寸" aria-label="重置为 100% 原尺寸">100%</button>
+                <button type="button" id="term-lightbox-zoom-in" class="quiet-button term-lightbox-btn" title="放大" aria-label="放大">+</button>
+                <button type="button" id="term-lightbox-fit" class="quiet-button term-lightbox-btn term-lightbox-fit-btn" title="适应窗口" aria-pressed="true">适应窗口</button>
+                <button type="button" id="term-lightbox-close" class="quiet-button icon-button term-lightbox-close" title="关闭 (Esc)" aria-label="关闭全屏预览">×</button>
+            </div>
+        </div>
+        <div id="term-lightbox-viewport" class="term-lightbox-viewport" data-zoom-mode="fit">
+            <div class="term-lightbox-stage">
+                <img id="term-lightbox-img" class="term-lightbox-img" alt="" draggable="false">
+            </div>
+        </div>
+    </div>
     <div id="term-quick-launch" class="term-quick-launch" role="dialog" aria-modal="true" aria-labelledby="term-ql-title" hidden>
         <div class="term-ql-backdrop" data-ql-dismiss="true"></div>
         <div class="term-ql-card" role="document">
@@ -1582,12 +1602,12 @@ window.modelcatApiUrl = (path) => {
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux9"></script>
 <script src="visuals.js?v=ux10"></script>
-<script src="connections.js?v=ux25"></script>
+<script src="connections.js?v=ux26"></script>
 <script src="launcher.js?v=ux22"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux14"></script>
+<script src="terminal.js?v=ux15"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -1872,6 +1892,7 @@ async function apiRequest(method, path, body, signal, readResponse) {
     if (r.status === 401 && path === '/api/status') {
         maskLocalKey();
         closeCatNodeBindingPanel();
+        clearLastGoodCatSummary();
         catAccountSummary = null;
         catLocalBridgeState = null;
         syncCatAccountControlsDisabled();
@@ -2195,9 +2216,25 @@ function renderWorkspaceRuntime() {
     const nodeRunning = runtimeHealth.node_running === false ? false : s ? true : null;
     const active = s ? activeRequests ?? s.runtime.active : 0;
 
+    const isLoopbackBaseUrl = (base) => {
+        const raw = String(base || '').trim();
+        if (!raw) return false;
+        let parsed;
+        try { parsed = new URL(raw); } catch { return false; }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+        const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+        return host === '127.0.0.1' || host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '0.0.0.0';
+    };
+    const isLocalConnection = (connection) => {
+        if (!connection) return false;
+        if (connection.protocol === 'ollama') return true;
+        if (connection.protocol === 'cat_platform' || connection.protocol === 'antigravity') return false;
+        if (connection.oauth || connection.source_kind === 'oauth_claude') return false;
+        return isLoopbackBaseUrl(connection.base);
+    };
     const localIds = new Set(s?.ollama_models || []);
     for (const connection of s?.connections || []) {
-        if (connection.protocol === 'ollama') {
+        if (isLocalConnection(connection)) {
             for (const model of connection.models || []) localIds.add(model.id);
         }
     }
@@ -4108,6 +4145,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
         if (updated.ready) {
+            clearLastGoodCatSummary();
             clearCatEgressCheckState();
             resetCatEgressPrewarmCache();
             catEgressPrewarmToken = reqToken;
@@ -4223,6 +4261,7 @@ $('#cat-relay-clear-key')?.addEventListener('click', async () => {
         renderCatRelayConfigCard(updated);
         catRelayConfigFingerprint = catEgressCheckFingerprint(updated);
         clearCatEgressCheckState();
+        clearLastGoodCatSummary();
         resetCatEgressPrewarmCache();
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
@@ -4276,9 +4315,85 @@ $('#cat-relay-probe-regions')?.addEventListener('click', () => {
 
 // Standalone Network Settings: CAT Account Summary, Private Bridge Master Toggle & Binding Shortcut
 let catAccountSummary = null;
+let lastGoodCatSummary = null;
+let catSummaryStaleSyncedAt = 0;
+let catSummaryStaleReason = '';
 let catLocalBridgeState = null;
 let catAccountSummarySeq = 0;
 let catAccountSummaryBusy = false;
+
+function clearLastGoodCatSummary() {
+    lastGoodCatSummary = null;
+    catSummaryStaleSyncedAt = 0;
+    catSummaryStaleReason = '';
+}
+
+function formatCatSyncedHHMM(ts) {
+    const d = new Date(ts);
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+
+function isStandaloneCatAuthFailure(summary) {
+    if (!summary) return false;
+    if (summary.balance_auth_failed === true) return true;
+    const err = typeof summary.error === 'string' ? summary.error : '';
+    return /\b(401|403)\b|unauthoriz|forbidden|invalid.*key|api\s*key\s*无效|密钥无效|已停用|认证失败/i.test(err);
+}
+
+function applyStandaloneCatSummarySwr(incoming, staleError) {
+    if (incoming && !incoming.configured) {
+        clearLastGoodCatSummary();
+        return incoming;
+    }
+    if (incoming && isStandaloneCatAuthFailure(incoming)) {
+        clearLastGoodCatSummary();
+        return incoming;
+    }
+    const keyMask = String(catRelaySettingsState?.api_key_masked || '').trim();
+    const gw = String(incoming?.gateway_url || catRelaySettingsState?.effective_gateway_url || '').trim().replace(/\/+$/, '').toLowerCase();
+    if (incoming && incoming.configured && incoming.balance_ok === true) {
+        lastGoodCatSummary = { keyMask, gateway: gw, summary: { ...incoming }, syncedAt: Date.now() };
+        catSummaryStaleSyncedAt = 0;
+        catSummaryStaleReason = '';
+        return incoming;
+    }
+    const hasKey = Boolean(catRelaySettingsState?.has_api_key || catRelaySettingsState?.token_source === 'global_key');
+    const isTransient = Boolean((incoming && incoming.configured && !incoming.balance_ok && !isStandaloneCatAuthFailure(incoming)) || (!incoming && hasKey));
+    if (isTransient && lastGoodCatSummary) {
+        const keyOk = !lastGoodCatSummary.keyMask || !keyMask || lastGoodCatSummary.keyMask === keyMask;
+        const gwOk = !lastGoodCatSummary.gateway || !gw || lastGoodCatSummary.gateway === gw;
+        if (keyOk && gwOk) {
+            catSummaryStaleSyncedAt = lastGoodCatSummary.syncedAt;
+            catSummaryStaleReason = String(staleError || incoming?.error || '刷新超时').trim();
+            return {
+                ...lastGoodCatSummary.summary,
+                ...(incoming ? {
+                    gateway_url: incoming.gateway_url || lastGoodCatSummary.summary.gateway_url,
+                    local_bridge_bound: incoming.local_bridge_bound ?? lastGoodCatSummary.summary.local_bridge_bound,
+                    local_bridge_paused: incoming.local_bridge_paused ?? lastGoodCatSummary.summary.local_bridge_paused,
+                    local_bridge_node_id: incoming.local_bridge_node_id ?? lastGoodCatSummary.summary.local_bridge_node_id,
+                    ...(incoming.preferences_ok ? {
+                        preferences_ok: true,
+                        allow_paid_fallback: incoming.allow_paid_fallback,
+                        self_free_count: incoming.self_free_count,
+                        market_paid_count: incoming.market_paid_count,
+                    } : {}),
+                } : {}),
+                configured: true,
+                balance_ok: lastGoodCatSummary.summary.balance_ok,
+                balance_usd: lastGoodCatSummary.summary.balance_usd,
+                remaining_usd: lastGoodCatSummary.summary.remaining_usd,
+                used_usd: lastGoodCatSummary.summary.used_usd,
+                total_recharged_usd: lastGoodCatSummary.summary.total_recharged_usd,
+                unlimited: lastGoodCatSummary.summary.unlimited,
+                currency: lastGoodCatSummary.summary.currency || incoming?.currency,
+            };
+        }
+    }
+    catSummaryStaleSyncedAt = 0;
+    catSummaryStaleReason = '';
+    return incoming || null;
+}
 let catPrivateBridgeBusy = false;
 let catNodeBindingBusy = false;
 let catNodeBindingMode = '';
@@ -4455,7 +4570,8 @@ function closeCatNodeBindingPanel() {
     syncCatAccountControlsDisabled();
 }
 
-function renderCatAccountSummary(summary) {
+function renderCatAccountSummary(summary, opts) {
+    summary = applyStandaloneCatSummarySwr(summary, opts?.staleError);
     catAccountSummary = summary || null;
     const balanceEl = $('#cat-account-balance');
     const rechargedEl = $('#cat-wallet-recharged');
@@ -4604,10 +4720,16 @@ function renderCatAccountSummary(summary) {
 
     if (subhint) {
         if (!summary.configured) {
+            delete subhint.dataset.stale;
             subhint.textContent = '配置全局 CAT API Key 后同步可用余额、已充值与已消费记录。';
+        } else if (catSummaryStaleSyncedAt > 0 && summary.balance_ok) {
+            subhint.dataset.stale = 'true';
+            subhint.textContent = '上次同步于 ' + formatCatSyncedHHMM(catSummaryStaleSyncedAt) + '，刚才刷新失败（' + (catSummaryStaleReason || '刷新超时') + '），可点击「刷新状态」重试';
         } else if (!summary.balance_ok && typeof summary.error === 'string' && summary.error.trim()) {
+            delete subhint.dataset.stale;
             subhint.textContent = summary.error.trim();
         } else {
+            delete subhint.dataset.stale;
             const parts = [];
             const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
                 ? summary.balance_usd
@@ -4650,6 +4772,12 @@ async function loadCatAccountSummary() {
         return res;
     } catch (error) {
         if (seq !== catAccountSummarySeq) return null;
+        const hasKey = Boolean(catRelaySettingsState?.has_api_key || catRelaySettingsState?.token_source === 'global_key');
+        if (hasKey && lastGoodCatSummary) {
+            renderCatAccountSummary(null, { staleError: error?.message || String(error || '刷新超时') });
+            setCatAccountStatus('');
+            return catAccountSummary;
+        }
         renderCatAccountSummary(null);
         setCatAccountStatus('读取 CAT 账户摘要失败：' + error.message, 'error');
         return null;
@@ -4801,6 +4929,7 @@ $('#cat-node-binding-confirm')?.addEventListener('click', async () => {
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'binding' }, '*');
         clearCatEgressCheckState();
+        clearLastGoodCatSummary();
         resetCatEgressPrewarmCache();
         await refresh();
         await loadCatRelaySettings(true);
@@ -4885,6 +5014,7 @@ $('#cat-node-binding-unbind')?.addEventListener('click', async () => {
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'binding' }, '*');
         clearCatEgressCheckState();
+        clearLastGoodCatSummary();
         resetCatEgressPrewarmCache();
         try {
             await refresh();
@@ -5188,6 +5318,11 @@ let terminalLeaveRepaintSeq = 0;
 function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     tab = navigation.resolvePageId ? navigation.resolvePageId(tab, 'overview') : (navigation.pageFor(tab)?.id || 'overview');
     document.body.dataset.activePage = tab;
+    if (tab === 'terminal') {
+        window.scrollTo(0, 0);
+        document.documentElement.scrollTop = 0;
+        if (document.body) document.body.scrollTop = 0;
+    }
     if (tab === currentPage) {
         if (focus) $('#page-title').focus({ preventScroll: true });
         return;
@@ -6027,6 +6162,8 @@ if (embedded) {
             window.modelcatTerminal?.releasePointerSelection?.();
         } else if (message?.type === 'shortcuts-config' && message.config) {
             window.modelcatTerminal?.setShortcutsConfig?.(message.config);
+        } else if (message?.type === 'terminal-font-size') {
+            window.modelcatTerminal?.setFontSize?.(message.fontSize, { broadcast: false });
         } else if (message?.type === 'terminal-egress-default') {
             const enabled = Boolean(message.enabled);
             try { localStorage.setItem('modelcat.terminal.defaultProxy', enabled ? '1' : '0'); } catch {}
@@ -6037,6 +6174,7 @@ if (embedded) {
         } else if (message?.type === 'shortcut-action' && typeof message.action === 'string') {
             window.modelcatTerminal?.handleShortcutAction?.(message.action, {
                 tabIndex: typeof message.tabIndex === 'number' ? message.tabIndex : undefined,
+                dir: typeof message.dir === 'string' ? message.dir : undefined,
             });
         } else if (message?.type === 'theme') {
             window.modelcatApplyTheme?.(message.theme, message.mode);

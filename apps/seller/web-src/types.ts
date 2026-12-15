@@ -394,7 +394,8 @@ export interface ModelcatTerminal {
   releasePointerSelection?(): void;
   setShortcutsConfig?(rawConfig: unknown): void;
   setTerminalDefaultProxy?(enabled: boolean): void;
-  handleShortcutAction?(action: string, opts?: { tabIndex?: number }): void;
+  setFontSize?(size: unknown, opts?: { broadcast?: boolean }): void;
+  handleShortcutAction?(action: string, opts?: { tabIndex?: number; dir?: string }): void;
   focusActive?(): void;
   estimateSize?(targetSlotIndex?: number | null): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;
