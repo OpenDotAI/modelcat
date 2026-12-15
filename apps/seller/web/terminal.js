@@ -954,6 +954,21 @@
       lightboxScale = nextScale;
       applyLightboxZoom(false);
     }
+    function zoomLightbox(mode) {
+      if (!lightboxOpen) return false;
+      if (mode === "in") {
+        stepLightboxZoom(1);
+        return true;
+      }
+      if (mode === "out") {
+        stepLightboxZoom(-1);
+        return true;
+      }
+      lightboxZoomMode = "fit";
+      lightboxScale = 1;
+      applyLightboxZoom(true);
+      return true;
+    }
     function openImageLightbox(srcUrl, fileName, natW, natH) {
       if (!lightboxEl || !lightboxImgEl || !lightboxViewportEl) return;
       lightboxNaturalWidth = natW > 0 ? natW : 0;
@@ -2327,6 +2342,7 @@
       isOpen: () => drawerOpen && host.hasSessions() && !host.isRemoteMode(),
       isLightboxOpen: () => lightboxOpen,
       closeLightbox,
+      zoomLightbox,
       open: openDrawer,
       close: closeDrawer,
       toggle: toggleDrawer,
@@ -4133,7 +4149,7 @@
       try {
         const innerRect = tab.paneInnerEl.getBoundingClientRect();
         if (innerRect.width < 40 || innerRect.height < 40) return;
-        if (!forceResize && tab.lastInnerWidth > 0 && tab.lastInnerHeight > 0 && Math.abs(innerRect.width - tab.lastInnerWidth) < 1 && Math.abs(innerRect.height - tab.lastInnerHeight) < 1 && tab.lastCols === tab.term.cols && tab.lastRows === tab.term.rows) {
+        if (!forceResize && tab.lastInnerWidth > 0 && tab.lastInnerHeight > 0 && tab.lastFontSize === currentTermFontSize && Math.abs(innerRect.width - tab.lastInnerWidth) < 1 && Math.abs(innerRect.height - tab.lastInnerHeight) < 1 && tab.lastCols === tab.term.cols && tab.lastRows === tab.term.rows) {
           return;
         }
         const proposed = tab.fitAddon.proposeDimensions();
@@ -4177,6 +4193,7 @@
         }
         tab.lastInnerWidth = innerRect.width;
         tab.lastInnerHeight = innerRect.height;
+        tab.lastFontSize = currentTermFontSize;
         if (didResize && wasAtBottom) {
           tab.pinBottomUntil = Math.max(tab.pinBottomUntil, performance.now() + 450);
           tab.term.scrollToBottom();
@@ -4357,6 +4374,7 @@
         lastRows: 0,
         lastInnerWidth: 0,
         lastInnerHeight: 0,
+        lastFontSize: 0,
         kittyKeyboardActive: Boolean(session.kitty_keyboard_active),
         pinBottomUntil: 0,
         wasAtBottomBeforeGeometry: false,
@@ -4402,6 +4420,24 @@
               return false;
             }
             if (key === "v") {
+              return false;
+            }
+          }
+          if (previewController?.isLightboxOpen()) {
+            const matchedAction2 = matchShortcutAction(ev, shortcutsConfig, isMac);
+            if (matchedAction2 === "zoom_in" || matchedAction2 === "zoom_out" || matchedAction2 === "zoom_reset") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (!ev.repeat) {
+                previewController.zoomLightbox(
+                  matchedAction2 === "zoom_in" ? "in" : matchedAction2 === "zoom_out" ? "out" : "reset"
+                );
+              }
+              return false;
+            }
+            if (matchPaneDirectionShortcut(ev, isMac) !== null || matchTabNumberShortcut(ev, isMac) !== null || matchedAction2 !== null) {
+              ev.preventDefault();
+              ev.stopPropagation();
               return false;
             }
           }
@@ -7194,6 +7230,9 @@
       if (changed) {
         captureDisplayedBottomState(false);
         for (const tab of tabs.values()) {
+          tab.lastInnerWidth = 0;
+          tab.lastInnerHeight = 0;
+          tab.lastFontSize = 0;
           if (tab.disposed || !tab.term) continue;
           tab.term.options.fontSize = next;
         }
@@ -7302,6 +7341,16 @@
     }
     function executeShortcutAction(action, opts = {}) {
       if (remoteMode) return;
+      if (previewController?.isLightboxOpen()) {
+        if (action === "zoom_in") {
+          previewController.zoomLightbox("in");
+        } else if (action === "zoom_out") {
+          previewController.zoomLightbox("out");
+        } else if (action === "zoom_reset") {
+          previewController.zoomLightbox("reset");
+        }
+        return;
+      }
       if (action === "switch_tab_n") {
         if (typeof opts.tabIndex === "number") {
           switchToTabByNumber(opts.tabIndex);
@@ -7382,6 +7431,16 @@
     }
     function handleShortcutAction(action, opts) {
       if (document.querySelector("dialog[open]")) return;
+      if (previewController?.isLightboxOpen()) {
+        if (action === "zoom_in") {
+          previewController.zoomLightbox("in");
+        } else if (action === "zoom_out") {
+          previewController.zoomLightbox("out");
+        } else if (action === "zoom_reset") {
+          previewController.zoomLightbox("reset");
+        }
+        return;
+      }
       const parsedDir = opts?.dir === "left" || opts?.dir === "right" || opts?.dir === "up" || opts?.dir === "down" ? opts.dir : void 0;
       if (action === "new_terminal_tab" || action === "quick_launch" || action === "jump_palette" || action === "clear_terminal" || action === "toggle_zoom" || action === "split_right" || action === "split_down" || action === "zoom_in" || action === "zoom_out" || action === "zoom_reset" || action === "prev_tab" || action === "next_tab" || action === "switch_tab_n" || action === "focus_pane_dir") {
         executeShortcutAction(action, { tabIndex: opts?.tabIndex, dir: parsedDir });
@@ -7469,6 +7528,25 @@
         return;
       }
       if (ev.defaultPrevented || remoteMode || document.querySelector("dialog[open]")) {
+        return;
+      }
+      if (previewController?.isLightboxOpen()) {
+        const matchedAction2 = matchShortcutAction(ev, shortcutsConfig, isMac);
+        if (matchedAction2 === "zoom_in" || matchedAction2 === "zoom_out" || matchedAction2 === "zoom_reset") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!ev.repeat) {
+            previewController.zoomLightbox(
+              matchedAction2 === "zoom_in" ? "in" : matchedAction2 === "zoom_out" ? "out" : "reset"
+            );
+          }
+          return;
+        }
+        if (matchPaneDirectionShortcut(ev, isMac) !== null || matchTabNumberShortcut(ev, isMac) !== null || matchedAction2 !== null) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          return;
+        }
         return;
       }
       const paneDir = matchPaneDirectionShortcut(ev, isMac);

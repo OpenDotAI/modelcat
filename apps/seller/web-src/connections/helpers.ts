@@ -173,8 +173,7 @@ export function isLoopbackBaseUrl(base: string | undefined | null): boolean {
     host === '127.0.0.1' ||
     host === 'localhost' ||
     host.endsWith('.localhost') ||
-    host === '::1' ||
-    host === '0.0.0.0'
+    host === '::1'
   );
 }
 

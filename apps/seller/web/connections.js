@@ -121,7 +121,7 @@
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
     const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
-    return host === "127.0.0.1" || host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "0.0.0.0";
+    return host === "127.0.0.1" || host === "localhost" || host.endsWith(".localhost") || host === "::1";
   }
   function isCatPlatform(c) {
     return c?.protocol === "cat_platform";
@@ -4682,7 +4682,7 @@
       else baseNote.textContent = "只填主机地址将自动补齐 /v1";
       const keyFieldLabel = requireById("connection-key-label").querySelector("label");
       if (keyFieldLabel) {
-        const nextKeyLabel = catPlatform ? "CAT API Key" : isLocalDrawer || isLoopback ? "API Key（可选）" : "API Key";
+        const nextKeyLabel = catPlatform ? "CAT API Key" : isLoopback ? "API Key（可选）" : "API Key";
         if (keyFieldLabel.textContent?.trim() !== nextKeyLabel) {
           keyFieldLabel.textContent = nextKeyLabel;
           window.modelcatVisuals?.setIcon(keyFieldLabel, "key");
@@ -4730,7 +4730,7 @@
       const canReuse = catPlatform ? canReuseCatKey : Boolean(original) && original?.protocol === protocolSelect.value && (sameGeminiBase || original?.base === normalizedBase);
       const keyOptionalForLoopback = isOllamaProto || isLoopback;
       keyInput.required = !hideKey && !canReuse && !keyOptionalForLoopback;
-      keyInput.placeholder = canReuseCatKey ? "已保存（" + (original?.cat_key_masked || "••••") + "），留空保持不变" : canReuse ? "留空以保留现有密钥" : catPlatform ? "粘贴 CAT API Key" : officialApi ? officialPreset.keyPlaceholder : geminiKey ? "AIzaSy..." : isLocalDrawer || isLoopback ? "本机回环服务无需鉴权时可留空" : "sk-...";
+      keyInput.placeholder = canReuseCatKey ? "已保存（" + (original?.cat_key_masked || "••••") + "），留空保持不变" : canReuse ? "留空以保留现有密钥" : catPlatform ? "粘贴 CAT API Key" : officialApi ? officialPreset.keyPlaceholder : geminiKey ? "AIzaSy..." : isLoopback ? "本机回环服务无需鉴权时可留空" : "sk-...";
       baseInput.placeholder = officialApi ? officialPreset.base : catPlatform ? catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL : isOllamaProto ? "http://127.0.0.1:11434" : isLocalDrawer ? "http://127.0.0.1:8000/v1" : geminiKey ? "https://generativelanguage.googleapis.com（可选）" : "https://api.example.com";
       labelInput.placeholder = officialApi ? officialPreset.defaultLabel : catPlatform ? "CAT 平台" : agy ? "Antigravity-US-01" : claudeOauth ? "Claude 账号" : geminiKey ? "Gemini-Key-01" : codexOauth ? "Codex-01" : local ? "本地模型" : "自定义接口";
       if (agy && editing) renderAntigravityMeta(original);

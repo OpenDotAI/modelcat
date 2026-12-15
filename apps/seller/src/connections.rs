@@ -6013,7 +6013,6 @@ fn is_loopback_host(host: &str) -> bool {
         .trim_end_matches('.');
     bare.eq_ignore_ascii_case("localhost")
         || bare.to_ascii_lowercase().ends_with(".localhost")
-        || bare == "0.0.0.0"
         || bare
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
@@ -11852,8 +11851,9 @@ mod tests {
     fn loopback_base_url_detection_and_empty_key_auth_headers() {
         assert!(is_loopback_base_url("http://127.0.0.1:8000/v1"));
         assert!(is_loopback_base_url("https://localhost:1234/v1"));
+        assert!(is_loopback_base_url("http://app.localhost:1234/v1"));
         assert!(is_loopback_base_url("http://[::1]:8080/v1"));
-        assert!(is_loopback_base_url("http://0.0.0.0:8000/v1"));
+        assert!(!is_loopback_base_url("http://0.0.0.0:8000/v1"));
         assert!(!is_loopback_base_url("https://api.openai.com/v1"));
         assert!(!is_loopback_base_url("ftp://127.0.0.1/v1"));
 

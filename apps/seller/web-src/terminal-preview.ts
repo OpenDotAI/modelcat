@@ -114,6 +114,7 @@ export interface TerminalPreviewController {
     isOpen: () => boolean;
     isLightboxOpen: () => boolean;
     closeLightbox: (restoreFocus?: boolean) => boolean;
+    zoomLightbox: (mode: 'in' | 'out' | 'reset') => boolean;
     open: (opts?: { forceRefresh?: boolean }) => void;
     close: (restoreFocus?: boolean) => void;
     toggle: () => void;
@@ -1180,6 +1181,22 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         lightboxZoomMode = 'scale';
         lightboxScale = nextScale;
         applyLightboxZoom(false);
+    }
+
+    function zoomLightbox(mode: 'in' | 'out' | 'reset'): boolean {
+        if (!lightboxOpen) return false;
+        if (mode === 'in') {
+            stepLightboxZoom(1);
+            return true;
+        }
+        if (mode === 'out') {
+            stepLightboxZoom(-1);
+            return true;
+        }
+        lightboxZoomMode = 'fit';
+        lightboxScale = 1;
+        applyLightboxZoom(true);
+        return true;
     }
 
     function openImageLightbox(srcUrl: string, fileName: string, natW: number, natH: number): void {
@@ -2766,6 +2783,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         isOpen: () => drawerOpen && host.hasSessions() && !host.isRemoteMode(),
         isLightboxOpen: () => lightboxOpen,
         closeLightbox,
+        zoomLightbox,
         open: openDrawer,
         close: closeDrawer,
         toggle: toggleDrawer,

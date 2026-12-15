@@ -5270,7 +5270,7 @@ async fn terminal_files_stat(
             if is_forbidden_preview_path(&canonical, &data_dir) {
                 continue;
             }
-            let Ok(meta) = std::fs::metadata(&canonical) else {
+            let Ok(meta) = std::fs::symlink_metadata(&canonical) else {
                 continue;
             };
             if !meta.is_file() {

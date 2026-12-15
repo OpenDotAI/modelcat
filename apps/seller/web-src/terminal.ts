@@ -166,6 +166,7 @@ interface TabEntry {
     lastRows: number;
     lastInnerWidth: number;
     lastInnerHeight: number;
+    lastFontSize: number;
     kittyKeyboardActive: boolean;
     pinBottomUntil: number;
     wasAtBottomBeforeGeometry: boolean;
@@ -1641,6 +1642,7 @@ function initTerminal(): void {
                 !forceResize
                 && tab.lastInnerWidth > 0
                 && tab.lastInnerHeight > 0
+                && tab.lastFontSize === currentTermFontSize
                 && Math.abs(innerRect.width - tab.lastInnerWidth) < 1
                 && Math.abs(innerRect.height - tab.lastInnerHeight) < 1
                 && tab.lastCols === tab.term.cols
@@ -1702,6 +1704,7 @@ function initTerminal(): void {
 
             tab.lastInnerWidth = innerRect.width;
             tab.lastInnerHeight = innerRect.height;
+            tab.lastFontSize = currentTermFontSize;
 
             if (didResize && wasAtBottom) {
                 tab.pinBottomUntil = Math.max(tab.pinBottomUntil, performance.now() + 450);
@@ -1902,6 +1905,7 @@ function initTerminal(): void {
             lastRows: 0,
             lastInnerWidth: 0,
             lastInnerHeight: 0,
+            lastFontSize: 0,
             kittyKeyboardActive: Boolean(session.kitty_keyboard_active),
             pinBottomUntil: 0,
             wasAtBottomBeforeGeometry: false,
@@ -1952,6 +1956,37 @@ function initTerminal(): void {
                     }
                     if (key === 'v') {
                         // Let browser perform native paste into xterm textarea (no double-paste).
+                        return false;
+                    }
+                }
+
+                if (previewController?.isLightboxOpen()) {
+                    const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
+                    if (
+                        matchedAction === 'zoom_in'
+                        || matchedAction === 'zoom_out'
+                        || matchedAction === 'zoom_reset'
+                    ) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        if (!ev.repeat) {
+                            previewController.zoomLightbox(
+                                matchedAction === 'zoom_in'
+                                    ? 'in'
+                                    : matchedAction === 'zoom_out'
+                                        ? 'out'
+                                        : 'reset'
+                            );
+                        }
+                        return false;
+                    }
+                    if (
+                        matchPaneDirectionShortcut(ev, isMac) !== null
+                        || matchTabNumberShortcut(ev, isMac) !== null
+                        || matchedAction !== null
+                    ) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
                         return false;
                     }
                 }
@@ -5131,6 +5166,9 @@ function initTerminal(): void {
         if (changed) {
             captureDisplayedBottomState(false);
             for (const tab of tabs.values()) {
+                tab.lastInnerWidth = 0;
+                tab.lastInnerHeight = 0;
+                tab.lastFontSize = 0;
                 if (tab.disposed || !tab.term) continue;
                 tab.term.options.fontSize = next;
             }
@@ -5265,6 +5303,16 @@ function initTerminal(): void {
         opts: { sourceSessionId?: string; tabIndex?: number; dir?: PaneFocusDirection } = {}
     ): void {
         if (remoteMode) return;
+        if (previewController?.isLightboxOpen()) {
+            if (action === 'zoom_in') {
+                previewController.zoomLightbox('in');
+            } else if (action === 'zoom_out') {
+                previewController.zoomLightbox('out');
+            } else if (action === 'zoom_reset') {
+                previewController.zoomLightbox('reset');
+            }
+            return;
+        }
         if (action === 'switch_tab_n') {
             if (typeof opts.tabIndex === 'number') {
                 switchToTabByNumber(opts.tabIndex);
@@ -5352,6 +5400,16 @@ function initTerminal(): void {
 
     function handleShortcutAction(action: string, opts?: { tabIndex?: number; dir?: string }): void {
         if (document.querySelector('dialog[open]')) return;
+        if (previewController?.isLightboxOpen()) {
+            if (action === 'zoom_in') {
+                previewController.zoomLightbox('in');
+            } else if (action === 'zoom_out') {
+                previewController.zoomLightbox('out');
+            } else if (action === 'zoom_reset') {
+                previewController.zoomLightbox('reset');
+            }
+            return;
+        }
         const parsedDir: PaneFocusDirection | undefined =
             opts?.dir === 'left' || opts?.dir === 'right' || opts?.dir === 'up' || opts?.dir === 'down'
                 ? opts.dir
@@ -5474,6 +5532,38 @@ function initTerminal(): void {
         }
 
         if (ev.defaultPrevented || remoteMode || document.querySelector('dialog[open]')) {
+            return;
+        }
+
+        if (previewController?.isLightboxOpen()) {
+            const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
+            if (
+                matchedAction === 'zoom_in'
+                || matchedAction === 'zoom_out'
+                || matchedAction === 'zoom_reset'
+            ) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (!ev.repeat) {
+                    previewController.zoomLightbox(
+                        matchedAction === 'zoom_in'
+                            ? 'in'
+                            : matchedAction === 'zoom_out'
+                                ? 'out'
+                                : 'reset'
+                    );
+                }
+                return;
+            }
+            if (
+                matchPaneDirectionShortcut(ev, isMac) !== null
+                || matchTabNumberShortcut(ev, isMac) !== null
+                || matchedAction !== null
+            ) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                return;
+            }
             return;
         }
 

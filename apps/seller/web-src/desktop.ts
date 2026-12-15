@@ -6644,6 +6644,7 @@ byId('host-node-binding-confirm')?.addEventListener('click', async () => {
         closeHostBindingPanel();
         hostRemoteManualOpen = false;
         setHostCatAccountStatus('✓ 节点绑定已更新', 'ok');
+        clearLastGoodCatSummary();
         clearHostEgressCheckState();
         resetHostEgressPrewarmCache();
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'binding' });
@@ -6724,6 +6725,7 @@ byId('host-node-binding-unbind')?.addEventListener('click', async () => {
         };
         renderHostLocalCatBridgeState(hostLocalCatBridgeState);
         setHostCatAccountStatus('✓ 已解绑远程访问', 'ok');
+        clearLastGoodCatSummary();
         clearHostEgressCheckState();
         resetHostEgressPrewarmCache();
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'binding' });

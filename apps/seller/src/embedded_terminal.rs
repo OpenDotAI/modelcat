@@ -232,7 +232,9 @@ enum ModeParseState {
     Ground,
     Esc,
     EscIntermediate,
-    Csi,
+    Csi {
+        overflowed: bool,
+    },
     Osc {
         esc_seen: bool,
     },
@@ -289,7 +291,7 @@ impl TerminalModeState {
                 ModeParseState::Esc => match b {
                     b'[' => {
                         self.csi_params.clear();
-                        ModeParseState::Csi
+                        ModeParseState::Csi { overflowed: false }
                     }
                     b']' => ModeParseState::Osc { esc_seen: false },
                     b'P' | b'_' | b'^' | b'X' => ModeParseState::StString { esc_seen: false },
@@ -307,15 +309,19 @@ impl TerminalModeState {
                     0x1b => ModeParseState::Esc,
                     _ => ModeParseState::Ground,
                 },
-                ModeParseState::Csi => match b {
+                ModeParseState::Csi { overflowed } => match b {
                     0x20..=0x3f => {
-                        if self.csi_params.len() < MAX_MODE_CSI_PARAMS {
+                        if overflowed || self.csi_params.len() >= MAX_MODE_CSI_PARAMS {
+                            ModeParseState::Csi { overflowed: true }
+                        } else {
                             self.csi_params.push(b);
+                            ModeParseState::Csi { overflowed: false }
                         }
-                        ModeParseState::Csi
                     }
                     0x40..=0x7e => {
-                        self.apply_csi(b);
+                        if !overflowed {
+                            self.apply_csi(b);
+                        }
                         self.csi_params.clear();
                         ModeParseState::Ground
                     }
@@ -327,7 +333,7 @@ impl TerminalModeState {
                         self.csi_params.clear();
                         ModeParseState::Ground
                     }
-                    0x00..=0x1f => ModeParseState::Csi,
+                    0x00..=0x1f => ModeParseState::Csi { overflowed },
                     _ => {
                         self.csi_params.clear();
                         ModeParseState::Ground
@@ -339,7 +345,7 @@ impl TerminalModeState {
                             b'\\' => ModeParseState::Ground,
                             b'[' => {
                                 self.csi_params.clear();
-                                ModeParseState::Csi
+                                ModeParseState::Csi { overflowed: false }
                             }
                             0x1b => ModeParseState::Osc { esc_seen: true },
                             _ => ModeParseState::Ground,
@@ -358,7 +364,7 @@ impl TerminalModeState {
                             b'\\' => ModeParseState::Ground,
                             b'[' => {
                                 self.csi_params.clear();
-                                ModeParseState::Csi
+                                ModeParseState::Csi { overflowed: false }
                             }
                             0x1b => ModeParseState::StString { esc_seen: true },
                             _ => ModeParseState::Ground,
@@ -668,13 +674,17 @@ impl ScrollbackBuffer {
         out
     }
 
-    /// Snapshot scrollback bytes prepended with active terminal mode preamble so
-    /// reconnecting or resyncing WS clients restore bracketed paste, alt screen,
-    /// SGR mouse, focus reporting, app cursor, and Kitty/modifyOtherKeys modes
-    /// even when the original boot sequences have been evicted from the ring.
+    /// Snapshot scrollback bytes, prepending active terminal mode preamble ONLY
+    /// when the ring buffer has truncated leading bytes (`self.truncated == true`).
+    /// When not truncated, the full boot/mode sequence is already verbatim in `snap`
+    /// at its original position (so pre-TUI normal-buffer output stays in the normal
+    /// buffer rather than being replayed into the alternate screen).
     fn snapshot_with_modes(&self) -> Vec<u8> {
-        let preamble = self.modes.mode_preamble();
         let snap = self.snapshot();
+        if !self.truncated {
+            return snap;
+        }
+        let preamble = self.modes.mode_preamble();
         if preamble.is_empty() {
             return snap;
         }
@@ -3562,6 +3572,20 @@ mod tests {
         modes.feed(b"\x1bc");
         assert!(modes.mode_preamble().is_empty());
         assert!(!modes.kitty_keyboard_active());
+
+        // 7) Malformed overlong CSI (> MAX_MODE_CSI_PARAMS) must be dropped cleanly
+        //    rather than applying the truncated 128-byte prefix.
+        let mut overlong = b"\x1b[?2004;".to_vec();
+        overlong.extend(std::iter::repeat_n(b'0', MAX_MODE_CSI_PARAMS + 16));
+        overlong.push(b'h');
+        modes.feed(&overlong);
+        assert!(
+            !modes.bracketed_paste,
+            "overlong CSI (>128 param bytes) must be dropped on final byte"
+        );
+        // Subsequent normal CSI after an overlong sequence must still parse normally.
+        modes.feed(b"\x1b[?2004h");
+        assert!(modes.bracketed_paste);
     }
 
     #[test]
@@ -3570,8 +3594,19 @@ mod tests {
         assert_eq!(BROADCAST_CAPACITY, 2048);
 
         let mut sb = ScrollbackBuffer::new(SCROLLBACK_CAPACITY_BYTES);
-        // Boot enables alt screen, SGR mouse, bracketed paste, and Kitty keyboard.
-        sb.push(b"\x1b[?1049h\x1b[?1003;1006;2004h\x1b[>1uBOOT_BANNER\n");
+        // Pre-TUI normal-buffer output followed by TUI boot enabling alt screen, SGR mouse,
+        // bracketed paste, and Kitty keyboard.
+        let initial_bytes =
+            b"PRE_TUI_NORMAL_LINE\n\x1b[?1049h\x1b[?1003;1006;2004h\x1b[>1uBOOT_BANNER\n";
+        sb.push(initial_bytes);
+
+        // Non-truncated: full byte history (including pre-TUI normal-buffer output before ?1049h)
+        // is already verbatim inside `snap`; snapshot_with_modes MUST NOT prepend ?1049h early.
+        let non_truncated_snap = sb.snapshot_with_modes();
+        assert_eq!(
+            non_truncated_snap, initial_bytes,
+            "non-truncated snapshot_with_modes must not prepend mode preamble ahead of pre-TUI output"
+        );
 
         // Flood > 512 KiB of output so the boot banner & original escape sequences are completely evicted.
         let chunk = "A".repeat(4095) + "\n";

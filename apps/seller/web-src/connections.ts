@@ -4150,7 +4150,7 @@ declare const inDesktop: boolean | undefined;
     if (keyFieldLabel) {
       const nextKeyLabel = catPlatform
         ? 'CAT API Key'
-        : isLocalDrawer || isLoopback
+        : isLoopback
           ? 'API Key（可选）'
           : 'API Key';
       if (keyFieldLabel.textContent?.trim() !== nextKeyLabel) {
@@ -4238,7 +4238,7 @@ declare const inDesktop: boolean | undefined;
             ? officialPreset.keyPlaceholder
             : geminiKey
               ? 'AIzaSy...'
-              : isLocalDrawer || isLoopback
+              : isLoopback
                 ? '本机回环服务无需鉴权时可留空'
                 : 'sk-...';
     baseInput.placeholder = officialApi
