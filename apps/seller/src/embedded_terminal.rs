@@ -2,7 +2,7 @@
 //!
 //! Spawns isolated interactive shells and managed ModelCat CLI sessions
 //! (`codex`, `claude`, `agy`) backed by real pseudo-terminals, maintaining a
-//! 128 KiB ring-buffer scrollback per session so switching views or reconnecting
+//! 512 KiB ring-buffer scrollback per session so switching views or reconnecting
 //! WebSockets immediately replays full terminal history.
 //!
 //! Security & hygiene invariants:
@@ -41,8 +41,8 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 pub const MAX_TERMINAL_SESSIONS: usize = 16;
-pub const SCROLLBACK_CAPACITY_BYTES: usize = 128 * 1024;
-const BROADCAST_CAPACITY: usize = 256;
+pub const SCROLLBACK_CAPACITY_BYTES: usize = 512 * 1024;
+const BROADCAST_CAPACITY: usize = 2048;
 const WS_TICKET_TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING_TICKETS: usize = 128;
 pub const DEFAULT_COLS: u16 = 120;
@@ -156,6 +156,8 @@ pub struct TerminalSessionSummary {
     pub unread_since: Option<String>,
     #[serde(default)]
     pub last_line: Option<String>,
+    #[serde(default)]
+    pub kitty_keyboard_active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -224,11 +226,346 @@ pub struct ResolvedPtyCommand {
     pub env_remove: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ModeParseState {
+    #[default]
+    Ground,
+    Esc,
+    EscIntermediate,
+    Csi {
+        overflowed: bool,
+    },
+    Osc {
+        esc_seen: bool,
+    },
+    StString {
+        esc_seen: bool,
+    },
+}
+
+const MAX_KITTY_KEYBOARD_STACK: usize = 16;
+const MAX_MODE_CSI_PARAMS: usize = 128;
+
+/// Streaming-safe tracker for active terminal DEC private modes, Kitty keyboard
+/// protocol stack, and xterm `modifyOtherKeys`, so WS reconnect / Lagged resync
+/// can synthesize a compact mode preamble even after boot sequences are evicted
+/// from the scrollback ring buffer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TerminalModeState {
+    parse_state: ModeParseState,
+    csi_params: Vec<u8>,
+    alt_screen: bool,
+    app_cursor: bool,
+    mouse_mode: Option<u16>,
+    focus_events: bool,
+    sgr_mouse: bool,
+    bracketed_paste: bool,
+    modify_other_keys: Option<u8>,
+    kitty_stack: Vec<u16>,
+    kitty_query_seen: bool,
+}
+
+impl TerminalModeState {
+    pub(crate) fn reset_modes(&mut self) {
+        self.alt_screen = false;
+        self.app_cursor = false;
+        self.mouse_mode = None;
+        self.focus_events = false;
+        self.sgr_mouse = false;
+        self.bracketed_paste = false;
+        self.modify_other_keys = None;
+        self.kitty_stack.clear();
+        self.kitty_query_seen = false;
+    }
+
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.parse_state = match self.parse_state {
+                ModeParseState::Ground => {
+                    if b == 0x1b {
+                        ModeParseState::Esc
+                    } else {
+                        ModeParseState::Ground
+                    }
+                }
+                ModeParseState::Esc => match b {
+                    b'[' => {
+                        self.csi_params.clear();
+                        ModeParseState::Csi { overflowed: false }
+                    }
+                    b']' => ModeParseState::Osc { esc_seen: false },
+                    b'P' | b'_' | b'^' | b'X' => ModeParseState::StString { esc_seen: false },
+                    b'c' => {
+                        // RIS (Full Reset) clears all tracked terminal modes.
+                        self.reset_modes();
+                        ModeParseState::Ground
+                    }
+                    0x20..=0x2f => ModeParseState::EscIntermediate,
+                    0x1b => ModeParseState::Esc,
+                    _ => ModeParseState::Ground,
+                },
+                ModeParseState::EscIntermediate => match b {
+                    0x20..=0x2f => ModeParseState::EscIntermediate,
+                    0x1b => ModeParseState::Esc,
+                    _ => ModeParseState::Ground,
+                },
+                ModeParseState::Csi { overflowed } => match b {
+                    0x20..=0x3f => {
+                        if overflowed || self.csi_params.len() >= MAX_MODE_CSI_PARAMS {
+                            ModeParseState::Csi { overflowed: true }
+                        } else {
+                            self.csi_params.push(b);
+                            ModeParseState::Csi { overflowed: false }
+                        }
+                    }
+                    0x40..=0x7e => {
+                        if !overflowed {
+                            self.apply_csi(b);
+                        }
+                        self.csi_params.clear();
+                        ModeParseState::Ground
+                    }
+                    0x1b => {
+                        self.csi_params.clear();
+                        ModeParseState::Esc
+                    }
+                    0x18 | 0x1a => {
+                        self.csi_params.clear();
+                        ModeParseState::Ground
+                    }
+                    0x00..=0x1f => ModeParseState::Csi { overflowed },
+                    _ => {
+                        self.csi_params.clear();
+                        ModeParseState::Ground
+                    }
+                },
+                ModeParseState::Osc { esc_seen } => {
+                    if esc_seen {
+                        match b {
+                            b'\\' => ModeParseState::Ground,
+                            b'[' => {
+                                self.csi_params.clear();
+                                ModeParseState::Csi { overflowed: false }
+                            }
+                            0x1b => ModeParseState::Osc { esc_seen: true },
+                            _ => ModeParseState::Ground,
+                        }
+                    } else {
+                        match b {
+                            0x07 | 0x18 | 0x1a => ModeParseState::Ground,
+                            0x1b => ModeParseState::Osc { esc_seen: true },
+                            _ => ModeParseState::Osc { esc_seen: false },
+                        }
+                    }
+                }
+                ModeParseState::StString { esc_seen } => {
+                    if esc_seen {
+                        match b {
+                            b'\\' => ModeParseState::Ground,
+                            b'[' => {
+                                self.csi_params.clear();
+                                ModeParseState::Csi { overflowed: false }
+                            }
+                            0x1b => ModeParseState::StString { esc_seen: true },
+                            _ => ModeParseState::Ground,
+                        }
+                    } else {
+                        match b {
+                            0x07 | 0x18 | 0x1a => ModeParseState::Ground,
+                            0x1b => ModeParseState::StString { esc_seen: true },
+                            _ => ModeParseState::StString { esc_seen: false },
+                        }
+                    }
+                }
+            };
+        }
+    }
+
+    fn apply_csi(&mut self, final_byte: u8) {
+        let Ok(raw) = std::str::from_utf8(&self.csi_params) else {
+            return;
+        };
+        match final_byte {
+            b'h' | b'l' => {
+                let Some(rest) = raw.strip_prefix('?') else {
+                    return;
+                };
+                if !rest.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+                    return;
+                }
+                let enable = final_byte == b'h';
+                for part in rest.split(';') {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let Ok(code) = part.parse::<u16>() else {
+                        continue;
+                    };
+                    match code {
+                        1 => self.app_cursor = enable,
+                        1000 | 1002 | 1003 => {
+                            if enable {
+                                self.mouse_mode = Some(code);
+                            } else if self.mouse_mode == Some(code) {
+                                self.mouse_mode = None;
+                            }
+                        }
+                        1004 => self.focus_events = enable,
+                        1006 => self.sgr_mouse = enable,
+                        47 | 1047 | 1049 => self.alt_screen = enable,
+                        2004 => self.bracketed_paste = enable,
+                        _ => {}
+                    }
+                }
+            }
+            b'u' => {
+                if raw == "?" {
+                    self.kitty_query_seen = true;
+                } else if let Some(rest) = raw.strip_prefix('>') {
+                    let flags = if rest.is_empty() {
+                        Some(0u16)
+                    } else {
+                        rest.parse::<u16>().ok()
+                    };
+                    if let Some(flags) = flags {
+                        if self.kitty_stack.len() >= MAX_KITTY_KEYBOARD_STACK {
+                            self.kitty_stack.remove(0);
+                        }
+                        self.kitty_stack.push(flags);
+                    }
+                } else if let Some(rest) = raw.strip_prefix('<') {
+                    let count = if rest.is_empty() {
+                        Some(1usize)
+                    } else {
+                        rest.parse::<usize>().ok().map(|n| n.max(1))
+                    };
+                    if let Some(count) = count {
+                        let new_len = self.kitty_stack.len().saturating_sub(count);
+                        self.kitty_stack.truncate(new_len);
+                        if self.kitty_flags() == 0 && self.modify_other_keys.is_none() {
+                            self.kitty_query_seen = false;
+                        }
+                    }
+                } else if let Some(rest) = raw.strip_prefix('=') {
+                    let mut parts = rest.split(';');
+                    let Some(flags_str) = parts.next() else {
+                        return;
+                    };
+                    let mode_str = parts.next();
+                    if parts.next().is_some() {
+                        return;
+                    }
+                    let flags = if flags_str.is_empty() {
+                        0u16
+                    } else {
+                        let Ok(v) = flags_str.parse::<u16>() else {
+                            return;
+                        };
+                        v
+                    };
+                    let mode = match mode_str {
+                        None | Some("") => 1u16,
+                        Some(s) => {
+                            let Ok(v) = s.parse::<u16>() else {
+                                return;
+                            };
+                            v
+                        }
+                    };
+                    let cur = self.kitty_flags();
+                    let next = match mode {
+                        1 => flags,
+                        2 => cur | flags,
+                        3 => cur & !flags,
+                        _ => return,
+                    };
+                    if let Some(top) = self.kitty_stack.last_mut() {
+                        *top = next;
+                    } else if next != 0 {
+                        self.kitty_stack.push(next);
+                    }
+                    if self.kitty_flags() == 0 && self.modify_other_keys.is_none() {
+                        self.kitty_query_seen = false;
+                    }
+                }
+            }
+            b'm' => {
+                let Some(rest) = raw.strip_prefix('>') else {
+                    return;
+                };
+                let mut parts = rest.split(';');
+                if parts.next() != Some("4") {
+                    return;
+                }
+                let level = match (parts.next(), parts.next()) {
+                    (None, None) => Some(0u8),
+                    (Some(""), None) => Some(0u8),
+                    (Some(n_str), None) => n_str.parse::<u8>().ok(),
+                    _ => None,
+                };
+                if let Some(n) = level {
+                    if n == 0 {
+                        self.modify_other_keys = None;
+                        if self.kitty_flags() == 0 {
+                            self.kitty_query_seen = false;
+                        }
+                    } else {
+                        self.modify_other_keys = Some(n);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn kitty_flags(&self) -> u16 {
+        self.kitty_stack.last().copied().unwrap_or(0)
+    }
+
+    pub(crate) fn kitty_keyboard_active(&self) -> bool {
+        self.kitty_flags() > 0
+            || self.modify_other_keys.is_some_and(|n| n > 0)
+            || self.kitty_query_seen
+    }
+
+    /// Emit compact ANSI enable sequences for all currently active modes in safe order.
+    pub(crate) fn mode_preamble(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.alt_screen {
+            out.extend_from_slice(b"\x1b[?1049h");
+        }
+        if self.app_cursor {
+            out.extend_from_slice(b"\x1b[?1h");
+        }
+        if let Some(mouse) = self.mouse_mode {
+            out.extend_from_slice(format!("\x1b[?{mouse}h").as_bytes());
+        }
+        if self.focus_events {
+            out.extend_from_slice(b"\x1b[?1004h");
+        }
+        if self.sgr_mouse {
+            out.extend_from_slice(b"\x1b[?1006h");
+        }
+        if self.bracketed_paste {
+            out.extend_from_slice(b"\x1b[?2004h");
+        }
+        if let Some(level) = self.modify_other_keys.filter(|&n| n > 0) {
+            out.extend_from_slice(format!("\x1b[>4;{level}m").as_bytes());
+        }
+        let kitty = self.kitty_flags();
+        if kitty > 0 {
+            out.extend_from_slice(format!("\x1b[>{kitty}u").as_bytes());
+        }
+        out
+    }
+}
+
 /// Fixed-capacity byte ring buffer for terminal scrollback replay.
 struct ScrollbackBuffer {
     buf: VecDeque<u8>,
     capacity: usize,
     truncated: bool,
+    modes: TerminalModeState,
 }
 
 /// Returns the byte length of an orphaned leading CSI escape tail (e.g.
@@ -265,11 +602,16 @@ impl ScrollbackBuffer {
             buf: VecDeque::with_capacity(capacity.min(16 * 1024)),
             capacity,
             truncated: false,
+            modes: TerminalModeState::default(),
         }
     }
 
     fn push(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.capacity == 0 {
+        if bytes.is_empty() {
+            return;
+        }
+        self.modes.feed(bytes);
+        if self.capacity == 0 {
             return;
         }
         if bytes.len() >= self.capacity {
@@ -329,6 +671,26 @@ impl ScrollbackBuffer {
                 }
             }
         }
+        out
+    }
+
+    /// Snapshot scrollback bytes, prepending active terminal mode preamble ONLY
+    /// when the ring buffer has truncated leading bytes (`self.truncated == true`).
+    /// When not truncated, the full boot/mode sequence is already verbatim in `snap`
+    /// at its original position (so pre-TUI normal-buffer output stays in the normal
+    /// buffer rather than being replayed into the alternate screen).
+    fn snapshot_with_modes(&self) -> Vec<u8> {
+        let snap = self.snapshot();
+        if !self.truncated {
+            return snap;
+        }
+        let preamble = self.modes.mode_preamble();
+        if preamble.is_empty() {
+            return snap;
+        }
+        let mut out = Vec::with_capacity(preamble.len() + snap.len());
+        out.extend_from_slice(&preamble);
+        out.extend_from_slice(&snap);
         out
     }
 }
@@ -677,7 +1039,7 @@ impl PtyOutputTracker {
                 }
                 AnsiParseState::Csi { mut params } => {
                     if ('\x20'..='\x3f').contains(&ch) {
-                        if params.len() < 32 {
+                        if params.len() < 128 {
                             params.push(ch);
                         }
                         AnsiParseState::Csi { params }
@@ -1077,6 +1439,7 @@ pub struct TerminalSession {
     child_pid: Option<u32>,
     meta: Mutex<SessionMeta>,
     scrollback: Mutex<ScrollbackBuffer>,
+    kitty_keyboard_active: AtomicBool,
     events: broadcast::Sender<TerminalEvent>,
     pty_master: Mutex<Box<dyn MasterPty + Send>>,
     pty_writer: Mutex<Option<Box<dyn Write + Send>>>,
@@ -1137,7 +1500,12 @@ impl TerminalSession {
             last_output_at: meta.last_output_at.to_rfc3339(),
             unread_since: meta.unread_since.map(|dt| dt.to_rfc3339()),
             last_line: meta.last_line.clone(),
+            kitty_keyboard_active: self.kitty_keyboard_active(),
         }
+    }
+
+    pub fn kitty_keyboard_active(&self) -> bool {
+        self.kitty_keyboard_active.load(Ordering::Acquire)
     }
 
     /// Mark session output as seen/acknowledged ("seen -> idle").
@@ -1151,21 +1519,22 @@ impl TerminalSession {
         meta.unread_since = None;
     }
 
-    /// Atomically snapshot current 128 KiB scrollback buffer and subscribe a fresh broadcast
-    /// receiver under the same scrollback lock so lagged clients never replay buffered chunks twice.
+    /// Atomically snapshot current 512 KiB scrollback buffer (with active mode preamble) and
+    /// subscribe a fresh broadcast receiver under the same scrollback lock so lagged clients
+    /// never replay buffered chunks twice or lose boot-time terminal modes.
     pub fn resync_scrollback(
         &self,
     ) -> (Vec<u8>, broadcast::Receiver<TerminalEvent>, TerminalStatus) {
         let (scrollback, receiver) = {
             let sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
             let rx = self.events.subscribe();
-            (sb.snapshot(), rx)
+            (sb.snapshot_with_modes(), rx)
         };
         let status = self.meta.lock().unwrap_or_else(|e| e.into_inner()).status;
         (scrollback, receiver, status)
     }
 
-    /// Snapshot current 128 KiB scrollback buffer (used for resyncing lagged clients).
+    /// Snapshot current 512 KiB scrollback buffer (raw bytes without synthetic mode preamble).
     pub fn snapshot_scrollback(&self) -> Vec<u8> {
         self.scrollback
             .lock()
@@ -1173,12 +1542,21 @@ impl TerminalSession {
             .snapshot()
     }
 
-    /// Atomically snapshot scrollback and subscribe to live events without losing bytes.
+    /// Snapshot current 512 KiB scrollback buffer prepended with active terminal mode preamble.
+    pub fn snapshot_with_modes(&self) -> Vec<u8> {
+        self.scrollback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot_with_modes()
+    }
+
+    /// Atomically snapshot scrollback (with active mode preamble) and subscribe to live events
+    /// without losing bytes.
     pub fn subscribe(self: &Arc<Self>) -> TerminalSubscription {
         let (scrollback, receiver) = {
             let sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
             let rx = self.events.subscribe();
-            (sb.snapshot(), rx)
+            (sb.snapshot_with_modes(), rx)
         };
         let status = {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -1349,6 +1727,8 @@ impl TerminalSession {
 
         let mut sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
         sb.push(&chunk);
+        self.kitty_keyboard_active
+            .store(sb.modes.kitty_keyboard_active(), Ordering::Release);
         let _ = self.events.send(TerminalEvent::Output(chunk));
     }
 
@@ -1671,6 +2051,7 @@ impl EmbeddedTerminalManager {
                 active_subscribers: 0,
             }),
             scrollback: Mutex::new(ScrollbackBuffer::new(SCROLLBACK_CAPACITY_BYTES)),
+            kitty_keyboard_active: AtomicBool::new(false),
             events,
             pty_master: Mutex::new(pair.master),
             pty_writer: Mutex::new(Some(writer)),
@@ -3124,6 +3505,171 @@ mod tests {
             .unwrap();
         assert!(!shell_summary.skip_permissions);
 
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_mode_state_tracks_split_chunks_multi_param_disable_kitty_and_ris() {
+        let mut modes = TerminalModeState::default();
+        assert!(modes.mode_preamble().is_empty());
+        assert!(!modes.kitty_keyboard_active());
+
+        // 1) Split chunk across ESC/CSI digits: `\x1b[?20` + `04h`
+        modes.feed(b"\x1b[?20");
+        assert!(modes.mode_preamble().is_empty());
+        modes.feed(b"04h");
+        assert_eq!(modes.mode_preamble(), b"\x1b[?2004h");
+
+        // 2) Multi-param DECSET `\x1b[?1003;1006;2004;1049;1;1004h` + ordering check
+        modes.feed(b"\x1b[?1003;1006;2004;1049;1;1004h");
+        assert_eq!(
+            modes.mode_preamble(),
+            b"\x1b[?1049h\x1b[?1h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[?2004h"
+        );
+
+        // 3) OSC title strings (BEL and ST terminated) must NOT clobber tracked modes
+        modes.feed(b"\x1b]0;fake [?2004l title\x07\x1b]2;another title\x1b\\");
+        assert!(modes.bracketed_paste);
+        assert!(modes.alt_screen);
+
+        // 4) Disable bracketed paste `\x1b[?2004l` and clear alt screen via `?47l` / `?1047l`
+        modes.feed(b"\x1b[?2004l");
+        assert!(!modes.bracketed_paste);
+        modes.feed(b"\x1b[?47l");
+        assert!(!modes.alt_screen);
+        modes.feed(b"\x1b[?1049h");
+        assert!(modes.alt_screen);
+        modes.feed(b"\x1b[?1047l");
+        assert!(!modes.alt_screen);
+
+        // 5) Kitty keyboard protocol push/pop/set/query + modifyOtherKeys
+        modes.feed(b"\x1b[>4;2m\x1b[>1u");
+        assert!(modes.kitty_keyboard_active());
+        assert_eq!(
+            String::from_utf8(modes.mode_preamble()).unwrap(),
+            "\x1b[?1h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[>4;2m\x1b[>1u"
+        );
+        modes.feed(b"\x1b[>5u");
+        assert_eq!(modes.kitty_flags(), 5);
+        modes.feed(b"\x1b[<u");
+        assert_eq!(modes.kitty_flags(), 1);
+        modes.feed(b"\x1b[=4;2u"); // OR bit 4 -> 5
+        assert_eq!(modes.kitty_flags(), 5);
+        modes.feed(b"\x1b[=1;3u"); // AND-NOT bit 1 -> 4
+        assert_eq!(modes.kitty_flags(), 4);
+        modes.feed(b"\x1b[<u\x1b[>4;0m");
+        assert_eq!(modes.kitty_flags(), 0);
+        assert!(modes.modify_other_keys.is_none());
+        assert!(!modes.kitty_keyboard_active());
+
+        // Kitty query `\x1b[?u` marks kitty_keyboard_active without emitting synthetic >Nu
+        modes.feed(b"\x1b[?u");
+        assert!(modes.kitty_keyboard_active());
+        assert!(!String::from_utf8(modes.mode_preamble()).unwrap().contains(">0u"));
+
+        // 6) RIS full reset `\x1bc` clears all tracked active modes
+        modes.feed(b"\x1bc");
+        assert!(modes.mode_preamble().is_empty());
+        assert!(!modes.kitty_keyboard_active());
+
+        // 7) Malformed overlong CSI (> MAX_MODE_CSI_PARAMS) must be dropped cleanly
+        //    rather than applying the truncated 128-byte prefix.
+        let mut overlong = b"\x1b[?2004;".to_vec();
+        overlong.extend(std::iter::repeat_n(b'0', MAX_MODE_CSI_PARAMS + 16));
+        overlong.push(b'h');
+        modes.feed(&overlong);
+        assert!(
+            !modes.bracketed_paste,
+            "overlong CSI (>128 param bytes) must be dropped on final byte"
+        );
+        // Subsequent normal CSI after an overlong sequence must still parse normally.
+        modes.feed(b"\x1b[?2004h");
+        assert!(modes.bracketed_paste);
+    }
+
+    #[test]
+    fn snapshot_with_modes_preserves_boot_modes_after_scrollback_eviction() {
+        assert_eq!(SCROLLBACK_CAPACITY_BYTES, 512 * 1024);
+        assert_eq!(BROADCAST_CAPACITY, 2048);
+
+        let mut sb = ScrollbackBuffer::new(SCROLLBACK_CAPACITY_BYTES);
+        // Pre-TUI normal-buffer output followed by TUI boot enabling alt screen, SGR mouse,
+        // bracketed paste, and Kitty keyboard.
+        let initial_bytes =
+            b"PRE_TUI_NORMAL_LINE\n\x1b[?1049h\x1b[?1003;1006;2004h\x1b[>1uBOOT_BANNER\n";
+        sb.push(initial_bytes);
+
+        // Non-truncated: full byte history (including pre-TUI normal-buffer output before ?1049h)
+        // is already verbatim inside `snap`; snapshot_with_modes MUST NOT prepend ?1049h early.
+        let non_truncated_snap = sb.snapshot_with_modes();
+        assert_eq!(
+            non_truncated_snap, initial_bytes,
+            "non-truncated snapshot_with_modes must not prepend mode preamble ahead of pre-TUI output"
+        );
+
+        // Flood > 512 KiB of output so the boot banner & original escape sequences are completely evicted.
+        let chunk = "A".repeat(4095) + "\n";
+        for _ in 0..160 {
+            sb.push(chunk.as_bytes());
+        }
+        sb.push(b"FINAL_TAIL_LINE\n");
+
+        let raw_snap = sb.snapshot();
+        let raw_text = String::from_utf8_lossy(&raw_snap);
+        assert!(
+            !raw_text.contains("BOOT_BANNER"),
+            "boot banner must be evicted after >512 KiB flood"
+        );
+        assert!(
+            !raw_text.contains("\x1b[?2004h"),
+            "raw scrollback should no longer contain evicted boot ?2004h"
+        );
+
+        let full_snap = sb.snapshot_with_modes();
+        let expected_preamble = b"\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[>1u";
+        assert!(
+            full_snap.starts_with(expected_preamble),
+            "snapshot_with_modes must prepend active mode preamble after >512 KiB eviction, got prefix: {:?}",
+            String::from_utf8_lossy(&full_snap[..full_snap.len().min(64)])
+        );
+        assert!(String::from_utf8_lossy(&full_snap).contains("FINAL_TAIL_LINE"));
+
+        // Also verify TerminalSession::subscribe(), resync_scrollback(), snapshot_with_modes(),
+        // and summary().kitty_keyboard_active propagate the tracked modes end-to-end.
+        let dir = temp_dir("mode-preamble-session");
+        let mgr = EmbeddedTerminalManager::new();
+        let spec = base_spec(&dir, TerminalToolKind::Codex);
+        let created = mgr
+            .create_session_with_command(
+                spec,
+                ResolvedPtyCommand {
+                    program: "/bin/cat".into(),
+                    args: vec![],
+                    cwd: dir.clone(),
+                    env_set: BTreeMap::new(),
+                    env_remove: vec![],
+                },
+            )
+            .unwrap();
+        let session = mgr.get_session(&created.id).unwrap();
+        assert!(!session.summary().kitty_keyboard_active);
+        session.record_output(b"\x1b[?1049h\x1b[?2004h\x1b[>1uSESSION_START\n".to_vec());
+        assert!(session.summary().kitty_keyboard_active);
+        for _ in 0..160 {
+            session.record_output(chunk.as_bytes().to_vec());
+        }
+        session.record_output(b"SESSION_TAIL\n".to_vec());
+
+        let expected_session_preamble = b"\x1b[?1049h\x1b[?2004h\x1b[>1u";
+        let snap_modes = session.snapshot_with_modes();
+        assert!(snap_modes.starts_with(expected_session_preamble));
+        let sub = session.subscribe();
+        assert!(sub.scrollback.starts_with(expected_session_preamble));
+        let (resync_snap, _rx, _status) = session.resync_scrollback();
+        assert!(resync_snap.starts_with(expected_session_preamble));
+
+        drop(sub);
         mgr.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
     }

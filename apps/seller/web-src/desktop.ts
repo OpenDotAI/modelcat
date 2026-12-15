@@ -52,6 +52,7 @@ import {
     SHORTCUT_ACTION_META,
     bindingFromKeyboardEvent,
     bindingsEqual,
+    clampTerminalFontSize,
     cloneShortcutsConfig,
     findShortcutConflict,
     formatShortcutBinding,
@@ -62,11 +63,15 @@ import {
     isConfigDefault,
     isMacPlatform,
     loadShortcutsConfig,
+    loadTerminalFontSize,
+    matchPaneDirectionShortcut,
     matchShortcutAction,
     matchTabNumberShortcut,
     saveShortcutsConfig,
+    saveTerminalFontSize,
     validateShortcutBinding,
     type NewTabAction,
+    type PaneFocusDirection,
     type ShortcutActionId,
     type ShortcutBinding,
     type ShortcutsConfig,
@@ -542,6 +547,19 @@ function usesGuest(destination: string): boolean {
     return running && !stopping && (destination === 'overview' || !meta.host);
 }
 
+function resetDesktopViewportScroll(): void {
+    const stage = document.querySelector<HTMLElement>('.desktop-stage');
+    if (stage && stage.scrollTop !== 0) {
+        stage.scrollTop = 0;
+    }
+    if (window.scrollX !== 0 || window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+    }
+    if (document.documentElement.scrollTop !== 0) {
+        document.documentElement.scrollTop = 0;
+    }
+}
+
 function render(): void {
     const sshActive = activeSshHost !== null;
     const legacy = !sshActive && isLegacyVm();
@@ -555,6 +573,9 @@ function render(): void {
     const waitingForDirectGuest = !legacy && !showWorkspace && (!ready || (usesGuest(page) && !guestReady && !bootFailed && !(activeSshHost?.disconnected)));
     const showDirectOffline = !legacy && !sshActive && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== 'settings' && page !== 'egress' && page !== 'remote';
 
+    if (showGuest) {
+        resetDesktopViewportScroll();
+    }
     document.body.toggleAttribute('data-guest-visible', showGuest);
     if (guest) guest.inert = !showGuest;
     const stageMain = document.querySelector<HTMLElement>('.desktop-stage > main');
@@ -802,7 +823,12 @@ function sendToGuest(message: Record<string, unknown>): void {
 
 function focusGuestFrame(onFocused?: () => void): void {
     if (!guest || !guestReady || !usesGuest(page)) return;
+    if (!document.body.hasAttribute('data-guest-visible')) {
+        document.body.toggleAttribute('data-guest-visible', true);
+    }
     guest.inert = false;
+    const stageMain = document.querySelector<HTMLElement>('.desktop-stage > main');
+    if (stageMain) stageMain.hidden = true;
     requestAnimationFrame(() => {
         if (!guest || !guestReady || !usesGuest(page)) return;
         guest.inert = false;
@@ -814,6 +840,26 @@ function focusGuestFrame(onFocused?: () => void): void {
         }
         onFocused?.();
     });
+}
+
+let pendingGuestShortcut: { targetPage: string; payload: Record<string, unknown>; timer: number } | null = null;
+
+function clearPendingGuestShortcut(): void {
+    if (!pendingGuestShortcut) return;
+    window.clearTimeout(pendingGuestShortcut.timer);
+    pendingGuestShortcut = null;
+}
+
+function flushPendingGuestShortcut(readyPage: string): boolean {
+    if (!pendingGuestShortcut || pendingGuestShortcut.targetPage !== readyPage) return false;
+    const pending = pendingGuestShortcut;
+    clearPendingGuestShortcut();
+    focusGuestFrame(() => {
+        if (guestReady && usesGuest(page) && page === readyPage) {
+            sendToGuest(pending.payload);
+        }
+    });
+    return true;
 }
 
 function sendEgressProfileToGuest(): void {
@@ -874,6 +920,7 @@ function writeHostTerminalDefaultProxy(enabled: boolean): void {
 }
 
 let hostTerminalDefaultProxy = readHostTerminalDefaultProxy();
+let hostTerminalFontSize = loadTerminalFontSize();
 
 function sendTerminalEgressDefaultToGuest(): void {
     if (!guestReady) return;
@@ -895,6 +942,10 @@ function sendShortcutsToGuest(): void {
     sendToGuest({
         type: 'shortcuts-config',
         config: hostShortcutsConfig,
+    });
+    sendToGuest({
+        type: 'terminal-font-size',
+        fontSize: hostTerminalFontSize,
     });
 }
 
@@ -1518,6 +1569,7 @@ window.addEventListener('message', event => {
             hostCatRelayLoaded = false;
             hostCatRelayDirty = false;
             clearHostCatAccountRetry(true);
+            clearLastGoodCatSummary();
             hostCatAccountSummary = null;
             clearHostEgressCheckState();
             resetHostEgressPrewarmCache();
@@ -1536,6 +1588,9 @@ window.addEventListener('message', event => {
         if (!handled) {
             invokeHideMainWindow();
         }
+    } else if (guestReady && message?.type === 'terminal-font-size') {
+        hostTerminalFontSize = clampTerminalFontSize(message.fontSize);
+        saveTerminalFontSize(hostTerminalFontSize);
     } else if (guestReady && message?.type === 'terminal-badge') {
         navigation.setTerminalBadge?.({
             count: Number(message.count || 0),
@@ -1544,16 +1599,28 @@ window.addEventListener('message', event => {
             doneCount: Number(message.doneCount || 0),
             workingCount: Number(message.workingCount || 0),
         });
+    } else if (guestReady && message?.type === 'open-external-url' && typeof message.url === 'string') {
+        const trimmedUrl = message.url.trim();
+        if (/^https?:\/\//i.test(trimmedUrl)) {
+            void invoke('host_open_external_url', { url: trimmedUrl }).catch(() => {});
+        }
     } else if (guestReady && message?.type === 'arrival-visible') {
         workspaceArrival?.cleanup();
     } else if (guestReady && usesGuest(page) && message?.type === 'page-ready' && message.page === page) {
         render();
+        const flushedShortcut = flushPendingGuestShortcut(page);
         if (message.focus) {
             const targetPage = page;
             const restore = message.restore;
             focusGuestFrame(() => {
                 if (guestReady && usesGuest(page) && page === targetPage) {
                     sendToGuest({ type: 'focus', page: targetPage, restore });
+                }
+            });
+        } else if (!flushedShortcut && page === 'terminal') {
+            focusGuestFrame(() => {
+                if (guestReady && usesGuest(page) && page === 'terminal') {
+                    sendToGuest({ type: 'focus', page: 'terminal' });
                 }
             });
         }
@@ -1851,15 +1918,20 @@ async function openPage(
     if (destination === 'settings' || destination === 'egress' || destination === 'remote') cancelDocking();
     if (guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: 'workspace-hidden' });
     page = destination;
+    if (previous !== page || usesGuest(page)) {
+        resetDesktopViewportScroll();
+    }
     if (!SUBVIEW_RETURN_PAGES.has(page)) {
         returnPath.length = 0;
     }
     savePage();
     if (usesGuest(page) && guestReady) {
-        if (guest && document.body.hasAttribute('data-guest-visible')) {
-            guest.inert = false;
+        if (!document.body.hasAttribute('data-guest-visible')) {
+            render();
+        } else {
+            if (guest) guest.inert = false;
+            renderNavigation();
         }
-        renderNavigation();
         const serializableRestore = restoreOrigin
             ? {
                 page: restoreOrigin.page,
@@ -4715,6 +4787,7 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
         renderHostCatRelayConfig(updated);
         hostCatRelayConfigFingerprint = hostEgressCheckFingerprint(updated);
         clearHostCatAccountRetry(true);
+        clearLastGoodCatSummary();
         hostCatAccountSummary = null;
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
         if (updated?.ready) {
@@ -4863,6 +4936,7 @@ byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
         clearHostEgressCheckState();
         resetHostEgressPrewarmCache();
         clearHostCatAccountRetry(true);
+        clearLastGoodCatSummary();
         hostCatAccountSummary = null;
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
         if (updated?.ready) {
@@ -5227,6 +5301,7 @@ function renderSidebarCatPill(): void {
     };
 
     setIdentity('');
+    delete pill.dataset.stale;
 
     if (!online) {
         pill.dataset.state = 'offline';
@@ -5252,12 +5327,17 @@ function renderSidebarCatPill(): void {
             if (eff !== null) {
                 const compact = formatCompactCatBalance(eff, currency);
                 const exact = formatHostCatBalanceAmount(eff, currency);
+                const staleSuffix = hostCatSummaryStaleSyncedAt > 0
+                    ? `\n上次同步于 ${formatCatSyncedTimeHHMM(hostCatSummaryStaleSyncedAt)}，刚才刷新失败（${hostCatSummaryStaleReason || '刷新超时'}），点击重试`
+                    : '';
                 const detailLabel = (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005)
-                    ? ((displayName ? displayName + '\n' : '') + 'CAT 可用额度：' + exact + '（账户余额 ' + formatHostCatBalanceAmount(balanceUsd, currency) + '，当前 CAT API Key 限额 ' + formatHostCatBalanceAmount(remainingUsd, currency) + '），点击查看与充值')
-                    : (displayName
+                    ? ((displayName ? displayName + '\n' : '') + 'CAT 可用额度：' + exact + '（账户余额 ' + formatHostCatBalanceAmount(balanceUsd, currency) + '，当前 CAT API Key 限额 ' + formatHostCatBalanceAmount(remainingUsd, currency) + '），点击查看与充值' + staleSuffix)
+                    : ((displayName
                         ? (displayName + '  可用余额 ' + exact + '，点击查看与充值')
-                        : ('CAT 账号可用余额：' + exact + '，点击查看与充值'));
+                        : ('CAT 账号可用余额：' + exact + '，点击查看与充值')) + staleSuffix);
                 pill.dataset.state = 'connected';
+                if (hostCatSummaryStaleSyncedAt > 0) pill.dataset.stale = 'true';
+                else delete pill.dataset.stale;
                 setInteractive(true);
                 if (valueEl) valueEl.textContent = compact;
                 pill.title = detailLabel;
@@ -5265,10 +5345,15 @@ function renderSidebarCatPill(): void {
                 return;
             }
             if (summary.unlimited) {
-                const detailLabel = displayName
+                const staleSuffix = hostCatSummaryStaleSyncedAt > 0
+                    ? `\n上次同步于 ${formatCatSyncedTimeHHMM(hostCatSummaryStaleSyncedAt)}，刚才刷新失败（${hostCatSummaryStaleReason || '刷新超时'}），点击重试`
+                    : '';
+                const detailLabel = (displayName
                     ? (displayName + '  可用余额不限额，点击查看设置')
-                    : 'CAT 账号可用余额：不限额，点击查看设置';
+                    : 'CAT 账号可用余额：不限额，点击查看设置') + staleSuffix;
                 pill.dataset.state = 'connected';
+                if (hostCatSummaryStaleSyncedAt > 0) pill.dataset.stale = 'true';
+                else delete pill.dataset.stale;
                 setInteractive(true);
                 if (valueEl) valueEl.textContent = '不限额';
                 pill.title = detailLabel;
@@ -5798,6 +5883,53 @@ function clearHostCatAccountRetry(resetCount = false): void {
     }
 }
 
+interface CachedCatSummaryEntry {
+    targetKey: string;
+    keyMask: string;
+    gateway: string;
+    summary: HostCatAccountSummary;
+    syncedAt: number;
+}
+
+let lastGoodCatSummary: CachedCatSummaryEntry | null = null;
+let hostCatSummaryStaleSyncedAt = 0;
+let hostCatSummaryStaleReason = '';
+
+function clearLastGoodCatSummary(): void {
+    lastGoodCatSummary = null;
+    hostCatSummaryStaleSyncedAt = 0;
+    hostCatSummaryStaleReason = '';
+}
+
+function formatCatSyncedTimeHHMM(ts: number): string {
+    const d = new Date(ts);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return `${hh}:${mm}`;
+}
+
+function resolveCurrentHostCatGateway(summary?: HostCatAccountSummary | null): string {
+    return normalizeCatSummaryGateway(summary)
+        || String(hostCatRelayState?.effective_gateway_url || hostCatRelayState?.gateway_url || '')
+            .trim()
+            .replace(/\/+$/, '')
+            .toLowerCase();
+}
+
+function getValidLastGoodCatSummary(incoming?: HostCatAccountSummary | null): CachedCatSummaryEntry | null {
+    if (!lastGoodCatSummary) return null;
+    if (lastGoodCatSummary.targetKey !== hostCatRelayTargetKey()) return null;
+    const currentKeyMask = String(hostCatRelayState?.api_key_masked || '').trim();
+    if (lastGoodCatSummary.keyMask && currentKeyMask && lastGoodCatSummary.keyMask !== currentKeyMask) {
+        return null;
+    }
+    const incomingGw = resolveCurrentHostCatGateway(incoming);
+    if (lastGoodCatSummary.gateway && incomingGw && lastGoodCatSummary.gateway !== incomingGw) {
+        return null;
+    }
+    return lastGoodCatSummary;
+}
+
 function normalizeCatSummaryGateway(summary: HostCatAccountSummary | null | undefined): string {
     const raw = typeof summary?.gateway_url === 'string' && summary.gateway_url.trim()
         ? summary.gateway_url
@@ -5812,39 +5944,87 @@ function isCatAccountAuthFailure(summary: HostCatAccountSummary | null | undefin
     return /\b(401|403)\b|unauthoriz|forbidden|invalid.*key|api\s*key\s*无效|密钥无效|已停用|认证失败/i.test(err);
 }
 
-function mergeTransientCatAccountSummary(
-    prev: HostCatAccountSummary | null,
-    next: HostCatAccountSummary | null | undefined,
+function applyCatSummarySwr(
+    incoming: HostCatAccountSummary | null | undefined,
+    staleError?: string,
 ): HostCatAccountSummary | null {
-    if (!next) return null;
-    if (
-        prev
-        && prev.configured
-        && prev.balance_ok === true
-        && next.configured
-        && next.preferences_ok === true
-        && next.balance_ok !== true
-        && !isCatAccountAuthFailure(next)
-    ) {
-        const prevGw = normalizeCatSummaryGateway(prev);
-        const nextGw = normalizeCatSummaryGateway(next);
-        if (prevGw && prevGw === nextGw) {
-            return {
-                ...next,
-                balance_ok: prev.balance_ok,
-                balance_usd: prev.balance_usd,
-                remaining_usd: prev.remaining_usd,
-                used_usd: prev.used_usd,
-                total_recharged_usd: prev.total_recharged_usd,
-                unlimited: prev.unlimited,
-                currency: prev.currency || next.currency,
-                display_name: (typeof next.display_name === 'string' && next.display_name.trim())
-                    ? next.display_name
-                    : prev.display_name,
+    if (incoming && !incoming.configured) {
+        clearLastGoodCatSummary();
+        return incoming;
+    }
+    if (incoming && isCatAccountAuthFailure(incoming)) {
+        clearLastGoodCatSummary();
+        return incoming;
+    }
+    if (incoming && incoming.configured && incoming.balance_ok === true) {
+        lastGoodCatSummary = {
+            targetKey: hostCatRelayTargetKey(),
+            keyMask: String(hostCatRelayState?.api_key_masked || '').trim(),
+            gateway: resolveCurrentHostCatGateway(incoming),
+            summary: { ...incoming },
+            syncedAt: Date.now(),
+        };
+        hostCatSummaryStaleSyncedAt = 0;
+        hostCatSummaryStaleReason = '';
+        return incoming;
+    }
+
+    const isTransientFailure = Boolean(
+        (incoming && incoming.configured && !incoming.balance_ok && !isCatAccountAuthFailure(incoming))
+        || (!incoming && hasHostCatBuyerKey())
+    );
+    if (isTransientFailure) {
+        const cached = getValidLastGoodCatSummary(incoming ?? null);
+        if (cached) {
+            hostCatSummaryStaleSyncedAt = cached.syncedAt;
+            hostCatSummaryStaleReason = (
+                staleError
+                || (typeof incoming?.error === 'string' ? incoming.error : '')
+                || '刷新超时'
+            ).trim();
+            const merged: HostCatAccountSummary = {
+                ...cached.summary,
+                ...(incoming ? {
+                    gateway_url: incoming.gateway_url || cached.summary.gateway_url,
+                    effective_gateway_url: incoming.effective_gateway_url || cached.summary.effective_gateway_url,
+                    local_bridge_bound: incoming.local_bridge_bound ?? cached.summary.local_bridge_bound,
+                    local_bridge_paused: incoming.local_bridge_paused ?? cached.summary.local_bridge_paused,
+                    local_bridge_node_id: incoming.local_bridge_node_id ?? cached.summary.local_bridge_node_id,
+                    ...(incoming.preferences_ok ? {
+                        preferences_ok: true,
+                        allow_paid_fallback: incoming.allow_paid_fallback,
+                        self_free_count: incoming.self_free_count,
+                        market_paid_count: incoming.market_paid_count,
+                    } : {}),
+                    display_name: (typeof incoming.display_name === 'string' && incoming.display_name.trim())
+                        ? incoming.display_name
+                        : cached.summary.display_name,
+                } : {}),
+                configured: true,
+                balance_ok: cached.summary.balance_ok,
+                balance_usd: cached.summary.balance_usd,
+                remaining_usd: cached.summary.remaining_usd,
+                used_usd: cached.summary.used_usd,
+                total_recharged_usd: cached.summary.total_recharged_usd,
+                unlimited: cached.summary.unlimited,
+                currency: cached.summary.currency || incoming?.currency,
             };
+            return merged;
         }
     }
-    return next;
+
+    hostCatSummaryStaleSyncedAt = 0;
+    hostCatSummaryStaleReason = '';
+    if (incoming && incoming.configured && incoming.preferences_ok) {
+        lastGoodCatSummary = {
+            targetKey: hostCatRelayTargetKey(),
+            keyMask: String(hostCatRelayState?.api_key_masked || '').trim(),
+            gateway: resolveCurrentHostCatGateway(incoming),
+            summary: { ...incoming },
+            syncedAt: Date.now(),
+        };
+    }
+    return incoming ?? null;
 }
 
 function scheduleHostCatAccountQuietRetry(targetKey: string, loadSeq: number): void {
@@ -5865,6 +6045,7 @@ function scheduleHostCatAccountQuietRetry(targetKey: string, loadSeq: number): v
 function resetHostCatAccountCardOffline(): void {
     clearHostRemoteConnectPoll();
     clearHostCatAccountRetry(true);
+    clearLastGoodCatSummary();
     hostCatAccountSeq++;
     hostCatAccountSummary = null;
     hostCatAccountState = 'idle';
@@ -5914,8 +6095,11 @@ function createCatPillInfoIcon(): SVGSVGElement {
     return svg;
 }
 
-function renderHostCatAccountSummary(summary: HostCatAccountSummary | null | undefined): void {
-    const effectiveSummary = mergeTransientCatAccountSummary(hostCatAccountSummary, summary);
+function renderHostCatAccountSummary(
+    summary: HostCatAccountSummary | null | undefined,
+    opts?: { staleError?: string },
+): void {
+    const effectiveSummary = applyCatSummarySwr(summary, opts?.staleError);
     hostCatAccountSummary = effectiveSummary;
     summary = effectiveSummary;
     const accountNameEl = byId('host-cat-account-name');
@@ -6085,13 +6269,21 @@ function renderHostCatAccountSummary(summary: HostCatAccountSummary | null | und
             ? summary.remaining_usd
             : null;
         const summaryErr = typeof summary.error === 'string' ? summary.error.trim() : '';
-        if (!summary.balance_ok && summaryErr) {
+        if (hostCatSummaryStaleSyncedAt > 0 && summary.balance_ok) {
+            const reason = hostCatSummaryStaleReason || '刷新超时';
+            subhint.textContent = `上次同步于 ${formatCatSyncedTimeHHMM(hostCatSummaryStaleSyncedAt)}，刚才刷新失败（${reason}），可点击「刷新状态」重试`;
+            subhint.dataset.stale = 'true';
+            subhint.hidden = false;
+        } else if (!summary.balance_ok && summaryErr) {
+            delete subhint.dataset.stale;
             subhint.textContent = summaryErr;
             subhint.hidden = false;
         } else if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005) {
+            delete subhint.dataset.stale;
             subhint.textContent = '账户余额 ' + formatHostCatBalanceAmount(balanceUsd, currency) + '，当前 CAT API Key 限额 ' + formatHostCatBalanceAmount(remainingUsd, currency);
             subhint.hidden = false;
         } else {
+            delete subhint.dataset.stale;
             subhint.textContent = '';
             subhint.hidden = true;
         }
@@ -6153,9 +6345,18 @@ async function loadHostCatAccountSummary({
     } catch (error) {
         if (seq !== hostCatAccountSeq) return null;
         clearHostCatAccountRetry(false);
+        const errText = error instanceof Error ? error.message : String(error || '刷新超时');
+        const cached = hasHostCatBuyerKey() ? getValidLastGoodCatSummary(null) : null;
+        if (cached) {
+            hostCatAccountState = 'ready';
+            renderHostCatAccountSummary(null, { staleError: errText });
+            setHostCatAccountStatus('');
+            outcome = 'error';
+            return hostCatAccountSummary;
+        }
         hostCatAccountState = 'error';
         renderHostCatAccountSummary(null);
-        setHostCatAccountStatus('读取 CAT 账户摘要失败：' + String(error), 'error');
+        setHostCatAccountStatus('读取 CAT 账户摘要失败：' + errText, 'error');
         outcome = 'error';
         return null;
     } finally {
@@ -6443,6 +6644,7 @@ byId('host-node-binding-confirm')?.addEventListener('click', async () => {
         closeHostBindingPanel();
         hostRemoteManualOpen = false;
         setHostCatAccountStatus('✓ 节点绑定已更新', 'ok');
+        clearLastGoodCatSummary();
         clearHostEgressCheckState();
         resetHostEgressPrewarmCache();
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'binding' });
@@ -6523,6 +6725,7 @@ byId('host-node-binding-unbind')?.addEventListener('click', async () => {
         };
         renderHostLocalCatBridgeState(hostLocalCatBridgeState);
         setHostCatAccountStatus('✓ 已解绑远程访问', 'ok');
+        clearLastGoodCatSummary();
         clearHostEgressCheckState();
         resetHostEgressPrewarmCache();
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'binding' });
@@ -7527,6 +7730,7 @@ function resetHostNodeCaches(): void {
     syncHostCatRelayCollapse();
     setHostCatRefreshButtonState('idle');
     clearHostCatAccountRetry(true);
+    clearLastGoodCatSummary();
     hostCatAccountSeq++;
     hostCatAccountSummary = null;
     hostCatAccountState = 'idle';
@@ -8163,19 +8367,29 @@ function isHostEditableElement(el: Element | null): boolean {
     return Boolean(el instanceof HTMLElement && el.isContentEditable);
 }
 
-function dispatchHostTerminalShortcut(action: string, tabIndex?: number): void {
+function dispatchHostTerminalShortcut(
+    action: string,
+    tabIndex?: number,
+    dir?: PaneFocusDirection,
+): void {
     if (!guestReady || !running || stopping) return;
     if (targetMode === 'remote_vps' && !activeSshHost) return;
     const payload: Record<string, unknown> = { type: 'shortcut-action', action };
     if (typeof tabIndex === 'number') payload.tabIndex = tabIndex;
+    if (dir) payload.dir = dir;
 
     const needsTerminalPage = action !== 'jump_palette' || !usesGuest(page);
     if (needsTerminalPage && page !== 'terminal') {
-        void openPage('terminal', false).then(() => {
-            focusGuestFrame(() => {
-                sendToGuest(payload);
-            });
-        });
+        clearPendingGuestShortcut();
+        const fallbackTimer = window.setTimeout(() => {
+            flushPendingGuestShortcut('terminal');
+        }, 250);
+        pendingGuestShortcut = {
+            targetPage: 'terminal',
+            payload,
+            timer: fallbackTimer,
+        };
+        void openPage('terminal', false);
     } else {
         focusGuestFrame(() => {
             sendToGuest(payload);
@@ -8196,6 +8410,15 @@ document.addEventListener('keydown', event => {
     if (!guestReady || !running || stopping) return;
     if (targetMode === 'remote_vps' && !activeSshHost) return;
 
+    const paneDir = matchPaneDirectionShortcut(event, isMacHost);
+    if (paneDir !== null) {
+        if (page !== 'terminal') return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) dispatchHostTerminalShortcut('focus_pane_dir', undefined, paneDir);
+        return;
+    }
+
     const tabNum = matchTabNumberShortcut(event, isMacHost);
     if (tabNum !== null) {
         event.preventDefault();
@@ -8206,7 +8429,18 @@ document.addEventListener('keydown', event => {
 
     const matchedAction = matchShortcutAction(event, hostShortcutsConfig, isMacHost);
     if (matchedAction) {
-        if ((matchedAction === 'clear_terminal' || matchedAction === 'toggle_zoom') && page !== 'terminal') {
+        if (
+            (
+                matchedAction === 'clear_terminal'
+                || matchedAction === 'toggle_zoom'
+                || matchedAction === 'split_right'
+                || matchedAction === 'split_down'
+                || matchedAction === 'zoom_in'
+                || matchedAction === 'zoom_out'
+                || matchedAction === 'zoom_reset'
+            )
+            && page !== 'terminal'
+        ) {
             return;
         }
         event.preventDefault();

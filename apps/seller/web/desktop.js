@@ -4,12 +4,42 @@
 (() => {
   // shortcuts.ts
   var SHORTCUTS_STORAGE_KEY = "modelcat.shortcuts.v1";
+  var TERMINAL_FONT_SIZE_STORAGE_KEY = "modelcat.terminal.fontSize";
+  var TERMINAL_FONT_SIZE_DEFAULT = 13;
+  var TERMINAL_FONT_SIZE_MIN = 10;
+  var TERMINAL_FONT_SIZE_MAX = 22;
+  function clampTerminalFontSize(raw) {
+    const num = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isFinite(num)) return TERMINAL_FONT_SIZE_DEFAULT;
+    return Math.max(TERMINAL_FONT_SIZE_MIN, Math.min(TERMINAL_FONT_SIZE_MAX, Math.round(num)));
+  }
+  function loadTerminalFontSize() {
+    try {
+      const raw = localStorage.getItem(TERMINAL_FONT_SIZE_STORAGE_KEY);
+      if (!raw) return TERMINAL_FONT_SIZE_DEFAULT;
+      return clampTerminalFontSize(Number(raw));
+    } catch {
+      return TERMINAL_FONT_SIZE_DEFAULT;
+    }
+  }
+  function saveTerminalFontSize(size) {
+    const clamped = clampTerminalFontSize(size);
+    try {
+      localStorage.setItem(TERMINAL_FONT_SIZE_STORAGE_KEY, String(clamped));
+    } catch {
+    }
+  }
   var SHORTCUT_ACTION_IDS = [
     "new_terminal_tab",
     "quick_launch",
     "jump_palette",
     "clear_terminal",
     "toggle_zoom",
+    "split_right",
+    "split_down",
+    "zoom_in",
+    "zoom_out",
+    "zoom_reset",
     "prev_tab",
     "next_tab"
   ];
@@ -40,6 +70,31 @@
       description: "在分屏模式下放大当前窗格或恢复网格布局"
     },
     {
+      id: "split_right",
+      label: "向右分栏",
+      description: "扩展为左右分栏并聚焦右侧新窗格"
+    },
+    {
+      id: "split_down",
+      label: "向下分栏",
+      description: "扩展为上下分栏并聚焦下方新窗格"
+    },
+    {
+      id: "zoom_in",
+      label: "放大终端字号",
+      description: "增大所有终端窗格的显示字号（10 至 22 像素）"
+    },
+    {
+      id: "zoom_out",
+      label: "缩小终端字号",
+      description: "减小所有终端窗格的显示字号（10 至 22 像素）"
+    },
+    {
+      id: "zoom_reset",
+      label: "重置终端字号",
+      description: "恢复终端默认显示字号（13 像素）"
+    },
+    {
       id: "prev_tab",
       label: "上一个终端标签页",
       description: "切换到前一个已打开的终端会话"
@@ -64,6 +119,13 @@
       description: "直接聚焦对应序号的终端会话",
       macKeys: ["⌘", "1–9"],
       otherKeys: ["Ctrl", "1–9"]
+    },
+    {
+      id: "focus_pane_dir",
+      label: "按方向切换窗格焦点",
+      description: "在分屏网格中向左右或上下移动当前聚焦窗格",
+      macKeys: ["⌘", "⌥", "←/→/↑/↓"],
+      otherKeys: ["Ctrl", "Alt", "←/→/↑/↓"]
     }
   ];
   function isMacPlatform() {
@@ -84,6 +146,16 @@
           return { mod: true, ctrl: false, alt: false, shift: false, key: "k" };
         case "toggle_zoom":
           return { mod: true, ctrl: false, alt: false, shift: true, key: "Enter" };
+        case "split_right":
+          return { mod: true, ctrl: false, alt: false, shift: false, key: "d" };
+        case "split_down":
+          return { mod: true, ctrl: false, alt: false, shift: true, key: "d" };
+        case "zoom_in":
+          return { mod: true, ctrl: false, alt: false, shift: false, key: "=" };
+        case "zoom_out":
+          return { mod: true, ctrl: false, alt: false, shift: false, key: "-" };
+        case "zoom_reset":
+          return { mod: true, ctrl: false, alt: false, shift: false, key: "0" };
         case "prev_tab":
           return { mod: true, ctrl: false, alt: false, shift: true, key: "[" };
         case "next_tab":
@@ -101,6 +173,16 @@
         return { mod: true, ctrl: false, alt: false, shift: true, key: "k" };
       case "toggle_zoom":
         return { mod: true, ctrl: false, alt: false, shift: true, key: "Enter" };
+      case "split_right":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "d" };
+      case "split_down":
+        return { mod: true, ctrl: false, alt: true, shift: false, key: "d" };
+      case "zoom_in":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "=" };
+      case "zoom_out":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "-" };
+      case "zoom_reset":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "0" };
       case "prev_tab":
         return { mod: true, ctrl: false, alt: false, shift: true, key: "[" };
       case "next_tab":
@@ -117,6 +199,11 @@
         jump_palette: getDefaultBinding("jump_palette", isMac),
         clear_terminal: getDefaultBinding("clear_terminal", isMac),
         toggle_zoom: getDefaultBinding("toggle_zoom", isMac),
+        split_right: getDefaultBinding("split_right", isMac),
+        split_down: getDefaultBinding("split_down", isMac),
+        zoom_in: getDefaultBinding("zoom_in", isMac),
+        zoom_out: getDefaultBinding("zoom_out", isMac),
+        zoom_reset: getDefaultBinding("zoom_reset", isMac),
         prev_tab: getDefaultBinding("prev_tab", isMac),
         next_tab: getDefaultBinding("next_tab", isMac)
       }
@@ -132,6 +219,11 @@
         jump_palette: { ...config.bindings.jump_palette },
         clear_terminal: { ...config.bindings.clear_terminal },
         toggle_zoom: { ...config.bindings.toggle_zoom },
+        split_right: { ...config.bindings.split_right },
+        split_down: { ...config.bindings.split_down },
+        zoom_in: { ...config.bindings.zoom_in },
+        zoom_out: { ...config.bindings.zoom_out },
+        zoom_reset: { ...config.bindings.zoom_reset },
         prev_tab: { ...config.bindings.prev_tab },
         next_tab: { ...config.bindings.next_tab }
       }
@@ -164,6 +256,9 @@
     Quote: "'",
     Minus: "-",
     Equal: "=",
+    NumpadAdd: "=",
+    NumpadSubtract: "-",
+    Numpad0: "0",
     Backquote: "`",
     Enter: "Enter",
     NumpadEnter: "Enter",
@@ -353,6 +448,9 @@
       if (binding.mod && binding.shift && !binding.ctrl && !binding.alt && key === "z") {
         return { ok: false, reason: "⌘⇧Z 为系统重做快捷键，无法绑定" };
       }
+      if (binding.mod && binding.alt && !binding.ctrl && !binding.shift && (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown")) {
+        return { ok: false, reason: "⌘⌥方向键已保留用于切换分屏窗格焦点" };
+      }
       return { ok: true };
     }
     const hasCtrl = binding.mod || binding.ctrl;
@@ -361,6 +459,9 @@
     }
     if (hasCtrl && !binding.shift && !binding.alt) {
       return { ok: false, reason: "为避免拦截终端控制键（如 Ctrl+C / Ctrl+R），请同时配合 Shift 或 Alt" };
+    }
+    if (hasCtrl && binding.alt && !binding.shift && (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown")) {
+      return { ok: false, reason: "Ctrl+Alt+方向键已保留用于切换分屏窗格焦点" };
     }
     return { ok: true };
   }
@@ -463,7 +564,44 @@
         return id;
       }
     }
+    const eventKey = normalizeEventKey(ev);
+    if (eventKey === "=" && ev.shiftKey) {
+      for (const id of SHORTCUT_ACTION_IDS) {
+        const b = config.bindings[id];
+        if (b.key !== "=" || b.shift) continue;
+        if (isMac) {
+          if (Boolean(ev.metaKey) === b.mod && Boolean(ev.ctrlKey) === b.ctrl && Boolean(ev.altKey) === b.alt) {
+            return id;
+          }
+        } else {
+          const expectsCtrl = b.mod || b.ctrl;
+          if (!ev.metaKey && Boolean(ev.ctrlKey) === expectsCtrl && Boolean(ev.altKey) === b.alt) {
+            return id;
+          }
+        }
+      }
+    }
     return null;
+  }
+  function matchPaneDirectionShortcut(ev, isMac = isMacPlatform()) {
+    if (isMac) {
+      if (!ev.metaKey || !ev.altKey || ev.ctrlKey || ev.shiftKey) return null;
+    } else {
+      if (!ev.ctrlKey || !ev.altKey || ev.metaKey || ev.shiftKey) return null;
+    }
+    const key = normalizeEventKey(ev);
+    switch (key) {
+      case "ArrowLeft":
+        return "left";
+      case "ArrowRight":
+        return "right";
+      case "ArrowUp":
+        return "up";
+      case "ArrowDown":
+        return "down";
+      default:
+        return null;
+    }
   }
   function matchTabNumberShortcut(ev, isMac = isMacPlatform()) {
     if (isMac) {
@@ -495,6 +633,8 @@
         return "←";
       case "ArrowRight":
         return "→";
+      case "=":
+        return "+";
       default:
         return key.length === 1 ? key.toUpperCase() : key;
     }
@@ -945,6 +1085,18 @@
     if (!meta) return false;
     return running && !stopping && (destination === "overview" || !meta.host);
   }
+  function resetDesktopViewportScroll() {
+    const stage2 = document.querySelector(".desktop-stage");
+    if (stage2 && stage2.scrollTop !== 0) {
+      stage2.scrollTop = 0;
+    }
+    if (window.scrollX !== 0 || window.scrollY !== 0) {
+      window.scrollTo(0, 0);
+    }
+    if (document.documentElement.scrollTop !== 0) {
+      document.documentElement.scrollTop = 0;
+    }
+  }
   function render() {
     const sshActive = activeSshHost !== null;
     const legacy = !sshActive && isLegacyVm();
@@ -954,6 +1106,9 @@
     const showGuest = guestReady && usesGuest(page);
     const waitingForDirectGuest = !legacy && !showWorkspace && (!ready || usesGuest(page) && !guestReady && !bootFailed && !activeSshHost?.disconnected);
     const showDirectOffline = !legacy && !sshActive && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== "settings" && page !== "egress" && page !== "remote";
+    if (showGuest) {
+      resetDesktopViewportScroll();
+    }
     document.body.toggleAttribute("data-guest-visible", showGuest);
     if (guest) guest.inert = !showGuest;
     const stageMain = document.querySelector(".desktop-stage > main");
@@ -1137,7 +1292,12 @@
   }
   function focusGuestFrame(onFocused) {
     if (!guest || !guestReady || !usesGuest(page)) return;
+    if (!document.body.hasAttribute("data-guest-visible")) {
+      document.body.toggleAttribute("data-guest-visible", true);
+    }
     guest.inert = false;
+    const stageMain = document.querySelector(".desktop-stage > main");
+    if (stageMain) stageMain.hidden = true;
     requestAnimationFrame(() => {
       if (!guest || !guestReady || !usesGuest(page)) return;
       guest.inert = false;
@@ -1148,6 +1308,23 @@
       }
       onFocused?.();
     });
+  }
+  var pendingGuestShortcut = null;
+  function clearPendingGuestShortcut() {
+    if (!pendingGuestShortcut) return;
+    window.clearTimeout(pendingGuestShortcut.timer);
+    pendingGuestShortcut = null;
+  }
+  function flushPendingGuestShortcut(readyPage) {
+    if (!pendingGuestShortcut || pendingGuestShortcut.targetPage !== readyPage) return false;
+    const pending = pendingGuestShortcut;
+    clearPendingGuestShortcut();
+    focusGuestFrame(() => {
+      if (guestReady && usesGuest(page) && page === readyPage) {
+        sendToGuest(pending.payload);
+      }
+    });
+    return true;
   }
   function sendEgressProfileToGuest() {
     if (!guestReady) return;
@@ -1195,6 +1372,7 @@
     }
   }
   var hostTerminalDefaultProxy = readHostTerminalDefaultProxy();
+  var hostTerminalFontSize = loadTerminalFontSize();
   function sendTerminalEgressDefaultToGuest() {
     if (!guestReady) return;
     sendToGuest({
@@ -1213,6 +1391,10 @@
     sendToGuest({
       type: "shortcuts-config",
       config: hostShortcutsConfig
+    });
+    sendToGuest({
+      type: "terminal-font-size",
+      fontSize: hostTerminalFontSize
     });
   }
   function setShortcutFeedback(message, tone = "info") {
@@ -1770,6 +1952,7 @@
         hostCatRelayLoaded = false;
         hostCatRelayDirty = false;
         clearHostCatAccountRetry(true);
+        clearLastGoodCatSummary();
         hostCatAccountSummary = null;
         clearHostEgressCheckState();
         resetHostEgressPrewarmCache();
@@ -1788,6 +1971,9 @@
       if (!handled) {
         invokeHideMainWindow();
       }
+    } else if (guestReady && message?.type === "terminal-font-size") {
+      hostTerminalFontSize = clampTerminalFontSize(message.fontSize);
+      saveTerminalFontSize(hostTerminalFontSize);
     } else if (guestReady && message?.type === "terminal-badge") {
       navigation.setTerminalBadge?.({
         count: Number(message.count || 0),
@@ -1796,16 +1982,29 @@
         doneCount: Number(message.doneCount || 0),
         workingCount: Number(message.workingCount || 0)
       });
+    } else if (guestReady && message?.type === "open-external-url" && typeof message.url === "string") {
+      const trimmedUrl = message.url.trim();
+      if (/^https?:\/\//i.test(trimmedUrl)) {
+        void invoke("host_open_external_url", { url: trimmedUrl }).catch(() => {
+        });
+      }
     } else if (guestReady && message?.type === "arrival-visible") {
       workspaceArrival?.cleanup();
     } else if (guestReady && usesGuest(page) && message?.type === "page-ready" && message.page === page) {
       render();
+      const flushedShortcut = flushPendingGuestShortcut(page);
       if (message.focus) {
         const targetPage = page;
         const restore2 = message.restore;
         focusGuestFrame(() => {
           if (guestReady && usesGuest(page) && page === targetPage) {
             sendToGuest({ type: "focus", page: targetPage, restore: restore2 });
+          }
+        });
+      } else if (!flushedShortcut && page === "terminal") {
+        focusGuestFrame(() => {
+          if (guestReady && usesGuest(page) && page === "terminal") {
+            sendToGuest({ type: "focus", page: "terminal" });
           }
         });
       }
@@ -2084,15 +2283,20 @@
     if (destination === "settings" || destination === "egress" || destination === "remote") cancelDocking();
     if (guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: "workspace-hidden" });
     page = destination;
+    if (previous !== page || usesGuest(page)) {
+      resetDesktopViewportScroll();
+    }
     if (!SUBVIEW_RETURN_PAGES.has(page)) {
       returnPath.length = 0;
     }
     savePage();
     if (usesGuest(page) && guestReady) {
-      if (guest && document.body.hasAttribute("data-guest-visible")) {
-        guest.inert = false;
+      if (!document.body.hasAttribute("data-guest-visible")) {
+        render();
+      } else {
+        if (guest) guest.inert = false;
+        renderNavigation();
       }
-      renderNavigation();
       const serializableRestore = restoreOrigin ? {
         page: restoreOrigin.page,
         scroll: restoreOrigin.scroll,
@@ -4729,6 +4933,7 @@
       renderHostCatRelayConfig(updated);
       hostCatRelayConfigFingerprint = hostEgressCheckFingerprint(updated);
       clearHostCatAccountRetry(true);
+      clearLastGoodCatSummary();
       hostCatAccountSummary = null;
       if (guestReady) sendToGuest({ type: "cat-relay-changed", kind: "config" });
       if (updated?.ready) {
@@ -4864,6 +5069,7 @@
       clearHostEgressCheckState();
       resetHostEgressPrewarmCache();
       clearHostCatAccountRetry(true);
+      clearLastGoodCatSummary();
       hostCatAccountSummary = null;
       if (guestReady) sendToGuest({ type: "cat-relay-changed", kind: "config" });
       if (updated?.ready) {
@@ -5182,6 +5388,7 @@
       return cleanName;
     };
     setIdentity("");
+    delete pill.dataset.stale;
     if (!online) {
       pill.dataset.state = "offline";
       setInteractive(false);
@@ -5201,8 +5408,12 @@
         if (eff !== null) {
           const compact = formatCompactCatBalance(eff, currency);
           const exact = formatHostCatBalanceAmount(eff, currency);
-          const detailLabel = balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 5e-3 ? (displayName ? displayName + "\n" : "") + "CAT 可用额度：" + exact + "（账户余额 " + formatHostCatBalanceAmount(balanceUsd, currency) + "，当前 CAT API Key 限额 " + formatHostCatBalanceAmount(remainingUsd, currency) + "），点击查看与充值" : displayName ? displayName + "  可用余额 " + exact + "，点击查看与充值" : "CAT 账号可用余额：" + exact + "，点击查看与充值";
+          const staleSuffix = hostCatSummaryStaleSyncedAt > 0 ? `
+上次同步于 ${formatCatSyncedTimeHHMM(hostCatSummaryStaleSyncedAt)}，刚才刷新失败（${hostCatSummaryStaleReason || "刷新超时"}），点击重试` : "";
+          const detailLabel = balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 5e-3 ? (displayName ? displayName + "\n" : "") + "CAT 可用额度：" + exact + "（账户余额 " + formatHostCatBalanceAmount(balanceUsd, currency) + "，当前 CAT API Key 限额 " + formatHostCatBalanceAmount(remainingUsd, currency) + "），点击查看与充值" + staleSuffix : (displayName ? displayName + "  可用余额 " + exact + "，点击查看与充值" : "CAT 账号可用余额：" + exact + "，点击查看与充值") + staleSuffix;
           pill.dataset.state = "connected";
+          if (hostCatSummaryStaleSyncedAt > 0) pill.dataset.stale = "true";
+          else delete pill.dataset.stale;
           setInteractive(true);
           if (valueEl) valueEl.textContent = compact;
           pill.title = detailLabel;
@@ -5210,8 +5421,12 @@
           return;
         }
         if (summary.unlimited) {
-          const detailLabel = displayName ? displayName + "  可用余额不限额，点击查看设置" : "CAT 账号可用余额：不限额，点击查看设置";
+          const staleSuffix = hostCatSummaryStaleSyncedAt > 0 ? `
+上次同步于 ${formatCatSyncedTimeHHMM(hostCatSummaryStaleSyncedAt)}，刚才刷新失败（${hostCatSummaryStaleReason || "刷新超时"}），点击重试` : "";
+          const detailLabel = (displayName ? displayName + "  可用余额不限额，点击查看设置" : "CAT 账号可用余额：不限额，点击查看设置") + staleSuffix;
           pill.dataset.state = "connected";
+          if (hostCatSummaryStaleSyncedAt > 0) pill.dataset.stale = "true";
+          else delete pill.dataset.stale;
           setInteractive(true);
           if (valueEl) valueEl.textContent = "不限额";
           pill.title = detailLabel;
@@ -5682,6 +5897,36 @@
       hostCatAccountRetryCount = 0;
     }
   }
+  var lastGoodCatSummary = null;
+  var hostCatSummaryStaleSyncedAt = 0;
+  var hostCatSummaryStaleReason = "";
+  function clearLastGoodCatSummary() {
+    lastGoodCatSummary = null;
+    hostCatSummaryStaleSyncedAt = 0;
+    hostCatSummaryStaleReason = "";
+  }
+  function formatCatSyncedTimeHHMM(ts) {
+    const d = new Date(ts);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+  function resolveCurrentHostCatGateway(summary) {
+    return normalizeCatSummaryGateway(summary) || String(hostCatRelayState?.effective_gateway_url || hostCatRelayState?.gateway_url || "").trim().replace(/\/+$/, "").toLowerCase();
+  }
+  function getValidLastGoodCatSummary(incoming) {
+    if (!lastGoodCatSummary) return null;
+    if (lastGoodCatSummary.targetKey !== hostCatRelayTargetKey()) return null;
+    const currentKeyMask = String(hostCatRelayState?.api_key_masked || "").trim();
+    if (lastGoodCatSummary.keyMask && currentKeyMask && lastGoodCatSummary.keyMask !== currentKeyMask) {
+      return null;
+    }
+    const incomingGw = resolveCurrentHostCatGateway(incoming);
+    if (lastGoodCatSummary.gateway && incomingGw && lastGoodCatSummary.gateway !== incomingGw) {
+      return null;
+    }
+    return lastGoodCatSummary;
+  }
   function normalizeCatSummaryGateway(summary) {
     const raw = typeof summary?.gateway_url === "string" && summary.gateway_url.trim() ? summary.gateway_url : typeof summary?.effective_gateway_url === "string" ? summary.effective_gateway_url : "";
     return raw.trim().replace(/\/+$/, "").toLowerCase();
@@ -5692,26 +5937,75 @@
     const err = typeof summary.error === "string" ? summary.error : "";
     return /\b(401|403)\b|unauthoriz|forbidden|invalid.*key|api\s*key\s*无效|密钥无效|已停用|认证失败/i.test(err);
   }
-  function mergeTransientCatAccountSummary(prev, next) {
-    if (!next) return null;
-    if (prev && prev.configured && prev.balance_ok === true && next.configured && next.preferences_ok === true && next.balance_ok !== true && !isCatAccountAuthFailure(next)) {
-      const prevGw = normalizeCatSummaryGateway(prev);
-      const nextGw = normalizeCatSummaryGateway(next);
-      if (prevGw && prevGw === nextGw) {
-        return {
-          ...next,
-          balance_ok: prev.balance_ok,
-          balance_usd: prev.balance_usd,
-          remaining_usd: prev.remaining_usd,
-          used_usd: prev.used_usd,
-          total_recharged_usd: prev.total_recharged_usd,
-          unlimited: prev.unlimited,
-          currency: prev.currency || next.currency,
-          display_name: typeof next.display_name === "string" && next.display_name.trim() ? next.display_name : prev.display_name
+  function applyCatSummarySwr(incoming, staleError) {
+    if (incoming && !incoming.configured) {
+      clearLastGoodCatSummary();
+      return incoming;
+    }
+    if (incoming && isCatAccountAuthFailure(incoming)) {
+      clearLastGoodCatSummary();
+      return incoming;
+    }
+    if (incoming && incoming.configured && incoming.balance_ok === true) {
+      lastGoodCatSummary = {
+        targetKey: hostCatRelayTargetKey(),
+        keyMask: String(hostCatRelayState?.api_key_masked || "").trim(),
+        gateway: resolveCurrentHostCatGateway(incoming),
+        summary: { ...incoming },
+        syncedAt: Date.now()
+      };
+      hostCatSummaryStaleSyncedAt = 0;
+      hostCatSummaryStaleReason = "";
+      return incoming;
+    }
+    const isTransientFailure = Boolean(
+      incoming && incoming.configured && !incoming.balance_ok && !isCatAccountAuthFailure(incoming) || !incoming && hasHostCatBuyerKey()
+    );
+    if (isTransientFailure) {
+      const cached = getValidLastGoodCatSummary(incoming ?? null);
+      if (cached) {
+        hostCatSummaryStaleSyncedAt = cached.syncedAt;
+        hostCatSummaryStaleReason = (staleError || (typeof incoming?.error === "string" ? incoming.error : "") || "刷新超时").trim();
+        const merged = {
+          ...cached.summary,
+          ...incoming ? {
+            gateway_url: incoming.gateway_url || cached.summary.gateway_url,
+            effective_gateway_url: incoming.effective_gateway_url || cached.summary.effective_gateway_url,
+            local_bridge_bound: incoming.local_bridge_bound ?? cached.summary.local_bridge_bound,
+            local_bridge_paused: incoming.local_bridge_paused ?? cached.summary.local_bridge_paused,
+            local_bridge_node_id: incoming.local_bridge_node_id ?? cached.summary.local_bridge_node_id,
+            ...incoming.preferences_ok ? {
+              preferences_ok: true,
+              allow_paid_fallback: incoming.allow_paid_fallback,
+              self_free_count: incoming.self_free_count,
+              market_paid_count: incoming.market_paid_count
+            } : {},
+            display_name: typeof incoming.display_name === "string" && incoming.display_name.trim() ? incoming.display_name : cached.summary.display_name
+          } : {},
+          configured: true,
+          balance_ok: cached.summary.balance_ok,
+          balance_usd: cached.summary.balance_usd,
+          remaining_usd: cached.summary.remaining_usd,
+          used_usd: cached.summary.used_usd,
+          total_recharged_usd: cached.summary.total_recharged_usd,
+          unlimited: cached.summary.unlimited,
+          currency: cached.summary.currency || incoming?.currency
         };
+        return merged;
       }
     }
-    return next;
+    hostCatSummaryStaleSyncedAt = 0;
+    hostCatSummaryStaleReason = "";
+    if (incoming && incoming.configured && incoming.preferences_ok) {
+      lastGoodCatSummary = {
+        targetKey: hostCatRelayTargetKey(),
+        keyMask: String(hostCatRelayState?.api_key_masked || "").trim(),
+        gateway: resolveCurrentHostCatGateway(incoming),
+        summary: { ...incoming },
+        syncedAt: Date.now()
+      };
+    }
+    return incoming ?? null;
   }
   function scheduleHostCatAccountQuietRetry(targetKey, loadSeq) {
     clearHostCatAccountRetry(false);
@@ -5730,6 +6024,7 @@
   function resetHostCatAccountCardOffline() {
     clearHostRemoteConnectPoll();
     clearHostCatAccountRetry(true);
+    clearLastGoodCatSummary();
     hostCatAccountSeq++;
     hostCatAccountSummary = null;
     hostCatAccountState = "idle";
@@ -5777,8 +6072,8 @@
     svg.append(circle, dot, stem);
     return svg;
   }
-  function renderHostCatAccountSummary(summary) {
-    const effectiveSummary = mergeTransientCatAccountSummary(hostCatAccountSummary, summary);
+  function renderHostCatAccountSummary(summary, opts) {
+    const effectiveSummary = applyCatSummarySwr(summary, opts?.staleError);
     hostCatAccountSummary = effectiveSummary;
     summary = effectiveSummary;
     const accountNameEl = byId("host-cat-account-name");
@@ -5924,13 +6219,21 @@
       const balanceUsd = typeof summary.balance_usd === "number" && Number.isFinite(summary.balance_usd) ? summary.balance_usd : null;
       const remainingUsd = typeof summary.remaining_usd === "number" && Number.isFinite(summary.remaining_usd) ? summary.remaining_usd : null;
       const summaryErr = typeof summary.error === "string" ? summary.error.trim() : "";
-      if (!summary.balance_ok && summaryErr) {
+      if (hostCatSummaryStaleSyncedAt > 0 && summary.balance_ok) {
+        const reason = hostCatSummaryStaleReason || "刷新超时";
+        subhint.textContent = `上次同步于 ${formatCatSyncedTimeHHMM(hostCatSummaryStaleSyncedAt)}，刚才刷新失败（${reason}），可点击「刷新状态」重试`;
+        subhint.dataset.stale = "true";
+        subhint.hidden = false;
+      } else if (!summary.balance_ok && summaryErr) {
+        delete subhint.dataset.stale;
         subhint.textContent = summaryErr;
         subhint.hidden = false;
       } else if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 5e-3) {
+        delete subhint.dataset.stale;
         subhint.textContent = "账户余额 " + formatHostCatBalanceAmount(balanceUsd, currency) + "，当前 CAT API Key 限额 " + formatHostCatBalanceAmount(remainingUsd, currency);
         subhint.hidden = false;
       } else {
+        delete subhint.dataset.stale;
         subhint.textContent = "";
         subhint.hidden = true;
       }
@@ -5980,9 +6283,18 @@
     } catch (error) {
       if (seq !== hostCatAccountSeq) return null;
       clearHostCatAccountRetry(false);
+      const errText = error instanceof Error ? error.message : String(error || "刷新超时");
+      const cached = hasHostCatBuyerKey() ? getValidLastGoodCatSummary(null) : null;
+      if (cached) {
+        hostCatAccountState = "ready";
+        renderHostCatAccountSummary(null, { staleError: errText });
+        setHostCatAccountStatus("");
+        outcome = "error";
+        return hostCatAccountSummary;
+      }
       hostCatAccountState = "error";
       renderHostCatAccountSummary(null);
-      setHostCatAccountStatus("读取 CAT 账户摘要失败：" + String(error), "error");
+      setHostCatAccountStatus("读取 CAT 账户摘要失败：" + errText, "error");
       outcome = "error";
       return null;
     } finally {
@@ -6252,6 +6564,7 @@
       closeHostBindingPanel();
       hostRemoteManualOpen = false;
       setHostCatAccountStatus("✓ 节点绑定已更新", "ok");
+      clearLastGoodCatSummary();
       clearHostEgressCheckState();
       resetHostEgressPrewarmCache();
       if (guestReady) sendToGuest({ type: "cat-relay-changed", kind: "binding" });
@@ -6324,6 +6637,7 @@
       };
       renderHostLocalCatBridgeState(hostLocalCatBridgeState);
       setHostCatAccountStatus("✓ 已解绑远程访问", "ok");
+      clearLastGoodCatSummary();
       clearHostEgressCheckState();
       resetHostEgressPrewarmCache();
       if (guestReady) sendToGuest({ type: "cat-relay-changed", kind: "binding" });
@@ -7263,6 +7577,7 @@
     syncHostCatRelayCollapse();
     setHostCatRefreshButtonState("idle");
     clearHostCatAccountRetry(true);
+    clearLastGoodCatSummary();
     hostCatAccountSeq++;
     hostCatAccountSummary = null;
     hostCatAccountState = "idle";
@@ -7836,18 +8151,24 @@
     }
     return Boolean(el instanceof HTMLElement && el.isContentEditable);
   }
-  function dispatchHostTerminalShortcut(action, tabIndex) {
+  function dispatchHostTerminalShortcut(action, tabIndex, dir) {
     if (!guestReady || !running || stopping) return;
     if (targetMode === "remote_vps" && !activeSshHost) return;
     const payload = { type: "shortcut-action", action };
     if (typeof tabIndex === "number") payload.tabIndex = tabIndex;
+    if (dir) payload.dir = dir;
     const needsTerminalPage = action !== "jump_palette" || !usesGuest(page);
     if (needsTerminalPage && page !== "terminal") {
-      void openPage("terminal", false).then(() => {
-        focusGuestFrame(() => {
-          sendToGuest(payload);
-        });
-      });
+      clearPendingGuestShortcut();
+      const fallbackTimer = window.setTimeout(() => {
+        flushPendingGuestShortcut("terminal");
+      }, 250);
+      pendingGuestShortcut = {
+        targetPage: "terminal",
+        payload,
+        timer: fallbackTimer
+      };
+      void openPage("terminal", false);
     } else {
       focusGuestFrame(() => {
         sendToGuest(payload);
@@ -7866,6 +8187,14 @@
     if (isHostEditableElement(document.activeElement)) return;
     if (!guestReady || !running || stopping) return;
     if (targetMode === "remote_vps" && !activeSshHost) return;
+    const paneDir = matchPaneDirectionShortcut(event, isMacHost);
+    if (paneDir !== null) {
+      if (page !== "terminal") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) dispatchHostTerminalShortcut("focus_pane_dir", void 0, paneDir);
+      return;
+    }
     const tabNum = matchTabNumberShortcut(event, isMacHost);
     if (tabNum !== null) {
       event.preventDefault();
@@ -7875,7 +8204,7 @@
     }
     const matchedAction = matchShortcutAction(event, hostShortcutsConfig, isMacHost);
     if (matchedAction) {
-      if ((matchedAction === "clear_terminal" || matchedAction === "toggle_zoom") && page !== "terminal") {
+      if ((matchedAction === "clear_terminal" || matchedAction === "toggle_zoom" || matchedAction === "split_right" || matchedAction === "split_down" || matchedAction === "zoom_in" || matchedAction === "zoom_out" || matchedAction === "zoom_reset") && page !== "terminal") {
         return;
       }
       event.preventDefault();

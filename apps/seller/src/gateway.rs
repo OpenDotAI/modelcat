@@ -10,8 +10,13 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
+    connect_async_with_config,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::HeaderValue,
+        protocol::WebSocketConfig,
+        Message,
+    },
 };
 
 fn same_binding(a: &Binding, b: &Binding) -> bool {
@@ -228,7 +233,7 @@ where
                     let message = message.ok_or_else(|| anyhow::anyhow!("GW disconnected"))??;
                     match message {
                         Message::Text(data) => {
-                            ensure!(data.len() <= 16 << 20, "GW frame too large");
+                            ensure!(data.len() <= 64 << 20, "GW frame too large");
                             app.runtime.write().await.gw_bytes_in += data.len() as u64;
                             let frame: Value = serde_json::from_str(&data)?;
                             let id = frame["id"].as_str().unwrap_or("").to_string();
@@ -310,7 +315,15 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
     request
         .headers_mut()
         .insert("user-agent", HeaderValue::from_static("ModelCat/0.2"));
-    let handshake = tokio::time::timeout(Duration::from_secs(15), connect_async(request));
+    let ws_config = WebSocketConfig {
+        max_message_size: Some(64 << 20),
+        max_frame_size: Some(64 << 20),
+        ..Default::default()
+    };
+    let handshake = tokio::time::timeout(
+        Duration::from_secs(15),
+        connect_async_with_config(request, Some(ws_config), false),
+    );
     tokio::pin!(handshake);
     let (socket, _) = loop {
         tokio::select! {

@@ -110,22 +110,39 @@
   function isCodexOauth(c) {
     return Boolean(c?.oauth && c?.protocol !== "antigravity" && !isClaudeOauth(c));
   }
-  function isLocalOllama(c) {
-    return c?.protocol === "ollama";
+  function isLoopbackBaseUrl(base) {
+    const raw = String(base || "").trim();
+    if (!raw) return false;
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host.endsWith(".localhost") || host === "::1";
   }
   function isCatPlatform(c) {
     return c?.protocol === "cat_platform";
   }
+  function isLocalModelConnection(c) {
+    if (!c) return false;
+    if (c.protocol === "ollama") return true;
+    if (isCatPlatform(c)) return false;
+    if (isAntigravity(c) || isCodexOauth(c) || isClaudeOauth(c)) return false;
+    return isLoopbackBaseUrl(c.base);
+  }
   function isSubscription(c) {
-    return !isCatPlatform(c) && !isLocalOllama(c) && (isAntigravity(c) || isCodexOauth(c) || isClaudeOauth(c));
+    return !isCatPlatform(c) && !isLocalModelConnection(c) && (isAntigravity(c) || isCodexOauth(c) || isClaudeOauth(c));
   }
   function isApiKey(c) {
-    return !isCatPlatform(c) && !isSubscription(c) && !isLocalOllama(c);
+    return !isCatPlatform(c) && !isSubscription(c) && !isLocalModelConnection(c);
   }
   function sourceFilterForConnection(c) {
     if (isCatPlatform(c)) return "cat_platform";
     if (isSubscription(c)) return "subscription";
-    if (isLocalOllama(c)) return "local";
+    if (isLocalModelConnection(c)) return "local";
     return "api_key";
   }
   function isValidScopeSegment(seg) {
@@ -615,6 +632,11 @@
     if (isClaudeOauth(connection)) return { badge: "Claude OAuth", tone: "claude", icon: "sparkle" };
     if (isCodexOauth(connection)) return { badge: "Codex OAuth", tone: "oauth", icon: "terminal" };
     if (connection.protocol === "ollama") return { badge: "Ollama", tone: "local", icon: "chip" };
+    if (isLocalModelConnection(connection)) {
+      if (connection.protocol === "messages") return { badge: "本地 Anthropic", tone: "local", icon: "chip" };
+      if (connection.protocol === "responses") return { badge: "本地 Responses", tone: "local", icon: "chip" };
+      return { badge: "本地 OpenAI", tone: "local", icon: "chip" };
+    }
     if (connection.protocol === "messages") return { badge: "Anthropic", tone: "cloud", icon: "cloud" };
     if (connection.protocol === "responses") return { badge: "Responses", tone: "cloud", icon: "cloud" };
     return { badge: "OpenAI API", tone: "cloud", icon: "cloud" };
@@ -623,7 +645,7 @@
     if (isCatPlatform(connection)) {
       return { key: "cat", glyph: "providerCat", label: "CAT 平台" };
     }
-    if (isLocalOllama(connection)) {
+    if (isLocalModelConnection(connection)) {
       return { key: "local", glyph: "providerLocal", label: "本地模型" };
     }
     if (isAntigravity(connection) || isGeminiKey(connection)) {
@@ -2153,7 +2175,7 @@
       const catCount = connections.filter(isCatPlatform).length;
       const subscriptionCount = connections.filter(isSubscription).length;
       const apiKeyCount = connections.filter(isApiKey).length;
-      const localCount = connections.filter(isLocalOllama).length;
+      const localCount = connections.filter(isLocalModelConnection).length;
       const allEl = byId("filter-count-all");
       const catEl = byId("filter-count-cat_platform");
       const subscriptionEl = byId("filter-count-subscription");
@@ -2166,7 +2188,7 @@
       if (localEl) localEl.textContent = String(localCount);
     }
     function filterConnectionsForSource(items) {
-      return source === "all" ? items : source === "cat_platform" ? items.filter(isCatPlatform) : source === "subscription" ? items.filter(isSubscription) : source === "api_key" ? items.filter(isApiKey) : items.filter(isLocalOllama);
+      return source === "all" ? items : source === "cat_platform" ? items.filter(isCatPlatform) : source === "subscription" ? items.filter(isSubscription) : source === "api_key" ? items.filter(isApiKey) : items.filter(isLocalModelConnection);
     }
     function setBridgeToggleLabel(bridgeBtn, label) {
       let labelEl = bridgeBtn.querySelector(":scope > .private-bridge-toggle-label");
@@ -2407,7 +2429,7 @@
             appendMeta(metaRow, host, { mono: true });
           }
         }
-        if (connection.protocol !== "ollama" && !isCatPlatform(connection)) {
+        if (!isLocalModelConnection(connection) && !isCatPlatform(connection)) {
           const proxy = proxyChipInfo(connection.network_policy);
           appendMeta(metaRow, proxy.text, { strict: proxy.strict });
         }
@@ -4515,9 +4537,44 @@
       };
     }
     requireById("codex-login-method").onchange = updateProtocol;
+    function syncProtocolSelectOptions(localMode) {
+      const localLabels = {
+        ollama: "Ollama",
+        responses: "OpenAI Responses（Codex 可用）",
+        messages: "Anthropic Messages（Claude Code 可用）",
+        chat_completions: "OpenAI 兼容（Chat Completions）"
+      };
+      const standardLabels = {
+        chat_completions: "OpenAI Chat Completions",
+        responses: "OpenAI Responses",
+        messages: "Anthropic Messages",
+        gemini_api_key: "Google Gemini API (v1beta)",
+        antigravity: "Google Antigravity (OAuth)",
+        cat_platform: "CAT 平台（多协议）",
+        ollama: "Ollama (本机 / 内网)"
+      };
+      const localAllowed = /* @__PURE__ */ new Set(["ollama", "responses", "messages", "chat_completions"]);
+      for (const opt of Array.from(protocolSelect.options)) {
+        const val = opt.value;
+        if (localMode) {
+          const allowed = localAllowed.has(val);
+          opt.hidden = !allowed;
+          opt.disabled = !allowed;
+          if (localLabels[val]) opt.textContent = localLabels[val];
+        } else {
+          const alwaysHidden = val === "antigravity" || val === "cat_platform";
+          opt.hidden = alwaysHidden;
+          opt.disabled = alwaysHidden;
+          if (standardLabels[val]) opt.textContent = standardLabels[val];
+        }
+      }
+    }
     function updateProtocol() {
       const catPlatform = authSelect.value === "cat_platform" || protocolSelect.value === "cat_platform";
-      const local = !catPlatform && protocolSelect.value === "ollama";
+      const isOllamaProto = !catPlatform && protocolSelect.value === "ollama";
+      const isLocalDrawer = !catPlatform && drawerCategory === "ollama";
+      const isLoopback = !catPlatform && isLoopbackBaseUrl(baseInput.value.trim());
+      const local = isOllamaProto || isLocalDrawer;
       const agy = !catPlatform && !local && authSelect.value === "antigravity";
       const geminiKey = !catPlatform && !local && (authSelect.value === "gemini_api_key" || protocolSelect.value === "gemini_api_key");
       const codexOauth = !catPlatform && !local && authSelect.value === "oauth";
@@ -4528,6 +4585,7 @@
       else if (agy) protocolSelect.value = "antigravity";
       else if (claudeOauth) protocolSelect.value = "messages";
       else if (geminiKey) protocolSelect.value = "gemini_api_key";
+      syncProtocolSelectOptions(isLocalDrawer);
       const officialApi = drawerCategory === "official_api";
       const officialPreset = OFFICIAL_API_PRESETS[drawerOfficialProvider] || OFFICIAL_API_PRESETS.openai;
       if (officialApiProviderGroup) officialApiProviderGroup.hidden = Boolean(editing) || !officialApi;
@@ -4595,7 +4653,7 @@
           catKeyModeHint.append(getKeyLink);
         }
       }
-      requireById("connection-protocol-label").hidden = !(drawerCategory === "custom" && (customKey || geminiKey || local));
+      requireById("connection-protocol-label").hidden = !(drawerCategory === "custom" && (customKey || geminiKey || isOllamaProto) || isLocalDrawer);
       const original = editing ? connections.find((c) => c.id === editing) : void 0;
       const lockedOfficialBase = officialApi || Boolean(original) && !catPlatform && !local && Boolean(matchOfficialApiPreset(original?.base, original?.protocol));
       const hideBase = codexOauth || agy || claudeOauth;
@@ -4617,18 +4675,20 @@
         baseNote.textContent = "留空默认使用全局 CAT 网关地址（" + (catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL) + "）";
       else if (geminiKey)
         baseNote.textContent = "留空默认使用官方地址 https://generativelanguage.googleapis.com";
-      else if (local)
-        baseNote.textContent = "例如 http://127.0.0.1:11434（支持 Ollama / LM Studio / vLLM 等本地服务）";
+      else if (isOllamaProto)
+        baseNote.textContent = "例如 http://127.0.0.1:11434（Ollama 默认端口）";
+      else if (isLocalDrawer)
+        baseNote.textContent = "例如 http://127.0.0.1:8000/v1（支持 lbe serve / LM Studio / llama.cpp / vLLM / MLX 等本机服务）";
       else baseNote.textContent = "只填主机地址将自动补齐 /v1";
       const keyFieldLabel = requireById("connection-key-label").querySelector("label");
       if (keyFieldLabel) {
-        const nextKeyLabel = catPlatform ? "CAT API Key" : "API Key";
+        const nextKeyLabel = catPlatform ? "CAT API Key" : isLoopback ? "API Key（可选）" : "API Key";
         if (keyFieldLabel.textContent?.trim() !== nextKeyLabel) {
           keyFieldLabel.textContent = nextKeyLabel;
           window.modelcatVisuals?.setIcon(keyFieldLabel, "key");
         }
       }
-      const hideKey = local || codexOauth || agy || claudeOauth || catPlatform && drawerCatKeyMode === "global";
+      const hideKey = isOllamaProto || codexOauth || agy || claudeOauth || catPlatform && drawerCatKeyMode === "global";
       requireById("connection-key-label").hidden = hideKey;
       keyInput.disabled = hideKey;
       syncKeyToggle();
@@ -4636,7 +4696,7 @@
       agySection.hidden = !agy;
       if (claudeSection) claudeSection.hidden = !claudeOauth;
       if (!agy) agySecretHint.hidden = true;
-      const showPolicy = !local && !catPlatform;
+      const showPolicy = !isOllamaProto && !isLoopback && !catPlatform;
       networkPolicyBox.hidden = !showPolicy;
       setPolicyDisabled(busyOAuth);
       updateNetworkPolicyFields();
@@ -4668,16 +4728,27 @@
       const originalCatBase = String(original?.base || "").replace(/\/+$/, "");
       const canReuseCatKey = catPlatform && drawerCatKeyMode === "override" && Boolean(original?.has_cat_key) && original?.cat_key_mode === "override" && effectiveCatBase === originalCatBase;
       const canReuse = catPlatform ? canReuseCatKey : Boolean(original) && original?.protocol === protocolSelect.value && (sameGeminiBase || original?.base === normalizedBase);
-      keyInput.required = !hideKey && !canReuse;
-      keyInput.placeholder = canReuseCatKey ? "已保存（" + (original?.cat_key_masked || "••••") + "），留空保持不变" : canReuse ? "留空以保留现有密钥" : catPlatform ? "粘贴 CAT API Key" : officialApi ? officialPreset.keyPlaceholder : geminiKey ? "AIzaSy..." : "sk-...";
-      baseInput.placeholder = officialApi ? officialPreset.base : catPlatform ? catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL : local ? "http://127.0.0.1:11434" : geminiKey ? "https://generativelanguage.googleapis.com（可选）" : "https://api.example.com";
+      const keyOptionalForLoopback = isOllamaProto || isLoopback;
+      keyInput.required = !hideKey && !canReuse && !keyOptionalForLoopback;
+      keyInput.placeholder = canReuseCatKey ? "已保存（" + (original?.cat_key_masked || "••••") + "），留空保持不变" : canReuse ? "留空以保留现有密钥" : catPlatform ? "粘贴 CAT API Key" : officialApi ? officialPreset.keyPlaceholder : geminiKey ? "AIzaSy..." : isLoopback ? "本机回环服务无需鉴权时可留空" : "sk-...";
+      baseInput.placeholder = officialApi ? officialPreset.base : catPlatform ? catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL : isOllamaProto ? "http://127.0.0.1:11434" : isLocalDrawer ? "http://127.0.0.1:8000/v1" : geminiKey ? "https://generativelanguage.googleapis.com（可选）" : "https://api.example.com";
       labelInput.placeholder = officialApi ? officialPreset.defaultLabel : catPlatform ? "CAT 平台" : agy ? "Antigravity-US-01" : claudeOauth ? "Claude 账号" : geminiKey ? "Gemini-Key-01" : codexOauth ? "Codex-01" : local ? "本地模型" : "自定义接口";
       if (agy && editing) renderAntigravityMeta(original);
       else renderAntigravityMeta(null);
       if (claudeOauth && editing) renderClaudeMeta(original);
       else renderClaudeMeta(null);
     }
-    protocolSelect.onchange = updateProtocol;
+    protocolSelect.onchange = () => {
+      if (drawerCategory === "ollama" && !editing) {
+        const curBase = baseInput.value.trim();
+        if (protocolSelect.value === "ollama" && !curBase) {
+          baseInput.value = "http://127.0.0.1:11434";
+        } else if (protocolSelect.value !== "ollama" && curBase === "http://127.0.0.1:11434") {
+          baseInput.value = "";
+        }
+      }
+      updateProtocol();
+    };
     baseInput.oninput = updateProtocol;
     const keyToggle = byId("connection-key-toggle");
     function syncKeyToggle() {
@@ -5033,7 +5104,7 @@
       } else if (isCodexOauth(connection)) {
         drawerCategory = "codex";
         authSelect.value = "oauth";
-      } else if (isLocalOllama(connection)) {
+      } else if (isLocalModelConnection(connection)) {
         drawerCategory = "ollama";
         authSelect.value = "key";
       } else if (matchedOfficial = matchOfficialApiPreset(connection.base, connection.protocol)) {
@@ -5321,7 +5392,9 @@
       if (deviceAttempt || antigravityAttempt || claudeAttempt || savingConnection) return;
       if (!validatePolicyBeforeSubmit()) return;
       const catPlatform = authSelect.value === "cat_platform" || protocolSelect.value === "cat_platform";
-      const local = !catPlatform && protocolSelect.value === "ollama";
+      const isOllamaProto = !catPlatform && protocolSelect.value === "ollama";
+      const isLoopback = !catPlatform && isLoopbackBaseUrl(baseInput.value.trim());
+      const local = isOllamaProto || !catPlatform && drawerCategory === "ollama";
       const agy = !catPlatform && !local && authSelect.value === "antigravity";
       const codexOauth = !catPlatform && !local && authSelect.value === "oauth";
       const claudeOauth = !catPlatform && !local && authSelect.value === "claude_oauth";
@@ -5405,9 +5478,9 @@
               label,
               base: baseInput.value.trim(),
               protocol,
-              key: local ? "" : keyInput.value
+              key: isOllamaProto ? "" : keyInput.value
             };
-            if (!local) {
+            if (!isOllamaProto && !isLoopback) {
               payload.network_policy = readNetworkPolicy();
             }
             if (editing) payload.enabled = enabledInput.checked;
@@ -6427,7 +6500,7 @@
       if (targetIcon) {
         window.modelcatVisuals?.setIcon?.(
           targetIcon,
-          choice?.protocol === "ollama" ? "chip" : "models"
+          choice?.sourceFilter === "local" ? "chip" : "models"
         );
       }
       syncTrialPickerTrigger(id, choice, hasAnyModel);

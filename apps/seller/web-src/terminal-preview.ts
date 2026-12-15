@@ -62,6 +62,18 @@ interface TerminalClipboardImageResponse {
     mime: string;
 }
 
+interface TerminalFileStatItem {
+    input: string;
+    path: string;
+    name: string;
+    size: number;
+    is_image: boolean;
+}
+
+interface TerminalFilesStatResponse {
+    existing?: TerminalFileStatItem[];
+}
+
 type LoadedPreviewPayload =
     | {
         mode: 'image';
@@ -94,12 +106,15 @@ export interface TerminalPreviewHost {
     insertInputToFocused: (data: string) => boolean;
     focusActiveTerminal: () => void;
     scrollFocusedToBottom: () => void;
+    onDrawerGeometryStart: (pinBottom?: boolean) => void;
     onDrawerGeometryChange: (forceResize: boolean, pinBottom?: boolean) => void;
-    onDrawerGeometryDrag: () => void;
 }
 
 export interface TerminalPreviewController {
     isOpen: () => boolean;
+    isLightboxOpen: () => boolean;
+    closeLightbox: (restoreFocus?: boolean) => boolean;
+    zoomLightbox: (mode: 'in' | 'out' | 'reset') => boolean;
     open: (opts?: { forceRefresh?: boolean }) => void;
     close: (restoreFocus?: boolean) => void;
     toggle: () => void;
@@ -115,11 +130,17 @@ export interface TerminalPreviewController {
 
 const STORAGE_PREVIEW_WIDTH_KEY = 'modelcat.terminal.previewWidth';
 const MIN_PREVIEW_WIDTH_PX = 280;
-const MAX_PREVIEW_WIDTH_PX = 520;
+const MAX_PREVIEW_WIDTH_PX = 920;
 const MIN_STAGE_WIDTH_PX = 240;
+const LIGHTBOX_MIN_SCALE = 0.5;
+const LIGHTBOX_MAX_SCALE = 4.0;
+const LIGHTBOX_ZOOM_STOPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4] as const;
 const MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024;
 const MAX_ARTIFACTS_PER_SESSION = 50;
 const DRAWER_TRANSITION_FALLBACK_MS = 220;
+const MAX_PATH_SCAN_LINE_LEN = 512;
+const ARTIFACT_STAT_DEBOUNCE_MS = 300;
+const ARTIFACT_STAT_MAX_BATCH = 32;
 
 const PREVIEWABLE_EXTENSIONS = new Set([
     'png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico',
@@ -346,17 +367,36 @@ interface DetectedPathMatch {
 }
 
 export function detectTerminalFilePaths(lineText: string): DetectedPathMatch[] {
+    if (!lineText) return [];
+    const scanText = lineText.length > MAX_PATH_SCAN_LINE_LEN
+        ? lineText.slice(0, MAX_PATH_SCAN_LINE_LEN)
+        : lineText;
     const matches: DetectedPathMatch[] = [];
-    // Matches absolute paths, ~/ paths, relative paths, or bare filenames with extension
-    const tokenRe = /(?:~\/|\/(?:Users|Volumes|tmp|var|private|opt|etc|home|root)\/|\.\.?\/|[A-Za-z0-9._-]+\/)?[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)*\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?/g;
-    let m: RegExpExecArray | null;
-    while ((m = tokenRe.exec(lineText)) !== null) {
-        const raw = m[0];
-        const before = lineText.slice(Math.max(0, m.index - 24), m.index);
-        const path = isPreviewablePathCandidate(raw, before);
+    // Linear O(N) delimiter tokenization avoids catastrophic backtracking on long output lines
+    // and skips full http(s):// URL tokens cleanly so web links are never hijacked as file paths.
+    const chunkRe = /[^\s"'`<>()[\]{}|,;\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
+    let cm: RegExpExecArray | null;
+    while ((cm = chunkRe.exec(scanText)) !== null) {
+        const rawToken = cm[0];
+        if (!rawToken || rawToken.includes('://') || !rawToken.includes('.')) continue;
+
+        let startOffset = 0;
+        const eqIdx = rawToken.lastIndexOf('=');
+        if (eqIdx >= 0 && eqIdx + 1 < rawToken.length) {
+            startOffset = eqIdx + 1;
+        }
+        while (startOffset < rawToken.length && ':='.includes(rawToken[startOffset])) {
+            startOffset += 1;
+        }
+        const candidate = startOffset > 0 ? rawToken.slice(startOffset) : rawToken;
+        if (candidate.length < 3 || candidate.length > 512 || !candidate.includes('.')) continue;
+
+        const index = cm.index + startOffset;
+        const before = scanText.slice(Math.max(0, index - 24), index);
+        const path = isPreviewablePathCandidate(candidate, before);
         if (!path) continue;
         matches.push({
-            index: m.index,
+            index,
             length: path.length,
             path,
         });
@@ -828,6 +868,25 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     const modeActionsEl = byId<HTMLDivElement>('term-preview-mode-actions');
     const contentEl = byId<HTMLDivElement>('term-preview-content');
 
+    const lightboxEl = byId<HTMLDivElement>('term-image-lightbox');
+    const lightboxFilenameEl = byId<HTMLSpanElement>('term-lightbox-filename');
+    const lightboxDimsEl = byId<HTMLSpanElement>('term-lightbox-dims');
+    const lightboxZoomOutBtn = byId<HTMLButtonElement>('term-lightbox-zoom-out');
+    const lightboxZoomPctBtn = byId<HTMLButtonElement>('term-lightbox-zoom-pct');
+    const lightboxZoomInBtn = byId<HTMLButtonElement>('term-lightbox-zoom-in');
+    const lightboxFitBtn = byId<HTMLButtonElement>('term-lightbox-fit');
+    const lightboxCloseBtn = byId<HTMLButtonElement>('term-lightbox-close');
+    const lightboxViewportEl = byId<HTMLDivElement>('term-lightbox-viewport');
+    const lightboxImgEl = byId<HTMLImageElement>('term-lightbox-img');
+
+    let lightboxOpen = false;
+    let lightboxZoomMode: 'fit' | 'scale' = 'fit';
+    let lightboxScale = 1;
+    let lightboxNaturalWidth = 0;
+    let lightboxNaturalHeight = 0;
+    let lightboxLastPanEndAt = 0;
+    let drawerLastPanEndAt = 0;
+
     let drawerOpen = false;
     let viewMode: 'browser' | 'detail' = 'browser';
     let browserTab: PreviewBrowserTab = 'artifacts';
@@ -860,6 +919,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     let persistedWidthPx: number | null = null;
     let transitionTimer = 0;
     let transitionGen = 0;
+    let transitionActive = false;
     let pendingTransitionPinBottom = false;
     let pendingCloseReset = false;
 
@@ -893,7 +953,11 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         const bodyWidth = host.workspaceBodyEl.clientWidth || host.root.clientWidth || 1000;
         const maxAllowed = Math.max(
             MIN_PREVIEW_WIDTH_PX,
-            Math.min(MAX_PREVIEW_WIDTH_PX, Math.floor(bodyWidth - MIN_STAGE_WIDTH_PX))
+            Math.min(
+                MAX_PREVIEW_WIDTH_PX,
+                Math.floor(bodyWidth * 0.72),
+                Math.floor(bodyWidth - MIN_STAGE_WIDTH_PX)
+            )
         );
         return Math.max(MIN_PREVIEW_WIDTH_PX, Math.min(maxAllowed, Math.round(rawWidth)));
     }
@@ -968,9 +1032,219 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         } else {
             delete contentEl.dataset.contentMode;
         }
+        if (mode === 'image-actual') {
+            contentEl.dataset.pannable = 'true';
+        } else {
+            delete contentEl.dataset.pannable;
+            delete contentEl.dataset.panning;
+        }
+    }
+
+    function attachGrabToPan(
+        scrollerEl: HTMLElement | null,
+        isEnabled: () => boolean,
+        onPanEnd: (ts: number) => void
+    ): void {
+        if (!scrollerEl) return;
+        let pointerId: number | null = null;
+        let startX = 0;
+        let startY = 0;
+        let startScrollLeft = 0;
+        let startScrollTop = 0;
+        let moved = false;
+
+        const finishPan = (ev?: PointerEvent): void => {
+            if (pointerId === null) return;
+            if (ev && ev.pointerId !== pointerId) return;
+            const activeId = pointerId;
+            pointerId = null;
+            delete scrollerEl.dataset.panning;
+            window.removeEventListener('pointermove', onPointerMove);
+            window.removeEventListener('pointerup', finishPan);
+            window.removeEventListener('pointercancel', finishPan);
+            try {
+                if (scrollerEl.hasPointerCapture?.(activeId)) {
+                    scrollerEl.releasePointerCapture(activeId);
+                }
+            } catch {
+                // Ignore capture release error
+            }
+            if (moved) {
+                onPanEnd(performance.now());
+            }
+            moved = false;
+        };
+
+        const onPointerMove = (moveEv: PointerEvent): void => {
+            if (pointerId === null || moveEv.pointerId !== pointerId) return;
+            const dx = moveEv.clientX - startX;
+            const dy = moveEv.clientY - startY;
+            if (!moved && (Math.abs(dx) > 3 || Math.abs(dy) > 3)) {
+                moved = true;
+                scrollerEl.dataset.panning = 'true';
+                try {
+                    scrollerEl.setPointerCapture(pointerId);
+                } catch {
+                    // Synthetic pointer events may not support capture
+                }
+            }
+            if (moved) {
+                scrollerEl.scrollLeft = startScrollLeft - dx;
+                scrollerEl.scrollTop = startScrollTop - dy;
+            }
+        };
+
+        scrollerEl.addEventListener('pointerdown', (ev: PointerEvent) => {
+            if (ev.button !== 0 || !isEnabled()) return;
+            const target = ev.target instanceof Element ? ev.target : null;
+            if (target?.closest('button, a, input, select, textarea')) return;
+            pointerId = ev.pointerId;
+            startX = ev.clientX;
+            startY = ev.clientY;
+            startScrollLeft = scrollerEl.scrollLeft;
+            startScrollTop = scrollerEl.scrollTop;
+            moved = false;
+            window.addEventListener('pointermove', onPointerMove);
+            window.addEventListener('pointerup', finishPan);
+            window.addEventListener('pointercancel', finishPan);
+        });
+    }
+
+    function computeLightboxFitScale(): number {
+        if (!lightboxViewportEl || lightboxNaturalWidth <= 0 || lightboxNaturalHeight <= 0) {
+            return 1;
+        }
+        const availW = Math.max(1, lightboxViewportEl.clientWidth - 48);
+        const availH = Math.max(1, lightboxViewportEl.clientHeight - 48);
+        const ratio = Math.min(availW / lightboxNaturalWidth, availH / lightboxNaturalHeight, 1);
+        return Math.max(0.05, Math.min(1, ratio));
+    }
+
+    function applyLightboxZoom(resetScroll = false): void {
+        if (!lightboxViewportEl || !lightboxImgEl) return;
+        lightboxViewportEl.dataset.zoomMode = lightboxZoomMode;
+        if (lightboxZoomMode === 'fit') {
+            lightboxImgEl.style.removeProperty('width');
+            lightboxImgEl.style.removeProperty('height');
+            delete lightboxViewportEl.dataset.pannable;
+            delete lightboxViewportEl.dataset.panning;
+            if (lightboxFitBtn) lightboxFitBtn.setAttribute('aria-pressed', 'true');
+            const fitPct = Math.round(computeLightboxFitScale() * 100);
+            if (lightboxZoomPctBtn) {
+                lightboxZoomPctBtn.textContent = `${fitPct}%`;
+                lightboxZoomPctBtn.title = '切换为 100% 原尺寸';
+            }
+            if (lightboxZoomOutBtn) lightboxZoomOutBtn.disabled = false;
+            if (lightboxZoomInBtn) lightboxZoomInBtn.disabled = false;
+            if (resetScroll) {
+                lightboxViewportEl.scrollLeft = 0;
+                lightboxViewportEl.scrollTop = 0;
+            }
+            return;
+        }
+
+        const clamped = Math.max(LIGHTBOX_MIN_SCALE, Math.min(LIGHTBOX_MAX_SCALE, lightboxScale));
+        lightboxScale = clamped;
+        if (lightboxNaturalWidth > 0 && lightboxNaturalHeight > 0) {
+            lightboxImgEl.style.width = `${Math.round(lightboxNaturalWidth * clamped)}px`;
+            lightboxImgEl.style.height = `${Math.round(lightboxNaturalHeight * clamped)}px`;
+        } else {
+            lightboxImgEl.style.removeProperty('width');
+            lightboxImgEl.style.removeProperty('height');
+        }
+        lightboxViewportEl.dataset.pannable = 'true';
+        if (lightboxFitBtn) lightboxFitBtn.setAttribute('aria-pressed', 'false');
+        if (lightboxZoomPctBtn) {
+            lightboxZoomPctBtn.textContent = `${Math.round(clamped * 100)}%`;
+            lightboxZoomPctBtn.title = '重置为 100% 原尺寸';
+        }
+        if (lightboxZoomOutBtn) lightboxZoomOutBtn.disabled = clamped <= LIGHTBOX_MIN_SCALE + 0.001;
+        if (lightboxZoomInBtn) lightboxZoomInBtn.disabled = clamped >= LIGHTBOX_MAX_SCALE - 0.001;
+        if (resetScroll) {
+            lightboxViewportEl.scrollLeft = 0;
+            lightboxViewportEl.scrollTop = 0;
+        }
+    }
+
+    function stepLightboxZoom(direction: 1 | -1): void {
+        if (!lightboxOpen) return;
+        const current = lightboxZoomMode === 'fit' ? computeLightboxFitScale() : lightboxScale;
+        let nextScale: number;
+        if (direction > 0) {
+            const found = LIGHTBOX_ZOOM_STOPS.find(stop => stop > current + 0.02);
+            nextScale = found ?? LIGHTBOX_MAX_SCALE;
+        } else {
+            const reversed = [...LIGHTBOX_ZOOM_STOPS].reverse();
+            const found = reversed.find(stop => stop < current - 0.02);
+            nextScale = found ?? LIGHTBOX_MIN_SCALE;
+        }
+        lightboxZoomMode = 'scale';
+        lightboxScale = nextScale;
+        applyLightboxZoom(false);
+    }
+
+    function zoomLightbox(mode: 'in' | 'out' | 'reset'): boolean {
+        if (!lightboxOpen) return false;
+        if (mode === 'in') {
+            stepLightboxZoom(1);
+            return true;
+        }
+        if (mode === 'out') {
+            stepLightboxZoom(-1);
+            return true;
+        }
+        lightboxZoomMode = 'fit';
+        lightboxScale = 1;
+        applyLightboxZoom(true);
+        return true;
+    }
+
+    function openImageLightbox(srcUrl: string, fileName: string, natW: number, natH: number): void {
+        if (!lightboxEl || !lightboxImgEl || !lightboxViewportEl) return;
+        lightboxNaturalWidth = natW > 0 ? natW : 0;
+        lightboxNaturalHeight = natH > 0 ? natH : 0;
+        lightboxImgEl.src = srcUrl;
+        lightboxImgEl.alt = fileName;
+        if (lightboxFilenameEl) {
+            lightboxFilenameEl.textContent = fileName;
+            lightboxFilenameEl.title = currentFilePath || fileName;
+        }
+        if (lightboxDimsEl) {
+            lightboxDimsEl.textContent =
+                lightboxNaturalWidth > 0 && lightboxNaturalHeight > 0
+                    ? `${lightboxNaturalWidth} × ${lightboxNaturalHeight}`
+                    : '';
+            lightboxDimsEl.hidden = !(lightboxNaturalWidth > 0 && lightboxNaturalHeight > 0);
+        }
+        lightboxZoomMode = 'fit';
+        lightboxScale = 1;
+        lightboxOpen = true;
+        lightboxEl.hidden = false;
+        applyLightboxZoom(true);
+        lightboxCloseBtn?.focus({ preventScroll: true });
+    }
+
+    function closeLightbox(restoreFocus = false): boolean {
+        if (!lightboxOpen) return false;
+        lightboxOpen = false;
+        if (lightboxEl) lightboxEl.hidden = true;
+        if (lightboxViewportEl) {
+            delete lightboxViewportEl.dataset.pannable;
+            delete lightboxViewportEl.dataset.panning;
+        }
+        if (lightboxImgEl) {
+            lightboxImgEl.removeAttribute('src');
+            lightboxImgEl.style.removeProperty('width');
+            lightboxImgEl.style.removeProperty('height');
+        }
+        if (restoreFocus && host.isPageVisible()) {
+            host.focusActiveTerminal();
+        }
+        return true;
     }
 
     function resetDetailState(): void {
+        closeLightbox(false);
         detailAbort?.abort();
         detailSeq += 1;
         revokeActiveImageUrl();
@@ -993,27 +1267,24 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     }
 
     function finishDrawerTransition(expectedGen: number): void {
-        if (expectedGen !== transitionGen) return;
+        if (!transitionActive || expectedGen !== transitionGen) return;
+        transitionActive = false;
         window.clearTimeout(transitionTimer);
         transitionTimer = 0;
         const pinBottom = pendingTransitionPinBottom;
         pendingTransitionPinBottom = false;
         const shouldReset = pendingCloseReset && !drawerOpen;
         pendingCloseReset = false;
+        delete host.workspaceBodyEl.dataset.previewAnimating;
         if (shouldReset) {
             resetDetailState();
         }
         host.onDrawerGeometryChange(true, pinBottom);
-        if (pinBottom) {
-            host.scrollFocusedToBottom();
-            requestAnimationFrame(() => {
-                host.scrollFocusedToBottom();
-            });
-        }
     }
 
     function scheduleDrawerTransitionCompletion(pinBottom: boolean): void {
         transitionGen += 1;
+        transitionActive = true;
         const gen = transitionGen;
         pendingTransitionPinBottom = pendingTransitionPinBottom || pinBottom;
         window.clearTimeout(transitionTimer);
@@ -1034,8 +1305,16 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         forceResize: boolean,
         opts?: { pinBottom?: boolean; immediateCleanup?: boolean }
     ): void {
+        const wasVisible = host.workspaceBodyEl.dataset.previewOpen === 'true';
         const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
+        const visibilityChanged = visible !== wasVisible;
         const pinBottom = Boolean(opts?.pinBottom);
+        const shouldAnimate = visibilityChanged && !opts?.immediateCleanup;
+
+        if (shouldAnimate) {
+            host.onDrawerGeometryStart(pinBottom);
+            host.workspaceBodyEl.dataset.previewAnimating = 'true';
+        }
         if (visible) {
             pendingCloseReset = false;
             applyDrawerWidth();
@@ -1064,11 +1343,16 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         }
         host.workspaceBodyEl.dataset.previewOpen = String(visible);
         syncToggleButton();
-        host.onDrawerGeometryChange(forceResize, pinBottom);
-        if (pinBottom) {
-            host.scrollFocusedToBottom();
+        if (shouldAnimate) {
+            scheduleDrawerTransitionCompletion(pinBottom);
+        } else {
+            delete host.workspaceBodyEl.dataset.previewAnimating;
+            if (visibilityChanged && forceResize) {
+                host.onDrawerGeometryChange(forceResize, pinBottom);
+            } else if (pinBottom) {
+                host.scrollFocusedToBottom();
+            }
         }
-        scheduleDrawerTransitionCompletion(pinBottom);
     }
 
     function setViewMode(next: 'browser' | 'detail'): void {
@@ -1158,7 +1442,9 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         }
 
         const existingIdx = list.findIndex(item =>
-            item.id === id || (isClip && isClipboardImagePath(item.path) && item.name === name)
+            item.id === id
+            || (item.source === 'pasted' && entry.source === 'output' && item.name === name)
+            || (isClip && isClipboardImagePath(item.path) && item.name === name)
         );
         if (existingIdx >= 0) {
             const existing = list[existingIdx];
@@ -1609,7 +1895,14 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         zoomBtn.textContent = '原尺寸';
         zoomBtn.title = '切换为原尺寸';
         zoomBtn.setAttribute('aria-pressed', 'false');
-        modeActionsEl.append(zoomBtn);
+
+        const fullscreenBtn = document.createElement('button');
+        fullscreenBtn.type = 'button';
+        fullscreenBtn.className = 'quiet-button term-preview-mode-btn';
+        fullscreenBtn.dataset.previewAction = 'fullscreen';
+        fullscreenBtn.textContent = '全屏';
+        fullscreenBtn.title = '全屏查看图片（也可双击图片）';
+        modeActionsEl.append(zoomBtn, fullscreenBtn);
 
         const canvas = document.createElement('div');
         canvas.className = 'term-preview-image-canvas';
@@ -1619,6 +1912,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         img.className = 'term-preview-img';
         img.alt = fileName;
         img.decoding = 'async';
+        img.draggable = false;
         img.src = objUrl;
 
         const updateZoomUi = (): void => {
@@ -1627,10 +1921,17 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             zoomBtn.textContent = imageZoomActual ? '适应窗口' : '原尺寸';
             zoomBtn.title = imageZoomActual ? '切换为适应窗口' : '切换为原尺寸';
             zoomBtn.setAttribute('aria-pressed', String(imageZoomActual));
+            if (imageZoomActual && contentEl) {
+                contentEl.scrollLeft = 0;
+                contentEl.scrollTop = 0;
+            }
         };
         const toggleZoom = (): void => {
             imageZoomActual = !imageZoomActual;
             updateZoomUi();
+        };
+        const openCurrentInLightbox = (): void => {
+            openImageLightbox(objUrl, fileName, img.naturalWidth, img.naturalHeight);
         };
 
         const markLoaded = (): void => {
@@ -1640,7 +1941,18 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         };
 
         zoomBtn.addEventListener('click', toggleZoom);
-        img.addEventListener('click', toggleZoom);
+        fullscreenBtn.addEventListener('click', openCurrentInLightbox);
+        img.addEventListener('click', () => {
+            if (performance.now() - drawerLastPanEndAt < 200) return;
+            if (!imageZoomActual) {
+                toggleZoom();
+            }
+        });
+        img.addEventListener('dblclick', (ev: MouseEvent) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openCurrentInLightbox();
+        });
         img.addEventListener('load', () => {
             markLoaded();
             const w = img.naturalWidth;
@@ -1980,6 +2292,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     }
 
     function closeDrawer(restoreFocus = false): void {
+        closeLightbox(false);
         if (!drawerOpen) return;
         drawerOpen = false;
         browserAbort?.abort();
@@ -2157,7 +2470,73 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         if (drawerOpen) {
             applyDrawerWidth();
         }
+        if (lightboxOpen && lightboxZoomMode === 'fit') {
+            applyLightboxZoom(false);
+        }
     });
+
+    attachGrabToPan(
+        contentEl,
+        () => viewMode === 'detail' && imageZoomActual && contentEl?.dataset.contentMode === 'image-actual',
+        ts => {
+            drawerLastPanEndAt = ts;
+        }
+    );
+
+    attachGrabToPan(
+        lightboxViewportEl,
+        () => lightboxOpen && lightboxZoomMode === 'scale',
+        ts => {
+            lightboxLastPanEndAt = ts;
+        }
+    );
+
+    lightboxImgEl?.addEventListener('load', () => {
+        if (!lightboxOpen || !lightboxImgEl) return;
+        const w = lightboxImgEl.naturalWidth;
+        const h = lightboxImgEl.naturalHeight;
+        if (w > 0 && h > 0) {
+            lightboxNaturalWidth = w;
+            lightboxNaturalHeight = h;
+            if (lightboxDimsEl) {
+                lightboxDimsEl.textContent = `${w} × ${h}`;
+                lightboxDimsEl.hidden = false;
+            }
+            applyLightboxZoom(false);
+        }
+    });
+
+    lightboxZoomOutBtn?.addEventListener('click', () => stepLightboxZoom(-1));
+    lightboxZoomInBtn?.addEventListener('click', () => stepLightboxZoom(1));
+    lightboxZoomPctBtn?.addEventListener('click', () => {
+        if (!lightboxOpen) return;
+        lightboxZoomMode = 'scale';
+        lightboxScale = 1;
+        applyLightboxZoom(true);
+    });
+    lightboxFitBtn?.addEventListener('click', () => {
+        if (!lightboxOpen) return;
+        lightboxZoomMode = 'fit';
+        applyLightboxZoom(true);
+    });
+    lightboxCloseBtn?.addEventListener('click', () => {
+        closeLightbox(true);
+    });
+    lightboxViewportEl?.addEventListener('click', (ev: MouseEvent) => {
+        if (!lightboxOpen) return;
+        if (performance.now() - lightboxLastPanEndAt < 200) return;
+        if (ev.target === lightboxImgEl) return;
+        closeLightbox(true);
+    });
+    lightboxEl?.addEventListener('wheel', (ev: WheelEvent) => {
+        if (!lightboxOpen || !(ev.ctrlKey || ev.metaKey)) return;
+        ev.preventDefault();
+        const current = lightboxZoomMode === 'fit' ? computeLightboxFitScale() : lightboxScale;
+        const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
+        lightboxZoomMode = 'scale';
+        lightboxScale = Math.max(LIGHTBOX_MIN_SCALE, Math.min(LIGHTBOX_MAX_SCALE, current * factor));
+        applyLightboxZoom(false);
+    }, { passive: false });
 
     syncBrowserModeUi();
 
@@ -2186,6 +2565,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         resizerEl.addEventListener('pointerdown', (ev: PointerEvent) => {
             if (ev.button !== 0 || !drawerOpen) return;
             ev.preventDefault();
+            host.onDrawerGeometryStart(false);
             activeDragPointerId = ev.pointerId;
             dragStartX = ev.clientX;
             dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
@@ -2205,13 +2585,13 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             const nextWidth = clampPreviewWidth(dragStartWidth + deltaX);
             savePersistedWidth(nextWidth);
             drawerEl.style.setProperty('--term-preview-width', `${nextWidth}px`);
-            host.onDrawerGeometryDrag();
         });
 
         resizerEl.addEventListener('pointerup', finishDrag);
         resizerEl.addEventListener('pointercancel', finishDrag);
 
         resizerEl.addEventListener('dblclick', () => {
+            host.onDrawerGeometryStart(false);
             savePersistedWidth(null);
             applyDrawerWidth();
             host.onDrawerGeometryChange(true);
@@ -2220,6 +2600,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         resizerEl.addEventListener('keydown', (ev: KeyboardEvent) => {
             if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
             ev.preventDefault();
+            host.onDrawerGeometryStart(false);
             const current = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
             const delta = ev.key === 'ArrowLeft' ? 24 : -24;
             const nextWidth = clampPreviewWidth(current + delta);
@@ -2246,7 +2627,19 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         }
         const imageFile = extractClipboardImageFile(ev.clipboardData);
-        if (!imageFile) return;
+        if (!imageFile) {
+            if (
+                target instanceof HTMLTextAreaElement
+                && target.classList.contains('xterm-helper-textarea')
+            ) {
+                window.setTimeout(() => {
+                    if (target.isConnected) {
+                        target.value = '';
+                    }
+                }, 0);
+            }
+            return;
+        }
 
         ev.preventDefault();
         ev.stopPropagation();
@@ -2312,8 +2705,85 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         void handleClipboardImageFile(imageFile);
     });
 
+    interface PendingArtifactBatch {
+        cwd: string | null;
+        paths: Set<string>;
+        timer: number;
+    }
+
+    const pendingArtifactBatches = new Map<string, PendingArtifactBatch>();
+    const closedSessionIds = new Set<string>();
+
+    function hasMatchingPastedArtifact(sessionId: string, candidatePath: string): boolean {
+        const list = sessionArtifacts.get(sessionId);
+        if (!list || list.length === 0) return false;
+        const base = basenameOf(candidatePath);
+        if (!base) return false;
+        const isBare = !candidatePath.includes('/');
+        const isClip = isClipboardImagePath(candidatePath);
+        return list.some(item =>
+            item.source === 'pasted'
+            && item.name === base
+            && (isBare || isClip || item.path === candidatePath)
+        );
+    }
+
+    function hasExistingArtifact(sessionId: string, candidatePath: string, cwd: string | null): boolean {
+        const list = sessionArtifacts.get(sessionId);
+        if (!list || list.length === 0) return false;
+        const resolved = resolveArtifactPath(candidatePath, cwd);
+        return list.some(item => item.id === resolved || item.path === resolved);
+    }
+
+    async function flushArtifactStatBatch(sessionId: string): Promise<void> {
+        const batch = pendingArtifactBatches.get(sessionId);
+        if (!batch) return;
+        batch.timer = 0;
+        const paths = Array.from(batch.paths).slice(0, ARTIFACT_STAT_MAX_BATCH);
+        const cwd = batch.cwd;
+        for (const p of paths) {
+            batch.paths.delete(p);
+        }
+        if (batch.paths.size === 0) {
+            pendingArtifactBatches.delete(sessionId);
+        } else {
+            batch.timer = window.setTimeout(() => {
+                void flushArtifactStatBatch(sessionId);
+            }, ARTIFACT_STAT_DEBOUNCE_MS);
+        }
+
+        if (paths.length === 0 || closedSessionIds.has(sessionId) || host.isRemoteMode()) return;
+        const api = host.getApi();
+        if (!api) return;
+
+        try {
+            const resp = await api<TerminalFilesStatResponse>('/api/terminal/files-stat', {
+                paths,
+                cwd,
+            });
+            if (closedSessionIds.has(sessionId)) return;
+            const existing = Array.isArray(resp?.existing) ? resp.existing : [];
+            for (const item of existing) {
+                if (!item?.path) continue;
+                if (hasMatchingPastedArtifact(sessionId, item.path)) continue;
+                upsertSessionArtifact(sessionId, {
+                    path: item.path,
+                    baseCwd: cwd,
+                    name: item.name || basenameOf(item.path),
+                    source: 'output',
+                    size: typeof item.size === 'number' ? item.size : undefined,
+                });
+            }
+        } catch {
+            // Silently ignore transient stat errors; never insert unverified ghost artifacts.
+        }
+    }
+
     return {
         isOpen: () => drawerOpen && host.hasSessions() && !host.isRemoteMode(),
+        isLightboxOpen: () => lightboxOpen,
+        closeLightbox,
+        zoomLightbox,
         open: openDrawer,
         close: closeDrawer,
         toggle: toggleDrawer,
@@ -2331,6 +2801,12 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         },
         onSessionClosed(sessionId: string): void {
+            closedSessionIds.add(sessionId);
+            const batch = pendingArtifactBatches.get(sessionId);
+            if (batch) {
+                window.clearTimeout(batch.timer);
+                pendingArtifactBatches.delete(sessionId);
+            }
             const viewingClosedSession = currentDetailSessionId === sessionId && viewMode === 'detail';
             revokeSessionObjectUrls(sessionId);
             const list = sessionArtifacts.get(sessionId);
@@ -2349,16 +2825,28 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         },
         recordTerminalOutputLine(sessionId: string, strippedLine: string, cwd: string | null): void {
-            if (!sessionId || !strippedLine) return;
+            if (!sessionId || !strippedLine || host.isRemoteMode()) return;
+            closedSessionIds.delete(sessionId);
             const found = detectTerminalFilePaths(strippedLine);
             if (!found.length) return;
+            let batch = pendingArtifactBatches.get(sessionId);
             for (const match of found) {
                 if (isNoisyOutputArtifactPath(match.path)) continue;
-                upsertSessionArtifact(sessionId, {
-                    path: match.path,
-                    baseCwd: cwd,
-                    source: 'output',
-                });
+                if (hasMatchingPastedArtifact(sessionId, match.path)) continue;
+                if (hasExistingArtifact(sessionId, match.path, cwd)) continue;
+                if (!batch) {
+                    batch = { cwd, paths: new Set<string>(), timer: 0 };
+                    pendingArtifactBatches.set(sessionId, batch);
+                }
+                batch.cwd = cwd ?? batch.cwd;
+                if (batch.paths.size < ARTIFACT_STAT_MAX_BATCH * 2) {
+                    batch.paths.add(match.path);
+                }
+            }
+            if (batch && batch.paths.size > 0 && !batch.timer) {
+                batch.timer = window.setTimeout(() => {
+                    void flushArtifactStatBatch(sessionId);
+                }, ARTIFACT_STAT_DEBOUNCE_MS);
             }
         },
         syncRemoteMode(isRemote: boolean): void {
@@ -2387,6 +2875,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         },
         onWorkspaceHide(): void {
+            closeLightbox(false);
             clearStageDropHighlight();
             browserAbort?.abort();
             detailAbort?.abort();

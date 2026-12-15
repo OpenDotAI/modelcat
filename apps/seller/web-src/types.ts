@@ -286,6 +286,7 @@ export interface TerminalSessionSummary {
   updated_at?: number | string;
   last_output_at?: string;
   unread_since?: string | number | null;
+  kitty_keyboard_active?: boolean;
   [key: string]: unknown;
 }
 
@@ -393,7 +394,9 @@ export interface ModelcatTerminal {
   releasePointerSelection?(): void;
   setShortcutsConfig?(rawConfig: unknown): void;
   setTerminalDefaultProxy?(enabled: boolean): void;
-  handleShortcutAction?(action: string, opts?: { tabIndex?: number }): void;
+  setFontSize?(size: unknown, opts?: { broadcast?: boolean }): void;
+  handleShortcutAction?(action: string, opts?: { tabIndex?: number; dir?: string }): void;
+  focusActive?(): void;
   estimateSize?(targetSlotIndex?: number | null): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
@@ -491,6 +494,7 @@ export interface XtermTerminal {
   cols: number;
   rows: number;
   options: Record<string, unknown>;
+  textarea?: HTMLTextAreaElement;
   buffer?: XtermBuffer;
   open(parent: HTMLElement): void;
   loadAddon(addon: unknown): void;
@@ -507,6 +511,7 @@ export interface XtermTerminal {
   hasSelection(): boolean;
   onData(listener: (data: string) => void): XtermDisposable;
   onResize(listener: (size: { cols: number; rows: number }) => void): XtermDisposable;
+  onScroll?(listener: (viewportY: number) => void): XtermDisposable;
   onTitleChange?(listener: (title: string) => void): XtermDisposable;
   attachCustomKeyEventHandler?(handler: (event: KeyboardEvent) => boolean): void;
   registerLinkProvider?(linkProvider: XtermLinkProvider): XtermDisposable;
