@@ -13,9 +13,14 @@ import type {
 import {
     createTerminalFileLinkProvider,
     createTerminalPreviewController,
+    detectTerminalFilePaths,
     stripAnsiForPathScan,
     type TerminalPreviewController,
 } from './terminal-preview';
+import {
+    attachTerminalImeController,
+    type TerminalImeController,
+} from './terminal-ime';
 import {
     TERMINAL_FONT_SIZE_DEFAULT,
     clampTerminalFontSize,
@@ -152,6 +157,7 @@ interface TabEntry {
     term: XtermTerminal | null;
     fitAddon: XtermFitAddon | null;
     ws: WebSocket | null;
+    wsConnectTimer: number;
     connecting: boolean;
     hasConnectedOnce: boolean;
     suspended: boolean;
@@ -159,6 +165,8 @@ interface TabEntry {
     reconnectTimer: number;
     stableOpenTimer: number;
     reconnectAttempts: number;
+    imeController: TerminalImeController | null;
+    cleanupListeners: (() => void) | null;
     pendingInput: string[];
     pendingInputBytes: number;
     pendingInputOverflow: boolean;
@@ -374,6 +382,210 @@ function asApiError(err: unknown): ApiErrorLike {
 function errorMessage(err: unknown): string {
     const info = asApiError(err);
     return info.message || String(err);
+}
+
+interface XtermCoreBufferCell {
+    hasExtendedAttrs?(): boolean;
+    extended?: { urlId?: number };
+}
+
+interface XtermCoreBufferLine {
+    loadCell?(x: number, cell: XtermCoreBufferCell): void;
+}
+
+interface XtermCoreAccess {
+    screenElement?: HTMLElement;
+    coreMouseService?: { areMouseEventsActive?: boolean };
+    _mouseService?: {
+        getCoords?(
+            ev: MouseEvent,
+            element: HTMLElement,
+            cols: number,
+            rows: number
+        ): [number, number] | undefined;
+    };
+    _bufferService?: {
+        buffer?: {
+            lines?: { get?(index: number): XtermCoreBufferLine | undefined };
+            getNullCell?(): XtermCoreBufferCell;
+        };
+    };
+    _oscLinkService?: {
+        getLinkData?(linkId: number): { uri?: string } | undefined;
+    };
+}
+
+interface ResolvedTerminalLink {
+    kind: 'url' | 'file';
+    target: string;
+}
+
+const TERMINAL_WEB_LINK_RE = /(https?|HTTPS?):\/\/[^\s"'!*(){}|\\^<>`]*[^\s"':,.!?{}|\\^~[\]`()<>]/g;
+
+function isXtermMouseTrackingActive(term: XtermTerminal): boolean {
+    const core = (term as unknown as { _core?: XtermCoreAccess })._core;
+    if (core?.coreMouseService?.areMouseEventsActive) return true;
+    if (term.modes?.mouseTrackingMode && term.modes.mouseTrackingMode !== 'none') return true;
+    return Boolean(term.element?.classList.contains('enable-mouse-events'));
+}
+
+function getBufferCoordsFromMouseEvent(
+    term: XtermTerminal,
+    paneInnerEl: HTMLElement,
+    ev: MouseEvent
+): { col: number; bufferRow: number } | null {
+    const active = term.buffer?.active;
+    if (!active || term.cols <= 0 || term.rows <= 0) return null;
+    const core = (term as unknown as { _core?: XtermCoreAccess })._core;
+    const screenEl = core?.screenElement ?? paneInnerEl.querySelector<HTMLElement>('.xterm-screen');
+    if (!screenEl) return null;
+    const coords = core?._mouseService?.getCoords?.(ev, screenEl, term.cols, term.rows);
+    let col0: number;
+    let row0: number;
+    if (coords && Number.isFinite(coords[0]) && Number.isFinite(coords[1])) {
+        col0 = Math.max(0, Math.min(term.cols - 1, coords[0] - 1));
+        row0 = Math.max(0, Math.min(term.rows - 1, coords[1] - 1));
+    } else {
+        const rect = screenEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        col0 = Math.max(0, Math.min(term.cols - 1, Math.floor(((ev.clientX - rect.left) / rect.width) * term.cols)));
+        row0 = Math.max(0, Math.min(term.rows - 1, Math.floor(((ev.clientY - rect.top) / rect.height) * term.rows)));
+    }
+    return { col: col0, bufferRow: active.viewportY + row0 };
+}
+
+function mapJoinedOffsetToBufferPos(
+    term: XtermTerminal,
+    startLine: number,
+    startCol: number,
+    offset: number
+): [number, number] {
+    const active = term.buffer?.active;
+    if (!active) return [-1, -1];
+    const cell = active.getNullCell();
+    let lineIdx = startLine;
+    let col = startCol;
+    let remaining = offset;
+    while (remaining > 0) {
+        const line = active.getLine(lineIdx);
+        if (!line) return [-1, -1];
+        for (let x = col; x < line.length; x++) {
+            line.getCell(x, cell);
+            const chars = cell.getChars();
+            if (cell.getWidth()) {
+                remaining -= chars.length || 1;
+                if (x === line.length - 1 && chars === '') {
+                    const nextLine = active.getLine(lineIdx + 1);
+                    if (nextLine && nextLine.isWrapped) {
+                        nextLine.getCell(0, cell);
+                        if (cell.getWidth() === 2) remaining += 1;
+                    }
+                }
+            }
+            if (remaining < 0) return [lineIdx, x];
+            if (remaining === 0) return [lineIdx, x + 1];
+        }
+        lineIdx += 1;
+        col = 0;
+    }
+    return [lineIdx, col];
+}
+
+function isCellInRange(
+    row: number,
+    col: number,
+    sRow: number,
+    sCol: number,
+    eRow: number,
+    eCol: number
+): boolean {
+    if (row < sRow || row > eRow) return false;
+    if (row === sRow && col < sCol) return false;
+    if (row === eRow && col >= eCol) return false;
+    return true;
+}
+
+function resolveTerminalLinkAtPointer(
+    term: XtermTerminal,
+    paneInnerEl: HTMLElement,
+    ev: MouseEvent
+): ResolvedTerminalLink | null {
+    const pos = getBufferCoordsFromMouseEvent(term, paneInnerEl, ev);
+    if (!pos) return null;
+    const { col, bufferRow } = pos;
+
+    // 1. Check OSC 8 hyperlink directly on the clicked cell
+    const core = (term as unknown as { _core?: XtermCoreAccess })._core;
+    const rawBuf = core?._bufferService?.buffer;
+    const rawLine = rawBuf?.lines?.get?.(bufferRow);
+    const cellData = rawBuf?.getNullCell?.();
+    if (rawLine?.loadCell && cellData) {
+        rawLine.loadCell(col, cellData);
+        const urlId = cellData.hasExtendedAttrs?.() ? cellData.extended?.urlId : 0;
+        if (urlId) {
+            const uri = core?._oscLinkService?.getLinkData?.(urlId)?.uri?.trim();
+            if (uri && /^https?:\/\//i.test(uri)) {
+                return { kind: 'url', target: uri };
+            }
+        }
+    }
+
+    // 2. Gather wrapped buffer lines around bufferRow for plain URL / file path detection
+    const active = term.buffer?.active;
+    const curLine = active?.getLine(bufferRow);
+    if (!active || !curLine) return null;
+    const lines: string[] = [];
+    let startLine = bufferRow;
+    const curText = curLine.translateToString(true);
+    if (curLine.isWrapped && curText[0] !== ' ') {
+        let up = bufferRow;
+        let budget = 0;
+        let prev = active.getLine(--up);
+        while (prev && budget < 2048) {
+            const s = prev.translateToString(true);
+            budget += s.length;
+            lines.push(s);
+            startLine = up;
+            if (!prev.isWrapped || s.includes(' ')) break;
+            prev = active.getLine(--up);
+        }
+        lines.reverse();
+    }
+    lines.push(curText);
+    let down = bufferRow;
+    let budget = 0;
+    let next = active.getLine(++down);
+    while (next && next.isWrapped && budget < 2048) {
+        const s = next.translateToString(true);
+        budget += s.length;
+        lines.push(s);
+        if (s.includes(' ')) break;
+        next = active.getLine(++down);
+    }
+    const joined = lines.join('');
+
+    // 2a. Plain http(s):// URLs
+    TERMINAL_WEB_LINK_RE.lastIndex = 0;
+    let urlMatch: RegExpExecArray | null;
+    while ((urlMatch = TERMINAL_WEB_LINK_RE.exec(joined)) !== null) {
+        const uri = urlMatch[0];
+        const [sRow, sCol] = mapJoinedOffsetToBufferPos(term, startLine, 0, urlMatch.index);
+        const [eRow, eCol] = mapJoinedOffsetToBufferPos(term, sRow, sCol, uri.length);
+        if (sRow >= 0 && eRow >= 0 && isCellInRange(bufferRow, col, sRow, sCol, eRow, eCol)) {
+            return { kind: 'url', target: uri };
+        }
+    }
+
+    // 2b. File paths
+    for (const item of detectTerminalFilePaths(joined)) {
+        const [sRow, sCol] = mapJoinedOffsetToBufferPos(term, startLine, 0, item.index);
+        const [eRow, eCol] = mapJoinedOffsetToBufferPos(term, sRow, sCol, item.length);
+        if (sRow >= 0 && eRow >= 0 && isCellInRange(bufferRow, col, sRow, sCol, eRow, eCol)) {
+            return { kind: 'file', target: item.path };
+        }
+    }
+
+    return null;
 }
 
 function initTerminal(): void {
@@ -1004,6 +1216,30 @@ function initTerminal(): void {
         }
     }
 
+    function requestGuestFrameFocus(): void {
+        if (document.hasFocus()) return;
+        window.focus();
+        if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'focus-guest' }, '*');
+        }
+    }
+
+    function focusTerminalEntry(tab: TabEntry | null | undefined): void {
+        if (!tab || tab.disposed || !isPageVisible) return;
+        requestGuestFrameFocus();
+        tab.term?.focus();
+    }
+
+    function openTerminalExternalUrl(uri: string): void {
+        const trimmed = String(uri || '').trim();
+        if (!/^https?:\/\//i.test(trimmed)) return;
+        if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'open-external-url', url: trimmed }, '*');
+        } else {
+            window.open(trimmed, '_blank', 'noopener,noreferrer');
+        }
+    }
+
     function jumpToSession(sessionId: string): void {
         if (!tabs.has(sessionId)) return;
         if (jumpPaletteOpen) {
@@ -1018,10 +1254,7 @@ function initTerminal(): void {
         selectSession(sessionId, true);
         acknowledgeSession(sessionId);
         requestAnimationFrame(() => {
-            const tab = tabs.get(sessionId);
-            if (!tab || tab.disposed) return;
-            if (!document.hasFocus()) window.focus();
-            tab.term?.focus();
+            focusTerminalEntry(tabs.get(sessionId));
         });
     }
 
@@ -1605,6 +1838,21 @@ function initTerminal(): void {
         }
     }
 
+    const PIN_BOTTOM_WINDOW_MS = 1200;
+    const WS_CONNECT_TIMEOUT_MS = 6000;
+
+    function pinTabToBottom(tab: TabEntry | null | undefined): void {
+        if (!tab || tab.disposed || !tab.term) return;
+        tab.term.scrollToBottom();
+        const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+        if (viewportEl) {
+            const maxScrollTop = Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight);
+            if (maxScrollTop - viewportEl.scrollTop > 1) {
+                viewportEl.scrollTop = maxScrollTop;
+            }
+        }
+    }
+
     function applyPostGeometryPinAndFit(forceResize: boolean, forceFocusedBottom = false): void {
         if (!isPageVisible) return;
         const focusedId = getFocusedSessionIdForPreview();
@@ -1617,16 +1865,21 @@ function initTerminal(): void {
                 || isTerminalAtBottom(tab.term, 2);
             tab.wasAtBottomBeforeGeometry = false;
             if (shouldPin) {
-                tab.pinBottomUntil = Math.max(tab.pinBottomUntil, now + 450);
+                tab.pinBottomUntil = Math.max(tab.pinBottomUntil, now + PIN_BOTTOM_WINDOW_MS);
             }
         }
         fitVisibleTabs(forceResize, true);
-        for (const sid of displayedSessionIds()) {
-            const tab = tabs.get(sid);
-            if (tab && !tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
-                tab.term.scrollToBottom();
+        const pinDisplayed = (): void => {
+            const ts = performance.now();
+            for (const sid of displayedSessionIds()) {
+                const tab = tabs.get(sid);
+                if (tab && !tab.disposed && tab.term && tab.pinBottomUntil > ts) {
+                    pinTabToBottom(tab);
+                }
             }
-        }
+        };
+        pinDisplayed();
+        requestAnimationFrame(pinDisplayed);
     }
 
     function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
@@ -1707,11 +1960,11 @@ function initTerminal(): void {
             tab.lastFontSize = currentTermFontSize;
 
             if (didResize && wasAtBottom) {
-                tab.pinBottomUntil = Math.max(tab.pinBottomUntil, performance.now() + 450);
-                tab.term.scrollToBottom();
+                tab.pinBottomUntil = Math.max(tab.pinBottomUntil, performance.now() + PIN_BOTTOM_WINDOW_MS);
+                pinTabToBottom(tab);
                 requestAnimationFrame(() => {
                     if (!tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
-                        tab.term.scrollToBottom();
+                        pinTabToBottom(tab);
                     }
                 });
             }
@@ -1860,6 +2113,11 @@ function initTerminal(): void {
                 scrollback: 5000,
                 macOptionIsMeta: false,
                 theme: xtermTheme(),
+                linkHandler: {
+                    activate: (_event: MouseEvent, uri: string) => {
+                        openTerminalExternalUrl(uri);
+                    },
+                },
             })
             : null;
 
@@ -1871,12 +2129,7 @@ function initTerminal(): void {
             }
             if (WebLinksCtor) {
                 const linksAddon = new WebLinksCtor((_event, uri) => {
-                    if (!/^https?:\/\//i.test(uri)) return;
-                    if (window.parent && window.parent !== window) {
-                        window.parent.postMessage({ type: 'open-external-url', url: uri }, '*');
-                    } else {
-                        window.open(uri, '_blank', 'noopener,noreferrer');
-                    }
+                    openTerminalExternalUrl(uri);
                 });
                 term.loadAddon(linksAddon);
             }
@@ -1891,6 +2144,7 @@ function initTerminal(): void {
             term,
             fitAddon,
             ws: null,
+            wsConnectTimer: 0,
             connecting: false,
             hasConnectedOnce: false,
             suspended: false,
@@ -1898,6 +2152,8 @@ function initTerminal(): void {
             reconnectTimer: 0,
             stableOpenTimer: 0,
             reconnectAttempts: 0,
+            imeController: null,
+            cleanupListeners: null,
             pendingInput: [],
             pendingInputBytes: 0,
             pendingInputOverflow: false,
@@ -1919,9 +2175,14 @@ function initTerminal(): void {
         };
 
         if (term) {
+            const tabListenersAbort = new AbortController();
+            const tabSignal = tabListenersAbort.signal;
+            entry.cleanupListeners = () => tabListenersAbort.abort();
+
             // Smooth Shift+Enter, Cmd+C / Cmd+V / Cmd+W / Cmd+1..9, and customizable shortcuts while preserving IME & Ctrl+key codes.
             term.attachCustomKeyEventHandler?.(ev => {
                 if (ev.type !== 'keydown') return true;
+                entry.imeController?.beforeCustomKeyEvent(ev);
                 if (ev.isComposing || ev.keyCode === 229) return true;
 
                 if (ev.key === 'Enter' && ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
@@ -2031,32 +2292,88 @@ function initTerminal(): void {
             });
 
             // Cancel bottom-pin immediately if the user explicitly scrolls up.
+            const cancelBottomPin = (): void => {
+                entry.pinBottomUntil = 0;
+                entry.wasAtBottomBeforeGeometry = false;
+            };
+
             paneInnerEl.addEventListener('wheel', (ev: WheelEvent) => {
-                if (ev.deltaY < 0) {
-                    entry.pinBottomUntil = 0;
-                    entry.wasAtBottomBeforeGeometry = false;
-                }
-            }, { passive: true, capture: true });
+                if (ev.deltaY < 0) cancelBottomPin();
+            }, { passive: true, capture: true, signal: tabSignal });
 
             paneInnerEl.addEventListener('keydown', (ev: KeyboardEvent) => {
                 if (ev.key === 'PageUp' || (ev.key === 'Home' && ev.shiftKey)) {
-                    entry.pinBottomUntil = 0;
-                    entry.wasAtBottomBeforeGeometry = false;
+                    cancelBottomPin();
                 }
-            }, true);
+            }, { capture: true, signal: tabSignal });
+
+            const viewportEl = paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+            viewportEl?.addEventListener('pointerdown', (ev: PointerEvent) => {
+                const rect = viewportEl.getBoundingClientRect();
+                const scrollbarWidth = Math.max(16, viewportEl.offsetWidth - viewportEl.clientWidth);
+                if (ev.clientX >= rect.right - scrollbarWidth && ev.clientX <= rect.right) {
+                    cancelBottomPin();
+                }
+            }, { capture: true, passive: true, signal: tabSignal });
 
             let pinScrolling = false;
-            term.onScroll?.(() => {
+            const enforceBottomPinIfNeeded = (): void => {
                 if (pinScrolling || entry.disposed) return;
-                if (entry.pinBottomUntil > performance.now() && !isTerminalAtBottom(term, 1)) {
+                const lockDuringGeometry = isGeometrySuspended() && entry.wasAtBottomBeforeGeometry;
+                const lockAfterGeometry = entry.pinBottomUntil > performance.now();
+                if (!lockDuringGeometry && !lockAfterGeometry) return;
+                const maxScrollTop = viewportEl
+                    ? Math.max(0, viewportEl.scrollHeight - viewportEl.clientHeight)
+                    : 0;
+                const driftedViewport = Boolean(viewportEl && maxScrollTop - viewportEl.scrollTop > 2);
+                if (!isTerminalAtBottom(term, 1) || driftedViewport) {
                     pinScrolling = true;
                     try {
-                        term.scrollToBottom();
+                        pinTabToBottom(entry);
                     } finally {
                         pinScrolling = false;
                     }
                 }
-            });
+            };
+
+            term.onScroll?.(enforceBottomPinIfNeeded);
+            // xterm.js Viewport._handleScroll updates ydisp with suppressScrollEvent:true,
+            // bypassing term.onScroll during drawer/splitter resizes; listen directly on .xterm-viewport.
+            viewportEl?.addEventListener('scroll', enforceBottomPinIfNeeded, { passive: true, signal: tabSignal });
+
+            // Cmd+Click (macOS) / Ctrl+Click (non-Mac) link activation even when a TUI enables mouse tracking (?1000h..1006h).
+            let pendingCmdLink: { kind: 'url' | 'file'; target: string; x: number; y: number } | null = null;
+            paneInnerEl.addEventListener('mousedown', (ev: MouseEvent) => {
+                pendingCmdLink = null;
+                if (ev.button !== 0 || ev.altKey) return;
+                const isModClick = isMac ? (ev.metaKey && !ev.ctrlKey) : (ev.ctrlKey && !ev.metaKey);
+                if (!isModClick || !isXtermMouseTrackingActive(term)) return;
+                const resolved = resolveTerminalLinkAtPointer(term, paneInnerEl, ev);
+                if (!resolved) return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                focusTerminalEntry(entry);
+                pendingCmdLink = { kind: resolved.kind, target: resolved.target, x: ev.clientX, y: ev.clientY };
+                const onMouseUp = (upEv: MouseEvent): void => {
+                    window.removeEventListener('mouseup', onMouseUp, true);
+                    const pending = pendingCmdLink;
+                    pendingCmdLink = null;
+                    if (!pending || entry.disposed) return;
+                    if (Math.hypot(upEv.clientX - pending.x, upEv.clientY - pending.y) > 6) return;
+                    upEv.preventDefault();
+                    upEv.stopPropagation();
+                    if (pending.kind === 'url') {
+                        openTerminalExternalUrl(pending.target);
+                    } else {
+                        void previewController?.openFilePath(pending.target, entry.session.cwd ?? null, {
+                            sessionId: entry.id,
+                            returnTab: 'artifacts',
+                            recordArtifact: true,
+                        });
+                    }
+                };
+                window.addEventListener('mouseup', onMouseUp, true);
+            }, { capture: true, signal: tabSignal });
 
             paneEl.addEventListener('pointerdown', ev => {
                 if (
@@ -2072,18 +2389,20 @@ function initTerminal(): void {
                 }
                 acknowledgeSession(entry.id);
                 if (targetInXterm) {
-                    // xterm.js handles focus on mousedown naturally; avoid synchronous focus churn
-                    // during pointerdown in macOS WKWebView that can disrupt click/mouseup delivery.
+                    // xterm.js handles focus on mousedown naturally; when guest iframe lacks OS focus,
+                    // ask the host to focus the iframe and ensure xterm regains focus next frame.
                     if (!document.hasFocus()) {
-                        window.focus();
+                        requestGuestFrameFocus();
+                        requestAnimationFrame(() => {
+                            if (!entry.disposed && isPageVisible && activeSessionId === entry.id) {
+                                entry.term?.focus();
+                            }
+                        });
                     }
                     return;
                 }
-                if (!document.hasFocus()) {
-                    window.focus();
-                }
-                entry.term?.focus();
-            });
+                focusTerminalEntry(entry);
+            }, { signal: tabSignal });
 
             term.registerLinkProvider?.(
                 createTerminalFileLinkProvider(term, rawPath => {
@@ -2095,80 +2414,12 @@ function initTerminal(): void {
                 })
             );
 
-            // WKWebView IME fallback: macOS Chinese Pinyin emits single-shot full-width punctuation
-            // (e.g. `？`, `！`, `，`) via `input` (`inputType: 'insertText'`, `composed: true`) after
-            // keydown without compositionstart/end, which xterm.js `_inputEvent` drops. Also reset
-            // leaked composition state on blur so Pinyin IME never gets stuck across pane switches.
-            let xtermEmittedInTurn = false;
-            let xtermEmittedText = '';
-            let isTextareaComposing = false;
-            let lastCompositionEndAt = 0;
-
-            paneInnerEl.addEventListener('keydown', () => {
-                xtermEmittedInTurn = false;
-                xtermEmittedText = '';
-            }, true);
-
-            term.onData(data => {
-                const chunk = String(data || '');
-                if (!chunk) return;
-                xtermEmittedInTurn = true;
-                xtermEmittedText = chunk;
-                sendTerminalInputChunk(entry, chunk);
+            entry.imeController = attachTerminalImeController({
+                term,
+                paneInnerEl,
+                isDisposed: () => entry.disposed,
+                sendInput: chunk => sendTerminalInputChunk(entry, chunk),
             });
-
-            const ta = term.textarea ?? paneInnerEl.querySelector<HTMLTextAreaElement>('textarea.xterm-helper-textarea');
-            if (ta) {
-                ta.addEventListener('compositionstart', () => {
-                    isTextareaComposing = true;
-                });
-                ta.addEventListener('compositionend', () => {
-                    isTextareaComposing = false;
-                    lastCompositionEndAt = performance.now();
-                    window.setTimeout(() => {
-                        if (!isTextareaComposing && !entry.disposed && ta.isConnected) {
-                            ta.value = '';
-                        }
-                    }, 20);
-                });
-                ta.addEventListener('blur', () => {
-                    if (isTextareaComposing) {
-                        isTextareaComposing = false;
-                        lastCompositionEndAt = performance.now();
-                        try {
-                            ta.dispatchEvent(new CompositionEvent('compositionend', { data: '' }));
-                        } catch {
-                            // Ignore synthetic CompositionEvent failure
-                        }
-                    }
-                    ta.value = '';
-                });
-                ta.addEventListener('input', (ev: Event) => {
-                    const inputEv = ev as InputEvent;
-                    if (inputEv.inputType !== 'insertText') return;
-                    const text = typeof inputEv.data === 'string' ? inputEv.data : '';
-                    if (!text || isTextareaComposing) return;
-                    if (performance.now() - lastCompositionEndAt <= 30) return;
-
-                    const alreadyEmitted = xtermEmittedInTurn && xtermEmittedText === text;
-                    xtermEmittedInTurn = false;
-                    xtermEmittedText = '';
-                    if (alreadyEmitted) return;
-
-                    queueMicrotask(() => {
-                        if (entry.disposed || isTextareaComposing) return;
-                        if (xtermEmittedInTurn && xtermEmittedText === text) {
-                            xtermEmittedInTurn = false;
-                            xtermEmittedText = '';
-                            return;
-                        }
-                        sendTerminalInputChunk(entry, text);
-                        if (ta.isConnected) ta.value = '';
-                        xtermEmittedInTurn = false;
-                        xtermEmittedText = '';
-                    });
-                });
-            }
         }
 
         tabs.set(session.id, entry);
@@ -2213,6 +2464,8 @@ function initTerminal(): void {
     }
 
     function suspendTabWs(tab: TabEntry): void {
+        window.clearTimeout(tab.wsConnectTimer);
+        tab.wsConnectTimer = 0;
         window.clearTimeout(tab.reconnectTimer);
         tab.reconnectTimer = 0;
         window.clearTimeout(tab.stableOpenTimer);
@@ -2304,6 +2557,8 @@ function initTerminal(): void {
         if (tab.ws && (tab.ws.readyState === WebSocket.OPEN || tab.ws.readyState === WebSocket.CONNECTING)) {
             return;
         }
+        window.clearTimeout(tab.wsConnectTimer);
+        tab.wsConnectTimer = 0;
         window.clearTimeout(tab.reconnectTimer);
         tab.reconnectTimer = 0;
         window.clearTimeout(tab.stableOpenTimer);
@@ -2323,7 +2578,21 @@ function initTerminal(): void {
             ws.binaryType = 'arraybuffer';
             tab.ws = ws;
 
+            tab.wsConnectTimer = window.setTimeout(() => {
+                tab.wsConnectTimer = 0;
+                if (tab.disposed || tab.ws !== ws) return;
+                if (ws.readyState === WebSocket.CONNECTING) {
+                    tab.ws = null;
+                    try { ws.close(); } catch { /* ignore */ }
+                    if (!tab.suspended) {
+                        scheduleReconnect(tab);
+                    }
+                }
+            }, WS_CONNECT_TIMEOUT_MS);
+
             ws.addEventListener('open', () => {
+                window.clearTimeout(tab.wsConnectTimer);
+                tab.wsConnectTimer = 0;
                 if (tab.disposed || !shouldStreamTab(tab) || tab.ws !== ws) {
                     ws.close();
                     return;
@@ -2375,7 +2644,7 @@ function initTerminal(): void {
                         }
                         tab.term?.write(bytes, () => {
                             if (!tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
-                                tab.term.scrollToBottom();
+                                pinTabToBottom(tab);
                             }
                         });
                         if (!isPageVisible || !isWindowVisible() || !isTabDisplayed(tab.id)) {
@@ -2433,6 +2702,8 @@ function initTerminal(): void {
             });
 
             ws.addEventListener('close', () => {
+                window.clearTimeout(tab.wsConnectTimer);
+                tab.wsConnectTimer = 0;
                 window.clearTimeout(tab.stableOpenTimer);
                 tab.stableOpenTimer = 0;
                 if (tab.ws === ws) tab.ws = null;
@@ -2456,11 +2727,17 @@ function initTerminal(): void {
         const tab = tabs.get(id);
         if (!tab) return;
         tab.disposed = true;
+        window.clearTimeout(tab.wsConnectTimer);
+        tab.wsConnectTimer = 0;
         window.clearTimeout(tab.reconnectTimer);
         window.clearTimeout(tab.stableOpenTimer);
         window.clearTimeout(tab.outputLineFlushTimer);
         tab.outputLineFlushTimer = 0;
         tab.outputLineBuf = '';
+        tab.imeController?.dispose();
+        tab.imeController = null;
+        tab.cleanupListeners?.();
+        tab.cleanupListeners = null;
         if (tab.ws) {
             try { tab.ws.close(); } catch { /* ignore */ }
             tab.ws = null;
@@ -2475,32 +2752,11 @@ function initTerminal(): void {
         previewController?.onSessionClosed(id);
     }
 
-    function parkAllPanes(): void {
-        for (const tab of tabs.values()) {
-            if (tab.paneEl.parentElement !== parkingEl) {
-                parkingEl.append(tab.paneEl);
-            }
-            tab.paneEl.hidden = true;
-        }
-        for (const node of slotNodes) {
-            node.mountedSessionId = null;
-        }
-    }
-
-    function clearGridNodes(): void {
-        parkAllPanes();
-        stageEl.replaceChildren();
-        slotNodes = [];
-        splitterNodes = [];
-        builtGridCols = 0;
-        builtGridRows = 0;
-    }
-
     function applyGridTrackTemplates(): void {
         const def = currentPresetDef();
         if (def.cols * def.rows <= 1) {
-            stageEl.style.removeProperty('grid-template-columns');
-            stageEl.style.removeProperty('grid-template-rows');
+            stageEl.style.gridTemplateColumns = 'minmax(0, 1fr)';
+            stageEl.style.gridTemplateRows = 'minmax(0, 1fr)';
             return;
         }
         if (zoomedSlotIndex !== null) {
@@ -2533,6 +2789,7 @@ function initTerminal(): void {
     }
 
     function resetWeightsToEqual(): void {
+        captureDisplayedBottomState(false);
         const def = currentPresetDef();
         colWeights = equalWeights(def.cols);
         rowWeights = equalWeights(def.rows);
@@ -2540,7 +2797,7 @@ function initTerminal(): void {
         applyGridTrackTemplates();
         renderLayoutMenuState();
         if (isPageVisible) {
-            requestAnimationFrame(() => fitVisibleTabs(true, true));
+            requestAnimationFrame(() => applyPostGeometryPinAndFit(true, false));
         }
     }
 
@@ -2589,7 +2846,10 @@ function initTerminal(): void {
             splitter.el.dataset.dragging = 'true';
             document.documentElement.dataset.termResizing = splitter.kind;
 
+            let dragFinished = false;
+
             const onPointerMove = (moveEv: PointerEvent): void => {
+                if (dragFinished) return;
                 let changed = false;
                 if (splitter.kind === 'col' || splitter.kind === 'corner') {
                     const idx = splitter.colIndex;
@@ -2621,13 +2881,22 @@ function initTerminal(): void {
                 }
                 if (changed) {
                     applyGridTrackTemplates();
+                    for (const sid of displayedSessionIds()) {
+                        const tab = tabs.get(sid);
+                        if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
+                            pinTabToBottom(tab);
+                        }
+                    }
                 }
             };
 
-            const finishDrag = (): void => {
+            const finishSplitterDrag = (): void => {
+                if (dragFinished) return;
+                dragFinished = true;
                 window.removeEventListener('pointermove', onPointerMove);
-                window.removeEventListener('pointerup', finishDrag);
-                window.removeEventListener('pointercancel', finishDrag);
+                window.removeEventListener('pointerup', finishSplitterDrag);
+                window.removeEventListener('pointercancel', finishSplitterDrag);
+                splitter.el.removeEventListener('lostpointercapture', finishSplitterDrag);
                 try {
                     if (splitter.el.hasPointerCapture?.(pointerId)) {
                         splitter.el.releasePointerCapture(pointerId);
@@ -2644,8 +2913,9 @@ function initTerminal(): void {
             };
 
             window.addEventListener('pointermove', onPointerMove);
-            window.addEventListener('pointerup', finishDrag);
-            window.addEventListener('pointercancel', finishDrag);
+            window.addEventListener('pointerup', finishSplitterDrag);
+            window.addEventListener('pointercancel', finishSplitterDrag);
+            splitter.el.addEventListener('lostpointercapture', finishSplitterDrag);
         });
     }
 
@@ -2768,15 +3038,15 @@ function initTerminal(): void {
         emptyNewBtn.type = 'button';
         emptyNewBtn.className = 'quiet-button term-slot-empty-btn';
         emptyNewBtn.dataset.slotEmptyAction = 'new-shell';
-        emptyNewBtn.innerHTML = `${SLOT_ICONS.plus}<span>新建终端</span>`;
+        emptyNewBtn.innerHTML = `${SLOT_ICONS.plus}<span>新建空白终端</span>`;
 
         const emptyLauncherBtnSlot = document.createElement('button');
         emptyLauncherBtnSlot.type = 'button';
         emptyLauncherBtnSlot.className = 'quiet-button term-slot-empty-btn';
         emptyLauncherBtnSlot.dataset.slotEmptyAction = 'launcher';
-        emptyLauncherBtnSlot.innerHTML = `${SLOT_ICONS.play}<span>启动工具</span>`;
+        emptyLauncherBtnSlot.innerHTML = `${SLOT_ICONS.play}<span>启动 AI 工具</span>`;
 
-        emptyActions.append(emptyNewBtn, emptyLauncherBtnSlot);
+        emptyActions.append(emptyLauncherBtnSlot, emptyNewBtn);
 
         const emptyAttachWrapEl = document.createElement('div');
         emptyAttachWrapEl.className = 'term-slot-attach-list';
@@ -2787,15 +3057,43 @@ function initTerminal(): void {
 
         slotEl.append(railBtn, headEl, bodyEl);
 
-        // Focus handling
+        const node: SlotNode = {
+            index,
+            col,
+            row,
+            slotEl,
+            headEl,
+            metaEl,
+            dotEl,
+            titleEl,
+            statePillEl,
+            proxyEl,
+            collapseBtn,
+            zoomBtn,
+            restartBtn: restartBtnSlot,
+            clearBtn: clearBtnSlot,
+            closeBtn: closeBtnSlot,
+            railBtn,
+            railChevronEl,
+            railDotEl,
+            railTitleEl,
+            bodyEl,
+            emptyEl: emptySlotEl,
+            emptyNewBtn,
+            emptyLauncherBtn: emptyLauncherBtnSlot,
+            emptyAttachWrapEl,
+            mountedSessionId: null,
+        };
+
+        // Focus handling (always read live node.index so incremental slot promotion stays consistent)
         slotEl.addEventListener('pointerdown', ev => {
-            if (collapsedSlots.has(index)) return;
+            if (!isMultiPane() || collapsedSlots.has(node.index)) return;
             const target = ev.target instanceof Element ? ev.target : null;
             const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
             const targetInXterm = Boolean(target?.closest('.xterm'));
-            const sid = slotSessionIds[index] ?? null;
-            if (!targetInXterm || index !== focusedSlotIndex || activeSessionId !== sid) {
-                focusSlot(index, !isInteractive && !targetInXterm);
+            const sid = slotSessionIds[node.index] ?? null;
+            if (!targetInXterm || node.index !== focusedSlotIndex || activeSessionId !== sid) {
+                focusSlot(node.index, !isInteractive && !targetInXterm);
             }
             if (!isInteractive && sid) {
                 acknowledgeSession(sid);
@@ -2808,64 +3106,68 @@ function initTerminal(): void {
                 return;
             }
             ev.preventDefault();
-            toggleZoomForSlot(index);
+            toggleZoomForSlot(node.index);
         });
 
         // Slot header actions
         proxyEl.addEventListener('click', ev => {
             ev.stopPropagation();
-            const sid = slotSessionIds[index];
+            const sid = slotSessionIds[node.index];
             if (sid) openProxyPopover(sid, proxyEl);
         });
 
         collapseBtn.addEventListener('click', ev => {
             ev.stopPropagation();
-            collapseSlot(index);
+            collapseSlot(node.index);
         });
 
         railBtn.addEventListener('click', ev => {
             ev.stopPropagation();
-            expandSlot(index, true);
+            expandSlot(node.index, true);
         });
 
         zoomBtn.addEventListener('click', ev => {
             ev.stopPropagation();
-            toggleZoomForSlot(index);
+            toggleZoomForSlot(node.index);
         });
 
         restartBtnSlot.addEventListener('click', ev => {
             ev.stopPropagation();
-            const sid = slotSessionIds[index];
+            const sid = slotSessionIds[node.index];
             if (sid) void restartSession(sid, restartBtnSlot);
         });
 
         clearBtnSlot.addEventListener('click', ev => {
             ev.stopPropagation();
-            const sid = slotSessionIds[index];
+            const sid = slotSessionIds[node.index];
             if (!sid) return;
-            focusSlot(index, true);
+            focusSlot(node.index, true);
             const tab = tabs.get(sid);
             tab?.term?.clear();
-            tab?.term?.focus();
+            focusTerminalEntry(tab);
         });
 
         closeBtnSlot.addEventListener('click', ev => {
             ev.stopPropagation();
-            const sid = slotSessionIds[index];
-            if (sid) void closeSession(sid);
+            const sid = slotSessionIds[node.index];
+            if (sid) {
+                void closeSession(sid);
+            } else {
+                collapseEmptySlot(node.index);
+            }
         });
 
         // Empty slot actions
         emptyNewBtn.addEventListener('click', ev => {
             ev.stopPropagation();
-            focusSlot(index, false);
-            void createShellSession(index);
+            focusSlot(node.index, false);
+            void createShellSession(node.index);
         });
 
         emptyLauncherBtnSlot.addEventListener('click', ev => {
             ev.stopPropagation();
-            focusSlot(index, false);
-            openQuickLaunch(index, emptyLauncherBtnSlot);
+            focusSlot(node.index, false);
+            openQuickLaunch(node.index, emptyLauncherBtnSlot);
         });
 
         // Drag-and-drop swap between slots
@@ -2874,12 +3176,12 @@ function initTerminal(): void {
                 ev.preventDefault();
                 return;
             }
-            draggingSlotIndex = index;
+            draggingSlotIndex = node.index;
             slotEl.dataset.dragging = 'true';
             if (ev.dataTransfer) {
                 ev.dataTransfer.effectAllowed = 'move';
                 try {
-                    ev.dataTransfer.setData(TERM_SLOT_DRAG_MIME, String(index));
+                    ev.dataTransfer.setData(TERM_SLOT_DRAG_MIME, String(node.index));
                 } catch {
                     // Ignore restricted dataTransfer
                 }
@@ -2888,16 +3190,16 @@ function initTerminal(): void {
 
         headEl.addEventListener('dragend', () => {
             draggingSlotIndex = null;
-            for (const node of slotNodes) {
-                delete node.slotEl.dataset.dragging;
-                delete node.slotEl.dataset.dragOver;
+            for (const other of slotNodes) {
+                delete other.slotEl.dataset.dragging;
+                delete other.slotEl.dataset.dragOver;
             }
         });
 
         slotEl.addEventListener('dragover', ev => {
             const types = Array.from(ev.dataTransfer?.types || []);
             const isSlotDrag = draggingSlotIndex !== null || types.includes(TERM_SLOT_DRAG_MIME);
-            if (!isSlotDrag || draggingSlotIndex === index) return;
+            if (!isSlotDrag || draggingSlotIndex === node.index) return;
             ev.preventDefault();
             if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
             slotEl.dataset.dragOver = 'true';
@@ -2925,127 +3227,149 @@ function initTerminal(): void {
                 }
             }
             draggingSlotIndex = null;
-            for (const node of slotNodes) {
-                delete node.slotEl.dataset.dragging;
-                delete node.slotEl.dataset.dragOver;
+            for (const other of slotNodes) {
+                delete other.slotEl.dataset.dragging;
+                delete other.slotEl.dataset.dragOver;
             }
-            if (sourceIdx !== null && sourceIdx !== index && sourceIdx >= 0 && sourceIdx < slotSessionIds.length) {
-                swapSlots(sourceIdx, index);
+            if (sourceIdx !== null && sourceIdx !== node.index && sourceIdx >= 0 && sourceIdx < slotSessionIds.length) {
+                swapSlots(sourceIdx, node.index);
             }
         });
 
-        return {
-            index,
-            col,
-            row,
-            slotEl,
-            headEl,
-            metaEl,
-            dotEl,
-            titleEl,
-            statePillEl,
-            proxyEl,
-            collapseBtn,
-            zoomBtn,
-            restartBtn: restartBtnSlot,
-            clearBtn: clearBtnSlot,
-            closeBtn: closeBtnSlot,
-            railBtn,
-            railChevronEl,
-            railDotEl,
-            railTitleEl,
-            bodyEl,
-            emptyEl: emptySlotEl,
-            emptyNewBtn,
-            emptyLauncherBtn: emptyLauncherBtnSlot,
-            emptyAttachWrapEl,
-            mountedSessionId: null,
-        };
+        return node;
     }
 
     function ensureGridSkeleton(): void {
         const def = currentPresetDef();
-        if (def.cols * def.rows <= 1) {
-            if (builtGridCols > 0 || builtGridRows > 0) {
-                clearGridNodes();
-            }
-            return;
-        }
-        if (builtGridCols === def.cols && builtGridRows === def.rows && slotNodes.length === def.cols * def.rows) {
+        const targetCount = def.cols * def.rows;
+        const dimsChanged = builtGridCols !== def.cols || builtGridRows !== def.rows;
+
+        if (!dimsChanged && slotNodes.length === targetCount) {
             return;
         }
 
-        clearGridNodes();
-        builtGridCols = def.cols;
-        builtGridRows = def.rows;
+        // Reuse existing SlotNodes in place (prioritizing nodes that already mount target sessions)
+        // so live xterm subtrees are never detached or reparented across 1x1 <-> 1x2 <-> 2x2 transitions.
+        const available = [...slotNodes];
+        const nextSlots: Array<SlotNode | null> = Array.from({ length: targetCount }, () => null);
+        const claimed = new Set<SlotNode>();
 
-        const frag = document.createDocumentFragment();
-        for (let r = 0; r < def.rows; r++) {
-            for (let c = 0; c < def.cols; c++) {
-                const idx = r * def.cols + c;
-                const node = createSlotNode(idx, c, r);
-                slotNodes.push(node);
-                frag.append(node.slotEl);
+        for (let i = 0; i < targetCount; i++) {
+            const desiredSid = slotSessionIds[i] ?? null;
+            if (!desiredSid) continue;
+            const match = available.find(n => !claimed.has(n) && n.mountedSessionId === desiredSid);
+            if (match) {
+                nextSlots[i] = match;
+                claimed.add(match);
             }
         }
 
-        // Column splitters (vertical dividers)
-        for (let c = 0; c < def.cols - 1; c++) {
-            const el = document.createElement('div');
-            el.className = 'term-splitter term-splitter-col';
-            el.setAttribute('role', 'separator');
-            el.setAttribute('aria-orientation', 'vertical');
-            el.setAttribute('aria-label', '拖动调整左右窗格宽度，双击重置比例');
-            el.title = '拖动调整宽度，双击重置比例';
-            el.dataset.splitterKind = 'col';
-            el.dataset.splitterIndex = String(c);
-            el.style.gridColumn = String(c * 2 + 2);
-            el.style.gridRow = `1 / ${def.rows * 2}`;
-            const sNode: SplitterNode = { kind: 'col', colIndex: c, rowIndex: -1, el };
-            attachSplitterEvents(sNode);
-            splitterNodes.push(sNode);
-            frag.append(el);
+        const unclaimed = available.filter(n => !claimed.has(n));
+        const newFrag = document.createDocumentFragment();
+        const finalizedSlots: SlotNode[] = [];
+
+        for (let i = 0; i < targetCount; i++) {
+            const col = i % def.cols;
+            const row = Math.floor(i / def.cols);
+            let node = nextSlots[i] ?? unclaimed.shift() ?? null;
+            if (!node) {
+                node = createSlotNode(i, col, row);
+                newFrag.append(node.slotEl);
+            } else {
+                node.index = i;
+                node.col = col;
+                node.row = row;
+                node.slotEl.dataset.slotIndex = String(i);
+            }
+            finalizedSlots.push(node);
         }
 
-        // Row splitters (horizontal dividers)
-        for (let r = 0; r < def.rows - 1; r++) {
-            const el = document.createElement('div');
-            el.className = 'term-splitter term-splitter-row';
-            el.setAttribute('role', 'separator');
-            el.setAttribute('aria-orientation', 'horizontal');
-            el.setAttribute('aria-label', '拖动调整上下窗格高度，双击重置比例');
-            el.title = '拖动调整高度，双击重置比例';
-            el.dataset.splitterKind = 'row';
-            el.dataset.splitterIndex = String(r);
-            el.style.gridColumn = `1 / ${def.cols * 2}`;
-            el.style.gridRow = String(r * 2 + 2);
-            const sNode: SplitterNode = { kind: 'row', colIndex: -1, rowIndex: r, el };
-            attachSplitterEvents(sNode);
-            splitterNodes.push(sNode);
-            frag.append(el);
+        // Only detach/park panes inside slots that are actually being removed
+        for (const removedNode of unclaimed) {
+            for (const child of Array.from(removedNode.bodyEl.children)) {
+                if (child instanceof HTMLElement && child.classList.contains('term-pane')) {
+                    parkingEl.append(child);
+                    child.hidden = true;
+                }
+            }
+            removedNode.mountedSessionId = null;
+            removedNode.slotEl.remove();
         }
 
-        // Intersection corner splitters
-        for (let r = 0; r < def.rows - 1; r++) {
-            for (let c = 0; c < def.cols - 1; c++) {
-                const el = document.createElement('div');
-                el.className = 'term-splitter term-splitter-corner';
-                el.setAttribute('role', 'separator');
-                el.setAttribute('aria-label', '拖动同时调整行列比例，双击重置比例');
-                el.title = '拖动调整行列比例，双击重置比例';
-                el.dataset.splitterKind = 'corner';
-                el.dataset.splitterCol = String(c);
-                el.dataset.splitterRow = String(r);
-                el.style.gridColumn = String(c * 2 + 2);
-                el.style.gridRow = String(r * 2 + 2);
-                const sNode: SplitterNode = { kind: 'corner', colIndex: c, rowIndex: r, el };
-                attachSplitterEvents(sNode);
-                splitterNodes.push(sNode);
-                frag.append(el);
+        slotNodes = finalizedSlots;
+        if (newFrag.childNodes.length > 0) {
+            stageEl.append(newFrag);
+        }
+
+        if (dimsChanged) {
+            for (const oldSplitter of splitterNodes) {
+                oldSplitter.el.remove();
+            }
+            splitterNodes = [];
+            builtGridCols = def.cols;
+            builtGridRows = def.rows;
+
+            if (targetCount > 1) {
+                const splitterFrag = document.createDocumentFragment();
+                // Column splitters (vertical dividers)
+                for (let c = 0; c < def.cols - 1; c++) {
+                    const el = document.createElement('div');
+                    el.className = 'term-splitter term-splitter-col';
+                    el.setAttribute('role', 'separator');
+                    el.setAttribute('aria-orientation', 'vertical');
+                    el.setAttribute('aria-label', '拖动调整左右窗格宽度，双击重置比例');
+                    el.title = '拖动调整宽度，双击重置比例';
+                    el.dataset.splitterKind = 'col';
+                    el.dataset.splitterIndex = String(c);
+                    el.style.gridColumn = String(c * 2 + 2);
+                    el.style.gridRow = `1 / ${def.rows * 2}`;
+                    const sNode: SplitterNode = { kind: 'col', colIndex: c, rowIndex: -1, el };
+                    attachSplitterEvents(sNode);
+                    splitterNodes.push(sNode);
+                    splitterFrag.append(el);
+                }
+
+                // Row splitters (horizontal dividers)
+                for (let r = 0; r < def.rows - 1; r++) {
+                    const el = document.createElement('div');
+                    el.className = 'term-splitter term-splitter-row';
+                    el.setAttribute('role', 'separator');
+                    el.setAttribute('aria-orientation', 'horizontal');
+                    el.setAttribute('aria-label', '拖动调整上下窗格高度，双击重置比例');
+                    el.title = '拖动调整高度，双击重置比例';
+                    el.dataset.splitterKind = 'row';
+                    el.dataset.splitterIndex = String(r);
+                    el.style.gridColumn = `1 / ${def.cols * 2}`;
+                    el.style.gridRow = String(r * 2 + 2);
+                    const sNode: SplitterNode = { kind: 'row', colIndex: -1, rowIndex: r, el };
+                    attachSplitterEvents(sNode);
+                    splitterNodes.push(sNode);
+                    splitterFrag.append(el);
+                }
+
+                // Intersection corner splitters
+                for (let r = 0; r < def.rows - 1; r++) {
+                    for (let c = 0; c < def.cols - 1; c++) {
+                        const el = document.createElement('div');
+                        el.className = 'term-splitter term-splitter-corner';
+                        el.setAttribute('role', 'separator');
+                        el.setAttribute('aria-label', '拖动同时调整行列比例，双击重置比例');
+                        el.title = '拖动调整行列比例，双击重置比例';
+                        el.dataset.splitterKind = 'corner';
+                        el.dataset.splitterCol = String(c);
+                        el.dataset.splitterRow = String(r);
+                        el.style.gridColumn = String(c * 2 + 2);
+                        el.style.gridRow = String(r * 2 + 2);
+                        const sNode: SplitterNode = { kind: 'corner', colIndex: c, rowIndex: r, el };
+                        attachSplitterEvents(sNode);
+                        splitterNodes.push(sNode);
+                        splitterFrag.append(el);
+                    }
+                }
+
+                stageEl.append(splitterFrag);
             }
         }
-
-        stageEl.append(frag);
     }
 
     function renderSlotHeaders(): void {
@@ -3159,6 +3483,8 @@ function initTerminal(): void {
                 node.restartBtn.hidden = false;
                 node.clearBtn.hidden = false;
                 node.closeBtn.hidden = false;
+                node.closeBtn.title = '关闭会话 (⌘W)';
+                node.closeBtn.setAttribute('aria-label', '关闭会话');
                 node.emptyEl.hidden = true;
 
                 const railLabel = dirName ? `${toolName} ${dirName}` : (s.title || toolName);
@@ -3185,7 +3511,9 @@ function initTerminal(): void {
                 node.proxyEl.hidden = true;
                 node.restartBtn.hidden = true;
                 node.clearBtn.hidden = true;
-                node.closeBtn.hidden = true;
+                node.closeBtn.hidden = false;
+                node.closeBtn.title = '关闭空闲窗格 (⌘W)';
+                node.closeBtn.setAttribute('aria-label', '关闭空闲窗格');
                 node.emptyEl.hidden = false;
                 node.emptyNewBtn.disabled = remoteMode || creatingShell;
                 node.emptyLauncherBtn.disabled = remoteMode;
@@ -3279,34 +3607,64 @@ function initTerminal(): void {
         const hasSessions = sessionsOrder.length > 0;
         stageEl.dataset.layout = layoutPreset;
         stageEl.dataset.multipane = String(multi);
+        stageEl.dataset.layoutMode = multi ? 'multi' : 'single';
         stageEl.dataset.zoomed = String(multi && zoomedSlotIndex !== null);
 
         if (zoomRestoreBtn) {
             zoomRestoreBtn.hidden = !(hasSessions && multi && zoomedSlotIndex !== null);
         }
 
+        ensureGridSkeleton();
+        applyGridTrackTemplates();
+
         if (!multi) {
-            ensureGridSkeleton();
-            applyGridTrackTemplates();
+            const singleNode = slotNodes[0];
             const singleId = slotSessionIds[0] && tabs.has(slotSessionIds[0]) ? slotSessionIds[0] : null;
+            slotSessionIds = [singleId];
+
             for (const [sid, tab] of tabs.entries()) {
-                if (sid === singleId) {
-                    if (tab.paneEl.parentElement !== stageEl) {
-                        stageEl.append(tab.paneEl);
-                    }
-                    tab.paneEl.hidden = false;
-                } else {
+                if (sid !== singleId) {
                     if (tab.paneEl.parentElement !== parkingEl) {
                         parkingEl.append(tab.paneEl);
                     }
                     tab.paneEl.hidden = true;
                 }
             }
+
+            if (singleNode) {
+                singleNode.slotEl.hidden = false;
+                singleNode.slotEl.style.gridColumn = '1';
+                singleNode.slotEl.style.gridRow = '1';
+                singleNode.slotEl.style.width = '100%';
+                singleNode.slotEl.style.height = '100%';
+                singleNode.headEl.hidden = true;
+                singleNode.railBtn.hidden = true;
+                singleNode.slotEl.dataset.focused = 'true';
+                singleNode.slotEl.dataset.empty = String(!singleId);
+                singleNode.slotEl.dataset.collapsed = 'false';
+                singleNode.slotEl.dataset.zoomedSlot = 'false';
+                delete singleNode.slotEl.dataset.collapseOrientation;
+
+                if (singleId) {
+                    const tab = tabs.get(singleId);
+                    if (tab) {
+                        if (tab.paneEl.parentElement !== singleNode.bodyEl) {
+                            singleNode.bodyEl.append(tab.paneEl);
+                        }
+                        tab.paneEl.hidden = false;
+                        singleNode.mountedSessionId = singleId;
+                        singleNode.emptyEl.hidden = true;
+                    } else {
+                        singleNode.mountedSessionId = null;
+                        singleNode.emptyEl.hidden = false;
+                    }
+                } else {
+                    singleNode.mountedSessionId = null;
+                    singleNode.emptyEl.hidden = false;
+                }
+            }
             return;
         }
-
-        ensureGridSkeleton();
-        applyGridTrackTemplates();
 
         const desiredBySlot = new Map<number, string | null>();
         const assignedSet = new Set<string>();
@@ -3318,7 +3676,7 @@ function initTerminal(): void {
             desiredBySlot.set(i, validId);
         }
 
-        // First park any panes that are no longer assigned to any slot (or moving slots)
+        // Park any panes that are no longer assigned to any slot
         for (const [sid, tab] of tabs.entries()) {
             if (!assignedSet.has(sid)) {
                 if (tab.paneEl.parentElement !== parkingEl) {
@@ -3332,6 +3690,9 @@ function initTerminal(): void {
             const targetId = desiredBySlot.get(node.index) ?? null;
             const isZoomedOut = zoomedSlotIndex !== null && zoomedSlotIndex !== node.index;
             node.slotEl.hidden = isZoomedOut;
+            node.slotEl.style.removeProperty('width');
+            node.slotEl.style.removeProperty('height');
+            node.headEl.hidden = false;
 
             if (zoomedSlotIndex !== null && zoomedSlotIndex === node.index) {
                 node.slotEl.style.gridColumn = '1';
@@ -3408,7 +3769,7 @@ function initTerminal(): void {
             requestAnimationFrame(() => {
                 applyPostGeometryPinAndFit(true, true);
                 if (activeSessionId) {
-                    tabs.get(activeSessionId)?.term?.focus();
+                    focusTerminalEntry(tabs.get(activeSessionId));
                 }
             });
         }
@@ -3429,11 +3790,7 @@ function initTerminal(): void {
             requestAnimationFrame(() => {
                 applyPostGeometryPinAndFit(true, true);
                 if (focusTerm && activeSessionId) {
-                    const tab = tabs.get(activeSessionId);
-                    if (tab) {
-                        if (!document.hasFocus()) window.focus();
-                        tab.term?.focus();
-                    }
+                    focusTerminalEntry(tabs.get(activeSessionId));
                 }
             });
         }
@@ -3466,11 +3823,7 @@ function initTerminal(): void {
         previewController?.onFocusedSessionChanged(activeSessionId, focusedCwd);
 
         if (focusTerm && activeSessionId && isPageVisible) {
-            const tab = tabs.get(activeSessionId);
-            if (tab) {
-                if (!document.hasFocus()) window.focus();
-                tab.term?.focus();
-            }
+            focusTerminalEntry(tabs.get(activeSessionId));
         }
     }
 
@@ -3527,6 +3880,7 @@ function initTerminal(): void {
             zoomedSlotIndex = null;
             return;
         }
+        captureDisplayedBottomState(false);
         if (slotIdx === null) {
             zoomedSlotIndex = null;
         } else {
@@ -3548,13 +3902,113 @@ function initTerminal(): void {
         }
     }
 
-    function switchLayoutPreset(nextPreset: LayoutPresetId): void {
+    function smallestPresetForSessionCount(occupiedCount: number, current: LayoutPresetId): LayoutPresetId {
+        if (occupiedCount <= 1) return '1x1';
+        if (occupiedCount <= 2) return current === '2x1' ? '2x1' : '1x2';
+        if (occupiedCount <= 4) return '2x2';
+        if (occupiedCount <= 6) return '2x3';
+        return '3x3';
+    }
+
+    function collapseSplitLayoutToFit(opts: {
+        preferredFocusSessionId?: string | null;
+        fallbackSlotIdx?: number;
+        focusTerm?: boolean;
+    } = {}): boolean {
+        if (!isMultiPane()) return false;
+        const surviving: string[] = [];
+        const seen = new Set<string>();
+        for (const sid of slotSessionIds) {
+            if (sid && tabs.has(sid) && !seen.has(sid)) {
+                seen.add(sid);
+                surviving.push(sid);
+            }
+        }
+        const targetPreset = smallestPresetForSessionCount(surviving.length, layoutPreset);
+        if (targetPreset === layoutPreset && surviving.length > 0) {
+            return false;
+        }
+
+        captureDisplayedBottomState(false);
+        const nextDef = LAYOUT_PRESET_MAP[targetPreset];
+        const nextCount = nextDef.cols * nextDef.rows;
+        layoutPreset = targetPreset;
+        colWeights = equalWeights(nextDef.cols);
+        rowWeights = equalWeights(nextDef.rows);
+        zoomedSlotIndex = null;
+        collapsedSlots.clear();
+        pendingTargetSlotIndex = null;
+
+        const nextSlots: Array<string | null> = Array.from({ length: nextCount }, (_, i) => surviving[i] ?? null);
+        slotSessionIds = nextSlots;
+
+        const prefId = opts.preferredFocusSessionId;
+        if (prefId && nextSlots.includes(prefId)) {
+            focusedSlotIndex = nextSlots.indexOf(prefId);
+        } else if (surviving.length > 0) {
+            const fallbackIdx = typeof opts.fallbackSlotIdx === 'number' ? opts.fallbackSlotIdx : 0;
+            focusedSlotIndex = clampNumber(fallbackIdx, 0, surviving.length - 1);
+        } else {
+            focusedSlotIndex = 0;
+        }
+
+        syncActiveFromFocusedSlot();
+        persistLayout();
+        renderLayoutMenuState();
+        commitLayoutAndRefresh(opts.focusTerm ?? isPageVisible, true);
+        return true;
+    }
+
+    function collapseEmptySlot(emptySlotIdx: number): boolean {
+        if (!isMultiPane()) return false;
+        if (emptySlotIdx < 0 || emptySlotIdx >= slotSessionIds.length) return false;
+        if (slotSessionIds[emptySlotIdx]) return false;
+
+        const prevFocusedSession = slotSessionIds[focusedSlotIndex] ?? activeSessionId;
+        if (collapseSplitLayoutToFit({
+            preferredFocusSessionId: prevFocusedSession,
+            fallbackSlotIdx: Math.max(0, emptySlotIdx - 1),
+            focusTerm: isPageVisible,
+        })) {
+            return true;
+        }
+
+        // Preset cannot shrink further (e.g. 2x2 with 3 occupied + 1 empty): focus nearest occupied pane.
+        let nearestIdx = -1;
+        for (let offset = 1; offset < slotSessionIds.length; offset++) {
+            const left = emptySlotIdx - offset;
+            if (left >= 0 && slotSessionIds[left] && !collapsedSlots.has(left)) {
+                nearestIdx = left;
+                break;
+            }
+            const right = emptySlotIdx + offset;
+            if (right < slotSessionIds.length && slotSessionIds[right] && !collapsedSlots.has(right)) {
+                nearestIdx = right;
+                break;
+            }
+        }
+        if (nearestIdx < 0) {
+            nearestIdx = slotSessionIds.findIndex(sid => Boolean(sid && tabs.has(sid)));
+        }
+        if (nearestIdx >= 0) {
+            focusSlot(nearestIdx, true);
+            return true;
+        }
+        return false;
+    }
+
+    function switchLayoutPreset(
+        nextPreset: LayoutPresetId,
+        opts: { autoFillBackground?: boolean } = {}
+    ): void {
         closeProxyPopover(false);
         if (nextPreset === layoutPreset) {
             closeLayoutMenu(false);
             return;
         }
 
+        captureDisplayedBottomState(false);
+        const autoFillBackground = opts.autoFillBackground !== false;
         const prevSlots = [...slotSessionIds];
         const prevFocusedSession = slotSessionIds[focusedSlotIndex] ?? activeSessionId;
         const nextDef = LAYOUT_PRESET_MAP[nextPreset];
@@ -3584,10 +4038,12 @@ function initTerminal(): void {
                     used.add(sid);
                 }
             }
-            const remaining = sessionsOrder.filter(sid => tabs.has(sid) && !used.has(sid));
-            let remCursor = 0;
-            for (let i = prevSlots.length; i < nextCount && remCursor < remaining.length; i++) {
-                nextSlots[i] = remaining[remCursor++];
+            if (autoFillBackground) {
+                const remaining = sessionsOrder.filter(sid => tabs.has(sid) && !used.has(sid));
+                let remCursor = 0;
+                for (let i = prevSlots.length; i < nextCount && remCursor < remaining.length; i++) {
+                    nextSlots[i] = remaining[remCursor++];
+                }
             }
             if (prevFocusedSession && nextSlots.includes(prevFocusedSession)) {
                 focusedSlotIndex = nextSlots.indexOf(prevFocusedSession);
@@ -3654,9 +4110,10 @@ function initTerminal(): void {
         if (isPageVisible) {
             requestAnimationFrame(() => {
                 scrollActiveTabIntoView();
-                fitVisibleTabs(forceResize, true);
-                if (focusTerm && active) active.term?.focus();
-                requestAnimationFrame(() => fitVisibleTabs(false, true));
+                applyPostGeometryPinAndFit(forceResize, false);
+                if (focusTerm && active && !quickLaunchOpen && !jumpPaletteOpen) {
+                    focusTerminalEntry(active);
+                }
             });
         }
     }
@@ -3752,6 +4209,7 @@ function initTerminal(): void {
             const s = tab.session;
             const isActive = id === activeSessionId;
             const isVisibleInGrid = multi && visibleSet.has(id);
+            const isDisplayedInPane = multi && isTabDisplayed(id);
             const agentState = effectiveAgentState(s);
             const isExited = agentState === 'exited';
             const dirName = pathBasename(s.cwd);
@@ -3839,7 +4297,12 @@ function initTerminal(): void {
                 dotSpan.title = agentStateLabel(agentState);
             }
             if (tabStatePill) {
-                const showTabPill = agentState === 'blocked' || agentState === 'done' || agentState === 'exited';
+                // In multi-pane mode, panes currently visible on screen already render
+                // their own status pill in `.term-slot-head`, so omit the duplicate pill
+                // from the top tab bar. Keep it in single-pane mode or for hidden/background tabs.
+                const showTabPill =
+                    !isDisplayedInPane &&
+                    (agentState === 'blocked' || agentState === 'done' || agentState === 'exited');
                 if (showTabPill) {
                     const label = agentStateLabel(agentState);
                     tabStatePill.hidden = false;
@@ -4466,9 +4929,10 @@ function initTerminal(): void {
                 && !returnFocusTo.hidden
                 && returnFocusTo.offsetParent !== null
             ) {
+                requestGuestFrameFocus();
                 returnFocusTo.focus({ preventScroll: true });
             } else if (activeSessionId) {
-                tabs.get(activeSessionId)?.term?.focus();
+                focusTerminalEntry(tabs.get(activeSessionId));
             }
         }
     }
@@ -4481,6 +4945,16 @@ function initTerminal(): void {
         const result = await launcher.launchEmbeddedFromQuickLaunch({ targetSlotIndex: targetSlot });
         if (result.ok) {
             closeQuickLaunch(false);
+            const attachedId = result.session?.id ?? activeSessionId;
+            const attachedTab = attachedId ? tabs.get(attachedId) : null;
+            if (attachedTab) {
+                focusTerminalEntry(attachedTab);
+                requestAnimationFrame(() => {
+                    if (!quickLaunchOpen && !jumpPaletteOpen) {
+                        focusTerminalEntry(attachedTab);
+                    }
+                });
+            }
         } else {
             renderQuickLaunch();
         }
@@ -5021,9 +5495,10 @@ function initTerminal(): void {
                 && !returnTo.hidden
                 && returnTo.offsetParent !== null
             ) {
+                requestGuestFrameFocus();
                 returnTo.focus({ preventScroll: true });
             } else if (isPageVisible && activeSessionId) {
-                tabs.get(activeSessionId)?.term?.focus();
+                focusTerminalEntry(tabs.get(activeSessionId));
             }
         }
     }
@@ -5259,7 +5734,7 @@ function initTerminal(): void {
 
         if (nextPreset) {
             const prevCount = slotCount();
-            switchLayoutPreset(nextPreset);
+            switchLayoutPreset(nextPreset, { autoFillBackground: false });
             const count = slotCount();
             let targetSlot = -1;
             for (let i = prevCount; i < count; i++) {
@@ -5279,20 +5754,39 @@ function initTerminal(): void {
             if (targetSlot < 0) {
                 targetSlot = Math.min(prevCount, count - 1);
             }
-            focusSlot(targetSlot, true);
-            if (!slotSessionIds[targetSlot]) {
-                if (shortcutsConfig.newTabAction === 'quick_launch') {
-                    openQuickLaunch(targetSlot, quickLaunchBtn || newShellBtn);
-                } else if (api && !creatingShell) {
-                    void createShellSession(targetSlot);
-                }
+            const hasSession = Boolean(slotSessionIds[targetSlot]);
+            focusSlot(targetSlot, hasSession);
+            if (!hasSession) {
+                // Option A inline chooser: focus the new empty pane's "启动 AI 工具" button so the user
+                // can immediately press Enter (Quick Launch), click 新建空白终端, attach a background
+                // session, or press Cmd+W / Esc to collapse back — without spawning or popping a modal.
+                requestAnimationFrame(() => {
+                    const node = slotNodes[targetSlot];
+                    if (
+                        node
+                        && !slotSessionIds[targetSlot]
+                        && !node.emptyLauncherBtn.disabled
+                        && !quickLaunchOpen
+                        && !jumpPaletteOpen
+                    ) {
+                        requestGuestFrameFocus();
+                        node.emptyLauncherBtn.focus({ preventScroll: true });
+                    }
+                });
             }
             return;
         }
 
         const emptyIdx = slotSessionIds.findIndex(sid => !sid);
         if (emptyIdx >= 0) {
-            focusSlot(emptyIdx, true);
+            focusSlot(emptyIdx, false);
+            requestAnimationFrame(() => {
+                const node = slotNodes[emptyIdx];
+                if (node && !slotSessionIds[emptyIdx] && !node.emptyLauncherBtn.disabled) {
+                    requestGuestFrameFocus();
+                    node.emptyLauncherBtn.focus({ preventScroll: true });
+                }
+            });
             return;
         }
         focusPaneInDirection(direction);
@@ -5501,6 +5995,22 @@ function initTerminal(): void {
                 ev.preventDefault();
                 closeLayoutMenu(true);
                 return;
+            }
+            if (isPageVisible && isMultiPane() && sessionsOrder.length > 0 && zoomedSlotIndex === null) {
+                const focusedNode = slotNodes[focusedSlotIndex];
+                const focusedSid = slotSessionIds[focusedSlotIndex] ?? null;
+                const targetEl = ev.target instanceof Element ? ev.target : document.activeElement;
+                if (
+                    !focusedSid
+                    && focusedNode
+                    && targetEl instanceof Element
+                    && focusedNode.emptyEl.contains(targetEl)
+                ) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    collapseEmptySlot(focusedSlotIndex);
+                    return;
+                }
             }
         }
         if (
@@ -5973,7 +6483,12 @@ function initTerminal(): void {
             void closeSession(targetId);
             return true;
         }
-        // In multi-pane mode, keep the window open when an empty pane is focused while other sessions exist.
+        // In multi-pane mode, Cmd+W on an empty split pane collapses that empty pane cleanly.
+        if (isMultiPane()) {
+            const targetSlot = zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex;
+            collapseEmptySlot(targetSlot);
+            return true;
+        }
         return true;
     }
 
@@ -5999,6 +6514,7 @@ function initTerminal(): void {
         }
         closingSessionIds.delete(id);
         sessionListSeq++;
+        const prevFocusedSession = slotSessionIds[focusedSlotIndex] ?? activeSessionId;
         disposeTab(id);
         sessionsOrder = sessionsOrder.filter(sid => sid !== id);
 
@@ -6012,20 +6528,50 @@ function initTerminal(): void {
         }
 
         const closedSlotIdx = slotSessionIds.indexOf(id);
+        let filledFromBackground = false;
         if (closedSlotIdx >= 0) {
             slotSessionIds[closedSlotIdx] = null;
             const unassigned = unassignedSessionIds();
             if (unassigned.length > 0) {
                 slotSessionIds[closedSlotIdx] = unassigned[0];
+                filledFromBackground = true;
             } else if (zoomedSlotIndex === closedSlotIdx) {
                 zoomedSlotIndex = null;
             }
         }
 
         if (sessionsOrder.length === 0) {
+            layoutPreset = '1x1';
+            colWeights = [1];
+            rowWeights = [1];
             zoomedSlotIndex = null;
-            slotSessionIds = Array.from({ length: slotCount() }, () => null);
+            collapsedSlots.clear();
+            pendingTargetSlotIndex = null;
+            slotSessionIds = [null];
             focusedSlotIndex = 0;
+            syncActiveFromFocusedSlot();
+            persistLayout();
+            renderLayoutMenuState();
+            commitLayoutAndRefresh(false, false);
+            return;
+        }
+
+        if (closedSlotIdx >= 0 && !filledFromBackground) {
+            const preferredFocus = prevFocusedSession && prevFocusedSession !== id && tabs.has(prevFocusedSession)
+                ? prevFocusedSession
+                : null;
+            if (collapseSplitLayoutToFit({
+                preferredFocusSessionId: preferredFocus,
+                fallbackSlotIdx: Math.max(0, closedSlotIdx - 1),
+                focusTerm: isPageVisible,
+            })) {
+                return;
+            }
+            // Could not shrink preset further (e.g. 2x2 with 3 remaining): focus nearest occupied slot.
+            if (focusedSlotIndex === closedSlotIdx && !slotSessionIds[focusedSlotIndex]) {
+                const nearestOccupied = slotSessionIds.findIndex(sid => Boolean(sid && tabs.has(sid)));
+                if (nearestOccupied >= 0) focusedSlotIndex = nearestOccupied;
+            }
         }
 
         syncActiveFromFocusedSlot();
@@ -6164,7 +6710,7 @@ function initTerminal(): void {
     clearBtn?.addEventListener('click', () => {
         const tab = activeSessionId ? tabs.get(activeSessionId) : null;
         tab?.term?.clear();
-        tab?.term?.focus();
+        focusTerminalEntry(tab);
     });
     closeBtn?.addEventListener('click', () => {
         if (activeSessionId) void closeSession(activeSessionId);
@@ -6317,6 +6863,7 @@ function initTerminal(): void {
                 const targetId = getFocusedSessionIdForPreview();
                 const tab = targetId ? tabs.get(targetId) : null;
                 if (!tab || tab.disposed) return;
+                requestGuestFrameFocus();
                 const activeEl = document.activeElement;
                 if (
                     activeEl instanceof HTMLTextAreaElement
@@ -6325,7 +6872,7 @@ function initTerminal(): void {
                 ) {
                     return;
                 }
-                tab.term?.focus();
+                focusTerminalEntry(tab);
             },
             scrollFocusedToBottom: scrollFocusedToBottomForPreview,
             onDrawerGeometryStart: (pinBottom = false) => {
@@ -6395,9 +6942,7 @@ function initTerminal(): void {
             if (!isPageVisible) return;
             const targetId = getFocusedSessionIdForPreview();
             const tab = targetId ? tabs.get(targetId) : null;
-            if (!tab || tab.disposed) return;
-            if (!document.hasFocus()) window.focus();
-            tab.term?.focus();
+            focusTerminalEntry(tab);
         },
         estimateSize: (targetSlotIndex?: number | null) =>
             estimateSize(typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined),
@@ -6417,13 +6962,11 @@ function initTerminal(): void {
             if (displayedSessionIds().length > 0) {
                 requestAnimationFrame(() => {
                     fitVisibleTabs(true, true);
-                    requestAnimationFrame(() => fitVisibleTabs(false, true));
                 });
             }
             void syncSessionsFromServer().then(() => {
                 if (isPageVisible && activeSessionId && !quickLaunchOpen && !jumpPaletteOpen) {
-                    const active = tabs.get(activeSessionId);
-                    active?.term?.focus();
+                    focusTerminalEntry(tabs.get(activeSessionId));
                 }
             });
         },

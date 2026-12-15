@@ -1657,12 +1657,11 @@ function initLauncher(): void {
         }
     }
 
-    function isProxyAvailableForLaunch(status: EmbeddedProxyStatus | null): boolean {
+    function isProxyStatusRunning(status: EmbeddedProxyStatus | null): boolean {
         if (!status) return false;
-        const available = Boolean(status.available || status.ready);
         const reason = String(status.egress_reason || '').trim().toLowerCase();
         const hasPolicyBlock = Boolean(reason && reason !== 'unconfigured');
-        return available && !hasPolicyBlock;
+        return status.running === true && !hasPolicyBlock;
     }
 
     function setTerminalDefaultProxy(enabled: boolean): void {
@@ -1691,7 +1690,8 @@ function initLauncher(): void {
     async function resolveLaunchProxyEnabled(): Promise<boolean> {
         if (!terminalDefaultProxy || isRemoteTarget() || !api) return false;
         await refreshEmbeddedProxyStatus(true);
-        return isProxyAvailableForLaunch(embeddedProxyStatus);
+        // Only attach fixed-egress proxy when already running; never block launch 10-20s on cold warm-up.
+        return isProxyStatusRunning(embeddedProxyStatus);
     }
 
     function isProxyUnavailableApiError(error: unknown): boolean {

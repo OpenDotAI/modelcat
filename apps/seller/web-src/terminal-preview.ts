@@ -6,6 +6,11 @@ import type {
     XtermLinkProvider,
     XtermTerminal,
 } from './types';
+import {
+    detectRichPreviewKind,
+    renderHtmlRichPreview,
+    renderJsonRichPreview,
+} from './terminal-rich-preview';
 
 export type PreviewFileKind = 'dir' | 'image' | 'markdown' | 'text' | 'binary';
 export type PreviewBrowserTab = 'artifacts' | 'workspace';
@@ -132,9 +137,9 @@ const STORAGE_PREVIEW_WIDTH_KEY = 'modelcat.terminal.previewWidth';
 const MIN_PREVIEW_WIDTH_PX = 280;
 const MAX_PREVIEW_WIDTH_PX = 920;
 const MIN_STAGE_WIDTH_PX = 240;
-const LIGHTBOX_MIN_SCALE = 0.5;
+const LIGHTBOX_MIN_SCALE = 0.1;
 const LIGHTBOX_MAX_SCALE = 4.0;
-const LIGHTBOX_ZOOM_STOPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4] as const;
+const LIGHTBOX_ZOOM_STOPS = [0.1, 0.15, 0.25, 0.33, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4] as const;
 const MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024;
 const MAX_ARTIFACTS_PER_SESSION = 50;
 const DRAWER_TRANSITION_FALLBACK_MS = 220;
@@ -528,6 +533,15 @@ export function createTerminalFileLinkProvider(
     };
 }
 
+function openExternalUrl(href: string): void {
+    if (!/^https?:\/\//i.test(href)) return;
+    if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'open-external-url', url: href }, '*');
+    } else {
+        window.open(href, '_blank', 'noopener,noreferrer');
+    }
+}
+
 function appendInlineMarkdown(
     container: HTMLElement,
     text: string,
@@ -557,6 +571,10 @@ function appendInlineMarkdown(
                 a.target = '_blank';
                 a.rel = 'noopener noreferrer';
                 a.textContent = label;
+                a.addEventListener('click', (ev: MouseEvent) => {
+                    ev.preventDefault();
+                    openExternalUrl(href);
+                });
                 container.append(a);
             } else if (
                 onOpenRelativeFile
@@ -885,7 +903,17 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     let lightboxNaturalWidth = 0;
     let lightboxNaturalHeight = 0;
     let lightboxLastPanEndAt = 0;
-    let drawerLastPanEndAt = 0;
+    let cancelActiveResize: (() => void) | null = null;
+
+    if (lightboxFitBtn) {
+        lightboxFitBtn.textContent = '适应屏幕';
+        lightboxFitBtn.title = '适应屏幕 (⌘0)';
+        lightboxFitBtn.setAttribute('aria-label', '适应屏幕');
+    }
+    if (lightboxZoomPctBtn) {
+        lightboxZoomPctBtn.title = '点击适应屏幕 (⌘0)';
+        lightboxZoomPctBtn.setAttribute('aria-label', '当前缩放比例，点击适应屏幕');
+    }
 
     let drawerOpen = false;
     let viewMode: 'browser' | 'detail' = 'browser';
@@ -909,7 +937,6 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     let currentDetailSessionId: string | null = null;
     let activeImageObjectUrl: string | null = null;
     let activeImageSessionId: string | null = null;
-    let imageZoomActual = false;
     let markdownRawMode = false;
     let textWrapMode = true;
     let detailSeq = 0;
@@ -1032,12 +1059,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         } else {
             delete contentEl.dataset.contentMode;
         }
-        if (mode === 'image-actual') {
-            contentEl.dataset.pannable = 'true';
-        } else {
-            delete contentEl.dataset.pannable;
-            delete contentEl.dataset.panning;
-        }
+        delete contentEl.dataset.pannable;
+        delete contentEl.dataset.panning;
     }
 
     function attachGrabToPan(
@@ -1117,24 +1140,45 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         const availW = Math.max(1, lightboxViewportEl.clientWidth - 48);
         const availH = Math.max(1, lightboxViewportEl.clientHeight - 48);
         const ratio = Math.min(availW / lightboxNaturalWidth, availH / lightboxNaturalHeight, 1);
-        return Math.max(0.05, Math.min(1, ratio));
+        return Math.max(LIGHTBOX_MIN_SCALE, Math.min(1, ratio));
+    }
+
+    function computeLightboxMinScale(): number {
+        return Math.max(LIGHTBOX_MIN_SCALE, Math.min(0.25, computeLightboxFitScale()));
+    }
+
+    function isLightboxPannable(): boolean {
+        if (!lightboxOpen || lightboxZoomMode !== 'scale' || !lightboxViewportEl) {
+            return false;
+        }
+        const fitScale = computeLightboxFitScale();
+        if (lightboxScale <= fitScale + 0.005) {
+            return false;
+        }
+        return (
+            lightboxViewportEl.scrollWidth > lightboxViewportEl.clientWidth + 2
+            || lightboxViewportEl.scrollHeight > lightboxViewportEl.clientHeight + 2
+        );
     }
 
     function applyLightboxZoom(resetScroll = false): void {
         if (!lightboxViewportEl || !lightboxImgEl) return;
         lightboxViewportEl.dataset.zoomMode = lightboxZoomMode;
+        const fitScale = computeLightboxFitScale();
+        const minScale = computeLightboxMinScale();
+
         if (lightboxZoomMode === 'fit') {
             lightboxImgEl.style.removeProperty('width');
             lightboxImgEl.style.removeProperty('height');
             delete lightboxViewportEl.dataset.pannable;
             delete lightboxViewportEl.dataset.panning;
             if (lightboxFitBtn) lightboxFitBtn.setAttribute('aria-pressed', 'true');
-            const fitPct = Math.round(computeLightboxFitScale() * 100);
+            const fitPct = Math.round(fitScale * 100);
             if (lightboxZoomPctBtn) {
                 lightboxZoomPctBtn.textContent = `${fitPct}%`;
-                lightboxZoomPctBtn.title = '切换为 100% 原尺寸';
+                lightboxZoomPctBtn.title = '适应屏幕 (⌘0)';
             }
-            if (lightboxZoomOutBtn) lightboxZoomOutBtn.disabled = false;
+            if (lightboxZoomOutBtn) lightboxZoomOutBtn.disabled = fitScale <= minScale + 0.001;
             if (lightboxZoomInBtn) lightboxZoomInBtn.disabled = false;
             if (resetScroll) {
                 lightboxViewportEl.scrollLeft = 0;
@@ -1143,22 +1187,34 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             return;
         }
 
-        const clamped = Math.max(LIGHTBOX_MIN_SCALE, Math.min(LIGHTBOX_MAX_SCALE, lightboxScale));
+        const clamped = Math.max(minScale, Math.min(LIGHTBOX_MAX_SCALE, lightboxScale));
         lightboxScale = clamped;
+        const availW = Math.max(1, lightboxViewportEl.clientWidth - 48);
+        const availH = Math.max(1, lightboxViewportEl.clientHeight - 48);
+        let overflowsViewport = false;
         if (lightboxNaturalWidth > 0 && lightboxNaturalHeight > 0) {
-            lightboxImgEl.style.width = `${Math.round(lightboxNaturalWidth * clamped)}px`;
-            lightboxImgEl.style.height = `${Math.round(lightboxNaturalHeight * clamped)}px`;
+            const scaledW = Math.round(lightboxNaturalWidth * clamped);
+            const scaledH = Math.round(lightboxNaturalHeight * clamped);
+            lightboxImgEl.style.width = `${scaledW}px`;
+            lightboxImgEl.style.height = `${scaledH}px`;
+            overflowsViewport = scaledW > availW + 2 || scaledH > availH + 2;
         } else {
             lightboxImgEl.style.removeProperty('width');
             lightboxImgEl.style.removeProperty('height');
         }
-        lightboxViewportEl.dataset.pannable = 'true';
+        const canPan = clamped > fitScale + 0.005 && overflowsViewport;
+        if (canPan) {
+            lightboxViewportEl.dataset.pannable = 'true';
+        } else {
+            delete lightboxViewportEl.dataset.pannable;
+            delete lightboxViewportEl.dataset.panning;
+        }
         if (lightboxFitBtn) lightboxFitBtn.setAttribute('aria-pressed', 'false');
         if (lightboxZoomPctBtn) {
             lightboxZoomPctBtn.textContent = `${Math.round(clamped * 100)}%`;
-            lightboxZoomPctBtn.title = '重置为 100% 原尺寸';
+            lightboxZoomPctBtn.title = '点击适应屏幕 (⌘0)';
         }
-        if (lightboxZoomOutBtn) lightboxZoomOutBtn.disabled = clamped <= LIGHTBOX_MIN_SCALE + 0.001;
+        if (lightboxZoomOutBtn) lightboxZoomOutBtn.disabled = clamped <= minScale + 0.001;
         if (lightboxZoomInBtn) lightboxZoomInBtn.disabled = clamped >= LIGHTBOX_MAX_SCALE - 0.001;
         if (resetScroll) {
             lightboxViewportEl.scrollLeft = 0;
@@ -1168,7 +1224,9 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
 
     function stepLightboxZoom(direction: 1 | -1): void {
         if (!lightboxOpen) return;
-        const current = lightboxZoomMode === 'fit' ? computeLightboxFitScale() : lightboxScale;
+        const fitScale = computeLightboxFitScale();
+        const minScale = computeLightboxMinScale();
+        const current = lightboxZoomMode === 'fit' ? fitScale : lightboxScale;
         let nextScale: number;
         if (direction > 0) {
             const found = LIGHTBOX_ZOOM_STOPS.find(stop => stop > current + 0.02);
@@ -1176,7 +1234,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         } else {
             const reversed = [...LIGHTBOX_ZOOM_STOPS].reverse();
             const found = reversed.find(stop => stop < current - 0.02);
-            nextScale = found ?? LIGHTBOX_MIN_SCALE;
+            nextScale = Math.max(minScale, found ?? minScale);
         }
         lightboxZoomMode = 'scale';
         lightboxScale = nextScale;
@@ -1248,7 +1306,6 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         detailAbort?.abort();
         detailSeq += 1;
         revokeActiveImageUrl();
-        imageZoomActual = false;
         currentDetailSessionId = null;
         setDetailHeader('', '');
         setContentMode(null);
@@ -1883,26 +1940,18 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         activeImageObjectUrl = objUrl;
         activeImageSessionId = sessionId;
         registerSessionObjectUrl(sessionId, objUrl);
-        imageZoomActual = false;
 
         setDetailHeader(filePath, fileName);
         modeActionsEl.replaceChildren();
         setContentMode('image-fit');
 
-        const zoomBtn = document.createElement('button');
-        zoomBtn.type = 'button';
-        zoomBtn.className = 'quiet-button term-preview-mode-btn';
-        zoomBtn.textContent = '原尺寸';
-        zoomBtn.title = '切换为原尺寸';
-        zoomBtn.setAttribute('aria-pressed', 'false');
-
         const fullscreenBtn = document.createElement('button');
         fullscreenBtn.type = 'button';
         fullscreenBtn.className = 'quiet-button term-preview-mode-btn';
         fullscreenBtn.dataset.previewAction = 'fullscreen';
-        fullscreenBtn.textContent = '全屏';
-        fullscreenBtn.title = '全屏查看图片（也可双击图片）';
-        modeActionsEl.append(zoomBtn, fullscreenBtn);
+        fullscreenBtn.textContent = '全屏预览';
+        fullscreenBtn.title = '全屏预览图片（也可双击图片）';
+        modeActionsEl.append(fullscreenBtn);
 
         const canvas = document.createElement('div');
         canvas.className = 'term-preview-image-canvas';
@@ -1911,25 +1960,11 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         const img = document.createElement('img');
         img.className = 'term-preview-img';
         img.alt = fileName;
+        img.title = '双击全屏预览';
         img.decoding = 'async';
         img.draggable = false;
         img.src = objUrl;
 
-        const updateZoomUi = (): void => {
-            canvas.dataset.zoom = imageZoomActual ? 'actual' : 'fit';
-            setContentMode(imageZoomActual ? 'image-actual' : 'image-fit');
-            zoomBtn.textContent = imageZoomActual ? '适应窗口' : '原尺寸';
-            zoomBtn.title = imageZoomActual ? '切换为适应窗口' : '切换为原尺寸';
-            zoomBtn.setAttribute('aria-pressed', String(imageZoomActual));
-            if (imageZoomActual && contentEl) {
-                contentEl.scrollLeft = 0;
-                contentEl.scrollTop = 0;
-            }
-        };
-        const toggleZoom = (): void => {
-            imageZoomActual = !imageZoomActual;
-            updateZoomUi();
-        };
         const openCurrentInLightbox = (): void => {
             openImageLightbox(objUrl, fileName, img.naturalWidth, img.naturalHeight);
         };
@@ -1940,14 +1975,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             });
         };
 
-        zoomBtn.addEventListener('click', toggleZoom);
         fullscreenBtn.addEventListener('click', openCurrentInLightbox);
-        img.addEventListener('click', () => {
-            if (performance.now() - drawerLastPanEndAt < 200) return;
-            if (!imageZoomActual) {
-                toggleZoom();
-            }
-        });
         img.addEventListener('dblclick', (ev: MouseEvent) => {
             ev.preventDefault();
             ev.stopPropagation();
@@ -2217,7 +2245,31 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             } else if (payload.data.kind === 'markdown') {
                 renderMarkdownPreview(payload.data);
             } else if (payload.data.kind === 'text') {
-                renderTextPreview(payload.data);
+                const richKind = detectRichPreviewKind(payload.data.name || payload.data.path);
+                if (richKind && contentEl && modeActionsEl && subbarEl) {
+                    setDetailHeader(payload.data.path, payload.data.name);
+                    const richCtx = {
+                        contentEl,
+                        modeActionsEl,
+                        subbarEl,
+                        setContentMode,
+                        setMetaItems,
+                        formatFileSize,
+                        copyText: copyTextFallback,
+                        notify: host.notify,
+                        getTextWrapMode: () => textWrapMode,
+                        setTextWrapMode: (next: boolean) => {
+                            textWrapMode = next;
+                        },
+                    };
+                    if (richKind === 'html') {
+                        renderHtmlRichPreview(payload.data, richCtx);
+                    } else {
+                        renderJsonRichPreview(payload.data, richKind, richCtx);
+                    }
+                } else {
+                    renderTextPreview(payload.data);
+                }
             } else {
                 renderBinaryPreview(payload.data);
             }
@@ -2292,6 +2344,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     }
 
     function closeDrawer(restoreFocus = false): void {
+        cancelActiveResize?.();
         closeLightbox(false);
         if (!drawerOpen) return;
         drawerOpen = false;
@@ -2470,22 +2523,14 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         if (drawerOpen) {
             applyDrawerWidth();
         }
-        if (lightboxOpen && lightboxZoomMode === 'fit') {
+        if (lightboxOpen) {
             applyLightboxZoom(false);
         }
     });
 
     attachGrabToPan(
-        contentEl,
-        () => viewMode === 'detail' && imageZoomActual && contentEl?.dataset.contentMode === 'image-actual',
-        ts => {
-            drawerLastPanEndAt = ts;
-        }
-    );
-
-    attachGrabToPan(
         lightboxViewportEl,
-        () => lightboxOpen && lightboxZoomMode === 'scale',
+        () => isLightboxPannable(),
         ts => {
             lightboxLastPanEndAt = ts;
         }
@@ -2509,15 +2554,10 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     lightboxZoomOutBtn?.addEventListener('click', () => stepLightboxZoom(-1));
     lightboxZoomInBtn?.addEventListener('click', () => stepLightboxZoom(1));
     lightboxZoomPctBtn?.addEventListener('click', () => {
-        if (!lightboxOpen) return;
-        lightboxZoomMode = 'scale';
-        lightboxScale = 1;
-        applyLightboxZoom(true);
+        zoomLightbox('reset');
     });
     lightboxFitBtn?.addEventListener('click', () => {
-        if (!lightboxOpen) return;
-        lightboxZoomMode = 'fit';
-        applyLightboxZoom(true);
+        zoomLightbox('reset');
     });
     lightboxCloseBtn?.addEventListener('click', () => {
         closeLightbox(true);
@@ -2529,12 +2569,19 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         closeLightbox(true);
     });
     lightboxEl?.addEventListener('wheel', (ev: WheelEvent) => {
-        if (!lightboxOpen || !(ev.ctrlKey || ev.metaKey)) return;
+        if (!lightboxOpen) return;
+        const isModifierZoom = ev.ctrlKey || ev.metaKey;
+        const isUnpannedWheelZoom = !isLightboxPannable()
+            && Math.abs(ev.deltaY) >= 4
+            && Math.abs(ev.deltaY) >= Math.abs(ev.deltaX);
+        if (!isModifierZoom && !isUnpannedWheelZoom) return;
         ev.preventDefault();
-        const current = lightboxZoomMode === 'fit' ? computeLightboxFitScale() : lightboxScale;
+        const fitScale = computeLightboxFitScale();
+        const minScale = computeLightboxMinScale();
+        const current = lightboxZoomMode === 'fit' ? fitScale : lightboxScale;
         const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
         lightboxZoomMode = 'scale';
-        lightboxScale = Math.max(LIGHTBOX_MIN_SCALE, Math.min(LIGHTBOX_MAX_SCALE, current * factor));
+        lightboxScale = Math.max(minScale, Math.min(LIGHTBOX_MAX_SCALE, current * factor));
         applyLightboxZoom(false);
     }, { passive: false });
 
@@ -2546,51 +2593,74 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         let dragStartX = 0;
         let dragStartWidth = 0;
 
-        const finishDrag = (ev?: PointerEvent): void => {
-            if (activeDragPointerId === null) return;
-            if (ev && ev.pointerId !== activeDragPointerId) return;
-            activeDragPointerId = null;
-            resizerEl.dataset.dragging = 'false';
-            host.workspaceBodyEl.dataset.previewResizing = 'false';
-            if (ev) {
-                try {
-                    resizerEl.releasePointerCapture(ev.pointerId);
-                } catch {
-                    // Ignore release error
-                }
-            }
-            host.onDrawerGeometryChange(true);
-        };
-
-        resizerEl.addEventListener('pointerdown', (ev: PointerEvent) => {
-            if (ev.button !== 0 || !drawerOpen) return;
-            ev.preventDefault();
-            host.onDrawerGeometryStart(false);
-            activeDragPointerId = ev.pointerId;
-            dragStartX = ev.clientX;
-            dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
-            resizerEl.dataset.dragging = 'true';
-            host.workspaceBodyEl.dataset.previewResizing = 'true';
-            try {
-                resizerEl.setPointerCapture(ev.pointerId);
-            } catch {
-                // Ignore capture error
-            }
-        });
-
-        resizerEl.addEventListener('pointermove', (ev: PointerEvent) => {
+        const onWindowPointerMove = (ev: PointerEvent): void => {
             if (activeDragPointerId === null || ev.pointerId !== activeDragPointerId) return;
             ev.preventDefault();
             const deltaX = dragStartX - ev.clientX;
             const nextWidth = clampPreviewWidth(dragStartWidth + deltaX);
             savePersistedWidth(nextWidth);
             drawerEl.style.setProperty('--term-preview-width', `${nextWidth}px`);
+        };
+
+        const finishDrag = (ev?: PointerEvent): void => {
+            if (activeDragPointerId === null) return;
+            if (ev && ev.pointerId !== activeDragPointerId) return;
+            const releasedPointerId = activeDragPointerId;
+            activeDragPointerId = null;
+            resizerEl.dataset.dragging = 'false';
+            host.workspaceBodyEl.dataset.previewResizing = 'false';
+            window.removeEventListener('pointermove', onWindowPointerMove);
+            window.removeEventListener('pointerup', finishDrag);
+            window.removeEventListener('pointercancel', finishDrag);
+            window.removeEventListener('blur', onWindowBlur);
+            try {
+                if (resizerEl.hasPointerCapture?.(releasedPointerId)) {
+                    resizerEl.releasePointerCapture(releasedPointerId);
+                }
+            } catch {
+                // Ignore release error
+            }
+            host.onDrawerGeometryChange(true);
+        };
+
+        const onWindowBlur = (): void => {
+            finishDrag();
+        };
+
+        cancelActiveResize = () => {
+            finishDrag();
+        };
+
+        resizerEl.addEventListener('pointerdown', (ev: PointerEvent) => {
+            if (ev.button !== 0 || !drawerOpen) return;
+            ev.preventDefault();
+            if (activeDragPointerId !== null) {
+                finishDrag();
+            }
+            host.onDrawerGeometryStart(false);
+            activeDragPointerId = ev.pointerId;
+            dragStartX = ev.clientX;
+            dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
+            resizerEl.dataset.dragging = 'true';
+            host.workspaceBodyEl.dataset.previewResizing = 'true';
+            window.addEventListener('pointermove', onWindowPointerMove);
+            window.addEventListener('pointerup', finishDrag);
+            window.addEventListener('pointercancel', finishDrag);
+            window.addEventListener('blur', onWindowBlur);
+            try {
+                resizerEl.setPointerCapture(ev.pointerId);
+            } catch {
+                // Ignore capture error; window fallback listeners handle drag lifecycle
+            }
         });
 
+        resizerEl.addEventListener('pointermove', onWindowPointerMove);
         resizerEl.addEventListener('pointerup', finishDrag);
         resizerEl.addEventListener('pointercancel', finishDrag);
+        resizerEl.addEventListener('lostpointercapture', finishDrag);
 
         resizerEl.addEventListener('dblclick', () => {
+            if (!drawerOpen) return;
             host.onDrawerGeometryStart(false);
             savePersistedWidth(null);
             applyDrawerWidth();
@@ -2598,6 +2668,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         });
 
         resizerEl.addEventListener('keydown', (ev: KeyboardEvent) => {
+            if (!drawerOpen) return;
             if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
             ev.preventDefault();
             host.onDrawerGeometryStart(false);
@@ -2875,6 +2946,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         },
         onWorkspaceHide(): void {
+            cancelActiveResize?.();
             closeLightbox(false);
             clearStageDropHighlight();
             browserAbort?.abort();
