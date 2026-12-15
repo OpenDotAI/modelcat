@@ -490,12 +490,33 @@ export interface XtermLinkProvider {
   ): void;
 }
 
+export interface XtermLinkHandler {
+  activate(event: MouseEvent, text: string, range?: XtermBufferRange): void;
+  hover?(event: MouseEvent, text: string, range?: XtermBufferRange): void;
+  leave?(event: MouseEvent, text: string, range?: XtermBufferRange): void;
+  allowNonHttpProtocols?: boolean;
+}
+
+export interface XtermTerminalModes {
+  readonly applicationCursorKeysMode?: boolean;
+  readonly applicationKeypadMode?: boolean;
+  readonly bracketedPasteMode?: boolean;
+  readonly insertMode?: boolean;
+  readonly mouseTrackingMode?: 'none' | 'x10' | 'vt200' | 'drag' | 'any';
+  readonly originMode?: boolean;
+  readonly reverseWraparoundMode?: boolean;
+  readonly sendFocusMode?: boolean;
+  readonly wraparoundMode?: boolean;
+}
+
 export interface XtermTerminal {
   cols: number;
   rows: number;
   options: Record<string, unknown>;
+  element?: HTMLElement;
   textarea?: HTMLTextAreaElement;
   buffer?: XtermBuffer;
+  modes?: XtermTerminalModes;
   open(parent: HTMLElement): void;
   loadAddon(addon: unknown): void;
   write(data: string | Uint8Array, callback?: () => void): void;

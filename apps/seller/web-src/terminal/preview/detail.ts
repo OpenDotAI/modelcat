@@ -1,0 +1,715 @@
+import {
+    basenameOf,
+    copyTextFallback,
+    dirnameOf,
+    errorMessageOf,
+    extensionOf,
+    formatFileSize,
+    isAbortError,
+    isClipboardImagePath,
+    MAX_CLIPBOARD_IMAGE_BYTES,
+    shellEscapePath,
+    type LoadedPreviewPayload,
+    type OpenFilePreviewOptions,
+    type PreviewBrowserTab,
+    type SessionArtifactSource,
+    type TerminalClipboardImageResponse,
+    type TerminalFileJsonResponse,
+    type TerminalPreviewHost,
+} from './paths';
+import { renderSafeMarkdown } from './markdown';
+import {
+    detectRichPreviewKind,
+    renderHtmlRichPreview,
+    renderJsonRichPreview,
+} from './rich';
+import type { ImageLightboxController } from './lightbox';
+
+export interface PreviewDetailDom {
+    backBtn: HTMLButtonElement | null;
+    filenameEl: HTMLSpanElement | null;
+    insertBtn: HTMLButtonElement | null;
+    copyBtn: HTMLButtonElement | null;
+    subbarEl: HTMLDivElement | null;
+    metaEl: HTMLSpanElement | null;
+    modeActionsEl: HTMLDivElement | null;
+    contentEl: HTMLDivElement | null;
+}
+
+export interface PreviewDetailDeps {
+    host: TerminalPreviewHost;
+    dom: PreviewDetailDom;
+    lightbox: ImageLightboxController;
+    getDrawerOpen: () => boolean;
+    openDrawerForDetail: (pinBottom?: boolean) => void;
+    setViewMode: (next: 'browser' | 'detail') => void;
+    getCurrentDir: () => string;
+    setBrowserTab: (next: PreviewBrowserTab) => void;
+    upsertSessionArtifact: (
+        sessionId: string,
+        entry: {
+            path: string;
+            baseCwd: string | null;
+            name?: string;
+            source: SessionArtifactSource;
+            size?: number;
+            width?: number;
+            height?: number;
+            previewBlob?: Blob;
+        }
+    ) => void;
+    updateArtifactDimensions: (sessionId: string | null, filePath: string, width: number, height: number) => void;
+    insertPathToFocusedTerminal: (filePath: string) => void;
+    refocusTerminalIfAppropriate: () => void;
+}
+
+export interface PreviewDetailController {
+    getCurrentFilePath: () => string;
+    getCurrentDetailSessionId: () => string | null;
+    setDetailReturnTab: (tab: PreviewBrowserTab) => void;
+    setContentMode: (mode: string | null) => void;
+    revokeActiveImageUrl: () => void;
+    revokeSessionObjectUrls: (sessionId: string) => void;
+    resetDetailState: () => void;
+    abortDetailLoad: () => void;
+    loadFilePreview: (rawPath: string, baseCwd?: string | null, opts?: OpenFilePreviewOptions) => Promise<void>;
+    showLocalImagePreview: (
+        saved: TerminalClipboardImageResponse,
+        blob: Blob,
+        opts?: { sessionId?: string | null; pinBottom?: boolean }
+    ) => void;
+    handleClipboardImageFile: (file: File) => Promise<void>;
+    returnToBrowser: () => void;
+    insertCurrentPath: () => void;
+    copyCurrentPath: () => Promise<void>;
+}
+
+export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewDetailController {
+    const { host, dom, lightbox } = deps;
+    const {
+        backBtn,
+        filenameEl,
+        insertBtn,
+        copyBtn,
+        subbarEl,
+        metaEl,
+        modeActionsEl,
+        contentEl,
+    } = dom;
+
+    const sessionObjectUrls = new Map<string, Set<string>>();
+
+    let detailReturnTab: PreviewBrowserTab = 'artifacts';
+    let currentFilePath = '';
+    let currentFileName = '';
+    let currentDetailSessionId: string | null = null;
+    let activeImageObjectUrl: string | null = null;
+    let activeImageSessionId: string | null = null;
+    let markdownRawMode = false;
+    let textWrapMode = true;
+    let detailSeq = 0;
+    let detailAbort: AbortController | null = null;
+    let copyResetTimer = 0;
+    let uploadingImage = false;
+
+    function registerSessionObjectUrl(sessionId: string | null, url: string): void {
+        if (!sessionId) return;
+        let urls = sessionObjectUrls.get(sessionId);
+        if (!urls) {
+            urls = new Set<string>();
+            sessionObjectUrls.set(sessionId, urls);
+        }
+        urls.add(url);
+    }
+
+    function revokeActiveImageUrl(): void {
+        if (activeImageObjectUrl) {
+            if (activeImageSessionId) {
+                sessionObjectUrls.get(activeImageSessionId)?.delete(activeImageObjectUrl);
+            }
+            try {
+                URL.revokeObjectURL(activeImageObjectUrl);
+            } catch {
+                // Ignore revoke errors
+            }
+            activeImageObjectUrl = null;
+            activeImageSessionId = null;
+        }
+    }
+
+    function revokeSessionObjectUrls(sessionId: string): void {
+        const urls = sessionObjectUrls.get(sessionId);
+        if (urls) {
+            for (const url of urls) {
+                try {
+                    URL.revokeObjectURL(url);
+                } catch {
+                    // Ignore revoke errors
+                }
+                if (activeImageObjectUrl === url) {
+                    activeImageObjectUrl = null;
+                    activeImageSessionId = null;
+                }
+            }
+            sessionObjectUrls.delete(sessionId);
+        }
+        if (activeImageSessionId === sessionId) {
+            revokeActiveImageUrl();
+        }
+    }
+
+    function setContentMode(mode: string | null): void {
+        if (!contentEl) return;
+        if (mode) {
+            contentEl.dataset.contentMode = mode;
+        } else {
+            delete contentEl.dataset.contentMode;
+        }
+        delete contentEl.dataset.pannable;
+        delete contentEl.dataset.panning;
+    }
+
+    function setDetailHeader(filePath: string, fileName: string): void {
+        currentFilePath = filePath;
+        currentFileName = fileName || basenameOf(filePath);
+        if (filenameEl) {
+            filenameEl.textContent = currentFileName;
+            filenameEl.title = isClipboardImagePath(filePath) ? currentFileName : filePath;
+        }
+        if (backBtn) {
+            backBtn.title = detailReturnTab === 'artifacts' ? '返回会话产物' : '返回工作目录';
+        }
+        if (insertBtn) insertBtn.disabled = !filePath;
+        if (copyBtn) copyBtn.disabled = !filePath;
+    }
+
+    function setMetaItems(items: string[]): void {
+        if (!metaEl || !subbarEl) return;
+        metaEl.replaceChildren();
+        for (const text of items) {
+            if (!text) continue;
+            const span = document.createElement('span');
+            span.className = 'term-preview-meta-item';
+            span.textContent = text;
+            metaEl.append(span);
+        }
+        subbarEl.hidden = items.length === 0 && (!modeActionsEl || modeActionsEl.childElementCount === 0);
+    }
+
+    function resetDetailState(): void {
+        lightbox.close(false);
+        detailAbort?.abort();
+        detailSeq += 1;
+        revokeActiveImageUrl();
+        currentDetailSessionId = null;
+        setDetailHeader('', '');
+        setContentMode(null);
+        if (contentEl) contentEl.replaceChildren();
+        if (modeActionsEl) modeActionsEl.replaceChildren();
+        setMetaItems([]);
+        deps.setViewMode('browser');
+    }
+
+    function renderImagePreview(
+        filePath: string,
+        fileName: string,
+        size: number,
+        blob: Blob,
+        sessionId: string | null = currentDetailSessionId
+    ): void {
+        if (!contentEl || !modeActionsEl || !subbarEl) return;
+        revokeActiveImageUrl();
+        const objUrl = URL.createObjectURL(blob);
+        activeImageObjectUrl = objUrl;
+        activeImageSessionId = sessionId;
+        registerSessionObjectUrl(sessionId, objUrl);
+
+        setDetailHeader(filePath, fileName);
+        modeActionsEl.replaceChildren();
+        setContentMode('image-fit');
+
+        const fullscreenBtn = document.createElement('button');
+        fullscreenBtn.type = 'button';
+        fullscreenBtn.className = 'quiet-button term-preview-mode-btn';
+        fullscreenBtn.dataset.previewAction = 'fullscreen';
+        fullscreenBtn.textContent = '全屏预览';
+        fullscreenBtn.title = '全屏预览图片（也可双击图片）';
+        modeActionsEl.append(fullscreenBtn);
+
+        const canvas = document.createElement('div');
+        canvas.className = 'term-preview-image-canvas';
+        canvas.dataset.zoom = 'fit';
+
+        const img = document.createElement('img');
+        img.className = 'term-preview-img';
+        img.alt = fileName;
+        img.title = '双击全屏预览';
+        img.decoding = 'async';
+        img.draggable = false;
+        img.src = objUrl;
+
+        const openCurrentInLightbox = (): void => {
+            lightbox.open(objUrl, fileName, img.naturalWidth, img.naturalHeight);
+        };
+
+        const markLoaded = (): void => {
+            requestAnimationFrame(() => {
+                img.classList.add('is-loaded');
+            });
+        };
+
+        fullscreenBtn.addEventListener('click', openCurrentInLightbox);
+        img.addEventListener('dblclick', (ev: MouseEvent) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openCurrentInLightbox();
+        });
+        img.addEventListener('load', () => {
+            markLoaded();
+            const w = img.naturalWidth;
+            const h = img.naturalHeight;
+            const metaItems: string[] = [];
+            if (w > 0 && h > 0) {
+                metaItems.push(`${w} × ${h}`);
+                deps.updateArtifactDimensions(sessionId, filePath, w, h);
+            }
+            if (size > 0) metaItems.push(formatFileSize(size));
+            setMetaItems(metaItems);
+        });
+        img.addEventListener('error', () => {
+            img.classList.add('is-loaded');
+            setMetaItems(size > 0 ? [formatFileSize(size)] : []);
+        });
+
+        setMetaItems(size > 0 ? [formatFileSize(size)] : []);
+        subbarEl.hidden = false;
+        canvas.append(img);
+        contentEl.replaceChildren(canvas);
+        if (img.complete && img.naturalWidth > 0) {
+            markLoaded();
+        }
+    }
+
+    function renderMarkdownPreview(data: TerminalFileJsonResponse): void {
+        if (!contentEl || !modeActionsEl || !subbarEl) return;
+        markdownRawMode = false;
+        setContentMode(null);
+        setDetailHeader(data.path, data.name);
+        modeActionsEl.replaceChildren();
+
+        const toggleBtn = document.createElement('button');
+        toggleBtn.type = 'button';
+        toggleBtn.className = 'quiet-button term-preview-mode-btn';
+        toggleBtn.textContent = '原文';
+        modeActionsEl.append(toggleBtn);
+
+        const metaItems = ['Markdown', formatFileSize(data.size)];
+        if (data.truncated) metaItems.push('已截断');
+        setMetaItems(metaItems);
+        subbarEl.hidden = false;
+
+        const baseDir = dirnameOf(data.path);
+        const renderBody = (): void => {
+            contentEl.replaceChildren();
+            if (data.truncated) {
+                const notice = document.createElement('div');
+                notice.className = 'term-preview-truncated';
+                notice.textContent = '文件超过 512 KiB，仅展示前 512 KiB 内容';
+                contentEl.append(notice);
+            }
+            if (markdownRawMode) {
+                const pre = document.createElement('pre');
+                pre.className = 'term-preview-code';
+                pre.dataset.wrap = 'true';
+                pre.textContent = data.content ?? '';
+                contentEl.append(pre);
+            } else {
+                const article = document.createElement('article');
+                article.className = 'term-preview-markdown';
+                article.append(
+                    renderSafeMarkdown(data.content ?? '', relPath => {
+                        void loadFilePreview(relPath, baseDir, {
+                            sessionId: currentDetailSessionId ?? host.getFocusedSessionId(),
+                            returnTab: detailReturnTab,
+                            recordArtifact: false,
+                        });
+                    })
+                );
+                contentEl.append(article);
+            }
+            toggleBtn.textContent = markdownRawMode ? '预览' : '原文';
+            toggleBtn.setAttribute('aria-pressed', String(markdownRawMode));
+        };
+
+        toggleBtn.addEventListener('click', () => {
+            markdownRawMode = !markdownRawMode;
+            renderBody();
+        });
+        renderBody();
+    }
+
+    function renderTextPreview(data: TerminalFileJsonResponse): void {
+        if (!contentEl || !modeActionsEl || !subbarEl) return;
+        setContentMode(null);
+        setDetailHeader(data.path, data.name);
+        modeActionsEl.replaceChildren();
+
+        const wrapBtn = document.createElement('button');
+        wrapBtn.type = 'button';
+        wrapBtn.className = 'quiet-button term-preview-mode-btn';
+        modeActionsEl.append(wrapBtn);
+
+        const ext = extensionOf(data.name).toUpperCase();
+        const metaItems: string[] = [];
+        if (ext) metaItems.push(ext);
+        metaItems.push(formatFileSize(data.size));
+        if (data.truncated) metaItems.push('已截断');
+        setMetaItems(metaItems);
+        subbarEl.hidden = false;
+
+        contentEl.replaceChildren();
+        if (data.truncated) {
+            const notice = document.createElement('div');
+            notice.className = 'term-preview-truncated';
+            notice.textContent = '文件超过 512 KiB，仅展示前 512 KiB 内容';
+            contentEl.append(notice);
+        }
+
+        const pre = document.createElement('pre');
+        pre.className = 'term-preview-code';
+        pre.textContent = data.content ?? '';
+        contentEl.append(pre);
+
+        const syncWrap = (): void => {
+            pre.dataset.wrap = String(textWrapMode);
+            wrapBtn.textContent = textWrapMode ? '取消换行' : '自动换行';
+            wrapBtn.setAttribute('aria-pressed', String(textWrapMode));
+        };
+        wrapBtn.addEventListener('click', () => {
+            textWrapMode = !textWrapMode;
+            syncWrap();
+        });
+        syncWrap();
+    }
+
+    function renderBinaryPreview(data: TerminalFileJsonResponse): void {
+        if (!contentEl || !modeActionsEl || !subbarEl) return;
+        setContentMode(null);
+        setDetailHeader(data.path, data.name);
+        modeActionsEl.replaceChildren();
+        setMetaItems(['二进制文件', formatFileSize(data.size)]);
+        subbarEl.hidden = false;
+
+        const card = document.createElement('div');
+        card.className = 'term-preview-binary-card';
+
+        const iconWrap = document.createElement('div');
+        iconWrap.className = 'term-preview-binary-icon';
+        iconWrap.setAttribute('aria-hidden', 'true');
+        window.modelcatVisuals?.setIcon?.(iconWrap, 'file');
+
+        const title = document.createElement('p');
+        title.className = 'term-preview-binary-title';
+        title.textContent = data.name;
+
+        const desc = document.createElement('p');
+        desc.className = 'term-preview-binary-desc';
+        desc.textContent = '暂不支持直接预览此二进制文件';
+
+        const actions = document.createElement('div');
+        actions.className = 'term-preview-binary-actions';
+
+        const insertAction = document.createElement('button');
+        insertAction.type = 'button';
+        insertAction.className = 'quiet-button term-preview-action-btn';
+        insertAction.textContent = '插入路径';
+        insertAction.addEventListener('click', () => insertCurrentPath());
+
+        const copyAction = document.createElement('button');
+        copyAction.type = 'button';
+        copyAction.className = 'quiet-button term-preview-action-btn';
+        copyAction.textContent = '复制路径';
+        copyAction.addEventListener('click', () => void copyCurrentPath());
+
+        actions.append(insertAction, copyAction);
+        card.append(iconWrap, title, desc, actions);
+        contentEl.replaceChildren(card);
+    }
+
+    async function loadFilePreview(
+        rawPath: string,
+        baseCwd?: string | null,
+        opts?: OpenFilePreviewOptions
+    ): Promise<void> {
+        const api = host.getApi();
+        if (!api || host.isRemoteMode()) return;
+
+        const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
+        const isClip = isClipboardImagePath(rawPath);
+        detailReturnTab = isClip ? 'artifacts' : (opts?.returnTab ?? 'artifacts');
+        currentDetailSessionId = sessionId;
+
+        if (opts?.recordArtifact !== false && sessionId && detailReturnTab === 'artifacts') {
+            deps.upsertSessionArtifact(sessionId, {
+                path: rawPath,
+                baseCwd: baseCwd ?? host.getFocusedSessionCwd(),
+                source: isClip ? 'pasted' : 'output',
+            });
+        }
+
+        if (!deps.getDrawerOpen()) {
+            deps.openDrawerForDetail(false);
+        }
+        deps.setViewMode('detail');
+        revokeActiveImageUrl();
+        detailAbort?.abort();
+        const controller = new AbortController();
+        detailAbort = controller;
+        const seq = ++detailSeq;
+
+        setContentMode(null);
+        setDetailHeader(rawPath, basenameOf(rawPath));
+        if (modeActionsEl) modeActionsEl.replaceChildren();
+        if (subbarEl) subbarEl.hidden = true;
+        if (contentEl) {
+            const loading = document.createElement('div');
+            loading.className = 'term-preview-state';
+            loading.textContent = '正在加载预览…';
+            contentEl.replaceChildren(loading);
+        }
+
+        const qs = new URLSearchParams();
+        qs.set('path', rawPath);
+        const cwd = baseCwd ?? host.getFocusedSessionCwd() ?? deps.getCurrentDir();
+        if (cwd) qs.set('cwd', cwd);
+
+        try {
+            const payload = await api<LoadedPreviewPayload>(
+                `/api/terminal/file-content?${qs.toString()}`,
+                undefined,
+                controller.signal,
+                async (response: Response): Promise<LoadedPreviewPayload> => {
+                    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+                    if (contentType.startsWith('image/')) {
+                        const blob = await response.blob();
+                        const rawHeaderPath = response.headers.get('x-modelcat-file-path') || '';
+                        let resolvedPath = rawPath;
+                        if (rawHeaderPath) {
+                            try {
+                                resolvedPath = decodeURIComponent(rawHeaderPath);
+                            } catch {
+                                resolvedPath = rawHeaderPath;
+                            }
+                        }
+                        const headerSize = Number(response.headers.get('x-modelcat-file-size') || '');
+                        const size = Number.isFinite(headerSize) && headerSize >= 0 ? headerSize : blob.size;
+                        return {
+                            mode: 'image',
+                            path: resolvedPath,
+                            name: basenameOf(resolvedPath),
+                            size,
+                            mime: contentType,
+                            blob,
+                        };
+                    }
+                    const jsonData = (await response.json()) as TerminalFileJsonResponse;
+                    return { mode: 'json', data: jsonData };
+                }
+            );
+
+            if (seq !== detailSeq) return;
+
+            if (payload.mode === 'image') {
+                if (isClipboardImagePath(payload.path)) {
+                    detailReturnTab = 'artifacts';
+                }
+                renderImagePreview(payload.path, payload.name, payload.size, payload.blob, sessionId);
+            } else if (payload.data.kind === 'markdown') {
+                renderMarkdownPreview(payload.data);
+            } else if (payload.data.kind === 'text') {
+                const richKind = detectRichPreviewKind(payload.data.name || payload.data.path);
+                if (richKind && contentEl && modeActionsEl && subbarEl) {
+                    setDetailHeader(payload.data.path, payload.data.name);
+                    const richCtx = {
+                        contentEl,
+                        modeActionsEl,
+                        subbarEl,
+                        setContentMode,
+                        setMetaItems,
+                        formatFileSize,
+                        copyText: copyTextFallback,
+                        notify: host.notify,
+                        getTextWrapMode: () => textWrapMode,
+                        setTextWrapMode: (next: boolean) => {
+                            textWrapMode = next;
+                        },
+                    };
+                    if (richKind === 'html') {
+                        renderHtmlRichPreview(payload.data, richCtx);
+                    } else {
+                        renderJsonRichPreview(payload.data, richKind, richCtx);
+                    }
+                } else {
+                    renderTextPreview(payload.data);
+                }
+            } else {
+                renderBinaryPreview(payload.data);
+            }
+        } catch (err: unknown) {
+            if (seq !== detailSeq || isAbortError(err)) return;
+            if (contentEl) {
+                const errBox = document.createElement('div');
+                errBox.className = 'term-preview-state term-preview-state-error';
+                const msg = document.createElement('p');
+                msg.textContent = errorMessageOf(err);
+                const back = document.createElement('button');
+                back.type = 'button';
+                back.className = 'quiet-button term-preview-retry-btn';
+                back.textContent = '返回列表';
+                back.addEventListener('click', () => returnToBrowser());
+                errBox.append(msg, back);
+                contentEl.replaceChildren(errBox);
+            }
+        }
+    }
+
+    function returnToBrowser(): void {
+        detailAbort?.abort();
+        deps.setViewMode('browser');
+        deps.setBrowserTab(detailReturnTab);
+    }
+
+    function insertCurrentPath(): void {
+        if (!currentFilePath) return;
+        deps.insertPathToFocusedTerminal(currentFilePath);
+    }
+
+    async function copyCurrentPath(): Promise<void> {
+        if (!currentFilePath) return;
+        try {
+            await copyTextFallback(currentFilePath);
+            if (copyBtn) {
+                window.clearTimeout(copyResetTimer);
+                copyBtn.textContent = '已复制';
+                copyResetTimer = window.setTimeout(() => {
+                    if (copyBtn) copyBtn.textContent = '复制路径';
+                }, 1600);
+            }
+            host.notify('已复制文件路径');
+        } catch {
+            host.notify('复制文件路径失败', 'error');
+        }
+    }
+
+    function showLocalImagePreview(
+        saved: TerminalClipboardImageResponse,
+        blob: Blob,
+        opts?: { sessionId?: string | null; pinBottom?: boolean }
+    ): void {
+        detailAbort?.abort();
+        detailSeq += 1;
+        detailReturnTab = 'artifacts';
+        const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
+        currentDetailSessionId = sessionId;
+        const pinBottom = Boolean(opts?.pinBottom);
+
+        if (!deps.getDrawerOpen()) {
+            deps.openDrawerForDetail(pinBottom);
+        } else if (pinBottom) {
+            host.scrollFocusedToBottom();
+            requestAnimationFrame(() => {
+                host.scrollFocusedToBottom();
+            });
+        }
+        deps.setViewMode('detail');
+        renderImagePreview(
+            saved.path,
+            saved.name || basenameOf(saved.path),
+            Number.isFinite(saved.size) && saved.size > 0 ? saved.size : blob.size,
+            blob,
+            sessionId
+        );
+    }
+
+    async function handleClipboardImageFile(file: File): Promise<void> {
+        const api = host.getApi();
+        if (!api || host.isRemoteMode() || !host.hasSessions()) return;
+        if (uploadingImage) return;
+        if (file.size <= 0) {
+            host.notify('剪贴板图片内容为空', 'error');
+            deps.refocusTerminalIfAppropriate();
+            return;
+        }
+        if (file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+            host.notify('图片超过 15 MiB 限制，无法粘贴保存', 'error');
+            deps.refocusTerminalIfAppropriate();
+            return;
+        }
+        uploadingImage = true;
+        const targetSessionId = host.getFocusedSessionId();
+        const targetSessionCwd = host.getFocusedSessionCwd();
+        deps.refocusTerminalIfAppropriate();
+        try {
+            const rawMime = (file.type || '').trim().toLowerCase();
+            const uploadBody: Blob = (rawMime.startsWith('image/') || rawMime === 'application/octet-stream')
+                ? file
+                : file.slice(0, file.size, 'application/octet-stream');
+            const saved = await api<TerminalClipboardImageResponse>('/api/terminal/clipboard-image', uploadBody);
+            if (saved.path) {
+                const escaped = shellEscapePath(saved.path);
+                const finalSize = Number.isFinite(saved.size) && saved.size > 0 ? saved.size : file.size;
+                if (targetSessionId) {
+                    deps.upsertSessionArtifact(targetSessionId, {
+                        path: saved.path,
+                        baseCwd: targetSessionCwd,
+                        name: saved.name || basenameOf(saved.path),
+                        source: 'pasted',
+                        size: finalSize,
+                        previewBlob: file,
+                    });
+                }
+                host.insertInputToFocused(`${escaped} `);
+                host.scrollFocusedToBottom();
+                deps.refocusTerminalIfAppropriate();
+                host.notify('已保存截图并填入路径');
+                showLocalImagePreview(saved, file, { sessionId: targetSessionId, pinBottom: true });
+                host.scrollFocusedToBottom();
+                deps.refocusTerminalIfAppropriate();
+                requestAnimationFrame(() => {
+                    host.scrollFocusedToBottom();
+                    deps.refocusTerminalIfAppropriate();
+                    requestAnimationFrame(() => {
+                        host.scrollFocusedToBottom();
+                        deps.refocusTerminalIfAppropriate();
+                    });
+                });
+            }
+        } catch (err: unknown) {
+            host.notify(`保存截图失败：${errorMessageOf(err)}`, 'error');
+        } finally {
+            uploadingImage = false;
+            deps.refocusTerminalIfAppropriate();
+        }
+    }
+
+    return {
+        getCurrentFilePath: () => currentFilePath,
+        getCurrentDetailSessionId: () => currentDetailSessionId,
+        setDetailReturnTab: (tab: PreviewBrowserTab) => {
+            detailReturnTab = tab;
+        },
+        setContentMode,
+        revokeActiveImageUrl,
+        revokeSessionObjectUrls,
+        resetDetailState,
+        abortDetailLoad: () => {
+            detailAbort?.abort();
+        },
+        loadFilePreview,
+        showLocalImagePreview,
+        handleClipboardImageFile,
+        returnToBrowser,
+        insertCurrentPath,
+        copyCurrentPath,
+    };
+}

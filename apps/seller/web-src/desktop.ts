@@ -1604,6 +1604,10 @@ window.addEventListener('message', event => {
         if (/^https?:\/\//i.test(trimmedUrl)) {
             void invoke('host_open_external_url', { url: trimmedUrl }).catch(() => {});
         }
+    } else if (guestReady && message?.type === 'focus-guest') {
+        if (usesGuest(page) && page === 'terminal' && !sshMenuOpen && !document.querySelector('dialog[open]')) {
+            focusGuestFrame();
+        }
     } else if (guestReady && message?.type === 'arrival-visible') {
         workspaceArrival?.cleanup();
     } else if (guestReady && usesGuest(page) && message?.type === 'page-ready' && message.page === page) {

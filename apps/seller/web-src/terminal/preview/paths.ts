@@ -1,0 +1,697 @@
+import type {
+    ApiCallFn,
+    NotifyFn,
+    XtermBufferLine,
+    XtermLink,
+    XtermLinkProvider,
+    XtermTerminal,
+} from '../../types';
+
+export type PreviewFileKind = 'dir' | 'image' | 'markdown' | 'text' | 'binary';
+export type PreviewBrowserTab = 'artifacts' | 'workspace';
+export type SessionArtifactSource = 'pasted' | 'output';
+
+export interface SessionArtifactItem {
+    id: string;
+    path: string;
+    baseCwd: string | null;
+    name: string;
+    kind: PreviewFileKind;
+    source: SessionArtifactSource;
+    size?: number;
+    width?: number;
+    height?: number;
+    previewBlob?: Blob;
+    createdAt: number;
+}
+
+export interface OpenFilePreviewOptions {
+    sessionId?: string | null;
+    returnTab?: PreviewBrowserTab;
+    recordArtifact?: boolean;
+}
+
+export interface TerminalFileEntry {
+    name: string;
+    path: string;
+    kind: PreviewFileKind;
+    ext: string;
+    size: number;
+    modified_ms: number;
+}
+
+export interface TerminalFilesListResponse {
+    dir: string;
+    parent: string | null;
+    entries: TerminalFileEntry[];
+}
+
+export interface TerminalFileJsonResponse {
+    path: string;
+    name: string;
+    kind: 'markdown' | 'text' | 'binary';
+    size: number;
+    truncated: boolean;
+    content: string | null;
+}
+
+export interface TerminalClipboardImageResponse {
+    path: string;
+    name: string;
+    size: number;
+    mime: string;
+}
+
+export interface TerminalFileStatItem {
+    input: string;
+    path: string;
+    name: string;
+    size: number;
+    is_image: boolean;
+}
+
+export interface TerminalFilesStatResponse {
+    existing?: TerminalFileStatItem[];
+}
+
+export type LoadedPreviewPayload =
+    | {
+        mode: 'image';
+        path: string;
+        name: string;
+        size: number;
+        mime: string;
+        blob: Blob;
+    }
+    | {
+        mode: 'json';
+        data: TerminalFileJsonResponse;
+    };
+
+export interface TerminalPreviewHost {
+    root: HTMLElement;
+    workspaceBodyEl: HTMLElement;
+    stageEl: HTMLElement;
+    toggleBtn: HTMLButtonElement | null;
+    getApi: () => ApiCallFn | null;
+    notify: NotifyFn;
+    isPageVisible: () => boolean;
+    isRemoteMode: () => boolean;
+    isQuickLaunchOpen: () => boolean;
+    isSlotDragging: () => boolean;
+    hasSessions: () => boolean;
+    getFocusedSessionId: () => string | null;
+    getFocusedSessionCwd: () => string | null;
+    focusSlotElement: (target: EventTarget | null) => void;
+    insertInputToFocused: (data: string) => boolean;
+    focusActiveTerminal: () => void;
+    scrollFocusedToBottom: () => void;
+    onDrawerGeometryStart: (pinBottom?: boolean) => void;
+    onDrawerGeometryChange: (forceResize: boolean, pinBottom?: boolean) => void;
+}
+
+export interface TerminalPreviewController {
+    isOpen: () => boolean;
+    isLightboxOpen: () => boolean;
+    closeLightbox: (restoreFocus?: boolean) => boolean;
+    zoomLightbox: (mode: 'in' | 'out' | 'reset') => boolean;
+    open: (opts?: { forceRefresh?: boolean }) => void;
+    close: (restoreFocus?: boolean) => void;
+    toggle: () => void;
+    openFilePath: (rawPath: string, baseCwd?: string | null, opts?: OpenFilePreviewOptions) => Promise<void>;
+    onFocusedSessionChanged: (sessionId: string | null, cwd: string | null) => void;
+    onSessionClosed: (sessionId: string) => void;
+    recordTerminalOutputLine: (sessionId: string, strippedLine: string, cwd: string | null) => void;
+    syncRemoteMode: (isRemote: boolean) => void;
+    syncHasSessions: (hasSessions: boolean) => void;
+    onWorkspaceHide: () => void;
+    handleClipboardImageFile: (file: File) => Promise<void>;
+}
+
+export interface DetectedPathMatch {
+    index: number;
+    length: number;
+    path: string;
+}
+
+export const STORAGE_PREVIEW_WIDTH_KEY = 'modelcat.terminal.previewWidth';
+export const MIN_PREVIEW_WIDTH_PX = 280;
+export const MAX_PREVIEW_WIDTH_PX = 920;
+export const MIN_STAGE_WIDTH_PX = 240;
+export const MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024;
+export const MAX_ARTIFACTS_PER_SESSION = 50;
+export const DRAWER_TRANSITION_FALLBACK_MS = 220;
+export const MAX_PATH_SCAN_LINE_LEN = 512;
+export const ARTIFACT_STAT_DEBOUNCE_MS = 300;
+export const ARTIFACT_STAT_MAX_BATCH = 32;
+
+const PREVIEWABLE_EXTENSIONS = new Set([
+    'png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico',
+    'md', 'mdx',
+    'txt', 'log', 'json', 'jsonl', 'yaml', 'yml', 'toml',
+    'rs', 'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs',
+    'go', 'py', 'sh', 'bash', 'zsh', 'css', 'scss', 'html', 'htm',
+    'csv', 'tsv', 'diff', 'patch', 'xml', 'sql',
+    'c', 'h', 'cc', 'cpp', 'hpp', 'java', 'kt', 'swift', 'rb', 'php', 'lua',
+    'ini', 'cfg', 'conf', 'env', 'lock', 'proto', 'graphql', 'vue', 'svelte',
+    'pdf',
+]);
+
+const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico']);
+
+const ABSOLUTE_PATH_PREFIXES = [
+    '/Users/',
+    '/Volumes/',
+    '/tmp/',
+    '/var/',
+    '/private/',
+    '/opt/',
+    '/etc/',
+    '/home/',
+    '/root/',
+    '~/',
+];
+
+export function formatFileSize(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    if (bytes < 1024) return `${Math.floor(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function shellEscapePath(rawPath: string): string {
+    if (!rawPath) return "''";
+    if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(rawPath)) {
+        return rawPath;
+    }
+    return `'${rawPath.replace(/'/g, `'\\''`)}'`;
+}
+
+export function basenameOf(rawPath: string): string {
+    const clean = rawPath.replace(/\/+$/, '');
+    if (!clean) return '/';
+    const idx = clean.lastIndexOf('/');
+    return idx >= 0 ? clean.slice(idx + 1) || '/' : clean;
+}
+
+export function dirnameOf(rawPath: string): string {
+    const clean = rawPath.replace(/\/+$/, '');
+    const idx = clean.lastIndexOf('/');
+    if (idx <= 0) return '/';
+    return clean.slice(0, idx);
+}
+
+export function extensionOf(name: string): string {
+    const base = basenameOf(name);
+    const dot = base.lastIndexOf('.');
+    if (dot <= 0 || dot === base.length - 1) return '';
+    return base.slice(dot + 1).toLowerCase();
+}
+
+export function kindForPath(rawPath: string): PreviewFileKind {
+    const ext = extensionOf(rawPath);
+    if (IMAGE_EXTENSIONS.has(ext)) return 'image';
+    if (ext === 'md' || ext === 'mdx') return 'markdown';
+    if (ext === 'pdf') return 'binary';
+    if (ext && PREVIEWABLE_EXTENSIONS.has(ext)) return 'text';
+    return 'binary';
+}
+
+export function iconNameForKind(kind: PreviewFileKind): string {
+    if (kind === 'dir') return 'folder';
+    if (kind === 'image') return 'image';
+    if (kind === 'markdown') return 'draft';
+    if (kind === 'text') return 'log';
+    return 'file';
+}
+
+export function isClipboardImagePath(rawPath: string): boolean {
+    return /(?:^|\/)clipboard-images\//i.test(rawPath);
+}
+
+export function normalizePosixPath(rawPath: string): string {
+    const isAbs = rawPath.startsWith('/');
+    const parts = rawPath.split('/');
+    const stack: string[] = [];
+    for (const part of parts) {
+        if (!part || part === '.') continue;
+        if (part === '..') {
+            if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+                stack.pop();
+            } else if (!isAbs) {
+                stack.push('..');
+            }
+        } else {
+            stack.push(part);
+        }
+    }
+    if (isAbs) {
+        return '/' + stack.join('/');
+    }
+    return stack.join('/');
+}
+
+export function resolveArtifactPath(rawPath: string, cwd: string | null): string {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('/')) {
+        return normalizePosixPath(trimmed);
+    }
+    if (trimmed.startsWith('~/')) {
+        const rest = normalizePosixPath(trimmed.slice(2));
+        return rest ? `~/${rest}` : '~/';
+    }
+    if (cwd && cwd.startsWith('/')) {
+        const base = cwd.replace(/\/+$/, '');
+        return normalizePosixPath(`${base}/${trimmed}`);
+    }
+    return normalizePosixPath(trimmed);
+}
+
+export function shortenHomeForDisplay(rawPath: string): string {
+    const clean = rawPath.trim();
+    if (!clean) return '';
+    return clean.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+}
+
+export function formatArtifactLocation(item: SessionArtifactItem, focusedCwd: string | null): string {
+    if (item.source === 'pasted' || isClipboardImagePath(item.path)) {
+        return '';
+    }
+    const cleanPath = item.path.replace(/\/+$/, '');
+    const cleanCwd = (focusedCwd || item.baseCwd || '').replace(/\/+$/, '');
+    if (cleanCwd && cleanPath.startsWith(`${cleanCwd}/`)) {
+        const rel = cleanPath.slice(cleanCwd.length + 1);
+        if (!rel.includes('/')) {
+            return '当前目录';
+        }
+        return rel;
+    }
+    return shortenHomeForDisplay(cleanPath);
+}
+
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const ANSI_SINGLE_RE = /\x1b[@-Z\\-_]/g;
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+
+export function stripAnsiForPathScan(raw: string): string {
+    if (!raw) return '';
+    return raw
+        .replace(ANSI_OSC_RE, '')
+        .replace(ANSI_CSI_RE, '')
+        .replace(ANSI_SINGLE_RE, '')
+        .replace(CONTROL_CHARS_RE, '');
+}
+
+export function isNoisyOutputArtifactPath(cleaned: string): boolean {
+    if (!cleaned) return true;
+    if (/(?:^|\/)(?:\.git|node_modules)\//i.test(cleaned)) return true;
+    if (/(?:^|\/)target\/(?:debug|release)\//i.test(cleaned)) return true;
+    const base = basenameOf(cleaned);
+    if (/^\d+(?:\.\d+)+\.[A-Za-z0-9]+$/.test(base)) return true;
+    return false;
+}
+
+export function errorMessageOf(err: unknown): string {
+    if (err && typeof err === 'object' && 'message' in err) {
+        const msg = (err as { message?: unknown }).message;
+        if (typeof msg === 'string' && msg.trim()) return msg;
+    }
+    return String(err);
+}
+
+export function isAbortError(err: unknown): boolean {
+    return Boolean(
+        err
+        && typeof err === 'object'
+        && 'name' in err
+        && (err as { name?: unknown }).name === 'AbortError'
+    );
+}
+
+function stripTrailingPunctuationAndLocation(token: string): string {
+    let clean = token.replace(/[.,;!?)\]}'"`>]+$/g, '');
+    // Strip optional :line or :line:col suffix from compiler/grep output (e.g. src/app.ts:42:10)
+    const locMatch = clean.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
+    if (locMatch && locMatch[1]) {
+        clean = locMatch[1];
+    }
+    return clean;
+}
+
+function isPreviewablePathCandidate(rawToken: string, textBefore: string): string | null {
+    if (!rawToken || rawToken.includes('://')) return null;
+    if (/[A-Za-z0-9_@:]$/.test(textBefore)) return null;
+    if (/https?:\/\/[^\s]*$/i.test(textBefore)) return null;
+
+    const cleaned = stripTrailingPunctuationAndLocation(rawToken);
+    if (!cleaned || cleaned.length < 3 || cleaned.length > 512) return null;
+
+    const ext = extensionOf(cleaned);
+    if (!ext || !PREVIEWABLE_EXTENSIONS.has(ext)) return null;
+
+    const hasAbsPrefix = ABSOLUTE_PATH_PREFIXES.some(prefix => cleaned.startsWith(prefix));
+    const isRelPrefix = cleaned.startsWith('./') || cleaned.startsWith('../');
+    const hasSlash = cleaned.includes('/');
+
+    if (hasAbsPrefix || isRelPrefix) {
+        return cleaned;
+    }
+    if (hasSlash) {
+        // Avoid matching version/date-like strings or protocol fragments
+        if (/^\d+\/\d+/.test(cleaned)) return null;
+        return cleaned;
+    }
+    // Bare filename like screenshot.png, README.md, config.json, server.log
+    if (/^[A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z0-9]{1,10}$/.test(cleaned)) {
+        return cleaned;
+    }
+    return null;
+}
+
+export function detectTerminalFilePaths(lineText: string): DetectedPathMatch[] {
+    if (!lineText) return [];
+    const scanText = lineText.length > MAX_PATH_SCAN_LINE_LEN
+        ? lineText.slice(0, MAX_PATH_SCAN_LINE_LEN)
+        : lineText;
+    const matches: DetectedPathMatch[] = [];
+    // Linear O(N) delimiter tokenization avoids catastrophic backtracking on long output lines
+    // and skips full http(s):// URL tokens cleanly so web links are never hijacked as file paths.
+    const chunkRe = /[^\s"'`<>()[\]{}|,;\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
+    let cm: RegExpExecArray | null;
+    while ((cm = chunkRe.exec(scanText)) !== null) {
+        const rawToken = cm[0];
+        if (!rawToken || rawToken.includes('://') || !rawToken.includes('.')) continue;
+
+        let startOffset = 0;
+        const eqIdx = rawToken.lastIndexOf('=');
+        if (eqIdx >= 0 && eqIdx + 1 < rawToken.length) {
+            startOffset = eqIdx + 1;
+        }
+        while (startOffset < rawToken.length && ':='.includes(rawToken[startOffset])) {
+            startOffset += 1;
+        }
+        const candidate = startOffset > 0 ? rawToken.slice(startOffset) : rawToken;
+        if (candidate.length < 3 || candidate.length > 512 || !candidate.includes('.')) continue;
+
+        const index = cm.index + startOffset;
+        const before = scanText.slice(Math.max(0, index - 24), index);
+        const path = isPreviewablePathCandidate(candidate, before);
+        if (!path) continue;
+        matches.push({
+            index,
+            length: path.length,
+            path,
+        });
+    }
+    return matches;
+}
+
+function translateWrappedLine(
+    active: NonNullable<XtermTerminal['buffer']>['active'],
+    lineIdx: number,
+    isFinal: boolean
+): string {
+    const line = active.getLine(lineIdx);
+    if (!line) return '';
+    if (isFinal) return line.translateToString(true);
+    const nextLine = active.getLine(lineIdx + 1);
+    if (nextLine?.isWrapped && line.length > 0) {
+        const cell = active.getNullCell();
+        line.getCell(line.length - 1, cell);
+        if (cell.getChars() === '') {
+            nextLine.getCell(0, cell);
+            if (cell.getWidth() === 2) {
+                return line.translateToString(false, 0, line.length - 1);
+            }
+        }
+    }
+    return line.translateToString(false);
+}
+
+function getWindowedBufferLines(
+    term: XtermTerminal,
+    zeroBasedLine: number
+): { lines: string[]; startLine: number } {
+    const active = term.buffer?.active;
+    if (!active) return { lines: [], startLine: zeroBasedLine };
+    const current: XtermBufferLine | undefined = active.getLine(zeroBasedLine);
+    if (!current) return { lines: [], startLine: zeroBasedLine };
+
+    const lines: string[] = [];
+    let startLine = zeroBasedLine;
+    const nextAfterCurrent = active.getLine(zeroBasedLine + 1);
+    const currentHasWrappedNext = Boolean(nextAfterCurrent?.isWrapped);
+    const currentText = translateWrappedLine(active, zeroBasedLine, !currentHasWrappedNext);
+
+    if (current.isWrapped && currentText[0] !== ' ') {
+        let up = zeroBasedLine;
+        let budget = 0;
+        let prev: XtermBufferLine | undefined;
+        while ((prev = active.getLine(--up)) && budget < 2048) {
+            const s = translateWrappedLine(active, up, false);
+            budget += s.length;
+            lines.push(s);
+            startLine = up;
+            if (!prev.isWrapped || s.includes(' ')) break;
+        }
+        lines.reverse();
+    }
+
+    lines.push(currentText);
+    let down = zeroBasedLine + 1;
+    let budget = 0;
+    let next: XtermBufferLine | undefined = active.getLine(down);
+    while (next && next.isWrapped && budget < 2048) {
+        const nextAfter = active.getLine(down + 1);
+        const isFinal = !(nextAfter && nextAfter.isWrapped);
+        const s = translateWrappedLine(active, down, isFinal);
+        budget += s.length;
+        lines.push(s);
+        if (s.includes(' ')) break;
+        down += 1;
+        next = nextAfter;
+    }
+
+    return { lines, startLine };
+}
+
+function mapStringIndexToBufferPos(
+    term: XtermTerminal,
+    startLine: number,
+    startCol: number,
+    offset: number,
+    wrapAtLineEnd = false
+): [number, number] {
+    const active = term.buffer?.active;
+    if (!active) return [-1, -1];
+    const cell = active.getNullCell();
+    let lineIdx = startLine;
+    let col = startCol;
+    let remaining = offset;
+
+    while (remaining > 0) {
+        const line = active.getLine(lineIdx);
+        if (!line) return [-1, -1];
+        for (let x = col; x < line.length; x++) {
+            line.getCell(x, cell);
+            const chars = cell.getChars();
+            const width = cell.getWidth();
+            if (width) {
+                remaining -= chars.length || 1;
+                if (x === line.length - 1 && chars === '') {
+                    const nextLine = active.getLine(lineIdx + 1);
+                    if (nextLine && nextLine.isWrapped) {
+                        nextLine.getCell(0, cell);
+                        if (cell.getWidth() === 2) {
+                            remaining += 1;
+                        }
+                    }
+                }
+            }
+            if (remaining < 0) {
+                return [lineIdx, x];
+            }
+            if (remaining === 0) {
+                const nextCol = x + (width || 1);
+                if (wrapAtLineEnd) {
+                    if (nextCol >= line.length) {
+                        if (active.getLine(lineIdx + 1)) {
+                            return [lineIdx + 1, 0];
+                        }
+                    } else if (nextCol === line.length - 1) {
+                        line.getCell(nextCol, cell);
+                        if (cell.getChars() === '') {
+                            const nextLine = active.getLine(lineIdx + 1);
+                            if (nextLine && nextLine.isWrapped) {
+                                nextLine.getCell(0, cell);
+                                if (cell.getWidth() === 2) {
+                                    return [lineIdx + 1, 0];
+                                }
+                            }
+                        }
+                    }
+                }
+                return [lineIdx, nextCol];
+            }
+        }
+        lineIdx += 1;
+        col = 0;
+    }
+    return [lineIdx, col];
+}
+
+export function createTerminalFileLinkProvider(
+    term: XtermTerminal,
+    onActivatePath: (path: string) => void
+): XtermLinkProvider {
+    return {
+        provideLinks(bufferLineNumber: number, callback: (links: XtermLink[] | undefined) => void): void {
+            const zeroBasedLine = bufferLineNumber - 1;
+            const { lines, startLine } = getWindowedBufferLines(term, zeroBasedLine);
+            if (!lines.length) {
+                callback(undefined);
+                return;
+            }
+            const joined = lines.join('');
+            const found = detectTerminalFilePaths(joined);
+            if (!found.length) {
+                callback(undefined);
+                return;
+            }
+            const links: XtermLink[] = [];
+            for (const item of found) {
+                const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index, true);
+                const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length, false);
+                if (sLine < 0 || sCol < 0 || eLine < 0 || eCol <= 0) continue;
+                links.push({
+                    range: {
+                        start: { x: sCol + 1, y: sLine + 1 },
+                        end: { x: eCol, y: eLine + 1 },
+                    },
+                    text: item.path,
+                    activate(_event: MouseEvent, text: string): void {
+                        onActivatePath(text || item.path);
+                    },
+                });
+            }
+            callback(links.length ? links : undefined);
+        },
+    };
+}
+
+export function hasImageExtension(nameOrPath: string): boolean {
+    const trimmed = nameOrPath.trim().replace(/^['"]|['"]$/g, '');
+    if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) return false;
+    const withoutQuery = trimmed.split(/[?#]/, 1)[0] || '';
+    const ext = extensionOf(withoutQuery);
+    return Boolean(ext && IMAGE_EXTENSIONS.has(ext));
+}
+
+export function isNonImageFileEntry(file: File): boolean {
+    const type = (file.type || '').trim().toLowerCase();
+    if (type && !type.startsWith('image/')) {
+        return true;
+    }
+    const name = (file.name || '').trim();
+    if (name) {
+        const ext = extensionOf(name);
+        if (ext && !IMAGE_EXTENSIONS.has(ext)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+export function isImageFileCandidate(file: File): boolean {
+    if (isNonImageFileEntry(file)) {
+        return false;
+    }
+    if (file.type && file.type.toLowerCase().startsWith('image/')) {
+        return true;
+    }
+    const ext = extensionOf(file.name || '');
+    return Boolean(ext && IMAGE_EXTENSIONS.has(ext));
+}
+
+export function extractClipboardImageFile(clipboardData: DataTransfer | null): File | null {
+    if (!clipboardData) return null;
+
+    const files = clipboardData.files;
+    if (files && files.length > 0) {
+        for (let i = 0; i < files.length; i++) {
+            const candidate = files[i];
+            if (candidate && isNonImageFileEntry(candidate)) {
+                return null;
+            }
+        }
+    }
+
+    let imageFile: File | null = null;
+    const items = clipboardData.items;
+    if (items && items.length > 0) {
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (!item || item.kind !== 'file') continue;
+            const itemType = (item.type || '').trim().toLowerCase();
+            const candidate = item.getAsFile();
+            if (!candidate) continue;
+            if (isNonImageFileEntry(candidate)) {
+                return null;
+            }
+            if (!imageFile && (itemType.startsWith('image/') || isImageFileCandidate(candidate))) {
+                imageFile = candidate;
+            }
+        }
+    }
+    if (!imageFile && files && files.length > 0) {
+        for (let i = 0; i < files.length; i++) {
+            const candidate = files[i];
+            if (candidate && isImageFileCandidate(candidate)) {
+                imageFile = candidate;
+                break;
+            }
+        }
+    }
+    if (!imageFile) return null;
+
+    const plainText = (clipboardData.getData('text/plain') || '').trim();
+    if (plainText) {
+        // Guard against macOS Finder non-image file copies (e.g. notes.pdf, archive.zip, README.md)
+        // and rich-text copies where the OS synthesizes a file-icon PNG alongside text/plain.
+        if (!hasImageExtension(plainText)) {
+            return null;
+        }
+        if (imageFile.name && !hasImageExtension(imageFile.name)) {
+            return null;
+        }
+    }
+
+    return imageFile;
+}
+
+export function copyTextFallback(text: string): Promise<void> {
+    if (navigator.clipboard?.writeText) {
+        return navigator.clipboard.writeText(text);
+    }
+    return new Promise((resolve, reject) => {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.pointerEvents = 'none';
+        document.body.append(ta);
+        ta.select();
+        try {
+            const ok = document.execCommand('copy');
+            ta.remove();
+            if (ok) resolve();
+            else reject(new Error('复制失败'));
+        } catch (err) {
+            ta.remove();
+            reject(err);
+        }
+    });
+}

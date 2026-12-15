@@ -1392,12 +1392,11 @@
         cliConnectBtn.hidden = !spec.showClientConnect;
       }
     }
-    function isProxyAvailableForLaunch(status) {
+    function isProxyStatusRunning(status) {
       if (!status) return false;
-      const available = Boolean(status.available || status.ready);
       const reason = String(status.egress_reason || "").trim().toLowerCase();
       const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
-      return available && !hasPolicyBlock;
+      return status.running === true && !hasPolicyBlock;
     }
     function setTerminalDefaultProxy(enabled) {
       terminalDefaultProxy = Boolean(enabled);
@@ -1423,7 +1422,7 @@
     async function resolveLaunchProxyEnabled() {
       if (!terminalDefaultProxy || isRemoteTarget() || !api) return false;
       await refreshEmbeddedProxyStatus(true);
-      return isProxyAvailableForLaunch(embeddedProxyStatus);
+      return isProxyStatusRunning(embeddedProxyStatus);
     }
     function isProxyUnavailableApiError(error) {
       const err = asApiError(error);
