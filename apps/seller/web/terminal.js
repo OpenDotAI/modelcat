@@ -787,6 +787,23 @@
     }
     return matches;
   }
+  function translateWrappedLine(active, lineIdx, isFinal) {
+    const line = active.getLine(lineIdx);
+    if (!line) return "";
+    if (isFinal) return line.translateToString(true);
+    const nextLine = active.getLine(lineIdx + 1);
+    if (nextLine?.isWrapped && line.length > 0) {
+      const cell = active.getNullCell();
+      line.getCell(line.length - 1, cell);
+      if (cell.getChars() === "") {
+        nextLine.getCell(0, cell);
+        if (cell.getWidth() === 2) {
+          return line.translateToString(false, 0, line.length - 1);
+        }
+      }
+    }
+    return line.translateToString(false);
+  }
   function getWindowedBufferLines(term, zeroBasedLine) {
     const active = term.buffer?.active;
     if (!active) return { lines: [], startLine: zeroBasedLine };
@@ -794,13 +811,15 @@
     if (!current) return { lines: [], startLine: zeroBasedLine };
     const lines = [];
     let startLine = zeroBasedLine;
-    const currentText = current.translateToString(true);
+    const nextAfterCurrent = active.getLine(zeroBasedLine + 1);
+    const currentHasWrappedNext = Boolean(nextAfterCurrent?.isWrapped);
+    const currentText = translateWrappedLine(active, zeroBasedLine, !currentHasWrappedNext);
     if (current.isWrapped && currentText[0] !== " ") {
       let up = zeroBasedLine;
       let budget2 = 0;
       let prev;
       while ((prev = active.getLine(--up)) && budget2 < 2048) {
-        const s = prev.translateToString(true);
+        const s = translateWrappedLine(active, up, false);
         budget2 += s.length;
         lines.push(s);
         startLine = up;
@@ -809,18 +828,22 @@
       lines.reverse();
     }
     lines.push(currentText);
-    let down = zeroBasedLine;
+    let down = zeroBasedLine + 1;
     let budget = 0;
-    let next;
-    while ((next = active.getLine(++down)) && next.isWrapped && budget < 2048) {
-      const s = next.translateToString(true);
+    let next = active.getLine(down);
+    while (next && next.isWrapped && budget < 2048) {
+      const nextAfter = active.getLine(down + 1);
+      const isFinal = !(nextAfter && nextAfter.isWrapped);
+      const s = translateWrappedLine(active, down, isFinal);
       budget += s.length;
       lines.push(s);
       if (s.includes(" ")) break;
+      down += 1;
+      next = nextAfter;
     }
     return { lines, startLine };
   }
-  function mapStringIndexToBufferPos(term, startLine, startCol, offset) {
+  function mapStringIndexToBufferPos(term, startLine, startCol, offset, wrapAtLineEnd = false) {
     const active = term.buffer?.active;
     if (!active) return [-1, -1];
     const cell = active.getNullCell();
@@ -833,7 +856,8 @@
       for (let x = col; x < line.length; x++) {
         line.getCell(x, cell);
         const chars = cell.getChars();
-        if (cell.getWidth()) {
+        const width = cell.getWidth();
+        if (width) {
           remaining -= chars.length || 1;
           if (x === line.length - 1 && chars === "") {
             const nextLine = active.getLine(lineIdx + 1);
@@ -849,7 +873,26 @@
           return [lineIdx, x];
         }
         if (remaining === 0) {
-          return [lineIdx, x + 1];
+          const nextCol = x + (width || 1);
+          if (wrapAtLineEnd) {
+            if (nextCol >= line.length) {
+              if (active.getLine(lineIdx + 1)) {
+                return [lineIdx + 1, 0];
+              }
+            } else if (nextCol === line.length - 1) {
+              line.getCell(nextCol, cell);
+              if (cell.getChars() === "") {
+                const nextLine = active.getLine(lineIdx + 1);
+                if (nextLine && nextLine.isWrapped) {
+                  nextLine.getCell(0, cell);
+                  if (cell.getWidth() === 2) {
+                    return [lineIdx + 1, 0];
+                  }
+                }
+              }
+            }
+          }
+          return [lineIdx, nextCol];
         }
       }
       lineIdx += 1;
@@ -874,8 +917,8 @@
         }
         const links = [];
         for (const item of found) {
-          const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index);
-          const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length);
+          const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index, true);
+          const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length, false);
           if (sLine < 0 || sCol < 0 || eLine < 0 || eCol <= 0) continue;
           links.push({
             range: {
@@ -1644,21 +1687,12 @@
     span.textContent = text;
     return span;
   }
-  function createStringValueNode(raw) {
-    const hasNewlines = raw.includes("\n") || raw.includes("\r");
-    const isLong = raw.length > LONG_STRING_CHAR_LIMIT;
-    if (!hasNewlines && !isLong) {
-      const span = document.createElement("span");
-      span.className = "term-json-string";
-      span.textContent = JSON.stringify(raw);
-      return span;
-    }
-    const normalized = raw.replace(/\r\n?/g, "\n");
+  function createCollapsibleTextBlock(normalized, extraTextClass) {
     const { preview, needsExpand } = buildTruncatedStringPreview(normalized);
     const wrap = document.createElement("div");
     wrap.className = "term-json-string-block";
     const textEl = document.createElement("div");
-    textEl.className = "term-json-multiline";
+    textEl.className = extraTextClass ? `term-json-multiline ${extraTextClass}` : "term-json-multiline";
     textEl.textContent = needsExpand ? `${preview}…` : normalized;
     wrap.append(textEl);
     if (needsExpand) {
@@ -1679,6 +1713,18 @@
       wrap.append(toggleBtn);
     }
     return wrap;
+  }
+  function createStringValueNode(raw) {
+    const hasNewlines = raw.includes("\n") || raw.includes("\r");
+    const isLong = raw.length > LONG_STRING_CHAR_LIMIT;
+    if (!hasNewlines && !isLong) {
+      const span = document.createElement("span");
+      span.className = "term-json-string";
+      span.textContent = JSON.stringify(raw);
+      return span;
+    }
+    const normalized = raw.replace(/\r\n?/g, "\n");
+    return createCollapsibleTextBlock(normalized);
   }
   function createPrimitiveValueNode(value) {
     if (typeof value === "string") {
@@ -1794,39 +1840,50 @@
     closeSpacer.className = "term-json-caret-spacer";
     closeSpacer.setAttribute("aria-hidden", "true");
     closeRow.append(closeSpacer, createPunct(trailing ? `${summary.close},` : summary.close));
-    const childFrag = document.createDocumentFragment();
-    if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i++) {
-        if (budget.count >= MAX_TREE_NODES) {
-          budget.limitReached = true;
-          break;
-        }
-        childFrag.append(
-          buildJsonTreeNode(value[i], depth + 1, budget, {
-            trailingComma: i < value.length - 1
-          })
-        );
-      }
-    } else {
-      const entries = Object.entries(value);
-      for (let i = 0; i < entries.length; i++) {
-        if (budget.count >= MAX_TREE_NODES) {
-          budget.limitReached = true;
-          break;
-        }
-        const [k, v] = entries[i];
-        childFrag.append(
-          buildJsonTreeNode(v, depth + 1, budget, {
-            keyName: k,
-            trailingComma: i < entries.length - 1
-          })
-        );
-      }
-    }
-    childrenEl.append(childFrag);
     const initialCollapsed = opts?.defaultCollapsed ?? depth >= DEFAULT_AUTO_EXPAND_DEPTH;
     let collapsed = initialCollapsed;
+    let childrenBuilt = false;
+    const ensureChildrenBuilt = () => {
+      if (childrenBuilt) return;
+      childrenBuilt = true;
+      const childFrag = document.createDocumentFragment();
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+          if (budget.count >= MAX_TREE_NODES) {
+            budget.limitReached = true;
+            break;
+          }
+          childFrag.append(
+            buildJsonTreeNode(value[i], depth + 1, budget, {
+              trailingComma: i < value.length - 1
+            })
+          );
+        }
+      } else {
+        const entries = Object.entries(value);
+        for (let i = 0; i < entries.length; i++) {
+          if (budget.count >= MAX_TREE_NODES) {
+            budget.limitReached = true;
+            break;
+          }
+          const [k, v] = entries[i];
+          childFrag.append(
+            buildJsonTreeNode(v, depth + 1, budget, {
+              keyName: k,
+              trailingComma: i < entries.length - 1
+            })
+          );
+        }
+      }
+      childrenEl.append(childFrag);
+      if (budget.limitReached) {
+        budget.onLimitReached?.();
+      }
+    };
     const applyCollapsed = (next) => {
+      if (!next) {
+        ensureChildrenBuilt();
+      }
       collapsed = next;
       nodeEl.dataset.collapsed = String(collapsed);
       toggleBtn.setAttribute("aria-expanded", String(!collapsed));
@@ -1972,10 +2029,21 @@
         ctx.contentEl.append(createBanner(`JSON 格式解析失败，已回退为源码视图${shortErr}`, "warn"));
       }
       if (viewMode === "formatted" && hasFormattedView) {
+        let limitNoticeEl = null;
+        let treeAppended = false;
+        const showLimitNotice = () => {
+          if (limitNoticeEl || !treeAppended) return;
+          limitNoticeEl = createBanner(
+            `已达到结构化预览上限（${MAX_TREE_NODES.toLocaleString("en-US")} 项），其余内容可切换至源码视图查看`
+          );
+          limitNoticeEl.classList.add("term-json-limit-notice");
+          ctx.contentEl.append(limitNoticeEl);
+        };
         const budget = {
           count: 0,
           limitReached: false,
-          controllers: []
+          controllers: [],
+          onLimitReached: showLimitNotice
         };
         const treeEl = document.createElement("div");
         treeEl.className = "term-json-tree";
@@ -2016,10 +2084,18 @@
               const rawTag = document.createElement("span");
               rawTag.className = "term-jsonl-raw-tag";
               rawTag.textContent = "原文";
-              const rawSpan = document.createElement("span");
-              rawSpan.className = "term-jsonl-raw-text";
-              rawSpan.textContent = entry.raw;
-              invalidRow.append(spacer, idxBadge, rawTag, rawSpan);
+              const normalizedRaw = entry.raw.replace(/\r\n?/g, "\n");
+              const isLongRaw = normalizedRaw.length > LONG_STRING_CHAR_LIMIT || normalizedRaw.split("\n").length > LONG_STRING_PREVIEW_LINES;
+              let rawEl;
+              if (isLongRaw) {
+                rawEl = createCollapsibleTextBlock(normalizedRaw, "term-jsonl-raw-text");
+              } else {
+                const rawSpan = document.createElement("span");
+                rawSpan.className = "term-jsonl-raw-text";
+                rawSpan.textContent = entry.raw;
+                rawEl = rawSpan;
+              }
+              invalidRow.append(spacer, idxBadge, rawTag, rawEl);
               entryWrap.append(invalidRow);
             }
             frag.append(entryWrap);
@@ -2032,8 +2108,11 @@
         expandAllBtn.disabled = !hasCollapsible;
         collapseAllBtn.disabled = !hasCollapsible;
         expandAllBtn.addEventListener("click", () => {
-          for (const ctrl of budget.controllers) {
-            ctrl.setCollapsed(false);
+          for (let i = 0; i < budget.controllers.length; i++) {
+            budget.controllers[i].setCollapsed(false);
+          }
+          if (budget.limitReached) {
+            showLimitNotice();
           }
         });
         collapseAllBtn.addEventListener("click", () => {
@@ -2055,12 +2134,9 @@
         ctx.modeActionsEl.append(expandAllBtn, collapseAllBtn, copyFormattedBtn);
         if (seg) ctx.modeActionsEl.append(seg.group);
         ctx.contentEl.append(treeEl);
+        treeAppended = true;
         if (budget.limitReached) {
-          const limitNotice = createBanner(
-            `已达到结构化预览上限（${MAX_TREE_NODES.toLocaleString("en-US")} 项），其余内容可切换至源码视图查看`
-          );
-          limitNotice.classList.add("term-json-limit-notice");
-          ctx.contentEl.append(limitNotice);
+          showLimitNotice();
         }
       } else {
         const { pre, wrapBtn } = createSourceCodeView(rawText, ctx);
@@ -3361,12 +3437,13 @@
       let activeDragPointerId = null;
       let dragStartX = 0;
       let dragStartWidth = 0;
+      let dragCurrentWidth = null;
       const onWindowPointerMove = (ev) => {
         if (activeDragPointerId === null || ev.pointerId !== activeDragPointerId) return;
         ev.preventDefault();
         const deltaX = dragStartX - ev.clientX;
         const nextWidth = clampPreviewWidth(dragStartWidth + deltaX);
-        savePersistedWidth(nextWidth);
+        dragCurrentWidth = nextWidth;
         drawerEl.style.setProperty("--term-preview-width", `${nextWidth}px`);
       };
       const finishDrag = (ev) => {
@@ -3374,6 +3451,10 @@
         if (ev && ev.pointerId !== activeDragPointerId) return;
         const releasedPointerId = activeDragPointerId;
         activeDragPointerId = null;
+        if (dragCurrentWidth !== null) {
+          savePersistedWidth(dragCurrentWidth);
+          dragCurrentWidth = null;
+        }
         resizerEl.dataset.dragging = "false";
         host.workspaceBodyEl.dataset.previewResizing = "false";
         window.removeEventListener("pointermove", onWindowPointerMove);
@@ -3404,6 +3485,7 @@
         activeDragPointerId = ev.pointerId;
         dragStartX = ev.clientX;
         dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
+        dragCurrentWidth = dragStartWidth;
         resizerEl.dataset.dragging = "true";
         host.workspaceBodyEl.dataset.previewResizing = "true";
         window.addEventListener("pointermove", onWindowPointerMove);
@@ -3415,9 +3497,6 @@
         } catch {
         }
       });
-      resizerEl.addEventListener("pointermove", onWindowPointerMove);
-      resizerEl.addEventListener("pointerup", finishDrag);
-      resizerEl.addEventListener("pointercancel", finishDrag);
       resizerEl.addEventListener("lostpointercapture", finishDrag);
       resizerEl.addEventListener("dblclick", () => {
         if (!drawerOpen) return;
@@ -4670,6 +4749,8 @@
     let isTextareaComposing = false;
     let lastCompositionUpdateAt = 0;
     let lastCompositionEndAt = 0;
+    let shiftAloneDown = false;
+    let pendingToggleStuckSince = 0;
     let isRecoveringIme = false;
     let lastImeRecoveryAt = 0;
     let idleTrimTimer = 0;
@@ -4750,6 +4831,7 @@
       const now = performance.now();
       if (now - lastImeRecoveryAt < IME_RECOVERY_COOLDOWN_MS) return;
       isTextareaComposing = false;
+      pendingToggleStuckSince = 0;
       resetXtermCompositionHelper();
       if (document.activeElement !== ta) return;
       isRecoveringIme = true;
@@ -4795,6 +4877,7 @@
       const xtermStuck = isXtermComposing() || isXtermSendingComposition() && now - lastCompositionEndAt > 50;
       if (isTextareaComposing || xtermStuck) {
         isTextareaComposing = false;
+        pendingToggleStuckSince = 0;
         resetXtermCompositionHelper();
       }
     }
@@ -4809,10 +4892,17 @@
         toggleCheckTimer = 0;
         if (isDisposed() || !ta.isConnected) return;
         if (lastCompositionUpdateAt !== snapshotUpdateAt) return;
-        const viewActive = Boolean(activeCompositionView());
-        const stillStuck = isTextareaComposing || isXtermComposing() || viewActive && ta.value === snapshotVal;
-        if (!stillStuck) return;
+        const activeView = activeCompositionView();
+        const hasLivePreedit = Boolean(activeView && (activeView.textContent ?? "").trim().length > 0);
+        const valueChangedWithoutEnd = ta.value !== snapshotVal;
+        const stillComposing = isTextareaComposing || isXtermComposing() || Boolean(activeView);
+        if (!stillComposing) return;
+        if (hasLivePreedit && !valueChangedWithoutEnd) {
+          pendingToggleStuckSince = performance.now();
+          return;
+        }
         isTextareaComposing = false;
+        pendingToggleStuckSince = 0;
         lastCompositionEndAt = performance.now();
         resetXtermCompositionHelper();
         if (document.activeElement === ta) {
@@ -4841,6 +4931,13 @@
       lastKeydownAt = now;
       turnStartSeq = dataSeq;
       scheduleIdleTrim();
+      if (isShiftToggleEvent(ev)) {
+        if (!ev.repeat) {
+          shiftAloneDown = !ev.ctrlKey && !ev.altKey && !ev.metaKey;
+        }
+      } else {
+        shiftAloneDown = false;
+      }
       if (isCapsLockEvent(ev)) {
         scheduleToggleStuckCheck();
         return;
@@ -4850,18 +4947,22 @@
       const seqBefore = dataSeq;
       const valBefore = ta.value;
       const updateAtBefore = lastCompositionUpdateAt;
+      const endAtBefore = lastCompositionEndAt;
       const activeViewTextBefore = activeCompositionView()?.textContent ?? "";
       const controlSeq = resolveControlKeySequence(ev, term);
+      const toggleDeferredStuck = pendingToggleStuckSince > 0 && !ev.isComposing;
       if (controlSeq) {
-        const activelyEditingPreedit = activeViewTextBefore.length > 0;
-        if (!activelyEditingPreedit && (!ev.isComposing || valBefore.length === 0)) {
+        const activelyEditingPreedit = activeViewTextBefore.trim().length > 0;
+        const allowControlRescue = !activelyEditingPreedit && (!ev.isComposing || !isTextareaComposing || valBefore.length === 0) || toggleDeferredStuck;
+        if (allowControlRescue) {
           trackTimer(() => {
             if (dataSeq !== seqBefore || ta.value !== valBefore) return;
-            if (lastCompositionUpdateAt !== updateAtBefore) return;
-            if ((activeCompositionView()?.textContent ?? "").length > 0) return;
-            const wasStuck = isTextareaComposing || isXtermComposing();
+            if (lastCompositionUpdateAt !== updateAtBefore || lastCompositionEndAt !== endAtBefore) return;
+            if (!toggleDeferredStuck && (activeCompositionView()?.textContent ?? "").trim().length > 0) return;
+            const wasStuck = isTextareaComposing || isXtermComposing() || toggleDeferredStuck;
             if (wasStuck) {
               isTextareaComposing = false;
+              pendingToggleStuckSince = 0;
               resetXtermCompositionHelper();
             }
             sendInput(controlSeq);
@@ -4872,12 +4973,13 @@
         }
         return;
       }
-      if (!isTextareaComposing && !ev.isComposing && isPrintableWedgedKey(ev)) {
+      if ((!isTextareaComposing || toggleDeferredStuck) && !ev.isComposing && isPrintableWedgedKey(ev)) {
         const printableKey = ev.key && ev.key.length === 1 && ev.key !== "Process" && ev.key !== "Unidentified" ? ev.key : "";
         trackTimer(() => {
-          if (isTextareaComposing || isXtermComposing()) return;
-          if (lastCompositionUpdateAt !== updateAtBefore) return;
+          if (!toggleDeferredStuck && (isTextareaComposing || isXtermComposing())) return;
+          if (lastCompositionUpdateAt !== updateAtBefore || lastCompositionEndAt !== endAtBefore) return;
           if (dataSeq !== seqBefore || ta.value !== valBefore) return;
+          pendingToggleStuckSince = 0;
           recoverWkWebViewIme();
           if (printableKey && !consumeEmittedTextSince(seqBefore, printableKey)) {
             sendInput(printableKey);
@@ -4886,14 +4988,26 @@
       }
     }, { capture: true, signal });
     paneInnerEl.addEventListener("keyup", (ev) => {
-      if (isCapsLockEvent(ev) || isShiftToggleEvent(ev)) {
+      if (isCapsLockEvent(ev)) {
         scheduleToggleStuckCheck();
+        return;
+      }
+      if (isShiftToggleEvent(ev)) {
+        const wasStandaloneShift = shiftAloneDown;
+        shiftAloneDown = false;
+        if (wasStandaloneShift) {
+          scheduleToggleStuckCheck();
+        }
       }
     }, { capture: true, signal });
+    window.addEventListener("blur", () => {
+      shiftAloneDown = false;
+    }, { signal });
     if (ta) {
       ta.addEventListener("compositionstart", () => {
         const now = performance.now();
         isTextareaComposing = true;
+        pendingToggleStuckSince = 0;
         lastCompositionUpdateAt = now;
         lastActivityAt = now;
         window.clearTimeout(toggleCheckTimer);
@@ -4902,12 +5016,14 @@
       ta.addEventListener("compositionupdate", () => {
         const now = performance.now();
         isTextareaComposing = true;
+        pendingToggleStuckSince = 0;
         lastCompositionUpdateAt = now;
         lastActivityAt = now;
       }, { signal });
       ta.addEventListener("compositionend", () => {
         const now = performance.now();
         isTextareaComposing = false;
+        pendingToggleStuckSince = 0;
         lastCompositionEndAt = now;
         lastActivityAt = now;
         window.clearTimeout(toggleCheckTimer);
@@ -4922,9 +5038,11 @@
         }
       }, { capture: true, signal });
       ta.addEventListener("blur", () => {
+        shiftAloneDown = false;
         if (isRecoveringIme) return;
         window.clearTimeout(toggleCheckTimer);
         toggleCheckTimer = 0;
+        pendingToggleStuckSince = 0;
         if (isTextareaComposing || isXtermComposing()) {
           isTextareaComposing = false;
           lastCompositionEndAt = performance.now();
@@ -5012,7 +5130,24 @@
     }
     return { col: col0, bufferRow: active.viewportY + row0 };
   }
-  function mapJoinedOffsetToBufferPos(term, startLine, startCol, offset) {
+  function translateWrappedLine2(active, lineIdx, isFinal) {
+    const line = active.getLine(lineIdx);
+    if (!line) return "";
+    if (isFinal) return line.translateToString(true);
+    const nextLine = active.getLine(lineIdx + 1);
+    if (nextLine?.isWrapped && line.length > 0) {
+      const cell = active.getNullCell();
+      line.getCell(line.length - 1, cell);
+      if (cell.getChars() === "") {
+        nextLine.getCell(0, cell);
+        if (cell.getWidth() === 2) {
+          return line.translateToString(false, 0, line.length - 1);
+        }
+      }
+    }
+    return line.translateToString(false);
+  }
+  function mapJoinedOffsetToBufferPos(term, startLine, startCol, offset, wrapAtLineEnd = false) {
     const active = term.buffer?.active;
     if (!active) return [-1, -1];
     const cell = active.getNullCell();
@@ -5025,7 +5160,8 @@
       for (let x = col; x < line.length; x++) {
         line.getCell(x, cell);
         const chars = cell.getChars();
-        if (cell.getWidth()) {
+        const width = cell.getWidth();
+        if (width) {
           remaining -= chars.length || 1;
           if (x === line.length - 1 && chars === "") {
             const nextLine = active.getLine(lineIdx + 1);
@@ -5036,7 +5172,28 @@
           }
         }
         if (remaining < 0) return [lineIdx, x];
-        if (remaining === 0) return [lineIdx, x + 1];
+        if (remaining === 0) {
+          const nextCol = x + (width || 1);
+          if (wrapAtLineEnd) {
+            if (nextCol >= line.length) {
+              if (active.getLine(lineIdx + 1)) {
+                return [lineIdx + 1, 0];
+              }
+            } else if (nextCol === line.length - 1) {
+              line.getCell(nextCol, cell);
+              if (cell.getChars() === "") {
+                const nextLine = active.getLine(lineIdx + 1);
+                if (nextLine && nextLine.isWrapped) {
+                  nextLine.getCell(0, cell);
+                  if (cell.getWidth() === 2) {
+                    return [lineIdx + 1, 0];
+                  }
+                }
+              }
+            }
+          }
+          return [lineIdx, nextCol];
+        }
       }
       lineIdx += 1;
       col = 0;
@@ -5072,13 +5229,15 @@
     if (!active || !curLine) return null;
     const lines = [];
     let startLine = bufferRow;
-    const curText = curLine.translateToString(true);
+    const nextAfterCur = active.getLine(bufferRow + 1);
+    const curHasWrappedNext = Boolean(nextAfterCur?.isWrapped);
+    const curText = translateWrappedLine2(active, bufferRow, !curHasWrappedNext);
     if (curLine.isWrapped && curText[0] !== " ") {
       let up = bufferRow;
       let budget2 = 0;
       let prev = active.getLine(--up);
       while (prev && budget2 < 2048) {
-        const s = prev.translateToString(true);
+        const s = translateWrappedLine2(active, up, false);
         budget2 += s.length;
         lines.push(s);
         startLine = up;
@@ -5088,30 +5247,33 @@
       lines.reverse();
     }
     lines.push(curText);
-    let down = bufferRow;
+    let down = bufferRow + 1;
     let budget = 0;
-    let next = active.getLine(++down);
+    let next = active.getLine(down);
     while (next && next.isWrapped && budget < 2048) {
-      const s = next.translateToString(true);
+      const nextAfter = active.getLine(down + 1);
+      const isFinal = !(nextAfter && nextAfter.isWrapped);
+      const s = translateWrappedLine2(active, down, isFinal);
       budget += s.length;
       lines.push(s);
       if (s.includes(" ")) break;
-      next = active.getLine(++down);
+      down += 1;
+      next = nextAfter;
     }
     const joined = lines.join("");
     TERMINAL_WEB_LINK_RE.lastIndex = 0;
     let urlMatch;
     while ((urlMatch = TERMINAL_WEB_LINK_RE.exec(joined)) !== null) {
       const uri = urlMatch[0];
-      const [sRow, sCol] = mapJoinedOffsetToBufferPos(term, startLine, 0, urlMatch.index);
-      const [eRow, eCol] = mapJoinedOffsetToBufferPos(term, sRow, sCol, uri.length);
+      const [sRow, sCol] = mapJoinedOffsetToBufferPos(term, startLine, 0, urlMatch.index, true);
+      const [eRow, eCol] = mapJoinedOffsetToBufferPos(term, sRow, sCol, uri.length, false);
       if (sRow >= 0 && eRow >= 0 && isCellInRange(bufferRow, col, sRow, sCol, eRow, eCol)) {
         return { kind: "url", target: uri };
       }
     }
     for (const item of detectTerminalFilePaths(joined)) {
-      const [sRow, sCol] = mapJoinedOffsetToBufferPos(term, startLine, 0, item.index);
-      const [eRow, eCol] = mapJoinedOffsetToBufferPos(term, sRow, sCol, item.length);
+      const [sRow, sCol] = mapJoinedOffsetToBufferPos(term, startLine, 0, item.index, true);
+      const [eRow, eCol] = mapJoinedOffsetToBufferPos(term, sRow, sCol, item.length, false);
       if (sRow >= 0 && eRow >= 0 && isCellInRange(bufferRow, col, sRow, sCol, eRow, eCol)) {
         return { kind: "file", target: item.path };
       }
@@ -5121,7 +5283,15 @@
   function attachMouseTrackingLinkHandler(opts) {
     const { term, paneInnerEl, isMac, isDisposed, onFocusTerminal, onOpenUrl, onOpenFile, signal } = opts;
     let pendingCmdLink = null;
+    let activeMouseUpHandler = null;
+    const clearActiveMouseUp = () => {
+      if (activeMouseUpHandler) {
+        window.removeEventListener("mouseup", activeMouseUpHandler, true);
+        activeMouseUpHandler = null;
+      }
+    };
     paneInnerEl.addEventListener("mousedown", (ev) => {
+      clearActiveMouseUp();
       pendingCmdLink = null;
       if (ev.button !== 0 || ev.altKey) return;
       const isModClick = isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
@@ -5133,7 +5303,7 @@
       onFocusTerminal();
       pendingCmdLink = { kind: resolved.kind, target: resolved.target, x: ev.clientX, y: ev.clientY };
       const onMouseUp = (upEv) => {
-        window.removeEventListener("mouseup", onMouseUp, true);
+        clearActiveMouseUp();
         const pending = pendingCmdLink;
         pendingCmdLink = null;
         if (!pending || isDisposed()) return;
@@ -5146,7 +5316,8 @@
           onOpenFile(pending.target);
         }
       };
-      window.addEventListener("mouseup", onMouseUp, true);
+      activeMouseUpHandler = onMouseUp;
+      window.addEventListener("mouseup", onMouseUp, { capture: true, signal });
     }, { capture: true, signal });
   }
 
@@ -5986,6 +6157,7 @@
           window.removeEventListener("pointermove", onPointerMove);
           window.removeEventListener("pointerup", finishSplitterDrag);
           window.removeEventListener("pointercancel", finishSplitterDrag);
+          window.removeEventListener("blur", finishSplitterDrag);
           splitter.el.removeEventListener("lostpointercapture", finishSplitterDrag);
           try {
             if (splitter.el.hasPointerCapture?.(pointerId)) {
@@ -6003,6 +6175,7 @@
         window.addEventListener("pointermove", onPointerMove);
         window.addEventListener("pointerup", finishSplitterDrag);
         window.addEventListener("pointercancel", finishSplitterDrag);
+        window.addEventListener("blur", finishSplitterDrag);
         splitter.el.addEventListener("lostpointercapture", finishSplitterDrag);
       });
     }
@@ -6734,7 +6907,7 @@
       actions.emitBadgeUpdate();
       if (state.isPageVisible) {
         requestAnimationFrame(() => {
-          actions.applyPostGeometryPinAndFit(true, true);
+          actions.applyPostGeometryPinAndFit(true, false);
           if (state.activeSessionId) {
             actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
           }
@@ -6754,7 +6927,7 @@
       actions.emitBadgeUpdate();
       if (state.isPageVisible) {
         requestAnimationFrame(() => {
-          actions.applyPostGeometryPinAndFit(true, true);
+          actions.applyPostGeometryPinAndFit(true, false);
           if (focusTerm && state.activeSessionId) {
             actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
           }
@@ -7035,7 +7208,7 @@
         requestAnimationFrame(() => {
           actions.scrollActiveTabIntoView();
           actions.applyPostGeometryPinAndFit(forceResize, false);
-          if (focusTerm && active && !state.quickLaunchOpen && !state.jumpPaletteOpen) {
+          if (focusTerm && active && state.activeSessionId === active.id && !state.quickLaunchOpen && !state.jumpPaletteOpen) {
             actions.focusTerminalEntry(active);
           }
         });
@@ -9059,8 +9232,18 @@
           return;
         }
         if (state.focusedSlotIndex === closedSlotIdx && !state.slotSessionIds[state.focusedSlotIndex]) {
-          const nearestOccupied = state.slotSessionIds.findIndex((sid) => Boolean(sid && state.tabs.has(sid)));
-          if (nearestOccupied >= 0) state.focusedSlotIndex = nearestOccupied;
+          const nearestOpenOccupied = state.slotSessionIds.findIndex(
+            (sid, idx2) => !state.collapsedSlots.has(idx2) && Boolean(sid && state.tabs.has(sid))
+          );
+          if (nearestOpenOccupied >= 0) {
+            state.focusedSlotIndex = nearestOpenOccupied;
+          } else {
+            const nearestOccupied = state.slotSessionIds.findIndex((sid) => Boolean(sid && state.tabs.has(sid)));
+            if (nearestOccupied >= 0) {
+              state.collapsedSlots.delete(nearestOccupied);
+              state.focusedSlotIndex = nearestOccupied;
+            }
+          }
         }
       }
       actions.syncActiveFromFocusedSlot();
@@ -9352,7 +9535,7 @@
       }
     }
     document.addEventListener("mousedown", (ev) => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || ev.defaultPrevented) return;
       if (ev.target instanceof Element && ev.target.closest(".term-pane")) {
         mouseDownInTerminal = true;
       }
@@ -9362,7 +9545,7 @@
         finishStuckTerminalSelection();
       }
     }, true);
-    document.addEventListener("mouseup", () => {
+    window.addEventListener("mouseup", () => {
       if (!dispatchingSyntheticMouseUp) {
         mouseDownInTerminal = false;
       }

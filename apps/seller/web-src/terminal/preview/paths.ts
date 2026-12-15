@@ -409,6 +409,28 @@ export function detectTerminalFilePaths(lineText: string): DetectedPathMatch[] {
     return matches;
 }
 
+function translateWrappedLine(
+    active: NonNullable<XtermTerminal['buffer']>['active'],
+    lineIdx: number,
+    isFinal: boolean
+): string {
+    const line = active.getLine(lineIdx);
+    if (!line) return '';
+    if (isFinal) return line.translateToString(true);
+    const nextLine = active.getLine(lineIdx + 1);
+    if (nextLine?.isWrapped && line.length > 0) {
+        const cell = active.getNullCell();
+        line.getCell(line.length - 1, cell);
+        if (cell.getChars() === '') {
+            nextLine.getCell(0, cell);
+            if (cell.getWidth() === 2) {
+                return line.translateToString(false, 0, line.length - 1);
+            }
+        }
+    }
+    return line.translateToString(false);
+}
+
 function getWindowedBufferLines(
     term: XtermTerminal,
     zeroBasedLine: number
@@ -420,14 +442,16 @@ function getWindowedBufferLines(
 
     const lines: string[] = [];
     let startLine = zeroBasedLine;
-    const currentText = current.translateToString(true);
+    const nextAfterCurrent = active.getLine(zeroBasedLine + 1);
+    const currentHasWrappedNext = Boolean(nextAfterCurrent?.isWrapped);
+    const currentText = translateWrappedLine(active, zeroBasedLine, !currentHasWrappedNext);
 
     if (current.isWrapped && currentText[0] !== ' ') {
         let up = zeroBasedLine;
         let budget = 0;
         let prev: XtermBufferLine | undefined;
         while ((prev = active.getLine(--up)) && budget < 2048) {
-            const s = prev.translateToString(true);
+            const s = translateWrappedLine(active, up, false);
             budget += s.length;
             lines.push(s);
             startLine = up;
@@ -437,14 +461,18 @@ function getWindowedBufferLines(
     }
 
     lines.push(currentText);
-    let down = zeroBasedLine;
+    let down = zeroBasedLine + 1;
     let budget = 0;
-    let next: XtermBufferLine | undefined;
-    while ((next = active.getLine(++down)) && next.isWrapped && budget < 2048) {
-        const s = next.translateToString(true);
+    let next: XtermBufferLine | undefined = active.getLine(down);
+    while (next && next.isWrapped && budget < 2048) {
+        const nextAfter = active.getLine(down + 1);
+        const isFinal = !(nextAfter && nextAfter.isWrapped);
+        const s = translateWrappedLine(active, down, isFinal);
         budget += s.length;
         lines.push(s);
         if (s.includes(' ')) break;
+        down += 1;
+        next = nextAfter;
     }
 
     return { lines, startLine };
@@ -454,7 +482,8 @@ function mapStringIndexToBufferPos(
     term: XtermTerminal,
     startLine: number,
     startCol: number,
-    offset: number
+    offset: number,
+    wrapAtLineEnd = false
 ): [number, number] {
     const active = term.buffer?.active;
     if (!active) return [-1, -1];
@@ -469,7 +498,8 @@ function mapStringIndexToBufferPos(
         for (let x = col; x < line.length; x++) {
             line.getCell(x, cell);
             const chars = cell.getChars();
-            if (cell.getWidth()) {
+            const width = cell.getWidth();
+            if (width) {
                 remaining -= chars.length || 1;
                 if (x === line.length - 1 && chars === '') {
                     const nextLine = active.getLine(lineIdx + 1);
@@ -485,7 +515,26 @@ function mapStringIndexToBufferPos(
                 return [lineIdx, x];
             }
             if (remaining === 0) {
-                return [lineIdx, x + 1];
+                const nextCol = x + (width || 1);
+                if (wrapAtLineEnd) {
+                    if (nextCol >= line.length) {
+                        if (active.getLine(lineIdx + 1)) {
+                            return [lineIdx + 1, 0];
+                        }
+                    } else if (nextCol === line.length - 1) {
+                        line.getCell(nextCol, cell);
+                        if (cell.getChars() === '') {
+                            const nextLine = active.getLine(lineIdx + 1);
+                            if (nextLine && nextLine.isWrapped) {
+                                nextLine.getCell(0, cell);
+                                if (cell.getWidth() === 2) {
+                                    return [lineIdx + 1, 0];
+                                }
+                            }
+                        }
+                    }
+                }
+                return [lineIdx, nextCol];
             }
         }
         lineIdx += 1;
@@ -514,8 +563,8 @@ export function createTerminalFileLinkProvider(
             }
             const links: XtermLink[] = [];
             for (const item of found) {
-                const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index);
-                const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length);
+                const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index, true);
+                const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length, false);
                 if (sLine < 0 || sCol < 0 || eLine < 0 || eCol <= 0) continue;
                 links.push({
                     range: {

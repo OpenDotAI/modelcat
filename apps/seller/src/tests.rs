@@ -13484,7 +13484,10 @@ fn terminal_file_preview_drawer_and_clipboard_image_ui_contracts() {
         "已保存截图并填入路径",
         "粘贴截图",
         "终端输出",
-        "适应窗口",
+        "适应屏幕",
+        "全屏预览",
+        "allow-scripts",
+        "term-json-tree",
         "scrollToBottom",
     ] {
         assert!(

@@ -525,10 +525,20 @@ export function registerSessions(ctx: TerminalContext): void {
             })) {
                 return;
             }
-            // Could not shrink preset further (e.g. 2x2 with 3 remaining): focus nearest occupied slot.
+            // Could not shrink preset further (e.g. 2x2 with 3 remaining): focus an occupied non-collapsed slot.
             if (state.focusedSlotIndex === closedSlotIdx && !state.slotSessionIds[state.focusedSlotIndex]) {
-                const nearestOccupied = state.slotSessionIds.findIndex(sid => Boolean(sid && state.tabs.has(sid)));
-                if (nearestOccupied >= 0) state.focusedSlotIndex = nearestOccupied;
+                const nearestOpenOccupied = state.slotSessionIds.findIndex(
+                    (sid, idx) => !state.collapsedSlots.has(idx) && Boolean(sid && state.tabs.has(sid))
+                );
+                if (nearestOpenOccupied >= 0) {
+                    state.focusedSlotIndex = nearestOpenOccupied;
+                } else {
+                    const nearestOccupied = state.slotSessionIds.findIndex(sid => Boolean(sid && state.tabs.has(sid)));
+                    if (nearestOccupied >= 0) {
+                        state.collapsedSlots.delete(nearestOccupied);
+                        state.focusedSlotIndex = nearestOccupied;
+                    }
+                }
             }
         }
 

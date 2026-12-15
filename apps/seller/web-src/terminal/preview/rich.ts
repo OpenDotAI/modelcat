@@ -212,6 +212,7 @@ interface TreeBuildBudget {
     count: number;
     limitReached: boolean;
     controllers: CollapsibleController[];
+    onLimitReached?: () => void;
 }
 
 interface JsonlLineEntry {
@@ -274,25 +275,14 @@ function createPunct(text: string): HTMLSpanElement {
     return span;
 }
 
-function createStringValueNode(raw: string): HTMLElement {
-    const hasNewlines = raw.includes('\n') || raw.includes('\r');
-    const isLong = raw.length > LONG_STRING_CHAR_LIMIT;
-
-    if (!hasNewlines && !isLong) {
-        const span = document.createElement('span');
-        span.className = 'term-json-string';
-        span.textContent = JSON.stringify(raw);
-        return span;
-    }
-
-    const normalized = raw.replace(/\r\n?/g, '\n');
+function createCollapsibleTextBlock(normalized: string, extraTextClass?: string): HTMLElement {
     const { preview, needsExpand } = buildTruncatedStringPreview(normalized);
 
     const wrap = document.createElement('div');
     wrap.className = 'term-json-string-block';
 
     const textEl = document.createElement('div');
-    textEl.className = 'term-json-multiline';
+    textEl.className = extraTextClass ? `term-json-multiline ${extraTextClass}` : 'term-json-multiline';
     textEl.textContent = needsExpand ? `${preview}…` : normalized;
     wrap.append(textEl);
 
@@ -317,6 +307,21 @@ function createStringValueNode(raw: string): HTMLElement {
     }
 
     return wrap;
+}
+
+function createStringValueNode(raw: string): HTMLElement {
+    const hasNewlines = raw.includes('\n') || raw.includes('\r');
+    const isLong = raw.length > LONG_STRING_CHAR_LIMIT;
+
+    if (!hasNewlines && !isLong) {
+        const span = document.createElement('span');
+        span.className = 'term-json-string';
+        span.textContent = JSON.stringify(raw);
+        return span;
+    }
+
+    const normalized = raw.replace(/\r\n?/g, '\n');
+    return createCollapsibleTextBlock(normalized);
 }
 
 function createPrimitiveValueNode(value: unknown): HTMLElement {
@@ -467,41 +472,52 @@ function buildJsonTreeNode(
     closeSpacer.setAttribute('aria-hidden', 'true');
     closeRow.append(closeSpacer, createPunct(trailing ? `${summary.close},` : summary.close));
 
-    const childFrag = document.createDocumentFragment();
-    if (Array.isArray(value)) {
-        for (let i = 0; i < value.length; i++) {
-            if (budget.count >= MAX_TREE_NODES) {
-                budget.limitReached = true;
-                break;
-            }
-            childFrag.append(
-                buildJsonTreeNode(value[i], depth + 1, budget, {
-                    trailingComma: i < value.length - 1,
-                })
-            );
-        }
-    } else {
-        const entries = Object.entries(value);
-        for (let i = 0; i < entries.length; i++) {
-            if (budget.count >= MAX_TREE_NODES) {
-                budget.limitReached = true;
-                break;
-            }
-            const [k, v] = entries[i];
-            childFrag.append(
-                buildJsonTreeNode(v, depth + 1, budget, {
-                    keyName: k,
-                    trailingComma: i < entries.length - 1,
-                })
-            );
-        }
-    }
-    childrenEl.append(childFrag);
-
     const initialCollapsed = opts?.defaultCollapsed ?? (depth >= DEFAULT_AUTO_EXPAND_DEPTH);
     let collapsed = initialCollapsed;
+    let childrenBuilt = false;
+
+    const ensureChildrenBuilt = (): void => {
+        if (childrenBuilt) return;
+        childrenBuilt = true;
+        const childFrag = document.createDocumentFragment();
+        if (Array.isArray(value)) {
+            for (let i = 0; i < value.length; i++) {
+                if (budget.count >= MAX_TREE_NODES) {
+                    budget.limitReached = true;
+                    break;
+                }
+                childFrag.append(
+                    buildJsonTreeNode(value[i], depth + 1, budget, {
+                        trailingComma: i < value.length - 1,
+                    })
+                );
+            }
+        } else {
+            const entries = Object.entries(value);
+            for (let i = 0; i < entries.length; i++) {
+                if (budget.count >= MAX_TREE_NODES) {
+                    budget.limitReached = true;
+                    break;
+                }
+                const [k, v] = entries[i];
+                childFrag.append(
+                    buildJsonTreeNode(v, depth + 1, budget, {
+                        keyName: k,
+                        trailingComma: i < entries.length - 1,
+                    })
+                );
+            }
+        }
+        childrenEl.append(childFrag);
+        if (budget.limitReached) {
+            budget.onLimitReached?.();
+        }
+    };
 
     const applyCollapsed = (next: boolean): void => {
+        if (!next) {
+            ensureChildrenBuilt();
+        }
         collapsed = next;
         nodeEl.dataset.collapsed = String(collapsed);
         toggleBtn.setAttribute('aria-expanded', String(!collapsed));
@@ -678,10 +694,22 @@ export function renderJsonRichPreview(
         }
 
         if (viewMode === 'formatted' && hasFormattedView) {
+            let limitNoticeEl: HTMLDivElement | null = null;
+            let treeAppended = false;
+            const showLimitNotice = (): void => {
+                if (limitNoticeEl || !treeAppended) return;
+                limitNoticeEl = createBanner(
+                    `已达到结构化预览上限（${MAX_TREE_NODES.toLocaleString('en-US')} 项），其余内容可切换至源码视图查看`
+                );
+                limitNoticeEl.classList.add('term-json-limit-notice');
+                ctx.contentEl.append(limitNoticeEl);
+            };
+
             const budget: TreeBuildBudget = {
                 count: 0,
                 limitReached: false,
                 controllers: [],
+                onLimitReached: showLimitNotice,
             };
 
             const treeEl = document.createElement('div');
@@ -729,11 +757,20 @@ export function renderJsonRichPreview(
                         rawTag.className = 'term-jsonl-raw-tag';
                         rawTag.textContent = '原文';
 
-                        const rawSpan = document.createElement('span');
-                        rawSpan.className = 'term-jsonl-raw-text';
-                        rawSpan.textContent = entry.raw;
+                        const normalizedRaw = entry.raw.replace(/\r\n?/g, '\n');
+                        const isLongRaw = normalizedRaw.length > LONG_STRING_CHAR_LIMIT
+                            || normalizedRaw.split('\n').length > LONG_STRING_PREVIEW_LINES;
+                        let rawEl: HTMLElement;
+                        if (isLongRaw) {
+                            rawEl = createCollapsibleTextBlock(normalizedRaw, 'term-jsonl-raw-text');
+                        } else {
+                            const rawSpan = document.createElement('span');
+                            rawSpan.className = 'term-jsonl-raw-text';
+                            rawSpan.textContent = entry.raw;
+                            rawEl = rawSpan;
+                        }
 
-                        invalidRow.append(spacer, idxBadge, rawTag, rawSpan);
+                        invalidRow.append(spacer, idxBadge, rawTag, rawEl);
                         entryWrap.append(invalidRow);
                     }
 
@@ -750,8 +787,11 @@ export function renderJsonRichPreview(
             collapseAllBtn.disabled = !hasCollapsible;
 
             expandAllBtn.addEventListener('click', () => {
-                for (const ctrl of budget.controllers) {
-                    ctrl.setCollapsed(false);
+                for (let i = 0; i < budget.controllers.length; i++) {
+                    budget.controllers[i].setCollapsed(false);
+                }
+                if (budget.limitReached) {
+                    showLimitNotice();
                 }
             });
             collapseAllBtn.addEventListener('click', () => {
@@ -775,13 +815,10 @@ export function renderJsonRichPreview(
             if (seg) ctx.modeActionsEl.append(seg.group);
 
             ctx.contentEl.append(treeEl);
+            treeAppended = true;
 
             if (budget.limitReached) {
-                const limitNotice = createBanner(
-                    `已达到结构化预览上限（${MAX_TREE_NODES.toLocaleString('en-US')} 项），其余内容可切换至源码视图查看`
-                );
-                limitNotice.classList.add('term-json-limit-notice');
-                ctx.contentEl.append(limitNotice);
+                showLimitNotice();
             }
         } else {
             const { pre, wrapBtn } = createSourceCodeView(rawText, ctx);

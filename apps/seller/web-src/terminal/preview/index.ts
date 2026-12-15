@@ -891,13 +891,14 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         let activeDragPointerId: number | null = null;
         let dragStartX = 0;
         let dragStartWidth = 0;
+        let dragCurrentWidth: number | null = null;
 
         const onWindowPointerMove = (ev: PointerEvent): void => {
             if (activeDragPointerId === null || ev.pointerId !== activeDragPointerId) return;
             ev.preventDefault();
             const deltaX = dragStartX - ev.clientX;
             const nextWidth = clampPreviewWidth(dragStartWidth + deltaX);
-            savePersistedWidth(nextWidth);
+            dragCurrentWidth = nextWidth;
             drawerEl.style.setProperty('--term-preview-width', `${nextWidth}px`);
         };
 
@@ -906,6 +907,10 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             if (ev && ev.pointerId !== activeDragPointerId) return;
             const releasedPointerId = activeDragPointerId;
             activeDragPointerId = null;
+            if (dragCurrentWidth !== null) {
+                savePersistedWidth(dragCurrentWidth);
+                dragCurrentWidth = null;
+            }
             resizerEl.dataset.dragging = 'false';
             host.workspaceBodyEl.dataset.previewResizing = 'false';
             window.removeEventListener('pointermove', onWindowPointerMove);
@@ -940,6 +945,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             activeDragPointerId = ev.pointerId;
             dragStartX = ev.clientX;
             dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
+            dragCurrentWidth = dragStartWidth;
             resizerEl.dataset.dragging = 'true';
             host.workspaceBodyEl.dataset.previewResizing = 'true';
             window.addEventListener('pointermove', onWindowPointerMove);
@@ -953,9 +959,6 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         });
 
-        resizerEl.addEventListener('pointermove', onWindowPointerMove);
-        resizerEl.addEventListener('pointerup', finishDrag);
-        resizerEl.addEventListener('pointercancel', finishDrag);
         resizerEl.addEventListener('lostpointercapture', finishDrag);
 
         resizerEl.addEventListener('dblclick', () => {

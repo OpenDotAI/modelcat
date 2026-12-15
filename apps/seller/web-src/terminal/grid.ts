@@ -170,6 +170,7 @@ export function registerGrid(ctx: TerminalContext): void {
                 window.removeEventListener('pointermove', onPointerMove);
                 window.removeEventListener('pointerup', finishSplitterDrag);
                 window.removeEventListener('pointercancel', finishSplitterDrag);
+                window.removeEventListener('blur', finishSplitterDrag);
                 splitter.el.removeEventListener('lostpointercapture', finishSplitterDrag);
                 try {
                     if (splitter.el.hasPointerCapture?.(pointerId)) {
@@ -189,6 +190,7 @@ export function registerGrid(ctx: TerminalContext): void {
             window.addEventListener('pointermove', onPointerMove);
             window.addEventListener('pointerup', finishSplitterDrag);
             window.addEventListener('pointercancel', finishSplitterDrag);
+            window.addEventListener('blur', finishSplitterDrag);
             splitter.el.addEventListener('lostpointercapture', finishSplitterDrag);
         });
     }
@@ -1041,7 +1043,7 @@ export function registerGrid(ctx: TerminalContext): void {
         actions.emitBadgeUpdate();
         if (state.isPageVisible) {
             requestAnimationFrame(() => {
-                actions.applyPostGeometryPinAndFit(true, true);
+                actions.applyPostGeometryPinAndFit(true, false);
                 if (state.activeSessionId) {
                     actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
                 }
@@ -1062,7 +1064,7 @@ export function registerGrid(ctx: TerminalContext): void {
         actions.emitBadgeUpdate();
         if (state.isPageVisible) {
             requestAnimationFrame(() => {
-                actions.applyPostGeometryPinAndFit(true, true);
+                actions.applyPostGeometryPinAndFit(true, false);
                 if (focusTerm && state.activeSessionId) {
                     actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
                 }
@@ -1385,7 +1387,7 @@ export function registerGrid(ctx: TerminalContext): void {
             requestAnimationFrame(() => {
                 actions.scrollActiveTabIntoView();
                 actions.applyPostGeometryPinAndFit(forceResize, false);
-                if (focusTerm && active && !state.quickLaunchOpen && !state.jumpPaletteOpen) {
+                if (focusTerm && active && state.activeSessionId === active.id && !state.quickLaunchOpen && !state.jumpPaletteOpen) {
                     actions.focusTerminalEntry(active);
                 }
             });

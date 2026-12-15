@@ -262,7 +262,7 @@ export function initTerminal(): void {
     }
 
     document.addEventListener('mousedown', ev => {
-        if (ev.button !== 0) return;
+        if (ev.button !== 0 || ev.defaultPrevented) return;
         if (ev.target instanceof Element && ev.target.closest('.term-pane')) {
             mouseDownInTerminal = true;
         }
@@ -274,7 +274,7 @@ export function initTerminal(): void {
         }
     }, true);
 
-    document.addEventListener('mouseup', () => {
+    window.addEventListener('mouseup', () => {
         if (!dispatchingSyntheticMouseUp) {
             mouseDownInTerminal = false;
         }

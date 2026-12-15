@@ -1989,7 +1989,7 @@
         });
       }
     } else if (guestReady && message?.type === "focus-guest") {
-      if (usesGuest(page) && page === "terminal") {
+      if (usesGuest(page) && page === "terminal" && !sshMenuOpen && !document.querySelector("dialog[open]")) {
         focusGuestFrame();
       }
     } else if (guestReady && message?.type === "arrival-visible") {

@@ -110,6 +110,8 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
     let isTextareaComposing = false;
     let lastCompositionUpdateAt = 0;
     let lastCompositionEndAt = 0;
+    let shiftAloneDown = false;
+    let pendingToggleStuckSince = 0;
     let isRecoveringIme = false;
     let lastImeRecoveryAt = 0;
 
@@ -198,6 +200,7 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
         const now = performance.now();
         if (now - lastImeRecoveryAt < IME_RECOVERY_COOLDOWN_MS) return;
         isTextareaComposing = false;
+        pendingToggleStuckSince = 0;
         resetXtermCompositionHelper();
         if (document.activeElement !== ta) return;
         isRecoveringIme = true;
@@ -247,6 +250,7 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
             || (isXtermSendingComposition() && now - lastCompositionEndAt > 50);
         if (isTextareaComposing || xtermStuck) {
             isTextareaComposing = false;
+            pendingToggleStuckSince = 0;
             resetXtermCompositionHelper();
         }
     }
@@ -262,12 +266,21 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
             toggleCheckTimer = 0;
             if (isDisposed() || !ta.isConnected) return;
             if (lastCompositionUpdateAt !== snapshotUpdateAt) return;
-            const viewActive = Boolean(activeCompositionView());
-            const stillStuck = isTextareaComposing
-                || isXtermComposing()
-                || (viewActive && ta.value === snapshotVal);
-            if (!stillStuck) return;
+            const activeView = activeCompositionView();
+            const hasLivePreedit = Boolean(activeView && (activeView.textContent ?? '').trim().length > 0);
+            const valueChangedWithoutEnd = ta.value !== snapshotVal;
+            const stillComposing = isTextareaComposing || isXtermComposing() || Boolean(activeView);
+            if (!stillComposing) return;
+            // Never abort an active composition that still has live preedit text (e.g. standalone Shift
+            // or CapsLock while the IME candidate window is still active). Defer recovery so normal
+            // composition continues uninterrupted; if the IME actually wedged, the next non-IME keydown
+            // or wedged keyCode=229 keydown will heal it cleanly.
+            if (hasLivePreedit && !valueChangedWithoutEnd) {
+                pendingToggleStuckSince = performance.now();
+                return;
+            }
             isTextareaComposing = false;
+            pendingToggleStuckSince = 0;
             lastCompositionEndAt = performance.now();
             resetXtermCompositionHelper();
             if (document.activeElement === ta) {
@@ -299,6 +312,16 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
         turnStartSeq = dataSeq;
         scheduleIdleTrim();
 
+        // Track standalone Shift tap vs Shift+key combos so holding Shift for uppercase/punctuation
+        // never triggers the IME toggle stuck-composition check on keyup.
+        if (isShiftToggleEvent(ev)) {
+            if (!ev.repeat) {
+                shiftAloneDown = !ev.ctrlKey && !ev.altKey && !ev.metaKey;
+            }
+        } else {
+            shiftAloneDown = false;
+        }
+
         // Sync Defect 1B: CapsLock can switch Chinese<->English IME on macOS while xterm's
         // CompositionHelper.keydown does not exempt keyCode 20, desyncing composing state.
         if (isCapsLockEvent(ev)) {
@@ -314,20 +337,27 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
         const seqBefore = dataSeq;
         const valBefore = ta.value;
         const updateAtBefore = lastCompositionUpdateAt;
+        const endAtBefore = lastCompositionEndAt;
         const activeViewTextBefore = activeCompositionView()?.textContent ?? '';
         const controlSeq = resolveControlKeySequence(ev, term);
+        const toggleDeferredStuck = pendingToggleStuckSince > 0 && !ev.isComposing;
 
-        // Defect 1D: Rescue control keys swallowed by keyCode === 229 when not editing preedit text.
+        // Defect 1D: Rescue control keys swallowed by keyCode === 229 when not editing preedit text,
+        // or when a prior IME toggle deferred recovery and the IME does not react at all.
         if (controlSeq) {
-            const activelyEditingPreedit = activeViewTextBefore.length > 0;
-            if (!activelyEditingPreedit && (!ev.isComposing || valBefore.length === 0)) {
+            const activelyEditingPreedit = activeViewTextBefore.trim().length > 0;
+            const allowControlRescue =
+                (!activelyEditingPreedit && (!ev.isComposing || !isTextareaComposing || valBefore.length === 0))
+                || toggleDeferredStuck;
+            if (allowControlRescue) {
                 trackTimer(() => {
                     if (dataSeq !== seqBefore || ta.value !== valBefore) return;
-                    if (lastCompositionUpdateAt !== updateAtBefore) return;
-                    if ((activeCompositionView()?.textContent ?? '').length > 0) return;
-                    const wasStuck = isTextareaComposing || isXtermComposing();
+                    if (lastCompositionUpdateAt !== updateAtBefore || lastCompositionEndAt !== endAtBefore) return;
+                    if (!toggleDeferredStuck && (activeCompositionView()?.textContent ?? '').trim().length > 0) return;
+                    const wasStuck = isTextareaComposing || isXtermComposing() || toggleDeferredStuck;
                     if (wasStuck) {
                         isTextareaComposing = false;
+                        pendingToggleStuckSince = 0;
                         resetXtermCompositionHelper();
                     }
                     sendInput(controlSeq);
@@ -341,14 +371,15 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
 
         // Defect 1A: Detect wedged WKWebView NSTextInputClient emitting keyCode 229 with zero
         // composition, zero textarea change, and zero xterm onData for printable keys.
-        if (!isTextareaComposing && !ev.isComposing && isPrintableWedgedKey(ev)) {
+        if ((!isTextareaComposing || toggleDeferredStuck) && !ev.isComposing && isPrintableWedgedKey(ev)) {
             const printableKey = ev.key && ev.key.length === 1 && ev.key !== 'Process' && ev.key !== 'Unidentified'
                 ? ev.key
                 : '';
             trackTimer(() => {
-                if (isTextareaComposing || isXtermComposing()) return;
-                if (lastCompositionUpdateAt !== updateAtBefore) return;
+                if (!toggleDeferredStuck && (isTextareaComposing || isXtermComposing())) return;
+                if (lastCompositionUpdateAt !== updateAtBefore || lastCompositionEndAt !== endAtBefore) return;
                 if (dataSeq !== seqBefore || ta.value !== valBefore) return;
+                pendingToggleStuckSince = 0;
                 recoverWkWebViewIme();
                 if (printableKey && !consumeEmittedTextSince(seqBefore, printableKey)) {
                     sendInput(printableKey);
@@ -358,15 +389,28 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
     }, { capture: true, signal });
 
     paneInnerEl.addEventListener('keyup', (ev: KeyboardEvent) => {
-        if (isCapsLockEvent(ev) || isShiftToggleEvent(ev)) {
+        if (isCapsLockEvent(ev)) {
             scheduleToggleStuckCheck();
+            return;
+        }
+        if (isShiftToggleEvent(ev)) {
+            const wasStandaloneShift = shiftAloneDown;
+            shiftAloneDown = false;
+            if (wasStandaloneShift) {
+                scheduleToggleStuckCheck();
+            }
         }
     }, { capture: true, signal });
+
+    window.addEventListener('blur', () => {
+        shiftAloneDown = false;
+    }, { signal });
 
     if (ta) {
         ta.addEventListener('compositionstart', () => {
             const now = performance.now();
             isTextareaComposing = true;
+            pendingToggleStuckSince = 0;
             lastCompositionUpdateAt = now;
             lastActivityAt = now;
             window.clearTimeout(toggleCheckTimer);
@@ -376,6 +420,7 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
         ta.addEventListener('compositionupdate', () => {
             const now = performance.now();
             isTextareaComposing = true;
+            pendingToggleStuckSince = 0;
             lastCompositionUpdateAt = now;
             lastActivityAt = now;
         }, { signal });
@@ -383,6 +428,7 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
         ta.addEventListener('compositionend', () => {
             const now = performance.now();
             isTextareaComposing = false;
+            pendingToggleStuckSince = 0;
             lastCompositionEndAt = now;
             lastActivityAt = now;
             window.clearTimeout(toggleCheckTimer);
@@ -402,9 +448,11 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
         }, { capture: true, signal });
 
         ta.addEventListener('blur', () => {
+            shiftAloneDown = false;
             if (isRecoveringIme) return;
             window.clearTimeout(toggleCheckTimer);
             toggleCheckTimer = 0;
+            pendingToggleStuckSince = 0;
             if (isTextareaComposing || isXtermComposing()) {
                 isTextareaComposing = false;
                 lastCompositionEndAt = performance.now();
