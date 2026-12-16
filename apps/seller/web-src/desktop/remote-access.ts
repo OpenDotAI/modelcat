@@ -4,7 +4,6 @@ import { isHostFocused, isHostVisible, sendToGuest } from './guest-bridge';
 import { getCurrentPage, hostOrigin, openPage, rememberOrigin } from './navigation';
 import {
     DEFAULT_CAT_GATEWAY_URL,
-    formatCatGatewayHost,
     getHostCatRelayLoadSeq,
     getHostCatRelayState,
     hasHostCatBuyerKey,
@@ -22,7 +21,6 @@ import {
     clearLastGoodCatSummary,
     loadHostCatAccountSummary,
     renderHostCatAccountSummary,
-    resolveHostCatGatewayBase,
     setHostCatAccountStatus,
 } from './cat-account';
 import type {

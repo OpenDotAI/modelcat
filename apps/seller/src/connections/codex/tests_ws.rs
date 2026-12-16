@@ -10,8 +10,7 @@ use crate::{connection_pool::ConnectionPool, state::now};
 use super::{
     quota::{parse_codex_quota_headers, parse_codex_rate_limits_json},
     ws::{
-        open_ws_sse_stream, open_ws_sse_stream_with_observer, percent_decode_str, WsFallback,
-        RESPONSES_WS_BETA,
+        open_ws_sse_stream_with_observer, percent_decode_str, WsFallback, RESPONSES_WS_BETA,
     },
 };
 
@@ -98,9 +97,16 @@ async fn codex_ws_streams_response_create_as_sse_with_usage_extraction() {
         "stream": true,
         "store": false
     });
-    let mut rx = open_ws_sse_stream(&endpoint, "tok-ws", Some("acct-ws"), &body, None)
-        .await
-        .expect("WS stream should open");
+    let mut rx = open_ws_sse_stream_with_observer(
+        &endpoint,
+        "tok-ws",
+        Some("acct-ws"),
+        &body,
+        None,
+        None,
+    )
+    .await
+    .expect("WS stream should open");
 
     let mut raw_sse = Vec::new();
     let mut scanner = asale_client_core::executor::UsageScanner::new();
@@ -150,9 +156,10 @@ async fn codex_ws_triggers_fallback_on_426_or_1009_or_socks5_proxy() {
     let endpoint_426 =
         Url::parse(&format!("http://{addr_426}/backend-api/codex/responses")).unwrap();
     let body = json!({"model": "gpt-5.4", "input": "hi", "stream": true});
-    let err_426 = open_ws_sse_stream(&endpoint_426, "tok", None, &body, None)
-        .await
-        .unwrap_err();
+    let err_426 =
+        open_ws_sse_stream_with_observer(&endpoint_426, "tok", None, &body, None, None)
+            .await
+            .unwrap_err();
     assert!(matches!(err_426, WsFallback::HandshakeFailed(_)));
     srv_426.await.unwrap();
 
@@ -173,20 +180,22 @@ async fn codex_ws_triggers_fallback_on_426_or_1009_or_socks5_proxy() {
 
     let endpoint_1009 =
         Url::parse(&format!("http://{addr_1009}/backend-api/codex/responses")).unwrap();
-    let err_1009 = open_ws_sse_stream(&endpoint_1009, "tok", None, &body, None)
-        .await
-        .unwrap_err();
+    let err_1009 =
+        open_ws_sse_stream_with_observer(&endpoint_1009, "tok", None, &body, None, None)
+            .await
+            .unwrap_err();
     assert_eq!(err_1009, WsFallback::ClosedBeforeReply(Some(1009)));
     srv_1009.await.unwrap();
 
     // 3. SOCKS5 proxy must NEVER bypass directly; cleanly returns UnsupportedProxy for HTTP fallback.
     let https_endpoint = Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
-    let err_socks = open_ws_sse_stream(
+    let err_socks = open_ws_sse_stream_with_observer(
         &https_endpoint,
         "tok",
         None,
         &body,
         Some("socks5h://127.0.0.1:10801"),
+        None,
     )
     .await
     .unwrap_err();
@@ -223,9 +232,10 @@ async fn codex_ws_rejects_truncated_close_and_response_failed() {
     let endpoint_trunc =
         Url::parse(&format!("http://{addr_trunc}/backend-api/codex/responses")).unwrap();
     let body = json!({"model": "gpt-5.4", "input": "hi", "stream": true});
-    let mut rx = open_ws_sse_stream(&endpoint_trunc, "tok", None, &body, None)
-        .await
-        .expect("prelude created");
+    let mut rx =
+        open_ws_sse_stream_with_observer(&endpoint_trunc, "tok", None, &body, None, None)
+            .await
+            .expect("prelude created");
     let first = rx.recv().await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(&first).contains("response.created"));
     let second = rx
@@ -260,9 +270,10 @@ async fn codex_ws_rejects_truncated_close_and_response_failed() {
 
     let endpoint_fail =
         Url::parse(&format!("http://{addr_fail}/backend-api/codex/responses")).unwrap();
-    let mut rx_fail = open_ws_sse_stream(&endpoint_fail, "tok", None, &body, None)
-        .await
-        .expect("prelude created");
+    let mut rx_fail =
+        open_ws_sse_stream_with_observer(&endpoint_fail, "tok", None, &body, None, None)
+            .await
+            .expect("prelude created");
     assert!(rx_fail.recv().await.unwrap().is_ok());
     let err = rx_fail
         .recv()

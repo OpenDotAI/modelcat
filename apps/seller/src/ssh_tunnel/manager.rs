@@ -1,7 +1,6 @@
 use super::{
-    allocate_local_tunnel_port, build_ssh_forward_args, normalize_optional_token,
-    parse_ssh_config_aliases, probe::format_ssh_stderr_error, probe_remote_modelcat, ssh_binary,
-    validate_host_name, validate_optional_port, validate_ssh_target, SshConnectResult,
+    allocate_local_tunnel_port, build_ssh_forward_args, parse_ssh_config_aliases,
+    probe::format_ssh_stderr_error, probe_remote_modelcat, ssh_binary, SshConnectResult,
     SshHostProfile, SshHostSaveInput, SshHostSaveResponse, SshHostStore, SshHostView,
     SshHostsListResponse, SshTunnelStatus, SSH_HOSTS_FILE,
 };
@@ -330,29 +329,6 @@ impl SshTunnelManager {
             tracing::warn!("failed to update SSH host last_connected_at: {error}");
         }
         Ok(res)
-    }
-
-    pub async fn connect_ad_hoc(
-        &self,
-        name: String,
-        ssh_target: String,
-        ssh_port: Option<u16>,
-        remote_port: Option<u16>,
-        remote_token: Option<String>,
-    ) -> Result<SshConnectResult> {
-        let _guard = self.connect_lock.lock().await;
-        let target = validate_ssh_target(&ssh_target)?;
-        let valid_name = validate_host_name(&name, &target)?;
-        let profile = SshHostProfile {
-            id: format!("adhoc-{}", uuid::Uuid::new_v4()),
-            name: valid_name,
-            ssh_target: target,
-            ssh_port: validate_optional_port(ssh_port, "SSH 端口")?,
-            remote_port: validate_optional_port(remote_port, "远端 ModelCat 端口")?,
-            remote_token: normalize_optional_token(remote_token.as_deref())?,
-            last_connected_at: None,
-        };
-        self.connect_profile_locked(&profile).await
     }
 
     async fn connect_profile_locked(&self, profile: &SshHostProfile) -> Result<SshConnectResult> {

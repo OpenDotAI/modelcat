@@ -243,12 +243,6 @@ export interface TierBadgeInfo {
   tone: TierBadgeTone;
 }
 
-export interface ConnectionScopeInfo {
-  label: string;
-  scope: string;
-  title: string;
-}
-
 export interface ProxyChipInfo {
   text: string;
   strict: boolean;

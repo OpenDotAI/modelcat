@@ -183,12 +183,6 @@ export interface WorkspaceTab {
     rowWeights: number[];
 }
 
-export interface PersistedLayoutState {
-    preset: LayoutPresetId;
-    colWeights: number[];
-    rowWeights: number[];
-}
-
 export interface PersistedWorkspaceStateV2 {
     version: 2;
     activeWorkspaceId: string | null;

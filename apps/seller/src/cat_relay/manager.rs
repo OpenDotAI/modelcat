@@ -837,10 +837,6 @@ impl CatRelayManager {
     /// When `preferred_gateway` and `preferred_token` are supplied, strictly matches
     /// live proxies bound to that `(gateway_url, token)` first so terminal traffic
     /// never borrows a different account's override credentials.
-    pub fn active_local_proxy(&self) -> Option<ActiveLocalProxy> {
-        self.active_local_proxy_for(None, None)
-    }
-
     pub fn active_local_proxy_for(
         &self,
         preferred_gateway: Option<&str>,

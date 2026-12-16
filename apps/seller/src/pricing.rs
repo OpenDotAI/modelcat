@@ -449,14 +449,6 @@ impl Catalog {
             .unwrap_or_else(NonChatModelFilters::minimal_offline_fallback)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn is_non_chat_model(&self, raw_model: &str) -> bool {
-        match self.non_chat_filters.as_ref().filter(|f| !f.is_empty()) {
-            Some(filters) => filters.matches(raw_model),
-            None => NonChatModelFilters::minimal_offline_fallback().matches(raw_model),
-        }
-    }
-
     pub(crate) fn view<'a>(&self, names: impl Iterator<Item = &'a str>) -> Value {
         let prices: BTreeMap<_, _> = names
             .filter_map(|id| self.lookup(id).map(|p| (id, p)))
@@ -850,8 +842,9 @@ mod tests {
         // Legacy cached catalogs without `non_chat_filters` still deserialize cleanly and use minimal fallback.
         let legacy = Catalog::parse_cat_pricing(&sample_cat_pricing_json()).unwrap();
         assert_eq!(legacy.non_chat_filters, None);
-        assert!(legacy.is_non_chat_model("models/tab_flash_lite_preview"));
-        assert!(!legacy.is_non_chat_model("gemini-4-neon-medium"));
+        let fallback_filters = legacy.effective_non_chat_filters();
+        assert!(fallback_filters.matches("models/tab_flash_lite_preview"));
+        assert!(!fallback_filters.matches("gemini-4-neon-medium"));
     }
 
     #[test]

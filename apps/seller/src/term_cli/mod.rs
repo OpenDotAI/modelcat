@@ -22,8 +22,8 @@ const EMPTY_SESSIONS_HINT: &str =
 pub use args::{parse_state_filter_arg, parse_tool_arg, TermAction, WaitUntilState};
 pub use commands::run;
 pub use format::{
-    effective_agent_state, format_egress, format_relative_age, format_sessions_table,
-    format_sessions_table_with_options, format_status, resolve_session_target, short_id,
-    shorten_home_dir, tail_lines, tool_label, unique_short_id,
+    effective_agent_state, format_egress, format_relative_age, format_sessions_table_with_options,
+    format_status, resolve_session_target, short_id, shorten_home_dir, tail_lines, tool_label,
+    unique_short_id,
 };
 pub use tty::{StdinChunk, StdinChunker};

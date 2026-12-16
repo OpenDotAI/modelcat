@@ -32,5 +32,5 @@ pub(crate) use token::{authorize, refresh, refresh_if_needed};
 pub(crate) use ws::open_ws_sse_stream_with_observer;
 #[allow(unused_imports)]
 pub(crate) use ws::{
-    build_ws_create_frame, open_ws_sse_stream, ws_frame_to_sse, WsFallback, RESPONSES_WS_BETA,
+    build_ws_create_frame, ws_frame_to_sse, WsFallback, RESPONSES_WS_BETA,
 };

@@ -132,48 +132,6 @@ impl ConnectionPool {
         }
     }
 
-    /// Explicitly record a quota-exhausted error with caller-specified scope (`model_scoped`).
-    ///
-    /// - When `model_scoped == true`: cools only the failing lane (`PauseReason::Quota`) without
-    ///   applying an account-wide cooldown.
-    /// - When `model_scoped == false`: cools both the lane (`until`) and the account
-    ///   (`min(until, now + ACCOUNT_COOLDOWN_CAP_SECS)`).
-    pub fn record_quota_exhausted(
-        &self,
-        guard: &mut LeaseGuard,
-        reset_at: Option<i64>,
-        detail: &str,
-        model_scoped: bool,
-        now: i64,
-    ) {
-        let mut inner = self.lock_inner();
-        let acct = inner
-            .accounts
-            .entry(guard.connection_id.clone())
-            .or_default();
-        if !guard.settled {
-            acct.in_use = acct.in_use.saturating_sub(1);
-            guard.settled = true;
-        }
-        let until = reset_at
-            .filter(|r| *r > now)
-            .unwrap_or_else(|| now.saturating_add(COOLDOWN_RATE_LIMIT_SECS));
-        if !model_scoped {
-            let account_until = until.min(now.saturating_add(ACCOUNT_COOLDOWN_CAP_SECS));
-            acct.account_cooldown_until =
-                Some(account_until.max(acct.account_cooldown_until.unwrap_or(0)));
-        }
-        let lane = acct.lanes.entry(guard.model.clone()).or_default();
-        lane.last_error = detail.to_string();
-        lane.paused = Some(PauseReason::Quota.as_str().to_string());
-        lane.resume_at = until;
-        lane.cooldown_until = Some(until);
-
-        inner
-            .sticky
-            .retain(|(_, m), entry| !(entry.connection_id == guard.connection_id && m == &guard.model));
-    }
-
     /// Clear `auth_failed` and release all `Auth`-paused lanes for `conn_id` after re-auth/refresh.
     pub fn clear_auth_failure(&self, conn_id: &str) {
         let mut inner = self.lock_inner();

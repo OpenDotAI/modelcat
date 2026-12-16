@@ -1,6 +1,6 @@
 import { byId, guest, invoke, navigation, status } from './dom';
 import { desktopState, usesGuest } from './state';
-import { beginDocking, cancelDocking } from './docking';
+import { beginDocking } from './docking';
 import { buildSshGuestUrl, buildTargetGuestUrl, syncTargetUi } from './host-target';
 import { clearGuestLoadTimer, isHostVisible, loadGuest } from './guest-bridge';
 import { render } from './lifecycle';

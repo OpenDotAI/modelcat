@@ -17,19 +17,10 @@ import { createPreviewArtifactsController } from './artifacts';
 export {
     createTerminalFileLinkProvider,
     detectTerminalFilePaths,
-    formatFileSize,
-    shellEscapePath,
     stripAnsiForPathScan,
-    type OpenFilePreviewOptions,
-    type PreviewBrowserTab,
-    type PreviewFileKind,
-    type SessionArtifactItem,
-    type SessionArtifactSource,
-    type TerminalFileEntry,
     type TerminalPreviewController,
     type TerminalPreviewHost,
 } from './paths';
-export { renderSafeMarkdown } from './markdown';
 
 export function createTerminalPreviewController(host: TerminalPreviewHost): TerminalPreviewController {
     const byId = <T extends HTMLElement = HTMLElement>(id: string): T | null =>

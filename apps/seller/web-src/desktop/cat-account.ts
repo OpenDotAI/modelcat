@@ -7,14 +7,12 @@ import {
     hasHostCatBuyerKey,
     hostCatRelayTargetKey,
     isHostCatRelayOnline,
-    normalizeCatGatewayUrl,
     resolveEffectiveCatBalance,
     setHostCatRelaySaveStatus,
 } from './cat-relay';
 import {
     clearHostRemoteConnectPoll,
     closeHostBindingPanel,
-    disarmHostNodeUnbind,
     remoteAccessState,
     renderHostLocalCatBridgeState,
     renderHostRemoteAccessCard,
@@ -29,14 +27,10 @@ import {
 import type { CachedCatSummaryEntry, HostCatAccountSummary, RefreshButtonState } from './types';
 
 export {
-    formatCompactCatBalance,
-    formatHostCatBalanceAmount,
     renderSidebarCatPill,
     resolveHostCatEgressUrl,
-    resolveHostCatGatewayBase,
     resolveHostCatKeysUrl,
     resolveHostCatPortalUrl,
-    resolveHostCatProfileUrl,
     updateHostCatPortalLinks,
 } from './cat-sidebar-pill';
 

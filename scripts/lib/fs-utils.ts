@@ -17,10 +17,6 @@ export function isMainModule(metaUrl: string): boolean {
   }
 }
 
-export function sha256Buffer(data: Uint8Array): string {
-  return createHash('sha256').update(data).digest('hex');
-}
-
 export function sha256FileSync(filePath: string): string {
   const hash = createHash('sha256');
   const fd = fs.openSync(filePath, 'r');
@@ -89,35 +85,6 @@ export function atomicWriteFileSync(
       fs.unlinkSync(tmpPath);
     } catch {
       // Ignore if already removed.
-    }
-    throw err;
-  }
-}
-
-export async function atomicWriteStream(
-  source: Readable,
-  destination: string,
-  mode: number,
-): Promise<void> {
-  const parent = path.dirname(destination);
-  fs.mkdirSync(parent, { recursive: true });
-  const tmpPath = makeTempPath(parent, '.extract-', '.tmp');
-  try {
-    const out = fs.createWriteStream(tmpPath, { flags: 'wx', mode });
-    await pipeline(source, out);
-    const fd = fs.openSync(tmpPath, 'r+');
-    try {
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.chmodSync(tmpPath, mode);
-    fs.renameSync(tmpPath, destination);
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // Ignore cleanup failure.
     }
     throw err;
   }

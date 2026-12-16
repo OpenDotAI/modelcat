@@ -261,8 +261,12 @@ fn table_and_egress_formatting_match_spec_without_middle_dots() {
         ),
     ];
     let now = Utc.with_ymd_and_hms(2026, 12, 13, 12, 5, 0).unwrap();
-    let table =
-        format_sessions_table(&sessions, Some(std::path::Path::new("/Users/alice")), now);
+    let table = format_sessions_table_with_options(
+        &sessions,
+        Some(std::path::Path::new("/Users/alice")),
+        now,
+        false,
+    );
     assert!(
         !table.contains('·'),
         "table must not contain decorative middle dot: {table}"

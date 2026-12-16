@@ -67,16 +67,9 @@ import type {
 
 export {
     DEFAULT_CAT_GATEWAY_URL,
-    formatCatGatewayHost,
-    isCustomCatGatewayUrl,
     normalizeCatGatewayUrl,
-    renderHostCatGatewaySummary,
-    renderHostCatRelayRegionsPills,
-    setHostCatGatewayExpanded,
-    setHostCatRelayControlsDisabled,
     setHostCatRelayKeyVisible,
     setHostCatRelaySaveStatus,
-    syncHostCatRelayKeyToggle,
 } from './cat-relay-ui';
 
 let hostCatRelayState: HostCatRelayConfig | null = null;

@@ -153,10 +153,6 @@ export function isLoopbackBaseUrl(base: string | undefined | null): boolean {
   );
 }
 
-export function isLocalOllama(c: ExtendedConnectionItem | null | undefined): boolean {
-  return c?.protocol === 'ollama';
-}
-
 export function isCatPlatform(c: ExtendedConnectionItem | null | undefined): boolean {
   return c?.protocol === 'cat_platform';
 }

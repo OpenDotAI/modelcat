@@ -85,20 +85,6 @@ impl App {
         (effective_gateway_url, None, "none")
     }
 
-    /// Resolve the CAT relay Bearer token: explicit override -> legacy per-account keychain
-    /// (`cat_relay_key.<conn_id>`) -> workspace-global keychain (`cat_relay.global_key`)
-    /// -> bound node's `Binding.node_secret` when bound to the same CAT gateway origin.
-    pub async fn resolve_cat_relay_token(
-        &self,
-        gateway_url: &str,
-        auth_key_ref: Option<&str>,
-        override_token: Option<&str>,
-    ) -> std::result::Result<String, crate::net_policy::EgressError> {
-        self.resolve_cat_relay_auth(gateway_url, auth_key_ref, override_token)
-            .await
-            .map(|(token, _)| token)
-    }
-
     /// Resolve CAT relay credentials as `(bearer_token, optional_seller_node_id)`.
     /// When falling back to `Binding.node_secret`, also returns `Some(bound.node_id)` so
     /// `/market/api/egress/profile` can authenticate bound seller nodes with `X-Node-ID`.

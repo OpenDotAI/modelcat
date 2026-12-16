@@ -183,14 +183,6 @@ fn pad_display_right(s: &str, target_width: usize) -> String {
     }
 }
 
-pub fn format_sessions_table(
-    sessions: &[TerminalSessionSummary],
-    home: Option<&std::path::Path>,
-    now: DateTime<Utc>,
-) -> String {
-    format_sessions_table_with_options(sessions, home, now, false)
-}
-
 pub fn format_sessions_table_with_options(
     sessions: &[TerminalSessionSummary],
     home: Option<&std::path::Path>,

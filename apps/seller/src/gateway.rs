@@ -419,10 +419,6 @@ pub(crate) fn sync_private_offers_best_effort(app: Arc<App>) {
     });
 }
 
-pub async fn submit_quote(b: &crate::config::Binding, offer: &crate::config::Offer) -> Result<Value> {
-    submit_quote_with_bid(b, offer, offer.use_platform_bid, None).await
-}
-
 pub(crate) async fn submit_quote_with_bid(
     b: &crate::config::Binding,
     offer: &crate::config::Offer,

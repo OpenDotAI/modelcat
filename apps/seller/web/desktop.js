@@ -2415,7 +2415,7 @@
     if (cur === "CNY" || cur === "RMB") return sign + "¥" + body;
     return sign + body + " " + cur;
   }
-  function resolveHostCatGatewayBase2(gatewayUrl = "") {
+  function resolveHostCatGatewayBase(gatewayUrl = "") {
     const candidates = [
       gatewayUrl,
       catAccountState.summary?.gateway_url,
@@ -2435,16 +2435,16 @@
     return "https://token.opendot.pro";
   }
   function resolveHostCatPortalUrl(gatewayUrl = "") {
-    return resolveHostCatGatewayBase2(gatewayUrl) + "/market?view=account&tab=wallet";
+    return resolveHostCatGatewayBase(gatewayUrl) + "/market?view=account&tab=wallet";
   }
   function resolveHostCatKeysUrl(gatewayUrl = "") {
-    return resolveHostCatGatewayBase2(gatewayUrl) + "/market?view=buyer&tab=keys";
+    return resolveHostCatGatewayBase(gatewayUrl) + "/market?view=buyer&tab=keys";
   }
   function resolveHostCatEgressUrl(gatewayUrl = "") {
-    return resolveHostCatGatewayBase2(gatewayUrl) + "/market?view=buyer&tab=egress";
+    return resolveHostCatGatewayBase(gatewayUrl) + "/market?view=buyer&tab=egress";
   }
   function resolveHostCatProfileUrl(gatewayUrl = "") {
-    return resolveHostCatGatewayBase2(gatewayUrl) + "/market?view=account&tab=profile";
+    return resolveHostCatGatewayBase(gatewayUrl) + "/market?view=account&tab=profile";
   }
   function updateHostCatPortalLinks(gatewayUrl = "") {
     const portalLink = byId("host-cat-account-portal-link");
@@ -3617,7 +3617,7 @@
     const norm = normalizeCatGatewayUrl(raw);
     return Boolean(norm) && norm !== DEFAULT_CAT_GATEWAY_URL;
   }
-  function formatCatGatewayHost2(raw) {
+  function formatCatGatewayHost(raw) {
     const trimmed = String(raw || "").trim();
     if (!trimmed) return "token.opendot.pro";
     try {
@@ -3652,9 +3652,9 @@
     const activeUrl = getHostCatRelayDirty() ? draft : saved;
     let text;
     if (isCustomCatGatewayUrl(activeUrl)) {
-      text = "网关：" + formatCatGatewayHost2(activeUrl) + "（自定义）";
+      text = "网关：" + formatCatGatewayHost(activeUrl) + "（自定义）";
     } else if (cfg?.bound_gateway && isCustomCatGatewayUrl(effective)) {
-      text = "网关：" + formatCatGatewayHost2(effective) + "（已绑定节点）";
+      text = "网关：" + formatCatGatewayHost(effective) + "（已绑定节点）";
     } else {
       text = "网关：token.opendot.pro（默认）";
     }

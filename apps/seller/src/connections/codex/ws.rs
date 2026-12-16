@@ -306,20 +306,6 @@ async fn dial_ws_with_proxy(
 /// If the handshake fails, the proxy scheme is unsupported (e.g. SOCKS5), or the socket
 /// closes/errors before emitting any real response event (including close `1009`), returns
 /// `Err(WsFallback)` so the caller can seamlessly fall back to HTTP SSE.
-#[allow(dead_code)]
-pub(crate) async fn open_ws_sse_stream(
-    endpoint: &Url,
-    token: &str,
-    account_id: Option<&str>,
-    body: &Value,
-    resolved_proxy: Option<&str>,
-) -> std::result::Result<
-    tokio::sync::mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>,
-    WsFallback,
-> {
-    open_ws_sse_stream_with_observer(endpoint, token, account_id, body, resolved_proxy, None).await
-}
-
 pub(crate) async fn open_ws_sse_stream_with_observer(
     endpoint: &Url,
     token: &str,

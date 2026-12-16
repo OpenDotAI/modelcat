@@ -493,13 +493,6 @@ export interface XtermLinkProvider {
   ): void;
 }
 
-export interface XtermLinkHandler {
-  activate(event: MouseEvent, text: string, range?: XtermBufferRange): void;
-  hover?(event: MouseEvent, text: string, range?: XtermBufferRange): void;
-  leave?(event: MouseEvent, text: string, range?: XtermBufferRange): void;
-  allowNonHttpProtocols?: boolean;
-}
-
 export interface XtermTerminalModes {
   readonly applicationCursorKeysMode?: boolean;
   readonly applicationKeypadMode?: boolean;
