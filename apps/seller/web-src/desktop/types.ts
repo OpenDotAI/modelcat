@@ -381,3 +381,23 @@ export interface ActiveSshHostState {
     disconnected: boolean;
     error: string;
 }
+
+export interface SshSwitchError {
+    hostId: string;
+    hostName: string;
+    message: string;
+}
+
+export interface HostRemoteClientGuide {
+    clientName: string;
+    endpointLabel: string;
+    endpointUrl: string;
+}
+
+export interface CachedCatSummaryEntry {
+    targetKey: string;
+    gateway: string;
+    keyMask: string;
+    summary: HostCatAccountSummary;
+    syncedAt: number;
+}

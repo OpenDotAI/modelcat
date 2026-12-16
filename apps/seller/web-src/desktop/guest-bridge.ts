@@ -1,0 +1,552 @@
+import { clampTerminalFontSize, saveTerminalFontSize } from '../shortcuts';
+import { byId, guest, invoke, navigation, status } from './dom';
+import { desktopState, isLegacyVm, isLocalHost, usesGuest } from './state';
+import { resolveAppearanceTheme, sendThemeToGuest } from './appearance';
+import { cancelDocking, completeDocking, getDockingState } from './docking';
+import { render, stopWorkspace } from './lifecycle';
+import {
+    clearReturnPath,
+    getCurrentPage,
+    openPage,
+    popReturnPathIfMatches,
+    rememberOrigin,
+    renderNavigation,
+    savePage,
+    setCurrentPage,
+    SUBVIEW_RETURN_PAGES,
+} from './navigation';
+import {
+    clearPendingCloseShortcut,
+    flushPendingGuestShortcut,
+    invokeHideMainWindow,
+    matchesPendingCloseShortcut,
+    sendShortcutsToGuest,
+    sendTerminalEgressDefaultToGuest,
+    shortcutsState,
+} from './shortcuts';
+import {
+    getHostCatRelayLoadSeq,
+    hostCatRelayTargetKey,
+    isHostCatRelayOnline,
+    loadHostCatRelaySettings,
+    setHostCatRelayDirty,
+    setHostCatRelayLoaded,
+} from './cat-relay';
+import {
+    clearHostEgressCheckState,
+    clearHostEgressProxyWarmupTimer,
+    egressState,
+    pollHostEgressProfileOnce,
+    resetHostEgressPrewarmCache,
+    shouldPollHostEgress,
+    stopHostEgressPoll,
+    syncHostEgressPoll,
+} from './egress';
+import {
+    catAccountState,
+    clearHostCatAccountRetry,
+    clearLastGoodCatSummary,
+    loadHostCatAccountSummary,
+} from './cat-account';
+import {
+    clearHostRemoteConnectPoll,
+    remoteAccessState,
+    renderHostLocalCatBridgeState,
+    scheduleHostRemoteConnectPoll,
+} from './remote-access';
+import {
+    closeSshHostMenu,
+    pollSshTunnelHealthOnce,
+    renderSshHostUi,
+    startSshHealthPoll,
+    stopSshHealthPoll,
+    switchToLocalHost,
+} from './ssh-hosts';
+import type { GuestMessage, HostCatRelayConfig, RuntimeHealth, WorkspaceArrivalTarget } from './types';
+
+export const visibilityState = {
+    hostWindowVisible: !document.hidden,
+    hostWindowFocused: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+};
+
+export function clearGuestLoadTimer(): void {
+    clearTimeout(desktopState.guestLoadTimer);
+    desktopState.guestLoadTimer = 0;
+}
+
+export function loadGuest(url: string, destination: string, fromLaunch = false, sshMode = false): void {
+    if (!url || !guest) return;
+    clearGuestLoadTimer();
+    const target = new URL(url);
+    if (!target.pathname.endsWith('/')) target.pathname += '/';
+    desktopState.guestOrigin = target.origin;
+    target.searchParams.set('desktop', '1');
+    target.searchParams.set('embedded', '1');
+    if (sshMode) target.searchParams.set('ssh', '1');
+    target.searchParams.set('page', destination);
+    target.searchParams.set('theme', resolveAppearanceTheme(desktopState.savedAppearance));
+    if (fromLaunch) target.searchParams.set('launch', '1');
+    guest.src = target.href;
+    if (!isLegacyVm() || sshMode) {
+        const expectedOrigin = desktopState.guestOrigin;
+        desktopState.guestLoadTimer = setTimeout(() => {
+            if (!desktopState.guestReady && desktopState.guestOrigin === expectedOrigin && (!isLegacyVm() || sshMode)) {
+                if (desktopState.activeSshHost && sshMode) {
+                    desktopState.activeSshHost = {
+                        ...desktopState.activeSshHost,
+                        disconnected: true,
+                        error: 'SSH 远端页面响应超时，请重新连接或切回本机。',
+                    };
+                    cancelDocking();
+                    renderSshHostUi();
+                    render();
+                    return;
+                }
+                desktopState.bootFailed = true;
+                desktopState.handingOff = false;
+                desktopState.running = false;
+                desktopState.guestOrigin = '';
+                if (guest) guest.src = 'about:blank';
+                cancelDocking();
+                if (status) {
+                    status.textContent = desktopState.targetMode === 'remote_vps'
+                        ? '连接远程 VPS 超时，请检查远程地址、HTTPS 证书或管理令牌。'
+                        : '本地工作区页面响应超时，请点击「重新连接」重试或检查本地监听地址。';
+                }
+                render();
+            }
+        }, 10000);
+    }
+}
+
+export function sendToGuest(message: Record<string, unknown>): void {
+    if (!guest?.contentWindow || !desktopState.guestOrigin) return;
+    guest.contentWindow.postMessage(message, desktopState.guestOrigin);
+}
+
+export function focusGuestFrame(onFocused?: () => void): void {
+    if (!guest || !desktopState.guestReady || !usesGuest(getCurrentPage())) return;
+    if (!document.body.hasAttribute('data-guest-visible')) {
+        document.body.toggleAttribute('data-guest-visible', true);
+    }
+    guest.inert = false;
+    const stageMain = document.querySelector<HTMLElement>('.desktop-stage > main');
+    if (stageMain) stageMain.hidden = true;
+    requestAnimationFrame(() => {
+        if (!guest || !desktopState.guestReady || !usesGuest(getCurrentPage())) return;
+        guest.inert = false;
+        guest.focus({ preventScroll: true });
+        try {
+            guest.contentWindow?.focus?.();
+        } catch {
+            // Ignore cross-origin focus restrictions.
+        }
+        onFocused?.();
+    });
+}
+
+
+export function sendEgressProfileToGuest(): void {
+    if (!desktopState.guestReady) return;
+    const p = egressState.profile;
+    const overviewProfile = p ? {
+        ok: Boolean(p.ok),
+        mode: p.mode || null,
+        region: p.region || null,
+        tier: p.tier || null,
+        error_code: p.error_code || null,
+        singbox_ready: p.singbox_ready !== false,
+    } : null;
+    sendToGuest({
+        type: 'egress-profile',
+        profile: overviewProfile,
+    });
+}
+
+export function sendRuntimeToGuest(): void {
+    if (!desktopState.guestReady) return;
+    if (desktopState.activeSshHost) {
+        sendToGuest({
+            type: 'runtime',
+            health: {
+                ...(desktopState.runtimeHealth || {}),
+                target_mode: 'ssh_host',
+                ssh_host_name: desktopState.activeSshHost.name,
+                ssh_target: desktopState.activeSshHost.ssh_target,
+            },
+        });
+        return;
+    }
+    sendToGuest({
+        type: 'runtime',
+        health: { ...(desktopState.runtimeHealth || {}), target_mode: desktopState.targetMode },
+    });
+}
+
+export function skipWorkspaceArrival(): void {
+    desktopState.allowArrivalMotion = false;
+    desktopState.workspaceArrival?.finishEarly();
+}
+
+let lastEffectiveHostVisible = visibilityState.hostWindowVisible;
+let lastEffectiveHostFocused = visibilityState.hostWindowVisible && visibilityState.hostWindowFocused;
+
+export function isHostVisible(): boolean {
+    return visibilityState.hostWindowVisible && !document.hidden;
+}
+
+export function isHostFocused(): boolean {
+    return isHostVisible() && visibilityState.hostWindowFocused;
+}
+
+export function syncHostTopologyVisibility(visible: boolean, blurred: boolean): void {
+    document.documentElement.dataset.windowHidden = visible ? 'false' : 'true';
+    document.documentElement.dataset.windowBlurred = visible && blurred ? 'true' : 'false';
+    document.querySelectorAll<HTMLElement>('.topology').forEach(el => {
+        if (!visible || el.closest('[hidden]')) {
+            el.dataset.visible = 'false';
+        }
+    });
+    window.modelcatVisuals?.syncTopologyVisibility?.();
+}
+
+export function applyHostVisibilityChange(): void {
+    const effectiveVisible = isHostVisible();
+    const effectiveFocused = isHostFocused();
+    const effectiveBlurred = effectiveVisible && !effectiveFocused;
+    if (effectiveVisible === lastEffectiveHostVisible && effectiveFocused === lastEffectiveHostFocused) return;
+    const wasVisible = lastEffectiveHostVisible;
+    const wasFocused = lastEffectiveHostFocused;
+    lastEffectiveHostVisible = effectiveVisible;
+    lastEffectiveHostFocused = effectiveFocused;
+    syncHostTopologyVisibility(effectiveVisible, effectiveBlurred);
+    if (desktopState.guestReady) {
+        sendToGuest({ type: 'visibility', hidden: !effectiveVisible, blurred: effectiveBlurred });
+    }
+    if (!effectiveVisible) {
+        skipWorkspaceArrival();
+        stopHostEgressPoll();
+        stopSshHealthPoll();
+        clearHostEgressProxyWarmupTimer();
+        clearHostRemoteConnectPoll();
+        clearHostCatAccountRetry(false);
+        window.vmMonitor?.setVisible(false);
+    } else if (!wasVisible) {
+        window.vmMonitor?.setVisible(isLegacyVm() && desktopState.verified && desktopState.running && !desktopState.stopping && getCurrentPage() === 'tools');
+        syncHostEgressPoll();
+        if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+            void pollSshTunnelHealthOnce();
+            startSshHealthPoll();
+        }
+        if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
+        if (
+            getCurrentPage() === 'remote'
+            && isHostCatRelayOnline()
+            && remoteAccessState.localBridge?.bound
+            && !remoteAccessState.localBridge.private_bridge_paused
+        ) {
+            scheduleHostRemoteConnectPoll(effectiveFocused ? 300 : 12000);
+        }
+    } else if (!wasFocused && effectiveFocused) {
+        if (
+            getCurrentPage() === 'remote'
+            && isHostCatRelayOnline()
+            && remoteAccessState.localBridge?.bound
+            && !remoteAccessState.localBridge.private_bridge_paused
+        ) {
+            scheduleHostRemoteConnectPoll(500);
+        }
+    } else if (wasFocused && !effectiveFocused) {
+        skipWorkspaceArrival();
+    }
+}
+
+export function animateWorkspaceArrival(target: WorkspaceArrivalTarget): boolean {
+    const start = byId('start');
+    const core = start?.querySelector<HTMLElement>('.topology-core');
+    if (!start || !core || !guest) return false;
+    const bounds = core.getBoundingClientRect();
+    if (!bounds.width || !bounds.height || !target.width || !target.height) return false;
+
+    const focus = document.activeElement === start;
+    const frame = guest.getBoundingClientRect();
+    const x = frame.left + target.left - bounds.left;
+    const y = frame.top + target.top - bounds.top;
+    const scale = target.width / bounds.width;
+    const fromBorder = getComputedStyle(core).borderColor;
+    const movingCore = core.cloneNode(false) as HTMLElement;
+    const coreImg = core.querySelector('img');
+    if (coreImg) movingCore.append(coreImg.cloneNode());
+    Object.assign(movingCore.style, { left: bounds.left + 'px', top: bounds.top + 'px', width: bounds.width + 'px' });
+    movingCore.classList.add('workspace-moving-core');
+    document.body.append(movingCore);
+    const move = movingCore.animate([
+        { transform: 'translate(0, 0) scale(1)', borderColor: fromBorder },
+        { transform: 'translate(' + x + 'px, ' + y + 'px) scale(' + scale + ')', borderColor: target.borderColor }
+    ], { duration: 620, easing: 'cubic-bezier(.45, 0, .22, 1)', fill: 'both' });
+    let revealTimeout: number | undefined;
+    const complete = (moveFocus = false): void => {
+        if (revealTimeout !== undefined) return;
+        sendToGuest({ type: 'arrival-complete', focus: focus && moveFocus });
+        revealTimeout = setTimeout(cleanup, 500);
+    };
+    const cleanup = (): void => {
+        clearTimeout(revealTimeout);
+        window.removeEventListener('resize', finishEarly);
+        desktopState.workspaceArrival = undefined;
+        move.cancel();
+        movingCore.remove();
+    };
+    const finishEarly = (): void => {
+        complete();
+        cleanup();
+    };
+    window.addEventListener('resize', finishEarly);
+    desktopState.workspaceArrival = { cleanup, finishEarly };
+    move.finished.then(() => complete(getCurrentPage() === 'overview'), () => {});
+    return true;
+}
+
+export function initGuestBridge(): void {
+    window.addEventListener('blur', () => {
+        skipWorkspaceArrival();
+        if (!window.__TAURI__?.event) {
+            visibilityState.hostWindowFocused = false;
+            applyHostVisibilityChange();
+        }
+    });
+    window.addEventListener('focus', () => {
+        if (!window.__TAURI__?.event) {
+            visibilityState.hostWindowFocused = true;
+            applyHostVisibilityChange();
+        }
+        if (desktopState.guestReady && usesGuest(getCurrentPage())) sendToGuest({ type: 'window-focus' });
+    });
+    document.addEventListener('visibilitychange', applyHostVisibilityChange);
+
+    window.addEventListener('modelcat-runtime', event => {
+        desktopState.runtimeHealth = (event as CustomEvent<RuntimeHealth | undefined>).detail;
+        sendRuntimeToGuest();
+    });
+
+    window.addEventListener('message', event => {
+        if (!guest || event.source !== guest.contentWindow || event.origin !== desktopState.guestOrigin) return;
+        const message = event.data as GuestMessage | null | undefined;
+        if (message?.type === 'guest-pointerdown' || message?.type === 'guest-escape') {
+            if (desktopState.sshMenuOpen) closeSshHostMenu(message.type === 'guest-escape');
+            return;
+        }
+        if (message?.type === 'modelcat:choose-project-dir') {
+            const initial = typeof message.initial === 'string' && message.initial.trim() ? message.initial.trim() : null;
+            const port = event.ports[0];
+            invoke<string | null>('choose_project_directory', { initial })
+                .then(
+                    selected => {
+                        const payload = { path: selected ?? null };
+                        if (port) port.postMessage(payload);
+                        else sendToGuest({ type: 'modelcat:choose-project-dir:result', requestId: message.requestId ?? null, ...payload });
+                    },
+                    error => {
+                        const payload = { path: null, error: String(error) };
+                        if (port) port.postMessage(payload);
+                        else sendToGuest({ type: 'modelcat:choose-project-dir:result', requestId: message.requestId ?? null, ...payload });
+                    }
+                )
+                .finally(() => port?.close());
+            return;
+        }
+        if (desktopState.guestReady && message?.type === 'workspace-authorization' && event.ports[0]) {
+            const port = event.ports[0];
+            invoke<void>('workspace_authorization', {
+                attempt: message.attempt,
+                provider: typeof message.provider === 'string' ? message.provider : null,
+            })
+                .then(() => port.postMessage({}), error => port.postMessage({ error: String(error) }))
+                .finally(() => port.close());
+        } else if (desktopState.guestReady && message?.type === 'close-workspace-authorization') {
+            void invoke<void>('close_workspace_authorization', { attempt: message.attempt }).catch(() => {});
+        } else if (message?.type === 'workspace-ready') {
+            clearGuestLoadTimer();
+            desktopState.guestReady = true;
+            desktopState.bootFailed = false;
+            sendThemeToGuest();
+            sendRuntimeToGuest();
+            sendEgressProfileToGuest();
+            sendShortcutsToGuest();
+            sendTerminalEgressDefaultToGuest();
+            sendToGuest({
+                type: 'visibility',
+                hidden: !isHostVisible(),
+                blurred: isHostVisible() && !isHostFocused(),
+            });
+            if (usesGuest(getCurrentPage()) && message.page !== getCurrentPage()) sendToGuest({ type: 'page', page: getCurrentPage() });
+            const dockingActive = getDockingState() === 'active';
+            const moving = !dockingActive && desktopState.handingOff && desktopState.allowArrivalMotion && !document.hidden && document.hasFocus()
+                && getCurrentPage() === 'overview' && Boolean(message.arrival) && animateWorkspaceArrival(message.arrival as WorkspaceArrivalTarget);
+            desktopState.allowArrivalMotion = false;
+            if (message.arrival && !moving) sendToGuest({ type: 'arrival-complete' });
+            if (desktopState.handingOff && status) status.textContent = '';
+            desktopState.handingOff = false;
+            render();
+            if (usesGuest(getCurrentPage()) && desktopState.guestReady) {
+                focusGuestFrame();
+            }
+            if (dockingActive) completeDocking();
+        } else if (desktopState.guestReady && message?.type === 'cat-relay-changed') {
+            const kind = message.kind || 'config';
+            if (kind === 'bridge' || kind === 'binding') {
+                if (isHostCatRelayOnline()) {
+                    if (kind === 'binding') {
+                        clearHostEgressCheckState();
+                        resetHostEgressPrewarmCache();
+                        if (getCurrentPage() === 'settings' || getCurrentPage() === 'egress' || getCurrentPage() === 'remote') {
+                            void loadHostCatRelaySettings(true);
+                        } else {
+                            void loadHostCatRelaySettings(true, { silent: true, backgroundPrewarm: true });
+                        }
+                    } else if (getCurrentPage() === 'settings' || getCurrentPage() === 'egress' || getCurrentPage() === 'remote') {
+                        const targetKey = hostCatRelayTargetKey();
+                        const loadSeq = getHostCatRelayLoadSeq();
+                        void invoke<HostCatRelayConfig>('host_cat_relay_config_get')
+                            .then(cfg => {
+                                if (hostCatRelayTargetKey() === targetKey && loadSeq === getHostCatRelayLoadSeq() && isHostCatRelayOnline()) {
+                                    renderHostLocalCatBridgeState(cfg);
+                                }
+                            })
+                            .catch(() => {});
+                        void loadHostCatAccountSummary();
+                    } else {
+                        void loadHostCatAccountSummary();
+                    }
+                }
+            } else {
+                setHostCatRelayLoaded(false);
+                setHostCatRelayDirty(false);
+                clearHostCatAccountRetry(true);
+                clearLastGoodCatSummary();
+                catAccountState.summary = null;
+                clearHostEgressCheckState();
+                resetHostEgressPrewarmCache();
+                if (isHostCatRelayOnline()) {
+                    if (getCurrentPage() === 'settings' || getCurrentPage() === 'egress' || getCurrentPage() === 'remote') {
+                        void loadHostCatRelaySettings(true);
+                    } else {
+                        void loadHostCatRelaySettings(true, { silent: true, backgroundPrewarm: true });
+                    }
+                }
+            }
+        } else if (desktopState.guestReady && message?.type === 'shortcut-close-terminal-result') {
+            if (!matchesPendingCloseShortcut(message.requestId)) return;
+            const handled = Boolean(message.handled);
+            clearPendingCloseShortcut();
+            if (!handled) {
+                invokeHideMainWindow();
+            }
+        } else if (desktopState.guestReady && message?.type === 'terminal-font-size') {
+            shortcutsState.terminalFontSize = clampTerminalFontSize(message.fontSize);
+            saveTerminalFontSize(shortcutsState.terminalFontSize);
+        } else if (desktopState.guestReady && message?.type === 'terminal-badge') {
+            navigation.setTerminalBadge?.({
+                count: Number(message.count || 0),
+                unread: Boolean(message.unread),
+                blockedCount: Number(message.blockedCount || 0),
+                doneCount: Number(message.doneCount || 0),
+                workingCount: Number(message.workingCount || 0),
+            });
+        } else if (desktopState.guestReady && message?.type === 'open-external-url' && typeof message.url === 'string') {
+            const trimmedUrl = message.url.trim();
+            if (/^https?:\/\//i.test(trimmedUrl)) {
+                void invoke('host_open_external_url', { url: trimmedUrl }).catch(() => {});
+            }
+        } else if (desktopState.guestReady && message?.type === 'focus-guest') {
+            if (usesGuest(getCurrentPage()) && getCurrentPage() === 'terminal' && !desktopState.sshMenuOpen && !document.querySelector('dialog[open]')) {
+                focusGuestFrame();
+            }
+        } else if (desktopState.guestReady && message?.type === 'arrival-visible') {
+            desktopState.workspaceArrival?.cleanup();
+        } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'page-ready' && message.page === getCurrentPage()) {
+            render();
+            const flushedShortcut = flushPendingGuestShortcut(getCurrentPage());
+            if (message.focus) {
+                const targetPage = getCurrentPage();
+                const restore = message.restore;
+                focusGuestFrame(() => {
+                    if (desktopState.guestReady && usesGuest(getCurrentPage()) && getCurrentPage() === targetPage) {
+                        sendToGuest({ type: 'focus', page: targetPage, restore });
+                    }
+                });
+            } else if (!flushedShortcut && getCurrentPage() === 'terminal') {
+                focusGuestFrame(() => {
+                    if (desktopState.guestReady && usesGuest(getCurrentPage()) && getCurrentPage() === 'terminal') {
+                        sendToGuest({ type: 'focus', page: 'terminal' });
+                    }
+                });
+            }
+        } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'page') {
+            const destination = navigation.pageFor(message.page);
+            if (destination?.id === 'overview' || (destination && !destination.host)) {
+                if (destination.id !== 'overview') skipWorkspaceArrival();
+                if (SUBVIEW_RETURN_PAGES.has(destination.id)) {
+                    if (message.origin?.page === getCurrentPage() && destination.id !== getCurrentPage()) rememberOrigin(message.origin);
+                } else {
+                    clearReturnPath();
+                }
+                if (message.traceReturn) popReturnPathIfMatches(destination.id);
+                setCurrentPage(destination.id);
+                savePage();
+                renderNavigation();
+            }
+        } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'navigate-settings') {
+            const section = typeof message.section === 'string' && message.section ? message.section : 'cat-relay';
+            const cleanSection = section.trim().toLowerCase();
+            if (cleanSection === 'egress') {
+                void openPage('egress', true);
+            } else if (cleanSection === 'remote' || cleanSection === 'bridge' || cleanSection === 'binding' || cleanSection === 'cat-account' || cleanSection === 'network') {
+                void openPage('remote', true);
+            } else {
+                if (message.origin?.page === getCurrentPage()) rememberOrigin(message.origin);
+                void openPage('settings', true, undefined, { section });
+            }
+        } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'host') {
+            if (message.action === 'ssh-disconnect') {
+                void switchToLocalHost();
+                return;
+            }
+            if (message.action === 'stop') {
+                if (desktopState.activeSshHost) {
+                    void switchToLocalHost();
+                } else if (isLegacyVm() || isLocalHost()) void stopWorkspace();
+                else {
+                    const feedback = byId('target-mode-status');
+                    if (feedback) feedback.textContent = '远程 VPS 请在服务器端停止，或在此切换回本机模式。';
+                    void openPage('settings', true, undefined, { section: 'runtime' });
+                }
+            }
+            if (message.action === 'egress') {
+                void openPage('egress', true);
+            }
+            if (message.action === 'remote') {
+                void openPage('remote', true);
+            }
+            if (message.action === 'settings') {
+                const section = typeof message.section === 'string' ? message.section : '';
+                const cleanSection = section.trim().toLowerCase();
+                if (cleanSection === 'egress') {
+                    void openPage('egress', true);
+                } else if (cleanSection === 'remote' || cleanSection === 'bridge' || cleanSection === 'binding' || cleanSection === 'cat-account' || cleanSection === 'network') {
+                    void openPage('remote', true);
+                } else {
+                    if (message.origin?.page === getCurrentPage()) rememberOrigin(message.origin);
+                    void openPage('settings', true, undefined, section ? { section } : null);
+                }
+            }
+            if (message.action === 'tools') {
+                if (isLegacyVm()) {
+                    void openPage('tools', true);
+                } else {
+                    void openPage('local', true);
+                }
+            }
+        }
+    });
+}
