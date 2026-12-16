@@ -2,39 +2,7 @@
 
 "use strict";
 (() => {
-  // connections/helpers.ts
-  var OFFICIAL_API_PRESETS = {
-    openai: {
-      provider: "openai",
-      auth: "key",
-      protocol: "responses",
-      base: "https://api.openai.com/v1",
-      defaultLabel: "OpenAI 官方 API",
-      keyPlaceholder: "sk-...",
-      hint: "OpenAI 官方 Responses 端点（https://api.openai.com/v1），可在本机调用或映射到 CAT。"
-    },
-    anthropic: {
-      provider: "anthropic",
-      auth: "key",
-      protocol: "messages",
-      base: "https://api.anthropic.com/v1",
-      defaultLabel: "Anthropic 官方 API",
-      keyPlaceholder: "sk-ant-...",
-      hint: "Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），可在本机调用或映射到 CAT。"
-    },
-    gemini: {
-      provider: "gemini",
-      auth: "gemini_api_key",
-      protocol: "gemini_api_key",
-      base: "https://generativelanguage.googleapis.com",
-      defaultLabel: "Gemini 官方 API",
-      keyPlaceholder: "AIza...",
-      hint: "Google Gemini 官方端点（https://generativelanguage.googleapis.com），可在本机调用或映射到 CAT。"
-    }
-  };
-  var OFFICIAL_API_DEFAULT_LABELS = new Set(
-    Object.values(OFFICIAL_API_PRESETS).map((p) => p.defaultLabel)
-  );
+  // connections/model-utils.ts
   function stripModelRoutePrefixes(raw) {
     let clean = String(raw || "").trim();
     if (clean.startsWith("connection/")) {
@@ -231,187 +199,83 @@
     return aName.localeCompare(bName, void 0, { sensitivity: "base" });
   }
 
-  // launcher.ts
-  function asApiError(err) {
-    if (err && typeof err === "object") {
-      return err;
+  // connections/helpers.ts
+  var OAUTH_POLL_MAX_MS = 10 * 60 * 1e3;
+  var LOCAL_SAVE_POLL_MAX_MS = 10 * 60 * 1e3;
+  var OFFICIAL_API_PRESETS = {
+    openai: {
+      provider: "openai",
+      auth: "key",
+      protocol: "responses",
+      base: "https://api.openai.com/v1",
+      defaultLabel: "OpenAI 官方 API",
+      keyPlaceholder: "sk-...",
+      hint: "OpenAI 官方 Responses 端点（https://api.openai.com/v1），可在本机调用或映射到 CAT。"
+    },
+    anthropic: {
+      provider: "anthropic",
+      auth: "key",
+      protocol: "messages",
+      base: "https://api.anthropic.com/v1",
+      defaultLabel: "Anthropic 官方 API",
+      keyPlaceholder: "sk-ant-...",
+      hint: "Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），可在本机调用或映射到 CAT。"
+    },
+    gemini: {
+      provider: "gemini",
+      auth: "gemini_api_key",
+      protocol: "gemini_api_key",
+      base: "https://generativelanguage.googleapis.com",
+      defaultLabel: "Gemini 官方 API",
+      keyPlaceholder: "AIza...",
+      hint: "Google Gemini 官方端点（https://generativelanguage.googleapis.com），可在本机调用或映射到 CAT。"
     }
-    return { message: String(err) };
-  }
-  function errorMessage(err) {
-    const info = asApiError(err);
-    return info.message || String(err);
-  }
-  function initLauncher() {
-    const byId = (id) => document.getElementById(id);
-    const section = byId("agy-launcher");
-    if (!section) return;
-    const rawToolSwitcher = byId("launcher-tool-switcher");
-    const remoteNotice = byId("launcher-remote-notice");
-    const rawProjectDirInput = byId("launcher-project-dir");
-    const rawChooseDirBtn = byId("launcher-choose-dir");
-    const rawRecentDirsBox = byId("launcher-recent-dirs");
-    const rawModelSelect = byId("launcher-model");
-    const modelField = byId("launcher-model-field");
-    const modelLabel = byId("launcher-model-label") || modelField?.querySelector('label[for="launcher-model"], label[for="launcher-model-trigger"]') || null;
-    const modelPickerWrap = byId("launcher-model-picker");
-    const modelPickerTrigger = byId("launcher-model-trigger");
-    const modelPickerTriggerName = byId("launcher-model-trigger-name");
-    const modelPickerTriggerSource = byId("launcher-model-trigger-source");
-    const modelPickerPanel = byId("launcher-model-panel");
-    const modelPickerSearch = byId("launcher-model-search");
-    const modelPickerResults = byId("launcher-model-results");
-    const rawModelHint = byId("launcher-model-hint");
-    const rawEmptyCta = byId("launcher-empty-cta");
-    const rawEmptyText = byId("launcher-empty-text");
-    const rawEmptyBtn = byId("launcher-empty-btn");
-    const emptyCatBtn = byId("launcher-empty-cat-btn");
-    const cliMissingBox = byId("launcher-cli-missing");
-    const cliMissingText = byId("launcher-cli-missing-text");
-    const cliInstallBtn = byId("launcher-cli-install-btn");
-    const cliRecheckBtn = byId("launcher-cli-recheck-btn");
-    const cliConnectBtn = byId("launcher-cli-connect-btn");
-    const terminalField = byId("launcher-terminal-field");
-    const terminalSelect = byId("launcher-terminal-select");
-    const rawRefreshTerminalsBtn = byId("launcher-refresh-terminals");
-    const skipPermissionsBox = byId("launcher-skip-permissions-box");
-    const skipPermissionsToggle = byId("launcher-skip-permissions");
-    const actionHintEl = byId("launcher-action-hint");
-    const readinessErrorEl = byId("launcher-readiness-error");
-    const cmdStrip = byId("launcher-cmd-strip");
-    const cmdBar = byId("launcher-cmd-bar");
-    const rawPreviewCode = byId("launcher-preview-code");
-    const inlineCopyBtn = byId("launcher-inline-copy");
-    const expandBtn = byId("launcher-cmd-expand");
-    const rawLaunchBtn = byId("launcher-launch-btn");
-    const rawCopyBtn = byId("launcher-copy-btn");
-    const rawStatusEl = byId("launcher-status");
-    if (!rawToolSwitcher || !rawProjectDirInput || !rawChooseDirBtn || !rawRecentDirsBox || !rawModelSelect || !rawModelHint || !rawEmptyCta || !rawEmptyText || !rawEmptyBtn || !rawRefreshTerminalsBtn || !rawPreviewCode || !rawLaunchBtn || !rawCopyBtn || !rawStatusEl) {
-      return;
+  };
+  var OFFICIAL_API_DEFAULT_LABELS = new Set(
+    Object.values(OFFICIAL_API_PRESETS).map((p) => p.defaultLabel)
+  );
+
+  // launcher/utils.ts
+  var STORAGE_TOOL_KEY = "modelcat.launcher.tool";
+  var STORAGE_DIR_KEY = "modelcat.launcher.projectDir";
+  var STORAGE_RECENT_KEY = "modelcat.launcher.recentDirs";
+  var STORAGE_MODEL_PREFIX = "modelcat.launcher.model.";
+  var STORAGE_TERMINAL_DEFAULT_PROXY_KEY = "modelcat.terminal.defaultProxy";
+  var LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = "modelcat.launcher.useFixedEgress";
+  var LEGACY_STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
+  var STORAGE_SKIP_PERMISSIONS_KEY = "modelcat.launcher.skipPermissions";
+  var SKIP_PERMISSIONS_TITLE = "跳过工具权限确认，直接执行命令与文件修改（默认关闭）";
+  var AUTO_MODEL_SENTINEL = "__auto__";
+  var EMBEDDED_TERMINAL_ID = "embedded";
+  var EMBEDDED_TERMINAL_ENTRY = {
+    id: EMBEDDED_TERMINAL_ID,
+    name: "内置终端",
+    available: true,
+    embedded: true
+  };
+  var VALID_TOOLS = ["agy", "codex", "claude"];
+  var CLI_TOOL_SPECS = {
+    agy: {
+      bin: "agy",
+      missingText: "本机未检测到 agy 命令，请先安装 Antigravity CLI 或改用其他客户端接入",
+      installCommand: null,
+      showClientConnect: true
+    },
+    codex: {
+      bin: "codex",
+      missingText: "本机未检测到 codex 命令",
+      installCommand: "npm i -g @openai/codex",
+      showClientConnect: false
+    },
+    claude: {
+      bin: "claude",
+      missingText: "本机未检测到 claude 命令",
+      installCommand: "npm i -g @anthropic-ai/claude-code",
+      showClientConnect: false
     }
-    const toolSwitcher = rawToolSwitcher;
-    const projectDirInput = rawProjectDirInput;
-    const chooseDirBtn = rawChooseDirBtn;
-    const recentDirsBox = rawRecentDirsBox;
-    const modelSelect = rawModelSelect;
-    const modelHint = rawModelHint;
-    const emptyCta = rawEmptyCta;
-    const emptyText = rawEmptyText;
-    const emptyBtn = rawEmptyBtn;
-    const refreshTerminalsBtn = rawRefreshTerminalsBtn;
-    const previewCode = rawPreviewCode;
-    const launchBtn = rawLaunchBtn;
-    const copyBtn = rawCopyBtn;
-    const statusEl = rawStatusEl;
-    const remoteDirDialog = byId("remote-dir-picker");
-    const remoteDirCloseBtn = byId("remote-dir-close");
-    const remoteDirUpBtn = byId("remote-dir-up");
-    const remoteDirCurrentEl = byId("remote-dir-current");
-    const remoteDirHomeChip = byId("remote-dir-home-chip");
-    const remoteDirVolumesChip = byId("remote-dir-volumes-chip");
-    const remoteDirFilterInput = byId("remote-dir-filter");
-    const remoteDirErrorEl = byId("remote-dir-error");
-    const remoteDirListEl = byId("remote-dir-list");
-    const remoteDirCountEl = byId("remote-dir-count");
-    const remoteDirCancelBtn = byId("remote-dir-cancel");
-    const remoteDirConfirmBtn = byId("remote-dir-confirm");
-    const STORAGE_TOOL_KEY = "modelcat.launcher.tool";
-    const STORAGE_DIR_KEY = "modelcat.launcher.projectDir";
-    const STORAGE_RECENT_KEY = "modelcat.launcher.recentDirs";
-    const STORAGE_MODEL_PREFIX = "modelcat.launcher.model.";
-    const STORAGE_TERMINAL_DEFAULT_PROXY_KEY = "modelcat.terminal.defaultProxy";
-    const LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = "modelcat.launcher.useFixedEgress";
-    const LEGACY_STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
-    const STORAGE_SKIP_PERMISSIONS_KEY = "modelcat.launcher.skipPermissions";
-    const SKIP_PERMISSIONS_TITLE = "跳过工具权限确认，直接执行命令与文件修改（默认关闭）";
-    const AUTO_MODEL_SENTINEL = "__auto__";
-    const EMBEDDED_TERMINAL_ID = "embedded";
-    const EMBEDDED_TERMINAL_ENTRY = {
-      id: EMBEDDED_TERMINAL_ID,
-      name: "内置终端",
-      available: true,
-      embedded: true
-    };
-    const VALID_TOOLS = ["agy", "codex", "claude"];
-    const CLI_TOOL_SPECS = {
-      agy: {
-        bin: "agy",
-        missingText: "本机未检测到 agy 命令，请先安装 Antigravity CLI 或改用其他客户端接入",
-        installCommand: null,
-        showClientConnect: true
-      },
-      codex: {
-        bin: "codex",
-        missingText: "本机未检测到 codex 命令",
-        installCommand: "npm i -g @openai/codex",
-        showClientConnect: false
-      },
-      claude: {
-        bin: "claude",
-        missingText: "本机未检测到 claude 命令",
-        installCommand: "npm i -g @anthropic-ai/claude-code",
-        showClientConnect: false
-      }
-    };
-    function normalizeToolId(raw) {
-      const clean = String(raw || "").trim().toLowerCase();
-      if (clean === "claude_code") return "claude";
-      return VALID_TOOLS.includes(clean) ? clean : "";
-    }
-    let api = null;
-    let notify = () => {
-    };
-    let callbacks = {};
-    let latestSnapshot = null;
-    let hostTargetMode = "";
-    const storedTool = normalizeToolId(readStorage(STORAGE_TOOL_KEY));
-    let activeTool = storedTool || "agy";
-    let userPickedTool = Boolean(storedTool);
-    let userInteractedTool = false;
-    const userPickedModelTools = /* @__PURE__ */ new Set();
-    const rememberedModels = {};
-    for (const t of VALID_TOOLS) {
-      const localSaved = readStorage(STORAGE_MODEL_PREFIX + t);
-      if (localSaved) rememberedModels[t] = localSaved;
-    }
-    function readTerminalDefaultProxyPref() {
-      const raw = readStorage(STORAGE_TERMINAL_DEFAULT_PROXY_KEY).trim().toLowerCase();
-      if (raw === "1" || raw === "true") return true;
-      if (raw === "0" || raw === "false") return false;
-      const legacyUse = readStorage(LEGACY_STORAGE_USE_FIXED_EGRESS_KEY).trim().toLowerCase();
-      if (legacyUse === "1" || legacyUse === "true") return true;
-      if (legacyUse === "0" || legacyUse === "false") return false;
-      const legacyEmb = readStorage(LEGACY_STORAGE_EMBEDDED_PROXY_KEY).trim().toLowerCase();
-      return legacyEmb === "1" || legacyEmb === "true";
-    }
-    let terminalDefaultProxy = readTerminalDefaultProxyPref();
-    let skipPermissions = readStorage(STORAGE_SKIP_PERMISSIONS_KEY) === "1";
-    let smartDefaultApplied = false;
-    let terminals = [EMBEDDED_TERMINAL_ENTRY];
-    let selectedTerminal = EMBEDDED_TERMINAL_ID;
-    let terminalsLoaded = false;
-    let terminalsError = "";
-    let loadingTerminals = false;
-    let launcherPrewarmed = false;
-    let cliTools = {};
-    let cliInstallCopyTimer = 0;
-    let embeddedProxyStatus = null;
-    let embeddedProxyInFlight = null;
-    let lastRecentDirsSignature = "";
-    let lastLaunchBtnText = "";
-    let modelSignature = "";
-    let previewTimer = 0;
-    let previewController = null;
-    let previewLoading = false;
-    let previewError = "";
-    let lastValidPlan = false;
-    let lastPreviewPayloadKey = "";
-    let inFlightPreviewPayloadKey = "";
-    let hasUsableAccount = false;
-    let hasAnyToolAccount = false;
-    let allowEmptyAutoModel = true;
-    let stalePaidFallback = false;
-    let latestAccountStats = {
+  };
+  function createEmptyAccountStats() {
+    return {
       total: 0,
       enabled: 0,
       disabled: 0,
@@ -431,623 +295,734 @@
       catPaidCount: 0,
       hasDirect: false
     };
-    let latestPooledItems = [];
-    let pickerAutoItem = null;
-    let pickerGroups = [];
-    let pickerItemsByValue = /* @__PURE__ */ new Map();
-    let modelPickerActiveIndex = -1;
-    let cmdExpanded = false;
-    let launching = false;
-    let copying = false;
-    let statusTimer = 0;
-    let copyTimer = 0;
-    let quickLaunchError = "";
-    let quickLaunchErrorCode = "";
-    let quickLaunchErrorEgressReason = "";
-    const quickLaunchListeners = /* @__PURE__ */ new Set();
-    function emitQuickLaunchChange() {
-      if (quickLaunchListeners.size === 0) return;
-      for (const listener of [...quickLaunchListeners]) {
-        try {
-          listener();
-        } catch {
-        }
+  }
+  function asApiError(err) {
+    if (err && typeof err === "object") {
+      return err;
+    }
+    return { message: String(err) };
+  }
+  function errorMessage(err) {
+    const info = asApiError(err);
+    return info.message || String(err);
+  }
+  function normalizeToolId(raw) {
+    const clean = String(raw || "").trim().toLowerCase();
+    if (clean === "claude_code") return "claude";
+    return VALID_TOOLS.includes(clean) ? clean : "";
+  }
+  function readStorage(key) {
+    try {
+      return localStorage.getItem(key) || "";
+    } catch {
+      return "";
+    }
+  }
+  function writeStorage(key, value) {
+    try {
+      if (value) localStorage.setItem(key, value);
+      else localStorage.removeItem(key);
+    } catch {
+    }
+  }
+  function readTerminalDefaultProxyPref() {
+    const raw = readStorage(STORAGE_TERMINAL_DEFAULT_PROXY_KEY).trim().toLowerCase();
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
+    const legacyUse = readStorage(LEGACY_STORAGE_USE_FIXED_EGRESS_KEY).trim().toLowerCase();
+    if (legacyUse === "1" || legacyUse === "true") return true;
+    if (legacyUse === "0" || legacyUse === "false") return false;
+    const legacyEmb = readStorage(LEGACY_STORAGE_EMBEDDED_PROXY_KEY).trim().toLowerCase();
+    return legacyEmb === "1" || legacyEmb === "true";
+  }
+  function normalizeDirForStorage(raw) {
+    const clean = String(raw || "").trim();
+    if (!clean) return "";
+    if (clean === "/") return "/";
+    const stripped = clean.replace(/\/+$/, "");
+    return stripped || "/";
+  }
+  function normalizeDirForMatch(value) {
+    const clean = String(value || "").trim();
+    if (!clean) return "";
+    return clean === "/" ? "/" : clean.replace(/\/+$/, "");
+  }
+  function readRecentDirs(limit = 4) {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(STORAGE_RECENT_KEY) || "[]");
+      if (!Array.isArray(parsed)) return [];
+      const seen = /* @__PURE__ */ new Set();
+      const out = [];
+      const maxItems = Math.max(1, limit);
+      for (const item of parsed) {
+        if (typeof item !== "string") continue;
+        const norm = normalizeDirForStorage(item);
+        if (!norm || seen.has(norm)) continue;
+        seen.add(norm);
+        out.push(norm);
+        if (out.length >= maxItems) break;
       }
+      return out;
+    } catch {
+      return [];
     }
-    function clearQuickLaunchError() {
-      quickLaunchError = "";
-      quickLaunchErrorCode = "";
-      quickLaunchErrorEgressReason = "";
+  }
+  function pathBasename(dir) {
+    const trimmed = dir.replace(/\/+$/, "");
+    if (!trimmed) return "/";
+    const parts = trimmed.split("/");
+    return parts[parts.length - 1] || trimmed;
+  }
+  function shellQuote(arg) {
+    return "'" + String(arg).replace(/'/g, "'\\''") + "'";
+  }
+  function tomlEscapeBasic(value) {
+    return String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  }
+  function isPinnedClaudeModel(model) {
+    return model.startsWith("connection/") || model.startsWith("cat/") || model.startsWith("my/") || model.startsWith("pin/");
+  }
+  function isValidScopeSegment(seg) {
+    return Boolean(seg) && seg.length <= 128 && seg !== "." && seg !== ".." && !seg.includes("..") && /^[A-Za-z0-9._-]+$/.test(seg);
+  }
+  function isValidCatScopeSlug(seg) {
+    return isValidScopeSegment(seg) && !["my", "cat", "pin", "pool", "connection", "models", "v1", "v1beta", "r"].includes(seg);
+  }
+  function isValidRouteScopePrefix(prefix) {
+    const clean = String(prefix || "").trim();
+    if (clean === "/r/my" || clean === "/r/cat") return true;
+    if (clean.startsWith("/r/pin/")) {
+      const slug = clean.slice("/r/pin/".length);
+      return !slug.includes("/") && isValidScopeSegment(slug);
     }
-    const isCatConn = (conn) => conn?.protocol === "cat_platform";
-    const isOAuthConn = (conn) => Boolean(
+    if (clean.startsWith("/r/cat/")) {
+      const rest = clean.slice("/r/cat/".length);
+      if (rest.endsWith("/my")) {
+        const slug = rest.slice(0, -3);
+        return !slug.includes("/") && isValidCatScopeSlug(slug);
+      }
+      return !rest.includes("/") && isValidCatScopeSlug(rest);
+    }
+    return false;
+  }
+  function isValidBareModel(bare) {
+    const clean = String(bare || "").trim();
+    return Boolean(clean) && clean !== "." && clean !== ".." && !clean.startsWith("/") && !clean.split("/").some((seg) => !seg || seg === "." || seg === "..");
+  }
+  function isCatConn(conn) {
+    return conn?.protocol === "cat_platform";
+  }
+  function isOAuthConn(conn) {
+    return Boolean(
       conn?.oauth || conn?.protocol === "antigravity" || conn?.source_kind === "oauth_codex" || conn?.source_kind === "oauth_antigravity" || conn?.source_kind === "oauth_claude"
     );
-    const isOfficialApiConn = (conn) => !isOAuthConn(conn) && (conn?.source_kind === "openai_api" || conn?.source_kind === "anthropic_api" || conn?.source_kind === "gemini_api");
-    function isDirectToolConn(conn, tool) {
-      if (!conn || isCatConn(conn)) return false;
-      if (tool === "agy") {
-        return conn.protocol === "antigravity" || conn.protocol === "gemini_api_key";
-      }
-      if (tool === "codex") {
-        return conn.source_kind === "oauth_codex" || conn.protocol === "responses";
-      }
-      if (tool === "claude") {
-        return conn.source_kind === "oauth_claude" || conn.protocol === "messages";
-      }
-      return false;
+  }
+  function isOfficialApiConn(conn) {
+    return !isOAuthConn(conn) && (conn?.source_kind === "openai_api" || conn?.source_kind === "anthropic_api" || conn?.source_kind === "gemini_api");
+  }
+  function formatCatCompactMicrosPrice(micros, currency = "USD") {
+    if (typeof micros !== "number" || !Number.isFinite(micros) || micros < 0) return null;
+    const cur = String(currency || "USD").trim().toUpperCase();
+    const sym = cur === "USD" ? "$" : cur === "CNY" || cur === "RMB" ? "¥" : "";
+    const suffix = sym ? "" : " " + cur;
+    const amount = micros / 1e6;
+    if (amount === 0) return sym + "0" + suffix;
+    const formatted = amount >= 1 ? amount.toFixed(2).replace(/\.00$/, "").replace(/(\.\d)0$/, "$1") : amount.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+    return sym + formatted + suffix;
+  }
+  function lookupReferenceReleaseDate(snapshot, ...candidates) {
+    const prices = snapshot?.reference_prices?.prices;
+    if (!prices) return "";
+    for (const raw of candidates) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) continue;
+      const bare = trimmed.replace(/^(?:my|models)\//i, "");
+      const direct = prices[trimmed]?.release_date || prices[bare]?.release_date;
+      if (direct) return String(direct).trim();
     }
-    function catModelMatchesTool(model, tool) {
-      const wires = Array.isArray(model?.wires) ? model.wires.map((w) => String(w || "").toLowerCase()).filter(Boolean) : model?.wire ? [String(model.wire).toLowerCase()] : [];
-      const expectedWire = tool === "agy" ? "gemini" : tool === "codex" ? "responses" : "messages";
-      if (wires.length > 0) return wires.includes(expectedWire);
-      const raw = String(model?.name || model?.invoke_model || "").toLowerCase();
-      if (!raw) return false;
-      if (tool === "agy") return raw.includes("gemini");
-      if (tool === "codex") return /(^|\/)(gpt-|codex|o[134](-|$))/.test(raw);
-      if (tool === "claude") return raw.includes("claude");
-      return false;
+    return "";
+  }
+  function compareByReleaseDateThenName(aName, aDate, bName, bDate) {
+    return compareModelsByPriority(aName, aDate, bName, bDate);
+  }
+  function isProxyStatusRunning(status) {
+    if (!status) return false;
+    const reason = String(status.egress_reason || "").trim().toLowerCase();
+    const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
+    return status.running === true && !hasPolicyBlock;
+  }
+  function isProxyUnavailableApiError(error) {
+    const err = asApiError(error);
+    return err.code === "proxy_unavailable" || Boolean(err.egress_reason);
+  }
+
+  // launcher/models.ts
+  function isDirectToolConn(conn, tool) {
+    if (!conn || isCatConn(conn)) return false;
+    if (tool === "agy") {
+      return conn.protocol === "antigravity" || conn.protocol === "gemini_api_key";
     }
-    function isCatModelUsable(model) {
-      return model?.available !== false && model?.online !== false;
+    if (tool === "codex") {
+      return conn.source_kind === "oauth_codex" || conn.protocol === "responses";
     }
-    function isCatSelfFree(model) {
-      if (model?.source != null && String(model.source).trim() !== "") {
-        return model.source === "self_free";
-      }
-      return String(model?.invoke_model || model?.name || "").startsWith("my/");
+    if (tool === "claude") {
+      return conn.source_kind === "oauth_claude" || conn.protocol === "messages";
     }
-    function getClaudeApiInfo(snapshot) {
-      const raw = snapshot?.claude_api;
-      const models = raw && !raw.error && Array.isArray(raw.models) ? raw.models.map((m) => String(m || "").trim()).filter(Boolean) : [];
+    return false;
+  }
+  function catModelMatchesTool(model, tool) {
+    const wires = Array.isArray(model?.wires) ? model.wires.map((w) => String(w || "").toLowerCase()).filter(Boolean) : model?.wire ? [String(model.wire).toLowerCase()] : [];
+    const expectedWire = tool === "agy" ? "gemini" : tool === "codex" ? "responses" : "messages";
+    if (wires.length > 0) return wires.includes(expectedWire);
+    const raw = String(model?.name || model?.invoke_model || "").toLowerCase();
+    if (!raw) return false;
+    if (tool === "agy") return raw.includes("gemini");
+    if (tool === "codex") return /(^|\/)(gpt-|codex|o[134](-|$))/.test(raw);
+    if (tool === "claude") return raw.includes("claude");
+    return false;
+  }
+  function isCatModelUsable(model) {
+    return model?.available !== false && model?.online !== false;
+  }
+  function isCatSelfFree(model) {
+    if (model?.source != null && String(model.source).trim() !== "") {
+      return model.source === "self_free";
+    }
+    return String(model?.invoke_model || model?.name || "").startsWith("my/");
+  }
+  function getClaudeApiInfo(snapshot) {
+    const raw = snapshot?.claude_api;
+    const models = raw && !raw.error && Array.isArray(raw.models) ? raw.models.map((m) => String(m || "").trim()).filter(Boolean) : [];
+    return {
+      exists: models.length > 0,
+      active: models.length > 0 && !raw?.paused,
+      models
+    };
+  }
+  function resolveModelOptionRoute(kind, cliModel, modelObj = null) {
+    const value = String(cliModel || "").trim();
+    if (kind === "local") {
+      return { routeKind: "local", scopePrefix: "", bareModel: value, pinned: false };
+    }
+    const serverScope = String(modelObj?.route_scope || "").trim();
+    const serverBare = String(modelObj?.bare_model || "").trim();
+    const serverAuto = String(modelObj?.auto_model || "").trim();
+    if (serverScope && serverBare && isValidRouteScopePrefix(serverScope) && isValidBareModel(serverBare)) {
       return {
-        exists: models.length > 0,
-        active: models.length > 0 && !raw?.paused,
-        models
+        routeKind: kind,
+        scopePrefix: serverScope,
+        bareModel: serverBare,
+        autoModel: serverAuto && isValidBareModel(serverAuto) ? serverAuto : void 0,
+        pinned: true
       };
     }
-    function isAllAuthFailed() {
-      return hasUsableAccount && latestAccountStats.healthy === 0 && latestAccountStats.cooling === 0 && latestAccountStats.authFailed > 0;
-    }
-    function isAccountReady() {
-      return hasUsableAccount && !isAllAuthFailed();
-    }
-    function isModelSelectionMissing() {
-      if (!hasUsableAccount) return false;
-      if (modelSelect.value.trim()) return false;
-      return !allowEmptyAutoModel || !latestAccountStats.hasDirect || stalePaidFallback;
-    }
-    const isSshHostParam = new URLSearchParams(location.search).get("ssh") === "1";
-    function isSshHost() {
-      return isSshHostParam || hostTargetMode === "ssh_host";
-    }
-    function canPickProjectDir() {
-      if (isSshHost()) return true;
-      return !isRemoteTarget() && Boolean(window.modelcatNavigation?.canPickProjectDir?.());
-    }
-    let remotePickerResolve = null;
-    let remotePickerAbort = null;
-    let remotePickerCurrentDir = "";
-    let remotePickerParentDir = null;
-    let remotePickerEntries = [];
-    let remotePickerLoading = false;
-    let remoteHomeDir = "";
-    let remoteVolumesProbed = false;
-    let remoteVolumesAvailable = false;
-    let sshHomePrefillAttempted = false;
-    function createRemoteFolderIcon() {
-      const ns = "http://www.w3.org/2000/svg";
-      const svg = document.createElementNS(ns, "svg");
-      svg.setAttribute("viewBox", "0 0 16 16");
-      svg.setAttribute("fill", "none");
-      svg.setAttribute("aria-hidden", "true");
-      svg.setAttribute("class", "remote-dir-item-icon");
-      const path = document.createElementNS(ns, "path");
-      path.setAttribute("d", "M2.25 4.25A1.25 1.25 0 0 1 3.5 3h2.85c.35 0 .68.15.92.41l.76.84c.24.26.57.41.92.41h3.55a1.25 1.25 0 0 1 1.25 1.25v5.84A1.25 1.25 0 0 1 12.5 13h-9a1.25 1.25 0 0 1-1.25-1.25V4.25Z");
-      path.setAttribute("stroke", "currentColor");
-      path.setAttribute("stroke-width", "1.3");
-      path.setAttribute("stroke-linejoin", "round");
-      svg.append(path);
-      return svg;
-    }
-    function setRemoteDirError(message) {
-      if (!remoteDirErrorEl) return;
-      const clean = message.trim();
-      remoteDirErrorEl.textContent = clean;
-      remoteDirErrorEl.hidden = !clean;
-    }
-    function updateRemoteDirChrome() {
-      if (remoteDirCurrentEl) {
-        const label = remotePickerCurrentDir || "—";
-        remoteDirCurrentEl.textContent = label;
-        remoteDirCurrentEl.title = remotePickerCurrentDir || "";
-      }
-      if (remoteDirUpBtn) {
-        remoteDirUpBtn.disabled = remotePickerLoading || !remotePickerParentDir;
-      }
-      if (remoteDirConfirmBtn) {
-        remoteDirConfirmBtn.disabled = remotePickerLoading || !remotePickerCurrentDir;
-      }
-      if (remoteDirHomeChip) {
-        const atHome = Boolean(remoteHomeDir) && remotePickerCurrentDir === remoteHomeDir;
-        remoteDirHomeChip.setAttribute("aria-pressed", String(atHome));
-        remoteDirHomeChip.disabled = remotePickerLoading;
-      }
-      if (remoteDirVolumesChip) {
-        remoteDirVolumesChip.hidden = !remoteVolumesAvailable;
-        const atVolumes = remotePickerCurrentDir === "/Volumes";
-        remoteDirVolumesChip.setAttribute("aria-pressed", String(atVolumes));
-        remoteDirVolumesChip.disabled = remotePickerLoading;
-      }
-    }
-    function renderRemoteDirList() {
-      updateRemoteDirChrome();
-      if (!remoteDirListEl) return;
-      remoteDirListEl.replaceChildren();
-      if (remotePickerLoading) {
-        const empty = document.createElement("div");
-        empty.className = "remote-dir-empty";
-        empty.textContent = "正在读取远端目录…";
-        remoteDirListEl.append(empty);
-        if (remoteDirCountEl) remoteDirCountEl.textContent = "";
-        return;
-      }
-      const query = (remoteDirFilterInput?.value || "").trim().toLowerCase();
-      const filtered = query ? remotePickerEntries.filter((entry) => entry.name.toLowerCase().includes(query)) : remotePickerEntries;
-      if (remoteDirCountEl) {
-        if (!remotePickerEntries.length) {
-          remoteDirCountEl.textContent = "0 个子目录";
-        } else if (query) {
-          remoteDirCountEl.textContent = `匹配 ${filtered.length} / ${remotePickerEntries.length} 个子目录`;
-        } else {
-          remoteDirCountEl.textContent = `${remotePickerEntries.length} 个子目录`;
+    if (kind === "pin") {
+      if (value.startsWith("pin/")) {
+        const rest = value.slice(4);
+        const slash = rest.indexOf("/");
+        if (slash > 0) {
+          const slug = rest.slice(0, slash);
+          const bare = rest.slice(slash + 1);
+          if (isValidScopeSegment(slug) && isValidBareModel(bare)) {
+            return { routeKind: "pin", scopePrefix: "/r/pin/" + slug, bareModel: bare, pinned: true };
+          }
         }
       }
-      if (!filtered.length) {
-        const empty = document.createElement("div");
-        empty.className = "remote-dir-empty";
-        empty.textContent = query ? "没有匹配的文件夹" : "当前目录下没有子文件夹";
-        remoteDirListEl.append(empty);
-        return;
+      return { routeKind: "pin", scopePrefix: "", bareModel: value, pinned: true };
+    }
+    if (kind === "cat_my") {
+      if (value.startsWith("my/")) {
+        const bare = value.slice(3);
+        if (isValidBareModel(bare)) {
+          return { routeKind: "cat_my", scopePrefix: "/r/my", bareModel: bare, pinned: true };
+        }
+      } else if (value.startsWith("cat/")) {
+        const rest = value.slice(4);
+        const marker = rest.indexOf("/my/");
+        if (marker > 0) {
+          const slug = rest.slice(0, marker);
+          const bare = rest.slice(marker + 4);
+          if (isValidCatScopeSlug(slug) && isValidBareModel(bare)) {
+            return { routeKind: "cat_my", scopePrefix: "/r/cat/" + slug + "/my", bareModel: bare, pinned: true };
+          }
+        }
       }
-      const frag = document.createDocumentFragment();
-      for (const entry of filtered) {
-        const item = document.createElement("button");
-        item.type = "button";
-        item.className = "remote-dir-item";
-        item.setAttribute("role", "option");
-        item.dataset.path = entry.path;
-        item.title = entry.path;
-        const main = document.createElement("span");
-        main.className = "remote-dir-item-main";
-        const nameEl = document.createElement("span");
-        nameEl.className = "remote-dir-item-name";
-        nameEl.textContent = entry.name;
-        main.append(createRemoteFolderIcon(), nameEl);
-        const chevron = document.createElement("span");
-        chevron.className = "remote-dir-item-chevron";
-        chevron.setAttribute("aria-hidden", "true");
-        chevron.textContent = "›";
-        item.append(main, chevron);
-        item.addEventListener("click", () => {
-          void loadRemoteDir(entry.path, { fallbackHome: false });
+      return { routeKind: "cat_my", scopePrefix: "", bareModel: value, pinned: true };
+    }
+    if (kind === "cat_paid") {
+      const expectedBare = String(modelObj?.invoke_model || modelObj?.name || "").trim().replace(/^models\//, "");
+      if (value.startsWith("cat/")) {
+        if (expectedBare && value === "cat/" + expectedBare && isValidBareModel(expectedBare)) {
+          return { routeKind: "cat_paid", scopePrefix: "/r/cat", bareModel: expectedBare, pinned: true };
+        }
+        if (expectedBare && value.endsWith("/" + expectedBare)) {
+          const slug = value.slice(4, value.length - expectedBare.length - 1);
+          if (!slug.includes("/") && isValidCatScopeSlug(slug) && isValidBareModel(expectedBare)) {
+            return { routeKind: "cat_paid", scopePrefix: "/r/cat/" + slug, bareModel: expectedBare, pinned: true };
+          }
+        }
+        const rest = value.slice(4);
+        const slash = rest.indexOf("/");
+        if (expectedBare && slash > 0) {
+          const slug = rest.slice(0, slash);
+          const afterSlug = rest.slice(slash + 1);
+          if (isValidCatScopeSlug(slug) && afterSlug.startsWith(expectedBare + "-") && isValidBareModel(afterSlug)) {
+            return {
+              routeKind: "cat_paid",
+              scopePrefix: "/r/cat/" + slug,
+              bareModel: afterSlug,
+              autoModel: isValidBareModel(expectedBare) ? expectedBare : void 0,
+              pinned: true
+            };
+          }
+        }
+        if (isValidBareModel(rest)) {
+          return { routeKind: "cat_paid", scopePrefix: "/r/cat", bareModel: rest, pinned: true };
+        }
+      }
+      return { routeKind: "cat_paid", scopePrefix: "", bareModel: value, pinned: true };
+    }
+    return { routeKind: "local", scopePrefix: "", bareModel: value, pinned: false };
+  }
+  function isExplicitScopedModelValue(raw) {
+    return raw.startsWith("my/") || raw.startsWith("cat/") || raw.startsWith("pin/") || raw.startsWith("connection/") || raw.startsWith("pool/");
+  }
+  function computeToolStats(snapshot, tool) {
+    const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
+    const directAll = connections.filter((conn) => isDirectToolConn(conn, tool));
+    const directEnabled = directAll.filter((conn) => conn.enabled !== false);
+    const claudeApi = tool === "claude" ? getClaudeApiInfo(snapshot) : { exists: false, active: false, models: [] };
+    const catConns = connections.filter(isCatConn);
+    const catAllForTool = [];
+    const catEnabledForTool = [];
+    let catSelfFreeCount = 0;
+    let catPaidCount = 0;
+    for (const conn of catConns) {
+      const matching = (conn.models || []).filter(
+        (model) => catModelMatchesTool(model, tool) && !isNonChatUtilityModel(String(model.invoke_model || model.name || ""))
+      );
+      if (!matching.length) continue;
+      catAllForTool.push(conn);
+      if (conn.enabled === false) continue;
+      const usable = matching.filter(isCatModelUsable);
+      if (!usable.length) continue;
+      catEnabledForTool.push(conn);
+      for (const model of usable) {
+        if (isCatSelfFree(model)) catSelfFreeCount += 1;
+        else catPaidCount += 1;
+      }
+    }
+    let healthy = 0;
+    let cooling = 0;
+    let authFailed = 0;
+    let oauthCount = 0;
+    let officialApiCount = 0;
+    let customApiCount = 0;
+    let oauthTotalCount = 0;
+    let apiTotalCount = 0;
+    for (const conn of directAll) {
+      if (isOAuthConn(conn)) oauthTotalCount += 1;
+      else apiTotalCount += 1;
+    }
+    if (claudeApi.exists) {
+      apiTotalCount += 1;
+    }
+    for (const conn of directEnabled) {
+      if (isOAuthConn(conn)) oauthCount += 1;
+      else if (isOfficialApiConn(conn)) officialApiCount += 1;
+      else customApiCount += 1;
+      const st = conn.pool_health?.status || "healthy";
+      if (st === "cooldown") cooling += 1;
+      else if (st === "auth_failed") authFailed += 1;
+      else healthy += 1;
+    }
+    if (claudeApi.active) {
+      officialApiCount += 1;
+      healthy += 1;
+    }
+    const apiCount = officialApiCount + customApiCount;
+    for (const conn of catEnabledForTool) {
+      const st = conn.pool_health?.status || "healthy";
+      if (st === "cooldown") cooling += 1;
+      else if (st === "auth_failed") authFailed += 1;
+      else healthy += 1;
+    }
+    const total = directAll.length + (claudeApi.exists ? 1 : 0) + catAllForTool.length;
+    const enabled = directEnabled.length + (claudeApi.active ? 1 : 0) + catEnabledForTool.length;
+    return {
+      total,
+      enabled,
+      disabled: total - enabled,
+      healthy,
+      cooling,
+      authFailed,
+      issues: cooling + authFailed,
+      oauthCount,
+      apiCount,
+      officialApiCount,
+      customApiCount,
+      oauthTotalCount,
+      apiTotalCount,
+      catTotalCount: catAllForTool.length,
+      catCount: catEnabledForTool.length,
+      catSelfFreeCount,
+      catPaidCount,
+      hasDirect: directAll.length > 0 || claudeApi.exists
+    };
+  }
+  function buildModelGroups(snapshot, tool) {
+    const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
+    const matchingDirect = connections.filter((conn) => conn.enabled !== false && isDirectToolConn(conn, tool));
+    const pooledMap = /* @__PURE__ */ new Map();
+    const localAccountCountByModel = /* @__PURE__ */ new Map();
+    const releaseDateByDirectName = /* @__PURE__ */ new Map();
+    const pinnedCandidates = [];
+    const legacyIdMap = /* @__PURE__ */ new Map();
+    for (const conn of matchingDirect) {
+      const oauth = isOAuthConn(conn);
+      const officialApi = isOfficialApiConn(conn);
+      const customApi = !oauth && !officialApi;
+      const healthStatus = conn.pool_health?.status || "healthy";
+      const healthyConn = healthStatus === "healthy";
+      const nonAuthFailedConn = healthStatus !== "auth_failed";
+      for (const model of conn.models || []) {
+        const rawName = (tool === "agy" ? String(model.name || "").replace(/^models\//, "") : String(model.name || "")).trim();
+        if (!rawName || isNonChatUtilityModel(rawName)) continue;
+        const releaseDate = String(model.release_date || "").trim() || lookupReferenceReleaseDate(snapshot, rawName, model.name);
+        if (releaseDate) {
+          const prevDate = releaseDateByDirectName.get(rawName) || "";
+          if (!prevDate || releaseDate > prevDate) {
+            releaseDateByDirectName.set(rawName, releaseDate);
+          }
+        }
+        const legacyId = String(model.id || "").trim();
+        const cliModel = String(model.cli_model || legacyId).trim();
+        if (!cliModel) continue;
+        if (legacyId && legacyId !== cliModel) {
+          legacyIdMap.set(legacyId, cliModel);
+        }
+        const entry = pooledMap.get(rawName) || {
+          count: 0,
+          hasOAuth: false,
+          hasOfficialApi: false,
+          hasCustomApi: false,
+          hasHealthy: false,
+          hasNonAuthFailed: false,
+          singleLabel: conn.label || "",
+          singleModelId: cliModel,
+          singleRouteMeta: resolveModelOptionRoute("pin", cliModel, model)
+        };
+        entry.count += 1;
+        localAccountCountByModel.set(rawName, (localAccountCountByModel.get(rawName) || 0) + 1);
+        if (oauth) entry.hasOAuth = true;
+        if (officialApi) entry.hasOfficialApi = true;
+        if (customApi) entry.hasCustomApi = true;
+        if (healthyConn) entry.hasHealthy = true;
+        if (nonAuthFailedConn) entry.hasNonAuthFailed = true;
+        const pinRouteMeta = resolveModelOptionRoute("pin", cliModel, model);
+        if (entry.count === 1) {
+          entry.singleLabel = conn.label || "";
+          entry.singleModelId = cliModel;
+          entry.singleRouteMeta = pinRouteMeta;
+        }
+        pooledMap.set(rawName, entry);
+        pinnedCandidates.push({
+          rawName,
+          value: cliModel,
+          legacyId,
+          connLabel: conn.label || "",
+          releaseDate,
+          routeMeta: pinRouteMeta
         });
-        frag.append(item);
-      }
-      remoteDirListEl.append(frag);
-    }
-    async function probeRemoteVolumesOnce() {
-      if (!api || remoteVolumesProbed) return;
-      remoteVolumesProbed = true;
-      try {
-        const qs = new URLSearchParams({ dir: "/Volumes", limit: "1" });
-        const res = await api(`/api/terminal/files?${qs.toString()}`);
-        if (res && typeof res.dir === "string" && res.dir.trim()) {
-          remoteVolumesAvailable = true;
-          updateRemoteDirChrome();
-        }
-      } catch {
-        remoteVolumesAvailable = false;
       }
     }
-    async function maybePrefillSshHomeDir() {
-      if (!isSshHost() || sshHomePrefillAttempted || !api || projectDirInput.value.trim()) return;
-      sshHomePrefillAttempted = true;
-      try {
-        const res = await api("/api/terminal/files?limit=1");
-        const home = typeof res?.dir === "string" ? normalizeDirForStorage(res.dir) : "";
-        if (!home) return;
-        remoteHomeDir = home;
-        if (!projectDirInput.value.trim()) {
-          projectDirInput.value = home;
-          writeStorage(STORAGE_DIR_KEY, home);
-          renderRecentDirs();
-          emitQuickLaunchChange();
-          void refreshPreview();
-        }
-      } catch {
-      }
-    }
-    async function loadRemoteDir(dirPath, opts = {}) {
-      if (!api) return;
-      if (remotePickerAbort) {
-        remotePickerAbort.abort();
-        remotePickerAbort = null;
-      }
-      const controller = new AbortController();
-      remotePickerAbort = controller;
-      remotePickerLoading = true;
-      setRemoteDirError("");
-      renderRemoteDirList();
-      try {
-        const qs = new URLSearchParams({ limit: "500" });
-        const trimmed = dirPath.trim();
-        if (trimmed) qs.set("dir", trimmed);
-        const data = await api(
-          `/api/terminal/files?${qs.toString()}`,
-          void 0,
-          controller.signal
-        );
-        if (controller.signal.aborted || remotePickerAbort !== controller) return;
-        const resolvedDir = typeof data?.dir === "string" ? normalizeDirForStorage(data.dir) : normalizeDirForStorage(trimmed);
-        remotePickerCurrentDir = resolvedDir;
-        if (!trimmed && resolvedDir) {
-          remoteHomeDir = resolvedDir;
-        }
-        remotePickerParentDir = typeof data?.parent === "string" && data.parent.trim() ? normalizeDirForStorage(data.parent) : null;
-        const rawEntries = Array.isArray(data?.entries) ? data.entries : [];
-        remotePickerEntries = rawEntries.filter(
-          (e) => e != null && e.kind === "dir" && typeof e.name === "string" && e.name.trim().length > 0 && typeof e.path === "string" && e.path.trim().length > 0
-        ).map((e) => ({ name: e.name, path: normalizeDirForStorage(e.path) })).sort((a, b) => a.name.localeCompare(b.name, void 0, { numeric: true, sensitivity: "base" }));
-        if (remoteDirFilterInput) remoteDirFilterInput.value = "";
-        remotePickerLoading = false;
-        renderRemoteDirList();
-      } catch (error) {
-        if (controller.signal.aborted || remotePickerAbort !== controller) return;
-        if (opts.fallbackHome && dirPath.trim()) {
-          remotePickerAbort = null;
-          remotePickerLoading = false;
-          await loadRemoteDir("", { fallbackHome: false });
-          return;
-        }
-        remotePickerLoading = false;
-        setRemoteDirError("无法读取远端目录：" + errorMessage(error));
-        renderRemoteDirList();
-      } finally {
-        if (remotePickerAbort === controller) {
-          remotePickerAbort = null;
+    const claudeApiModels = /* @__PURE__ */ new Set();
+    if (tool === "claude") {
+      const claudeApi = getClaudeApiInfo(snapshot);
+      if (claudeApi.active) {
+        for (const rawName of claudeApi.models) {
+          if (isNonChatUtilityModel(rawName)) continue;
+          claudeApiModels.add(rawName);
+          const rd = lookupReferenceReleaseDate(snapshot, rawName);
+          if (rd && !(releaseDateByDirectName.get(rawName) || "")) {
+            releaseDateByDirectName.set(rawName, rd);
+          }
         }
       }
     }
-    function finishRemoteDirPicker(result) {
-      if (remotePickerAbort) {
-        remotePickerAbort.abort();
-        remotePickerAbort = null;
+    const allDirectNames = [.../* @__PURE__ */ new Set([...pooledMap.keys(), ...claudeApiModels])].sort((a, b) => compareByReleaseDateThenName(
+      a,
+      releaseDateByDirectName.get(a) || "",
+      b,
+      releaseDateByDirectName.get(b) || ""
+    ));
+    const pooledItems = [];
+    const emittedIds = /* @__PURE__ */ new Set();
+    for (const name of allDirectNames) {
+      const hasClaudeApi = claudeApiModels.has(name);
+      const info = pooledMap.get(name);
+      if (hasClaudeApi) {
+        pooledItems.push({
+          value: name,
+          label: name + "（官方 API）",
+          displayName: name,
+          sourceBadge: "官方 API",
+          count: 1,
+          hasHealthy: true,
+          hasNonAuthFailed: true,
+          routeMeta: resolveModelOptionRoute("local", name)
+        });
       }
-      remotePickerLoading = false;
-      const resolve = remotePickerResolve;
-      remotePickerResolve = null;
-      if (remoteDirDialog?.open) {
-        remoteDirDialog.close();
-      }
-      resolve?.(result);
-    }
-    function openRemoteDirPicker(initialDir) {
-      if (!remoteDirDialog || !api) {
-        return Promise.resolve(null);
-      }
-      if (remotePickerResolve) {
-        finishRemoteDirPicker(null);
-      }
-      remotePickerCurrentDir = "";
-      remotePickerParentDir = null;
-      remotePickerEntries = [];
-      if (remoteDirFilterInput) remoteDirFilterInput.value = "";
-      setRemoteDirError("");
-      if (!remoteDirDialog.open) {
-        if (typeof remoteDirDialog.showModal === "function") {
-          remoteDirDialog.showModal();
+      if (info) {
+        if (hasClaudeApi) {
+          if (info.count > 1) {
+            pooledItems.push({
+              value: "pool/" + name,
+              label: name + "（自动轮换 " + info.count + " 个账号）",
+              displayName: name,
+              sourceBadge: "多号轮换",
+              searchExtra: "自动轮换 " + info.count + " 个账号",
+              count: info.count,
+              hasHealthy: info.hasHealthy,
+              hasNonAuthFailed: info.hasNonAuthFailed,
+              routeMeta: resolveModelOptionRoute("local", "pool/" + name)
+            });
+          } else if (info.singleModelId) {
+            const connTag = info.singleLabel || (info.hasOfficialApi ? "官方 API" : "自定义 API");
+            pooledItems.push({
+              value: info.singleModelId,
+              label: name + "（" + connTag + "）",
+              displayName: name,
+              sourceBadge: connTag,
+              count: 1,
+              hasHealthy: info.hasHealthy,
+              hasNonAuthFailed: info.hasNonAuthFailed,
+              routeMeta: info.singleRouteMeta || resolveModelOptionRoute("pin", info.singleModelId)
+            });
+            emittedIds.add(info.singleModelId);
+          }
         } else {
-          remoteDirDialog.setAttribute("open", "");
+          let sourceBadge = "";
+          let searchExtra = "";
+          let label = name;
+          if (info.count > 1) {
+            sourceBadge = "多号轮换";
+            searchExtra = "自动轮换 " + info.count + " 个账号";
+            label = name + "（自动轮换 " + info.count + " 个账号）";
+          } else if (info.hasOfficialApi && !info.hasOAuth) {
+            sourceBadge = "官方 API";
+            searchExtra = info.singleLabel && info.singleLabel !== "官方 API" ? info.singleLabel : "";
+            label = name + "（官方 API）";
+          } else if (info.singleLabel) {
+            sourceBadge = info.singleLabel;
+            label = name + "（" + info.singleLabel + "）";
+          } else if (info.hasCustomApi && !info.hasOAuth) {
+            sourceBadge = "自定义 API";
+            label = name + "（自定义 API）";
+          }
+          pooledItems.push({
+            value: name,
+            label,
+            displayName: name,
+            sourceBadge,
+            searchExtra: searchExtra || void 0,
+            count: info.count,
+            hasHealthy: info.hasHealthy,
+            hasNonAuthFailed: info.hasNonAuthFailed,
+            routeMeta: resolveModelOptionRoute("local", name)
+          });
         }
       }
-      void probeRemoteVolumesOnce();
-      void loadRemoteDir(initialDir || "", { fallbackHome: true });
-      return new Promise((resolve) => {
-        remotePickerResolve = resolve;
+    }
+    const filteredPinnedItems = [];
+    for (const candidate of pinnedCandidates) {
+      if (emittedIds.has(candidate.value)) continue;
+      const localCount = localAccountCountByModel.get(candidate.rawName) || 0;
+      if (localCount < 2) {
+        legacyIdMap.set(candidate.value, candidate.rawName);
+        if (candidate.legacyId) {
+          legacyIdMap.set(candidate.legacyId, candidate.rawName);
+        }
+        continue;
+      }
+      const sourceBadge = candidate.connLabel || "指定账号";
+      filteredPinnedItems.push({
+        value: candidate.value,
+        label: candidate.rawName + "（" + sourceBadge + " 指定账号）",
+        displayName: candidate.rawName,
+        sourceBadge,
+        releaseDate: candidate.releaseDate,
+        routeMeta: candidate.routeMeta
       });
     }
-    remoteDirCloseBtn?.addEventListener("click", () => finishRemoteDirPicker(null));
-    remoteDirCancelBtn?.addEventListener("click", () => finishRemoteDirPicker(null));
-    remoteDirConfirmBtn?.addEventListener("click", () => {
-      if (!remotePickerCurrentDir || remotePickerLoading) return;
-      finishRemoteDirPicker(remotePickerCurrentDir);
+    filteredPinnedItems.sort((a, b) => {
+      const cmp = compareByReleaseDateThenName(
+        a.displayName,
+        a.releaseDate || "",
+        b.displayName,
+        b.releaseDate || ""
+      );
+      return cmp !== 0 ? cmp : a.sourceBadge.localeCompare(b.sourceBadge);
     });
-    remoteDirUpBtn?.addEventListener("click", () => {
-      if (!remotePickerParentDir || remotePickerLoading) return;
-      void loadRemoteDir(remotePickerParentDir, { fallbackHome: false });
-    });
-    remoteDirHomeChip?.addEventListener("click", () => {
-      if (remotePickerLoading) return;
-      void loadRemoteDir("", { fallbackHome: false });
-    });
-    remoteDirVolumesChip?.addEventListener("click", () => {
-      if (remotePickerLoading) return;
-      void loadRemoteDir("/Volumes", { fallbackHome: false });
-    });
-    remoteDirFilterInput?.addEventListener("input", () => {
-      renderRemoteDirList();
-    });
-    remoteDirDialog?.addEventListener("click", (event) => {
-      if (event.target === remoteDirDialog) {
-        finishRemoteDirPicker(null);
+    const localBareToValue = /* @__PURE__ */ new Map();
+    for (const item of pooledItems) {
+      const bareKey = stripModelRoutePrefixes(item.displayName).toLowerCase();
+      if (bareKey && !localBareToValue.has(bareKey)) {
+        localBareToValue.set(bareKey, item.value);
       }
-    });
-    remoteDirDialog?.addEventListener("cancel", (event) => {
-      event.preventDefault();
-      finishRemoteDirPicker(null);
-    });
-    remoteDirDialog?.addEventListener("close", () => {
-      if (remotePickerResolve) {
-        finishRemoteDirPicker(null);
+    }
+    const catSelfFreeRaw = [];
+    const catPaidRaw = [];
+    const selfFreeNameCounts = /* @__PURE__ */ new Map();
+    const paidNameCounts = /* @__PURE__ */ new Map();
+    for (const conn of connections) {
+      if (!isCatConn(conn) || conn.enabled === false) continue;
+      const catHealthy = (conn.pool_health?.status || "healthy") === "healthy";
+      for (const model of conn.models || []) {
+        if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model)) continue;
+        if (isNonChatUtilityModel(String(model.invoke_model || "")) || isNonChatUtilityModel(String(model.name || ""))) {
+          continue;
+        }
+        const legacyId = String(model.id || "").trim();
+        const cliModel = String(model.cli_model || legacyId).trim();
+        if (!cliModel) continue;
+        if (legacyId && legacyId !== cliModel) {
+          legacyIdMap.set(legacyId, cliModel);
+        }
+        const releaseDate = String(model.release_date || "").trim() || lookupReferenceReleaseDate(snapshot, model.name, model.invoke_model);
+        if (isCatSelfFree(model)) {
+          const displayName = String(model.invoke_model || model.name || "").trim();
+          if (!displayName) continue;
+          const bareKey = stripModelRoutePrefixes(
+            displayName || model.bare_model || cliModel
+          ).toLowerCase();
+          const localMatch = localBareToValue.get(bareKey);
+          if (localMatch) {
+            legacyIdMap.set(cliModel, localMatch);
+            if (legacyId) legacyIdMap.set(legacyId, localMatch);
+            continue;
+          }
+          selfFreeNameCounts.set(displayName, (selfFreeNameCounts.get(displayName) || 0) + 1);
+          catSelfFreeRaw.push({
+            value: cliModel,
+            displayName,
+            connLabel: conn.label || "CAT 平台",
+            hasHealthy: catHealthy,
+            releaseDate,
+            routeMeta: resolveModelOptionRoute("cat_my", cliModel, model)
+          });
+        } else {
+          const displayName = String(model.name || model.invoke_model || "").trim().replace(/^models\//, "");
+          if (!displayName) continue;
+          paidNameCounts.set(displayName, (paidNameCounts.get(displayName) || 0) + 1);
+          catPaidRaw.push({
+            value: cliModel,
+            displayName,
+            connLabel: conn.label || "CAT 平台",
+            hasHealthy: catHealthy,
+            releaseDate,
+            routeMeta: resolveModelOptionRoute("cat_paid", cliModel, model)
+          });
+        }
       }
+    }
+    const catSelfFreeItems = catSelfFreeRaw.sort((a, b) => compareByReleaseDateThenName(
+      a.displayName,
+      a.releaseDate,
+      b.displayName,
+      b.releaseDate
+    )).map((item) => {
+      const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
+      const sourceBadge = dup ? item.connLabel : "自用";
+      return {
+        value: item.value,
+        hasHealthy: item.hasHealthy,
+        routeMeta: item.routeMeta,
+        displayName: item.displayName,
+        sourceBadge,
+        badgeTone: "free",
+        searchExtra: "云端自用 自用 不扣余额 my/ 远程访问 " + item.connLabel,
+        label: dup ? item.displayName + "（" + item.connLabel + " 云端自用）" : item.displayName + "（云端自用）"
+      };
     });
-    function isRemoteTarget() {
-      if (isSshHost()) return false;
-      if (hostTargetMode === "remote_vps" || hostTargetMode === "legacy_vm") return true;
-      if (latestSnapshot?.vm_workspace === true) return true;
-      const host = location.hostname;
-      if (host && !["127.0.0.1", "localhost", "::1", "[::1]"].includes(host)) return true;
-      return false;
-    }
-    function toolLabel(tool = activeTool) {
-      if (tool === "codex") return "Codex";
-      if (tool === "claude") return "Claude Code";
-      return "Antigravity";
-    }
-    function endpointBase(tool = activeTool) {
-      if (tool === "codex") return "/api/launcher/codex";
-      if (tool === "claude") return "/api/launcher/claude";
-      return "/api/launcher/agy";
-    }
-    function openModelConfig(forAdd = false) {
-      if (forAdd) {
-        callbacks.openPool?.("all", "picker");
-        return;
-      }
-      let filter = "all";
-      if (activeTool === "codex") {
-        const oauthOnly = latestAccountStats.enabled > 0 ? latestAccountStats.oauthCount > 0 && latestAccountStats.apiCount === 0 && latestAccountStats.catCount === 0 : latestAccountStats.oauthTotalCount > 0 && latestAccountStats.apiTotalCount === 0 && latestAccountStats.catTotalCount === 0;
-        filter = oauthOnly ? "subscription" : "all";
-      } else if (activeTool === "agy") {
-        const directOnly = latestAccountStats.enabled > 0 ? latestAccountStats.hasDirect && latestAccountStats.catCount === 0 : latestAccountStats.hasDirect && latestAccountStats.catTotalCount === 0;
-        filter = directOnly ? "subscription" : "all";
-      }
-      callbacks.openPool?.(filter, null);
-    }
-    function readStorage(key) {
-      try {
-        return localStorage.getItem(key) || "";
-      } catch {
+    const catPaidItems = catPaidRaw.sort((a, b) => compareByReleaseDateThenName(
+      a.displayName,
+      a.releaseDate,
+      b.displayName,
+      b.releaseDate
+    )).map((item) => {
+      const dup = (paidNameCounts.get(item.displayName) || 0) > 1;
+      const sourceBadge = dup ? item.connLabel : "按量";
+      return {
+        value: item.value,
+        hasHealthy: item.hasHealthy,
+        routeMeta: item.routeMeta,
+        displayName: item.displayName,
+        sourceBadge,
+        badgeTone: "paid",
+        searchExtra: "云端计费 按量 cat CAT 平台 按量计费 付费 " + item.connLabel,
+        label: dup ? item.displayName + "（" + item.connLabel + " 云端计费）" : item.displayName + "（云端计费）"
+      };
+    });
+    return {
+      stats: computeToolStats(snapshot, tool),
+      pooledItems,
+      catSelfFreeItems,
+      catPaidItems,
+      pinnedItems: filteredPinnedItems,
+      legacyIdMap
+    };
+  }
+  function findSelectedCatPaidRate(snapshot, tool, selectedValue) {
+    const val = String(selectedValue || "").trim();
+    if (!val || !snapshot) return "";
+    for (const conn of snapshot.connections || []) {
+      if (!isCatConn(conn) || conn.enabled === false) continue;
+      for (const model of conn.models || []) {
+        if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model) || isCatSelfFree(model)) continue;
+        const cliModel = String(model.cli_model || model.id || "").trim();
+        const legacyId = String(model.id || "").trim();
+        if (val !== cliModel && val !== legacyId) continue;
+        const cur = model.currency || "USD";
+        const inp = formatCatCompactMicrosPrice(model.ask_input_micros_per_m, cur);
+        const out = formatCatCompactMicrosPrice(model.ask_output_micros_per_m, cur);
+        if (inp && out) return inp + "/" + out + " /M";
         return "";
       }
     }
-    function writeStorage(key, value) {
-      try {
-        if (value) localStorage.setItem(key, value);
-        else localStorage.removeItem(key);
-      } catch {
-      }
+    return "";
+  }
+  function registerModels(ctx) {
+    const { dom, state, actions } = ctx;
+    function isAllAuthFailed() {
+      return state.hasUsableAccount && state.latestAccountStats.healthy === 0 && state.latestAccountStats.cooling === 0 && state.latestAccountStats.authFailed > 0;
     }
-    function normalizeDirForStorage(raw) {
-      const clean = String(raw || "").trim();
-      if (!clean) return "";
-      if (clean === "/") return "/";
-      const stripped = clean.replace(/\/+$/, "");
-      return stripped || "/";
+    function isAccountReady() {
+      return state.hasUsableAccount && !isAllAuthFailed();
     }
-    function readRecentDirs(limit = 4) {
-      try {
-        const parsed = JSON.parse(localStorage.getItem(STORAGE_RECENT_KEY) || "[]");
-        if (!Array.isArray(parsed)) return [];
-        const seen = /* @__PURE__ */ new Set();
-        const out = [];
-        const maxItems = Math.max(1, limit);
-        for (const item of parsed) {
-          if (typeof item !== "string") continue;
-          const norm = normalizeDirForStorage(item);
-          if (!norm || seen.has(norm)) continue;
-          seen.add(norm);
-          out.push(norm);
-          if (out.length >= maxItems) break;
-        }
-        return out;
-      } catch {
-        return [];
-      }
+    function isModelSelectionMissing() {
+      if (!state.hasUsableAccount) return false;
+      if (dom.modelSelect.value.trim()) return false;
+      return !state.allowEmptyAutoModel || !state.latestAccountStats.hasDirect || state.stalePaidFallback;
     }
-    let persistDirTimer;
-    function persistProjectDirToBackend(dir, { recordRecent = false } = {}) {
-      const clean = normalizeDirForStorage(dir);
-      writeStorage(STORAGE_DIR_KEY, clean);
-      if (!api || isRemoteTarget()) return;
-      window.clearTimeout(persistDirTimer);
-      persistDirTimer = window.setTimeout(() => {
-        if (!api) return;
-        void api("/api/launcher/project-dir", {
-          project_dir: clean,
-          record_recent: Boolean(recordRecent)
-        }).catch(() => {
-        });
-      }, 120);
-    }
-    function persistLauncherPrefs(patch = {}) {
-      const payload = {};
-      if (patch.tool) {
-        const normTool = normalizeToolId(patch.tool);
-        if (normTool && typeof patch.model === "string") {
-          const cleanModel = patch.model.trim();
-          rememberedModels[normTool] = cleanModel;
-          writeStorage(STORAGE_MODEL_PREFIX + normTool, cleanModel);
-          payload.tool = normTool;
-          payload.model = cleanModel;
-        }
-      }
-      if (patch.last_tool) {
-        const normLast = normalizeToolId(patch.last_tool);
-        if (normLast) {
-          writeStorage(STORAGE_TOOL_KEY, normLast);
-          payload.last_tool = normLast;
-        }
-      }
-      if (!api || isRemoteTarget() || Object.keys(payload).length === 0) return;
-      void api("/api/launcher/preferences", payload).catch(() => {
-      });
-    }
-    function rememberRecentDir(dir, syncBackend = true) {
-      const clean = normalizeDirForStorage(dir);
-      if (!clean) return;
-      const list = [clean, ...readRecentDirs().filter((item) => normalizeDirForStorage(item) !== clean)].slice(0, 6);
-      writeStorage(STORAGE_RECENT_KEY, JSON.stringify(list));
-      writeStorage(STORAGE_DIR_KEY, clean);
-      renderRecentDirs();
-      if (syncBackend) persistProjectDirToBackend(clean, { recordRecent: true });
-    }
-    function pathBasename(dir) {
-      const trimmed = dir.replace(/\/+$/, "");
-      if (!trimmed) return "/";
-      const parts = trimmed.split("/");
-      return parts[parts.length - 1] || trimmed;
-    }
-    function shellQuote(arg) {
-      return "'" + String(arg).replace(/'/g, "'\\''") + "'";
-    }
-    function tomlEscapeBasic(value) {
-      return String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-    }
-    function isPinnedClaudeModel(model) {
-      return model.startsWith("connection/") || model.startsWith("cat/") || model.startsWith("my/") || model.startsWith("pin/");
-    }
-    function isValidScopeSegment(seg) {
-      return Boolean(seg) && seg.length <= 128 && seg !== "." && seg !== ".." && !seg.includes("..") && /^[A-Za-z0-9._-]+$/.test(seg);
-    }
-    function isValidCatScopeSlug(seg) {
-      return isValidScopeSegment(seg) && !["my", "cat", "pin", "pool", "connection", "models", "v1", "v1beta", "r"].includes(seg);
-    }
-    function isValidRouteScopePrefix(prefix) {
-      const clean = String(prefix || "").trim();
-      if (clean === "/r/my" || clean === "/r/cat") return true;
-      if (clean.startsWith("/r/pin/")) {
-        const slug = clean.slice("/r/pin/".length);
-        return !slug.includes("/") && isValidScopeSegment(slug);
-      }
-      if (clean.startsWith("/r/cat/")) {
-        const rest = clean.slice("/r/cat/".length);
-        if (rest.endsWith("/my")) {
-          const slug = rest.slice(0, -3);
-          return !slug.includes("/") && isValidCatScopeSlug(slug);
-        }
-        return !rest.includes("/") && isValidCatScopeSlug(rest);
-      }
-      return false;
-    }
-    function isValidBareModel(bare) {
-      const clean = String(bare || "").trim();
-      return Boolean(clean) && clean !== "." && clean !== ".." && !clean.startsWith("/") && !clean.split("/").some((seg) => !seg || seg === "." || seg === "..");
-    }
-    function resolveModelOptionRoute(kind, cliModel, modelObj = null) {
-      const value = String(cliModel || "").trim();
-      if (kind === "local") {
-        return { routeKind: "local", scopePrefix: "", bareModel: value, pinned: false };
-      }
-      const serverScope = String(modelObj?.route_scope || "").trim();
-      const serverBare = String(modelObj?.bare_model || "").trim();
-      const serverAuto = String(modelObj?.auto_model || "").trim();
-      if (serverScope && serverBare && isValidRouteScopePrefix(serverScope) && isValidBareModel(serverBare)) {
-        return {
-          routeKind: kind,
-          scopePrefix: serverScope,
-          bareModel: serverBare,
-          autoModel: serverAuto && isValidBareModel(serverAuto) ? serverAuto : void 0,
-          pinned: true
-        };
-      }
-      if (kind === "pin") {
-        if (value.startsWith("pin/")) {
-          const rest = value.slice(4);
-          const slash = rest.indexOf("/");
-          if (slash > 0) {
-            const slug = rest.slice(0, slash);
-            const bare = rest.slice(slash + 1);
-            if (isValidScopeSegment(slug) && isValidBareModel(bare)) {
-              return { routeKind: "pin", scopePrefix: "/r/pin/" + slug, bareModel: bare, pinned: true };
-            }
-          }
-        }
-        return { routeKind: "pin", scopePrefix: "", bareModel: value, pinned: true };
-      }
-      if (kind === "cat_my") {
-        if (value.startsWith("my/")) {
-          const bare = value.slice(3);
-          if (isValidBareModel(bare)) {
-            return { routeKind: "cat_my", scopePrefix: "/r/my", bareModel: bare, pinned: true };
-          }
-        } else if (value.startsWith("cat/")) {
-          const rest = value.slice(4);
-          const marker = rest.indexOf("/my/");
-          if (marker > 0) {
-            const slug = rest.slice(0, marker);
-            const bare = rest.slice(marker + 4);
-            if (isValidCatScopeSlug(slug) && isValidBareModel(bare)) {
-              return { routeKind: "cat_my", scopePrefix: "/r/cat/" + slug + "/my", bareModel: bare, pinned: true };
-            }
-          }
-        }
-        return { routeKind: "cat_my", scopePrefix: "", bareModel: value, pinned: true };
-      }
-      if (kind === "cat_paid") {
-        const expectedBare = String(modelObj?.invoke_model || modelObj?.name || "").trim().replace(/^models\//, "");
-        if (value.startsWith("cat/")) {
-          if (expectedBare && value === "cat/" + expectedBare && isValidBareModel(expectedBare)) {
-            return { routeKind: "cat_paid", scopePrefix: "/r/cat", bareModel: expectedBare, pinned: true };
-          }
-          if (expectedBare && value.endsWith("/" + expectedBare)) {
-            const slug = value.slice(4, value.length - expectedBare.length - 1);
-            if (!slug.includes("/") && isValidCatScopeSlug(slug) && isValidBareModel(expectedBare)) {
-              return { routeKind: "cat_paid", scopePrefix: "/r/cat/" + slug, bareModel: expectedBare, pinned: true };
-            }
-          }
-          const rest = value.slice(4);
-          const slash = rest.indexOf("/");
-          if (expectedBare && slash > 0) {
-            const slug = rest.slice(0, slash);
-            const afterSlug = rest.slice(slash + 1);
-            if (isValidCatScopeSlug(slug) && afterSlug.startsWith(expectedBare + "-") && isValidBareModel(afterSlug)) {
-              return {
-                routeKind: "cat_paid",
-                scopePrefix: "/r/cat/" + slug,
-                bareModel: afterSlug,
-                autoModel: isValidBareModel(expectedBare) ? expectedBare : void 0,
-                pinned: true
-              };
-            }
-          }
-          if (isValidBareModel(rest)) {
-            return { routeKind: "cat_paid", scopePrefix: "/r/cat", bareModel: rest, pinned: true };
-          }
-        }
-        return { routeKind: "cat_paid", scopePrefix: "", bareModel: value, pinned: true };
-      }
-      return { routeKind: "local", scopePrefix: "", bareModel: value, pinned: false };
-    }
-    function isExplicitScopedModelValue(raw) {
-      return raw.startsWith("my/") || raw.startsWith("cat/") || raw.startsWith("pin/") || raw.startsWith("connection/") || raw.startsWith("pool/");
+    function selectedModelRouteMeta() {
+      const opt = dom.modelSelect.selectedOptions?.[0] || (dom.modelSelect.options && dom.modelSelect.selectedIndex >= 0 ? dom.modelSelect.options[dom.modelSelect.selectedIndex] ?? null : null);
+      if (!opt || !opt.dataset?.routeKind) return null;
+      const rawKind = opt.dataset.routeKind;
+      const routeKind = rawKind === "pin" || rawKind === "cat_my" || rawKind === "cat_paid" ? rawKind : "local";
+      return {
+        routeKind,
+        scopePrefix: opt.dataset.scopePrefix || "",
+        bareModel: opt.dataset.bareModel || opt.value || "",
+        autoModel: opt.dataset.autoModel || void 0,
+        pinned: opt.dataset.pinned === "1"
+      };
     }
     function isCrossPoolAutoEffective() {
-      if (!hasUsableAccount) {
+      if (!state.hasUsableAccount) {
         return false;
       }
-      const raw = String(modelSelect.value || "").trim();
+      const raw = String(dom.modelSelect.value || "").trim();
       if (isExplicitScopedModelValue(raw)) {
         return false;
       }
@@ -1064,14 +1039,14 @@
       const cleanOrigin = String(baseOrigin || "").replace(/\/+$/, "");
       const trimmed = String(model || "").trim();
       const fallbackPinned = routeMeta && typeof routeMeta === "object" ? Boolean(routeMeta.pinned) : isPinnedClaudeModel(trimmed);
-      if (!cleanOrigin || latestSnapshot?.scoped_route_prefixes !== true) {
+      if (!cleanOrigin || state.latestSnapshot?.scoped_route_prefixes !== true) {
         return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
       }
       const hasReservedScopedPrefix = (v) => isPinnedClaudeModel(v) || v.startsWith("pool/") || v.startsWith("connection/");
       const explicitScopeSelected = isExplicitScopedModelValue(trimmed) || Boolean(
         routeMeta && typeof routeMeta === "object" && (routeMeta.routeKind === "cat_my" || routeMeta.routeKind === "cat_paid" || routeMeta.routeKind === "pin" || routeMeta.pinned)
       );
-      if (!explicitScopeSelected && isCrossPoolAutoEffective() && latestSnapshot?.auto_route_prefix === true) {
+      if (!explicitScopeSelected && isCrossPoolAutoEffective() && state.latestSnapshot?.auto_route_prefix === true) {
         if (!trimmed) {
           return { baseUrl: cleanOrigin + "/r/auto", model: "", pinned: false };
         }
@@ -1100,169 +1075,344 @@
       }
       return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
     }
-    function selectedModelRouteMeta() {
-      const opt = modelSelect.selectedOptions?.[0] || (modelSelect.options && modelSelect.selectedIndex >= 0 ? modelSelect.options[modelSelect.selectedIndex] ?? null : null);
-      if (!opt || !opt.dataset?.routeKind) return null;
-      const rawKind = opt.dataset.routeKind;
-      const routeKind = rawKind === "pin" || rawKind === "cat_my" || rawKind === "cat_paid" ? rawKind : "local";
-      return {
-        routeKind,
-        scopePrefix: opt.dataset.scopePrefix || "",
-        bareModel: opt.dataset.bareModel || opt.value || "",
-        autoModel: opt.dataset.autoModel || void 0,
-        pinned: opt.dataset.pinned === "1"
-      };
+    actions.isAllAuthFailed = isAllAuthFailed;
+    actions.isAccountReady = isAccountReady;
+    actions.isModelSelectionMissing = isModelSelectionMissing;
+    actions.selectedModelRouteMeta = selectedModelRouteMeta;
+    actions.isCrossPoolAutoEffective = isCrossPoolAutoEffective;
+    actions.splitRemoteLauncherRouteScope = splitRemoteLauncherRouteScope;
+  }
+
+  // launcher/remote-dir.ts
+  function registerRemoteDir(ctx) {
+    const { dom, state, actions } = ctx;
+    function createRemoteFolderIcon() {
+      const ns = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(ns, "svg");
+      svg.setAttribute("viewBox", "0 0 16 16");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("class", "remote-dir-item-icon");
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute("d", "M2.25 4.25A1.25 1.25 0 0 1 3.5 3h2.85c.35 0 .68.15.92.41l.76.84c.24.26.57.41.92.41h3.55a1.25 1.25 0 0 1 1.25 1.25v5.84A1.25 1.25 0 0 1 12.5 13h-9a1.25 1.25 0 0 1-1.25-1.25V4.25Z");
+      path.setAttribute("stroke", "currentColor");
+      path.setAttribute("stroke-width", "1.3");
+      path.setAttribute("stroke-linejoin", "round");
+      svg.append(path);
+      return svg;
     }
-    function buildRemoteShellCommand(apiKey) {
-      const dir = projectDirInput.value.trim();
-      const origin = location.origin.replace(/\/+$/, "") + (window.MODELCAT_BASE_PATH || "");
-      const rawModel = modelSelect.value.trim();
-      const { baseUrl: scopedOrigin, model, pinned } = splitRemoteLauncherRouteScope(
-        origin,
-        rawModel,
-        selectedModelRouteMeta()
-      );
-      const parts = [];
-      if (dir) parts.push("cd " + shellQuote(dir) + " &&");
-      if (activeTool === "codex") {
-        const baseUrl = scopedOrigin + "/v1";
-        const providerTable = 'model_providers.modelcat={ name="ModelCat", base_url="' + tomlEscapeBasic(baseUrl) + '", env_key="MODELCAT_API_KEY", wire_api="responses" }';
-        const cmd = [
-          "MODELCAT_API_KEY=" + shellQuote(apiKey),
-          "codex",
-          "-c",
-          shellQuote('model_provider="modelcat"'),
-          "-c",
-          shellQuote(providerTable)
-        ];
-        if (model) cmd.push("-m", shellQuote(model));
-        if (skipPermissions) cmd.push("--dangerously-bypass-approvals-and-sandbox");
-        parts.push(cmd.join(" "));
-      } else if (activeTool === "claude") {
-        const cmd = [
-          "env",
-          "-u",
-          "ANTHROPIC_API_KEY",
-          "ANTHROPIC_AUTH_TOKEN=" + shellQuote(apiKey),
-          "ANTHROPIC_BASE_URL=" + shellQuote(scopedOrigin)
-        ];
-        if (model) {
-          if (pinned) {
-            cmd.push("ANTHROPIC_DEFAULT_HAIKU_MODEL=" + shellQuote(model));
-          }
-          cmd.push("ANTHROPIC_MODEL=" + shellQuote(model));
-          if (pinned) {
-            cmd.push("ANTHROPIC_SMALL_FAST_MODEL=" + shellQuote(model));
-          }
-        }
-        cmd.push("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=" + shellQuote("1"));
-        cmd.push("claude");
-        if (model) cmd.push("--model", shellQuote(model));
-        if (skipPermissions) cmd.push("--dangerously-skip-permissions");
-        parts.push(cmd.join(" "));
-      } else {
-        const settings = { model_provider: "gemini" };
-        if (model) settings.model = model;
-        const cmd = [
-          "GEMINI_API_KEY=" + shellQuote(apiKey),
-          "GOOGLE_GEMINI_BASE_URL=" + shellQuote(scopedOrigin),
-          "agy",
-          "--settings",
-          shellQuote(JSON.stringify(settings))
-        ];
-        if (skipPermissions) cmd.push("--dangerously-skip-permissions");
-        parts.push(cmd.join(" "));
+    function setRemoteDirError(message) {
+      if (!dom.remoteDirErrorEl) return;
+      const clean = message.trim();
+      dom.remoteDirErrorEl.textContent = clean;
+      dom.remoteDirErrorEl.hidden = !clean;
+    }
+    function updateRemoteDirChrome() {
+      if (dom.remoteDirCurrentEl) {
+        const label = state.remotePickerCurrentDir || "—";
+        dom.remoteDirCurrentEl.textContent = label;
+        dom.remoteDirCurrentEl.title = state.remotePickerCurrentDir || "";
       }
-      return parts.join(" ");
-    }
-    function invalidatePlan() {
-      lastValidPlan = false;
-      lastPreviewPayloadKey = "";
-      previewError = "";
-      updateActionButtons();
-    }
-    function setCmdExpanded(expanded) {
-      cmdExpanded = Boolean(expanded);
-      if (cmdBar) cmdBar.dataset.expanded = String(cmdExpanded);
-      if (expandBtn) {
-        expandBtn.textContent = cmdExpanded ? "收起" : "展开";
-        expandBtn.setAttribute("aria-expanded", String(cmdExpanded));
+      if (dom.remoteDirUpBtn) {
+        dom.remoteDirUpBtn.disabled = state.remotePickerLoading || !state.remotePickerParentDir;
+      }
+      if (dom.remoteDirConfirmBtn) {
+        dom.remoteDirConfirmBtn.disabled = state.remotePickerLoading || !state.remotePickerCurrentDir;
+      }
+      if (dom.remoteDirHomeChip) {
+        const atHome = Boolean(state.remoteHomeDir) && state.remotePickerCurrentDir === state.remoteHomeDir;
+        dom.remoteDirHomeChip.setAttribute("aria-pressed", String(atHome));
+        dom.remoteDirHomeChip.disabled = state.remotePickerLoading;
+      }
+      if (dom.remoteDirVolumesChip) {
+        dom.remoteDirVolumesChip.hidden = !state.remoteVolumesAvailable;
+        const atVolumes = state.remotePickerCurrentDir === "/Volumes";
+        dom.remoteDirVolumesChip.setAttribute("aria-pressed", String(atVolumes));
+        dom.remoteDirVolumesChip.disabled = state.remotePickerLoading;
       }
     }
-    function renderActionHintAndCommandBar() {
-      const remote = isRemoteTarget();
-      const dir = projectDirInput.value.trim();
-      const hasDir = Boolean(dir);
-      const terminalReady = hasDetectedAvailableTerminal();
-      const hasCommand = Boolean(previewCode.textContent?.trim());
-      const allAuthFailed = isAllAuthFailed();
-      const accountReady = isAccountReady();
-      const modelMissing = isModelSelectionMissing();
-      const cliMissing = !remote && isActiveCliMissing();
-      const previewPending = previewLoading || previewTimer !== 0;
-      const initialTerminalsPending = !terminalsLoaded && loadingTerminals;
-      const readyForTerminalBar = remote ? accountReady && !modelMissing && hasCommand : accountReady && !modelMissing && hasDir && lastValidPlan && terminalReady && hasCommand;
-      let actionHint = "";
-      if (!remote && launchBtn.disabled && !launching && latestSnapshot) {
-        if (allAuthFailed) {
-          actionHint = "所有已启用模型来源均需重新授权";
-        } else if (!hasUsableAccount) {
-          if (emptyCta.hidden) {
-            actionHint = "请先配置可用的 " + toolLabel() + " 模型来源";
-          }
-        } else if (modelMissing) {
-          actionHint = stalePaidFallback ? "原模型已离线，请重新选择" : "请先选择目标模型";
-        } else if (cliMissing) {
-          if (!cliMissingBox || cliMissingBox.hidden) {
-            actionHint = "请先安装本机命令";
-          }
-        } else if (!terminalReady) {
-          if (!initialTerminalsPending) {
-            actionHint = terminalsError || "未检测到可用终端";
-          }
-        } else if (!hasDir) {
-          if (!initialTerminalsPending) {
-            actionHint = "请先选择项目目录";
-          }
-        } else if (!lastValidPlan && !previewPending && !previewError) {
-          actionHint = "请等待启动命令校验通过";
+    function renderRemoteDirList() {
+      updateRemoteDirChrome();
+      if (!dom.remoteDirListEl) return;
+      dom.remoteDirListEl.replaceChildren();
+      if (state.remotePickerLoading) {
+        const empty = document.createElement("div");
+        empty.className = "remote-dir-empty";
+        empty.textContent = "正在读取远端目录…";
+        dom.remoteDirListEl.append(empty);
+        if (dom.remoteDirCountEl) dom.remoteDirCountEl.textContent = "";
+        return;
+      }
+      const query = (dom.remoteDirFilterInput?.value || "").trim().toLowerCase();
+      const filtered = query ? state.remotePickerEntries.filter((entry) => entry.name.toLowerCase().includes(query)) : state.remotePickerEntries;
+      if (dom.remoteDirCountEl) {
+        if (!state.remotePickerEntries.length) {
+          dom.remoteDirCountEl.textContent = "0 个子目录";
+        } else if (query) {
+          dom.remoteDirCountEl.textContent = `匹配 ${filtered.length} / ${state.remotePickerEntries.length} 个子目录`;
+        } else {
+          dom.remoteDirCountEl.textContent = `${state.remotePickerEntries.length} 个子目录`;
         }
       }
-      if (actionHintEl) {
-        actionHintEl.textContent = actionHint;
-        actionHintEl.hidden = !actionHint;
+      if (!filtered.length) {
+        const empty = document.createElement("div");
+        empty.className = "remote-dir-empty";
+        empty.textContent = query ? "没有匹配的文件夹" : "当前目录下没有子文件夹";
+        dom.remoteDirListEl.append(empty);
+        return;
       }
-      if (cmdStrip) cmdStrip.hidden = !(remote && readyForTerminalBar);
-      if (!readyForTerminalBar && cmdExpanded) setCmdExpanded(false);
-      if (readinessErrorEl) {
-        const errText = !readyForTerminalBar && !remote && previewError ? previewError : "";
-        readinessErrorEl.textContent = errText;
-        readinessErrorEl.hidden = !errText;
+      const frag = document.createDocumentFragment();
+      for (const entry of filtered) {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "remote-dir-item";
+        item.setAttribute("role", "option");
+        item.dataset.path = entry.path;
+        item.title = entry.path;
+        const main = document.createElement("span");
+        main.className = "remote-dir-item-main";
+        const nameEl = document.createElement("span");
+        nameEl.className = "remote-dir-item-name";
+        nameEl.textContent = entry.name;
+        main.append(createRemoteFolderIcon(), nameEl);
+        const chevron = document.createElement("span");
+        chevron.className = "remote-dir-item-chevron";
+        chevron.setAttribute("aria-hidden", "true");
+        chevron.textContent = "›";
+        item.append(main, chevron);
+        item.addEventListener("click", () => {
+          void loadRemoteDir(entry.path, { fallbackHome: false });
+        });
+        frag.append(item);
       }
-      if (inlineCopyBtn) inlineCopyBtn.disabled = copyBtn.disabled;
+      dom.remoteDirListEl.append(frag);
     }
-    function normalizeDirForMatch(value) {
-      const clean = String(value || "").trim();
-      if (!clean) return "";
-      return clean === "/" ? "/" : clean.replace(/\/+$/, "");
+    async function probeRemoteVolumesOnce() {
+      if (!state.api || state.remoteVolumesProbed) return;
+      state.remoteVolumesProbed = true;
+      try {
+        const qs = new URLSearchParams({ dir: "/Volumes", limit: "1" });
+        const res = await state.api(`/api/terminal/files?${qs.toString()}`);
+        if (res && typeof res.dir === "string" && res.dir.trim()) {
+          state.remoteVolumesAvailable = true;
+          updateRemoteDirChrome();
+        }
+      } catch {
+        state.remoteVolumesAvailable = false;
+      }
+    }
+    async function maybePrefillSshHomeDir() {
+      if (!actions.isSshHost() || state.sshHomePrefillAttempted || !state.api || dom.projectDirInput.value.trim()) return;
+      state.sshHomePrefillAttempted = true;
+      try {
+        const res = await state.api("/api/terminal/files?limit=1");
+        const home = typeof res?.dir === "string" ? normalizeDirForStorage(res.dir) : "";
+        if (!home) return;
+        state.remoteHomeDir = home;
+        if (!dom.projectDirInput.value.trim()) {
+          dom.projectDirInput.value = home;
+          writeStorage(STORAGE_DIR_KEY, home);
+          actions.renderRecentDirs();
+          actions.emitQuickLaunchChange();
+          void actions.refreshPreview();
+        }
+      } catch {
+      }
+    }
+    async function loadRemoteDir(dirPath, opts = {}) {
+      if (!state.api) return;
+      if (state.remotePickerAbort) {
+        state.remotePickerAbort.abort();
+        state.remotePickerAbort = null;
+      }
+      const controller = new AbortController();
+      state.remotePickerAbort = controller;
+      state.remotePickerLoading = true;
+      setRemoteDirError("");
+      renderRemoteDirList();
+      try {
+        const qs = new URLSearchParams({ limit: "500" });
+        const trimmed = dirPath.trim();
+        if (trimmed) qs.set("dir", trimmed);
+        const data = await state.api(
+          `/api/terminal/files?${qs.toString()}`,
+          void 0,
+          controller.signal
+        );
+        if (controller.signal.aborted || state.remotePickerAbort !== controller) return;
+        const resolvedDir = typeof data?.dir === "string" ? normalizeDirForStorage(data.dir) : normalizeDirForStorage(trimmed);
+        state.remotePickerCurrentDir = resolvedDir;
+        if (!trimmed && resolvedDir) {
+          state.remoteHomeDir = resolvedDir;
+        }
+        state.remotePickerParentDir = typeof data?.parent === "string" && data.parent.trim() ? normalizeDirForStorage(data.parent) : null;
+        const rawEntries = Array.isArray(data?.entries) ? data.entries : [];
+        state.remotePickerEntries = rawEntries.filter(
+          (e) => e != null && e.kind === "dir" && typeof e.name === "string" && e.name.trim().length > 0 && typeof e.path === "string" && e.path.trim().length > 0
+        ).map((e) => ({ name: e.name, path: normalizeDirForStorage(e.path) })).sort((a, b) => a.name.localeCompare(b.name, void 0, { numeric: true, sensitivity: "base" }));
+        if (dom.remoteDirFilterInput) dom.remoteDirFilterInput.value = "";
+        state.remotePickerLoading = false;
+        renderRemoteDirList();
+      } catch (error) {
+        if (controller.signal.aborted || state.remotePickerAbort !== controller) return;
+        if (opts.fallbackHome && dirPath.trim()) {
+          state.remotePickerAbort = null;
+          state.remotePickerLoading = false;
+          await loadRemoteDir("", { fallbackHome: false });
+          return;
+        }
+        state.remotePickerLoading = false;
+        setRemoteDirError("无法读取远端目录：" + errorMessage(error));
+        renderRemoteDirList();
+      } finally {
+        if (state.remotePickerAbort === controller) {
+          state.remotePickerAbort = null;
+        }
+      }
+    }
+    function finishRemoteDirPicker(result) {
+      if (state.remotePickerAbort) {
+        state.remotePickerAbort.abort();
+        state.remotePickerAbort = null;
+      }
+      state.remotePickerLoading = false;
+      const resolve = state.remotePickerResolve;
+      state.remotePickerResolve = null;
+      if (dom.remoteDirDialog?.open) {
+        dom.remoteDirDialog.close();
+      }
+      resolve?.(result);
+    }
+    function openRemoteDirPicker(initialDir) {
+      if (!dom.remoteDirDialog || !state.api) {
+        return Promise.resolve(null);
+      }
+      if (state.remotePickerResolve) {
+        finishRemoteDirPicker(null);
+      }
+      state.remotePickerCurrentDir = "";
+      state.remotePickerParentDir = null;
+      state.remotePickerEntries = [];
+      if (dom.remoteDirFilterInput) dom.remoteDirFilterInput.value = "";
+      setRemoteDirError("");
+      if (!dom.remoteDirDialog.open) {
+        if (typeof dom.remoteDirDialog.showModal === "function") {
+          dom.remoteDirDialog.showModal();
+        } else {
+          dom.remoteDirDialog.setAttribute("open", "");
+        }
+      }
+      void probeRemoteVolumesOnce();
+      void loadRemoteDir(initialDir || "", { fallbackHome: true });
+      return new Promise((resolve) => {
+        state.remotePickerResolve = resolve;
+      });
+    }
+    dom.remoteDirCloseBtn?.addEventListener("click", () => finishRemoteDirPicker(null));
+    dom.remoteDirCancelBtn?.addEventListener("click", () => finishRemoteDirPicker(null));
+    dom.remoteDirConfirmBtn?.addEventListener("click", () => {
+      if (!state.remotePickerCurrentDir || state.remotePickerLoading) return;
+      finishRemoteDirPicker(state.remotePickerCurrentDir);
+    });
+    dom.remoteDirUpBtn?.addEventListener("click", () => {
+      if (!state.remotePickerParentDir || state.remotePickerLoading) return;
+      void loadRemoteDir(state.remotePickerParentDir, { fallbackHome: false });
+    });
+    dom.remoteDirHomeChip?.addEventListener("click", () => {
+      if (state.remotePickerLoading) return;
+      void loadRemoteDir("", { fallbackHome: false });
+    });
+    dom.remoteDirVolumesChip?.addEventListener("click", () => {
+      if (state.remotePickerLoading) return;
+      void loadRemoteDir("/Volumes", { fallbackHome: false });
+    });
+    dom.remoteDirFilterInput?.addEventListener("input", () => {
+      renderRemoteDirList();
+    });
+    dom.remoteDirDialog?.addEventListener("click", (event) => {
+      if (event.target === dom.remoteDirDialog) {
+        finishRemoteDirPicker(null);
+      }
+    });
+    dom.remoteDirDialog?.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      finishRemoteDirPicker(null);
+    });
+    dom.remoteDirDialog?.addEventListener("close", () => {
+      if (state.remotePickerResolve) {
+        finishRemoteDirPicker(null);
+      }
+    });
+    actions.maybePrefillSshHomeDir = maybePrefillSshHomeDir;
+    actions.openRemoteDirPicker = openRemoteDirPicker;
+  }
+
+  // launcher/terminals.ts
+  function registerTerminals(ctx) {
+    const { dom, state, actions } = ctx;
+    function persistProjectDirToBackend(dir, { recordRecent = false } = {}) {
+      const clean = normalizeDirForStorage(dir);
+      writeStorage(STORAGE_DIR_KEY, clean);
+      if (!state.api || actions.isRemoteTarget()) return;
+      window.clearTimeout(state.persistDirTimer);
+      state.persistDirTimer = window.setTimeout(() => {
+        if (!state.api) return;
+        void state.api("/api/launcher/project-dir", {
+          project_dir: clean,
+          record_recent: Boolean(recordRecent)
+        }).catch(() => {
+        });
+      }, 120);
+    }
+    function persistLauncherPrefs(patch = {}) {
+      const payload = {};
+      if (patch.tool) {
+        const normTool = normalizeToolId(patch.tool);
+        if (normTool && typeof patch.model === "string") {
+          const cleanModel = patch.model.trim();
+          state.rememberedModels[normTool] = cleanModel;
+          writeStorage(STORAGE_MODEL_PREFIX + normTool, cleanModel);
+          payload.tool = normTool;
+          payload.model = cleanModel;
+        }
+      }
+      if (patch.last_tool) {
+        const normLast = normalizeToolId(patch.last_tool);
+        if (normLast) {
+          writeStorage(STORAGE_TOOL_KEY, normLast);
+          payload.last_tool = normLast;
+        }
+      }
+      if (!state.api || actions.isRemoteTarget() || Object.keys(payload).length === 0) return;
+      void state.api("/api/launcher/preferences", payload).catch(() => {
+      });
+    }
+    function rememberRecentDir(dir, syncBackend = true) {
+      const clean = normalizeDirForStorage(dir);
+      if (!clean) return;
+      const list = [clean, ...readRecentDirs().filter((item) => normalizeDirForStorage(item) !== clean)].slice(0, 6);
+      writeStorage(STORAGE_RECENT_KEY, JSON.stringify(list));
+      writeStorage(STORAGE_DIR_KEY, clean);
+      renderRecentDirs();
+      if (syncBackend) persistProjectDirToBackend(clean, { recordRecent: true });
     }
     function renderRecentDirs() {
       const recent = readRecentDirs(4);
-      const current = normalizeDirForMatch(projectDirInput.value);
+      const current = normalizeDirForMatch(dom.projectDirInput.value);
       const sig = JSON.stringify([current, recent]);
-      if (sig === lastRecentDirsSignature) return;
-      lastRecentDirsSignature = sig;
-      recentDirsBox.replaceChildren();
+      if (sig === state.lastRecentDirsSignature) return;
+      state.lastRecentDirsSignature = sig;
+      dom.recentDirsBox.replaceChildren();
       if (!recent.length) {
-        recentDirsBox.hidden = true;
-        emitQuickLaunchChange();
+        dom.recentDirsBox.hidden = true;
+        actions.emitQuickLaunchChange();
         return;
       }
-      recentDirsBox.hidden = false;
+      dom.recentDirsBox.hidden = false;
       const label = document.createElement("span");
       label.className = "recent-chips-label";
       label.textContent = "最近项目";
-      recentDirsBox.append(label);
+      dom.recentDirsBox.append(label);
       for (const dir of recent) {
         const chip = document.createElement("button");
         chip.type = "button";
@@ -1272,74 +1422,74 @@
         const normalizedDir = normalizeDirForMatch(dir);
         chip.setAttribute("aria-pressed", String(Boolean(current) && normalizedDir === current));
         chip.addEventListener("click", () => {
-          projectDirInput.value = dir;
+          dom.projectDirInput.value = dir;
           rememberRecentDir(dir, true);
           setStatus("");
-          invalidatePlan();
-          void refreshPreview();
+          actions.invalidatePlan();
+          void actions.refreshPreview();
         });
-        recentDirsBox.append(chip);
+        dom.recentDirsBox.append(chip);
       }
-      emitQuickLaunchChange();
+      actions.emitQuickLaunchChange();
     }
-    function setStatus(message, state = "", meta = null) {
-      window.clearTimeout(statusTimer);
+    function setStatus(message, statusState = "", meta = null) {
+      window.clearTimeout(state.statusTimer);
       const text = message || "";
-      statusEl.replaceChildren();
+      dom.statusEl.replaceChildren();
       if (text) {
-        statusEl.append(document.createTextNode(text));
+        dom.statusEl.append(document.createTextNode(text));
         const reason = String(meta?.egress_reason || "").trim().toLowerCase();
         const isProxyError = meta?.code === "proxy_unavailable" || Boolean(reason) || text.includes("固定出口");
         if (isProxyError) {
-          if ((reason === "quota_exhausted" || reason === "seat_expired") && typeof callbacks.getCatEgressUrl === "function") {
+          if ((reason === "quota_exhausted" || reason === "seat_expired") && typeof state.callbacks.getCatEgressUrl === "function") {
             const link = document.createElement("a");
             link.className = "egress-inline-link";
-            link.href = callbacks.getCatEgressUrl();
+            link.href = state.callbacks.getCatEgressUrl();
             link.target = "_blank";
             link.rel = "noopener noreferrer";
             link.textContent = "续费 / 加油包 ↗";
-            statusEl.append(" ", link);
-          } else if (typeof callbacks.openEgress === "function") {
+            dom.statusEl.append(" ", link);
+          } else if (typeof state.callbacks.openEgress === "function") {
             const link = document.createElement("button");
             link.type = "button";
             link.className = "egress-inline-link";
             link.textContent = "前往固定出口 →";
-            link.addEventListener("click", () => callbacks.openEgress?.());
-            statusEl.append(" ", link);
+            link.addEventListener("click", () => state.callbacks.openEgress?.());
+            dom.statusEl.append(" ", link);
           }
         }
       }
-      if (state) statusEl.dataset.state = state;
-      else delete statusEl.dataset.state;
-      if (text && state !== "error") {
-        statusTimer = window.setTimeout(() => {
-          if (statusEl.textContent === text) {
-            statusEl.replaceChildren();
-            delete statusEl.dataset.state;
+      if (statusState) dom.statusEl.dataset.state = statusState;
+      else delete dom.statusEl.dataset.state;
+      if (text && statusState !== "error") {
+        state.statusTimer = window.setTimeout(() => {
+          if (dom.statusEl.textContent === text) {
+            dom.statusEl.replaceChildren();
+            delete dom.statusEl.dataset.state;
           }
         }, 5e3);
       }
     }
     function isEmbeddedTerminalSelected() {
-      return isSshHost() || selectedTerminal === EMBEDDED_TERMINAL_ID;
+      return actions.isSshHost() || state.selectedTerminal === EMBEDDED_TERMINAL_ID;
     }
     function hasDetectedAvailableTerminal() {
       if (isEmbeddedTerminalSelected()) return true;
-      return terminalsLoaded && terminals.some((item) => item.available && item.id === selectedTerminal);
+      return state.terminalsLoaded && state.terminals.some((item) => item.available && item.id === state.selectedTerminal);
     }
-    function terminalDisplayName(id = selectedTerminal) {
+    function terminalDisplayName(id = state.selectedTerminal) {
       if (id === EMBEDDED_TERMINAL_ID) return "内置终端";
-      const found = terminals.find((item) => item.id === id);
+      const found = state.terminals.find((item) => item.id === id);
       if (found) return found.name === "Terminal.app" ? "Terminal" : found.name;
       return "";
     }
     function updatePrimaryButtonLabel() {
-      const tool = toolLabel();
+      const tool = actions.toolLabel();
       const term = hasDetectedAvailableTerminal() ? terminalDisplayName() : "";
       let text;
-      if (launching) {
+      if (state.launching) {
         text = "正在启动 " + tool + "…";
-      } else if (isRemoteTarget()) {
+      } else if (actions.isRemoteTarget()) {
         text = "仅本机支持启动 " + tool;
       } else if (isEmbeddedTerminalSelected()) {
         text = "启动 " + tool;
@@ -1348,203 +1498,217 @@
       } else {
         text = "启动 " + tool;
       }
-      if (text === lastLaunchBtnText && launchBtn.querySelector(".glyph")) return;
-      lastLaunchBtnText = text;
-      launchBtn.replaceChildren(document.createTextNode(text));
-      window.modelcatVisuals?.setIcon?.(launchBtn, "play");
+      if (text === state.lastLaunchBtnText && dom.launchBtn.querySelector(".glyph")) return;
+      state.lastLaunchBtnText = text;
+      dom.launchBtn.replaceChildren(document.createTextNode(text));
+      window.modelcatVisuals?.setIcon?.(dom.launchBtn, "play");
     }
-    function activeCliSpec(tool = activeTool) {
+    function activeCliSpec(tool = state.activeTool) {
       return CLI_TOOL_SPECS[tool];
     }
-    function activeCliBin(tool = activeTool) {
-      const reported = cliTools[tool]?.bin;
+    function activeCliBin(tool = state.activeTool) {
+      const reported = state.cliTools[tool]?.bin;
       return typeof reported === "string" && reported.trim() ? reported.trim() : activeCliSpec(tool).bin;
     }
-    function isActiveCliMissing(tool = activeTool) {
-      return cliTools[tool]?.installed === false;
+    function isActiveCliMissing(tool = state.activeTool) {
+      return state.cliTools[tool]?.installed === false;
     }
     function renderCliMissingCallout() {
-      if (!cliMissingBox || !cliMissingText) return;
-      const shouldShow = !isRemoteTarget() && emptyCta.hidden && isActiveCliMissing();
-      cliMissingBox.hidden = !shouldShow;
+      if (!dom.cliMissingBox || !dom.cliMissingText) return;
+      const shouldShow = !actions.isRemoteTarget() && dom.emptyCta.hidden && isActiveCliMissing();
+      dom.cliMissingBox.hidden = !shouldShow;
       if (!shouldShow) return;
       const spec = activeCliSpec();
-      cliMissingText.textContent = spec.missingText;
-      if (cliInstallBtn) {
+      dom.cliMissingText.textContent = spec.missingText;
+      if (dom.cliInstallBtn) {
         const hasInstallCmd = Boolean(spec.installCommand);
         const nextCmd = spec.installCommand || "";
-        if (cliInstallBtn.dataset.installCmd !== nextCmd) {
-          window.clearTimeout(cliInstallCopyTimer);
-          delete cliInstallBtn.dataset.copied;
-          cliInstallBtn.dataset.installCmd = nextCmd;
+        if (dom.cliInstallBtn.dataset.installCmd !== nextCmd) {
+          window.clearTimeout(state.cliInstallCopyTimer);
+          delete dom.cliInstallBtn.dataset.copied;
+          dom.cliInstallBtn.dataset.installCmd = nextCmd;
         }
-        cliInstallBtn.hidden = !hasInstallCmd;
-        cliInstallBtn.title = nextCmd;
-        if (cliInstallBtn.dataset.copied !== "true") {
-          cliInstallBtn.replaceChildren(document.createTextNode("复制安装命令"));
-          window.modelcatVisuals?.setIcon?.(cliInstallBtn, "copy");
+        dom.cliInstallBtn.hidden = !hasInstallCmd;
+        dom.cliInstallBtn.title = nextCmd;
+        if (dom.cliInstallBtn.dataset.copied !== "true") {
+          dom.cliInstallBtn.replaceChildren(document.createTextNode("复制安装命令"));
+          window.modelcatVisuals?.setIcon?.(dom.cliInstallBtn, "copy");
         }
       }
-      if (cliRecheckBtn) {
-        cliRecheckBtn.disabled = loadingTerminals;
+      if (dom.cliRecheckBtn) {
+        dom.cliRecheckBtn.disabled = state.loadingTerminals;
       }
-      if (cliConnectBtn) {
-        cliConnectBtn.hidden = !spec.showClientConnect;
+      if (dom.cliConnectBtn) {
+        dom.cliConnectBtn.hidden = !spec.showClientConnect;
       }
-    }
-    function isProxyStatusRunning(status) {
-      if (!status) return false;
-      const reason = String(status.egress_reason || "").trim().toLowerCase();
-      const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
-      return status.running === true && !hasPolicyBlock;
     }
     function setTerminalDefaultProxy(enabled) {
-      terminalDefaultProxy = Boolean(enabled);
-      writeStorage(STORAGE_TERMINAL_DEFAULT_PROXY_KEY, terminalDefaultProxy ? "1" : "0");
+      state.terminalDefaultProxy = Boolean(enabled);
+      writeStorage(STORAGE_TERMINAL_DEFAULT_PROXY_KEY, state.terminalDefaultProxy ? "1" : "0");
     }
     async function refreshEmbeddedProxyStatus(force = false) {
-      if (!api || isRemoteTarget()) return;
-      if (embeddedProxyInFlight && !force) return embeddedProxyInFlight;
+      if (!state.api || actions.isRemoteTarget()) return;
+      if (state.embeddedProxyInFlight && !force) return state.embeddedProxyInFlight;
       const req = (async () => {
         try {
-          embeddedProxyStatus = await api("/api/terminal/proxy-status");
+          state.embeddedProxyStatus = await state.api("/api/terminal/proxy-status");
         } catch {
-          embeddedProxyStatus = null;
+          state.embeddedProxyStatus = null;
         }
       })();
-      embeddedProxyInFlight = req;
+      state.embeddedProxyInFlight = req;
       try {
         await req;
       } finally {
-        if (embeddedProxyInFlight === req) embeddedProxyInFlight = null;
+        if (state.embeddedProxyInFlight === req) state.embeddedProxyInFlight = null;
       }
     }
     async function resolveLaunchProxyEnabled() {
-      if (!terminalDefaultProxy || isRemoteTarget() || !api) return false;
+      if (!state.terminalDefaultProxy || actions.isRemoteTarget() || !state.api) return false;
       await refreshEmbeddedProxyStatus(true);
-      return isProxyStatusRunning(embeddedProxyStatus);
-    }
-    function isProxyUnavailableApiError(error) {
-      const err = asApiError(error);
-      return err.code === "proxy_unavailable" || Boolean(err.egress_reason);
+      return isProxyStatusRunning(state.embeddedProxyStatus);
     }
     function updateRemoteModeUi() {
-      const remote = isRemoteTarget();
-      const ssh = isSshHost();
-      if (remoteNotice) remoteNotice.hidden = !remote;
-      if (terminalField) terminalField.hidden = remote;
-      copyBtn.hidden = false;
-      emitQuickLaunchChange();
-      const canPickDir = canPickProjectDir();
-      chooseDirBtn.hidden = !canPickDir;
-      projectDirInput.placeholder = remote ? "可选：输入本机项目目录（用于本机终端 cd，不会发送到远程节点）" : ssh ? "/Users/you/workspace/my-project（远端主机目录）" : "/Users/you/workspace/my-project";
+      const remote = actions.isRemoteTarget();
+      const ssh = actions.isSshHost();
+      if (dom.remoteNotice) dom.remoteNotice.hidden = !remote;
+      if (dom.terminalField) dom.terminalField.hidden = remote;
+      dom.copyBtn.hidden = false;
+      actions.emitQuickLaunchChange();
+      const canPickDir = actions.canPickProjectDir();
+      dom.chooseDirBtn.hidden = !canPickDir;
+      dom.projectDirInput.placeholder = remote ? "可选：输入本机项目目录（用于本机终端 cd，不会发送到远程节点）" : ssh ? "/Users/you/workspace/my-project（远端主机目录）" : "/Users/you/workspace/my-project";
+    }
+    function syncSkipPermissionsUi() {
+      if (dom.skipPermissionsToggle) {
+        dom.skipPermissionsToggle.checked = state.skipPermissions;
+        dom.skipPermissionsToggle.disabled = state.launching;
+      }
+      if (dom.skipPermissionsBox) {
+        dom.skipPermissionsBox.dataset.active = state.skipPermissions ? "true" : "false";
+        dom.skipPermissionsBox.title = SKIP_PERMISSIONS_TITLE;
+      }
+    }
+    function setSkipPermissions(enabled, opts = {}) {
+      state.skipPermissions = Boolean(enabled);
+      writeStorage(STORAGE_SKIP_PERMISSIONS_KEY, state.skipPermissions ? "1" : "0");
+      syncSkipPermissionsUi();
+      actions.emitQuickLaunchChange();
+      if (opts.refresh !== false) {
+        if (actions.isRemoteTarget()) {
+          void actions.refreshPreview({ preserveValid: true });
+        } else if (dom.projectDirInput.value.trim()) {
+          actions.invalidatePlan();
+          void actions.refreshPreview({ preserveValid: true });
+        }
+      }
     }
     function updateActionButtons() {
       updateRemoteModeUi();
-      const remote = isRemoteTarget();
-      const hasDir = Boolean(projectDirInput.value.trim());
+      const remote = actions.isRemoteTarget();
+      const hasDir = Boolean(dom.projectDirInput.value.trim());
       const terminalReady = hasDetectedAvailableTerminal();
-      const allAuthFailed = isAllAuthFailed();
-      const accountReady = isAccountReady();
-      const modelMissing = isModelSelectionMissing();
+      const allAuthFailed = actions.isAllAuthFailed();
+      const accountReady = actions.isAccountReady();
+      const modelMissing = actions.isModelSelectionMissing();
       const cliMissing = !remote && isActiveCliMissing();
-      const modelMissingReason = stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型";
+      const modelMissingReason = state.stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型";
       renderCliMissingCallout();
       syncSkipPermissionsUi();
       if (remote) {
-        launchBtn.disabled = true;
-        launchBtn.title = "请复制命令，在本机终端运行。";
-        copyBtn.disabled = !api || !accountReady || modelMissing || copying;
-        copyBtn.title = allAuthFailed ? "所有已启用模型来源均需重新授权" : !hasUsableAccount ? "请先配置可用的 " + toolLabel() + " 模型来源" : modelMissing ? modelMissingReason : "复制命令到本机终端运行";
+        dom.launchBtn.disabled = true;
+        dom.launchBtn.title = "请复制命令，在本机终端运行。";
+        dom.copyBtn.disabled = !state.api || !accountReady || modelMissing || state.copying;
+        dom.copyBtn.title = allAuthFailed ? "所有已启用模型来源均需重新授权" : !state.hasUsableAccount ? "请先配置可用的 " + actions.toolLabel() + " 模型来源" : modelMissing ? modelMissingReason : "复制命令到本机终端运行";
       } else {
-        launchBtn.disabled = !api || !accountReady || modelMissing || cliMissing || !hasDir || !lastValidPlan || !terminalReady || launching;
+        dom.launchBtn.disabled = !state.api || !accountReady || modelMissing || cliMissing || !hasDir || !state.lastValidPlan || !terminalReady || state.launching;
         if (allAuthFailed) {
-          launchBtn.title = "所有已启用模型来源均需重新授权";
-        } else if (!hasUsableAccount) {
-          launchBtn.title = "请先配置并启用至少一个 " + toolLabel() + " 模型来源";
+          dom.launchBtn.title = "所有已启用模型来源均需重新授权";
+        } else if (!state.hasUsableAccount) {
+          dom.launchBtn.title = "请先配置并启用至少一个 " + actions.toolLabel() + " 模型来源";
         } else if (modelMissing) {
-          launchBtn.title = modelMissingReason;
+          dom.launchBtn.title = modelMissingReason;
         } else if (cliMissing) {
-          launchBtn.title = "本机未检测到 " + activeCliBin() + " 命令，请先安装后点击重新检测";
+          dom.launchBtn.title = "本机未检测到 " + activeCliBin() + " 命令，请先安装后点击重新检测";
         } else if (!terminalReady) {
-          launchBtn.title = terminalsError || "尚未检测到可用终端，请点击刷新重试";
+          dom.launchBtn.title = state.terminalsError || "尚未检测到可用终端，请点击刷新重试";
         } else if (!hasDir) {
-          launchBtn.title = "请先输入或选择项目目录";
-        } else if (!lastValidPlan) {
-          launchBtn.title = "请等待启动命令校验通过";
+          dom.launchBtn.title = "请先输入或选择项目目录";
+        } else if (!state.lastValidPlan) {
+          dom.launchBtn.title = "请等待启动命令校验通过";
         } else {
-          launchBtn.title = "";
+          dom.launchBtn.title = "";
         }
-        copyBtn.disabled = !api || !accountReady || modelMissing || !hasDir || !lastValidPlan || copying;
-        copyBtn.title = allAuthFailed ? "所有已启用模型来源均需重新授权" : !hasUsableAccount ? "请先配置可用的 " + toolLabel() + " 模型来源" : modelMissing ? modelMissingReason : "";
+        dom.copyBtn.disabled = !state.api || !accountReady || modelMissing || !hasDir || !state.lastValidPlan || state.copying;
+        dom.copyBtn.title = allAuthFailed ? "所有已启用模型来源均需重新授权" : !state.hasUsableAccount ? "请先配置可用的 " + actions.toolLabel() + " 模型来源" : modelMissing ? modelMissingReason : "";
       }
       updatePrimaryButtonLabel();
-      renderActionHintAndCommandBar();
-      emitQuickLaunchChange();
+      actions.renderActionHintAndCommandBar();
+      actions.emitQuickLaunchChange();
     }
     function renderTerminalPills() {
-      if (!terminalSelect) return;
-      const externalAvailable = isSshHost() ? [] : terminals.filter((item) => item.id !== EMBEDDED_TERMINAL_ID && item.available);
+      if (!dom.terminalSelect) return;
+      const externalAvailable = actions.isSshHost() ? [] : state.terminals.filter((item) => item.id !== EMBEDDED_TERMINAL_ID && item.available);
       const ordered = [EMBEDDED_TERMINAL_ENTRY, ...externalAvailable];
-      const selectedItem = ordered.find((item) => item.id === selectedTerminal);
+      const selectedItem = ordered.find((item) => item.id === state.selectedTerminal);
       if (!selectedItem || !selectedItem.available) {
-        selectedTerminal = EMBEDDED_TERMINAL_ID;
+        state.selectedTerminal = EMBEDDED_TERMINAL_ID;
       }
       const nextOptions = ordered.map((item) => ({
         value: item.id,
         label: item.id === EMBEDDED_TERMINAL_ID ? "内置终端" : item.name === "Terminal.app" ? "Terminal" : item.name
       }));
-      const existingOptions = Array.from(terminalSelect.options);
+      const existingOptions = Array.from(dom.terminalSelect.options);
       const optionsChanged = existingOptions.length !== nextOptions.length || nextOptions.some(
         (opt, idx) => existingOptions[idx]?.value !== opt.value || existingOptions[idx]?.textContent !== opt.label
       );
       if (optionsChanged) {
-        terminalSelect.replaceChildren();
+        dom.terminalSelect.replaceChildren();
         for (const item of nextOptions) {
           const opt = document.createElement("option");
           opt.value = item.value;
           opt.textContent = item.label;
-          terminalSelect.append(opt);
+          dom.terminalSelect.append(opt);
         }
       }
-      terminalSelect.value = selectedTerminal;
+      dom.terminalSelect.value = state.selectedTerminal;
       updateActionButtons();
     }
     async function selectTerminal(id) {
-      if (isSshHost() && id !== EMBEDDED_TERMINAL_ID) return;
-      const entry = id === EMBEDDED_TERMINAL_ID ? EMBEDDED_TERMINAL_ENTRY : terminals.find((item) => item.id === id);
-      if (!id || id === selectedTerminal || entry && !entry.available) return;
-      selectedTerminal = id;
+      if (actions.isSshHost() && id !== EMBEDDED_TERMINAL_ID) return;
+      const entry = id === EMBEDDED_TERMINAL_ID ? EMBEDDED_TERMINAL_ENTRY : state.terminals.find((item) => item.id === id);
+      if (!id || id === state.selectedTerminal || entry && !entry.available) return;
+      state.selectedTerminal = id;
       renderTerminalPills();
       if (id === EMBEDDED_TERMINAL_ID) {
         void refreshEmbeddedProxyStatus();
       }
-      if (api) {
+      if (state.api) {
         try {
-          await api("/api/launcher/terminals/preferred", { terminal: id });
+          await state.api("/api/launcher/terminals/preferred", { terminal: id });
         } catch (error) {
           setStatus("保存终端偏好失败：" + errorMessage(error), "error");
         }
       }
-      if (!isRemoteTarget() && projectDirInput.value.trim() && !lastValidPlan && !previewLoading) {
-        void refreshPreview({ preserveValid: true });
+      if (!actions.isRemoteTarget() && dom.projectDirInput.value.trim() && !state.lastValidPlan && !state.previewLoading) {
+        void actions.refreshPreview({ preserveValid: true });
       }
     }
     async function loadTerminals(force = false, opts = {}) {
-      if (!api || loadingTerminals || isRemoteTarget()) return;
-      if (terminalsLoaded && !force) return;
-      const backgroundRefresh = Boolean(terminalsLoaded && opts.silent && !opts.announceCli);
-      loadingTerminals = true;
+      if (!state.api || state.loadingTerminals || actions.isRemoteTarget()) return;
+      if (state.terminalsLoaded && !force) return;
+      const backgroundRefresh = Boolean(state.terminalsLoaded && opts.silent && !opts.announceCli);
+      state.loadingTerminals = true;
       if (!backgroundRefresh) {
-        terminalsError = "";
-        refreshTerminalsBtn.disabled = true;
-        if (cliRecheckBtn) cliRecheckBtn.disabled = true;
+        state.terminalsError = "";
+        dom.refreshTerminalsBtn.disabled = true;
+        if (dom.cliRecheckBtn) dom.cliRecheckBtn.disabled = true;
         renderTerminalPills();
       }
       try {
-        const data = await api("/api/launcher/terminals");
+        const data = await state.api("/api/launcher/terminals");
         const detected = Array.isArray(data?.terminals) ? data.terminals : [];
-        terminals = [EMBEDDED_TERMINAL_ENTRY, ...detected];
+        state.terminals = [EMBEDDED_TERMINAL_ENTRY, ...detected];
         if (data?.cli_tools && typeof data.cli_tools === "object") {
           const nextCliTools = {};
           for (const toolId of VALID_TOOLS) {
@@ -1557,22 +1721,22 @@
               };
             }
           }
-          cliTools = nextCliTools;
+          state.cliTools = nextCliTools;
         }
         const pref = data?.preferred;
-        if (isSshHost() || pref === EMBEDDED_TERMINAL_ID) {
-          selectedTerminal = EMBEDDED_TERMINAL_ID;
+        if (actions.isSshHost() || pref === EMBEDDED_TERMINAL_ID) {
+          state.selectedTerminal = EMBEDDED_TERMINAL_ID;
         } else {
           const preferredEntry = detected.find((item) => item.id === pref && item.available);
           if (preferredEntry) {
-            selectedTerminal = preferredEntry.id;
-          } else if (selectedTerminal !== EMBEDDED_TERMINAL_ID) {
-            const currentEntry = detected.find((item) => item.id === selectedTerminal && item.available);
-            if (!currentEntry) selectedTerminal = EMBEDDED_TERMINAL_ID;
+            state.selectedTerminal = preferredEntry.id;
+          } else if (state.selectedTerminal !== EMBEDDED_TERMINAL_ID) {
+            const currentEntry = detected.find((item) => item.id === state.selectedTerminal && item.available);
+            if (!currentEntry) state.selectedTerminal = EMBEDDED_TERMINAL_ID;
           }
         }
-        terminalsLoaded = true;
-        terminalsError = "";
+        state.terminalsLoaded = true;
+        state.terminalsError = "";
         const backendRecent = Array.isArray(data?.recent_projects) ? Array.from(new Set(
           data.recent_projects.filter((item) => typeof item === "string").map(normalizeDirForStorage).filter(Boolean)
         )) : [];
@@ -1582,13 +1746,13 @@
         }
         const backendDir = typeof data?.last_project_dir === "string" ? normalizeDirForStorage(data.last_project_dir) : "";
         let needsPreviewRefresh = false;
-        if (!projectDirInput.value.trim() && backendDir) {
-          projectDirInput.value = backendDir;
+        if (!dom.projectDirInput.value.trim() && backendDir) {
+          dom.projectDirInput.value = backendDir;
           writeStorage(STORAGE_DIR_KEY, backendDir);
           needsPreviewRefresh = true;
         }
-        if (isSshHost() && !projectDirInput.value.trim()) {
-          void maybePrefillSshHomeDir();
+        if (actions.isSshHost() && !dom.projectDirInput.value.trim()) {
+          void actions.maybePrefillSshHomeDir();
         }
         renderRecentDirs();
         let hydratedToolOrModel = false;
@@ -1598,36 +1762,36 @@
             if (!normTool || typeof rawModel !== "string") continue;
             const cleanModel = rawModel.trim();
             if (!cleanModel) continue;
-            if (!userPickedModelTools.has(normTool)) {
-              if (rememberedModels[normTool] !== cleanModel) {
-                rememberedModels[normTool] = cleanModel;
-                if (normTool === activeTool) hydratedToolOrModel = true;
+            if (!state.userPickedModelTools.has(normTool)) {
+              if (state.rememberedModels[normTool] !== cleanModel) {
+                state.rememberedModels[normTool] = cleanModel;
+                if (normTool === state.activeTool) hydratedToolOrModel = true;
               }
               writeStorage(STORAGE_MODEL_PREFIX + normTool, cleanModel);
             }
           }
         }
         const backendTool = normalizeToolId(data?.last_tool);
-        if (backendTool && !userInteractedTool) {
-          userPickedTool = true;
+        if (backendTool && !state.userInteractedTool) {
+          state.userPickedTool = true;
           writeStorage(STORAGE_TOOL_KEY, backendTool);
-          if (backendTool !== activeTool) {
-            activeTool = backendTool;
-            for (const btn of toolSwitcher.querySelectorAll("button[data-tool]")) {
-              btn.setAttribute("aria-pressed", String(btn.dataset.tool === activeTool));
+          if (backendTool !== state.activeTool) {
+            state.activeTool = backendTool;
+            for (const btn of dom.toolSwitcher.querySelectorAll("button[data-tool]")) {
+              btn.setAttribute("aria-pressed", String(btn.dataset.tool === state.activeTool));
             }
             hydratedToolOrModel = true;
           }
         }
         renderTerminalPills();
-        if (hydratedToolOrModel && latestSnapshot) {
-          syncModelsForTool(true);
-          if (projectDirInput.value.trim()) {
+        if (hydratedToolOrModel && state.latestSnapshot) {
+          actions.syncModelsForTool(true);
+          if (dom.projectDirInput.value.trim()) {
             needsPreviewRefresh = true;
           }
         }
-        if (needsPreviewRefresh && projectDirInput.value.trim()) {
-          void refreshPreview({ preserveValid: true });
+        if (needsPreviewRefresh && dom.projectDirInput.value.trim()) {
+          void actions.refreshPreview({ preserveValid: true });
         }
         if (opts.announceCli) {
           const bin = activeCliBin();
@@ -1641,590 +1805,82 @@
         }
       } catch (error) {
         if (!backgroundRefresh) {
-          terminalsError = "检测外部终端失败：" + errorMessage(error);
-          if (!terminalsLoaded) {
-            terminals = [EMBEDDED_TERMINAL_ENTRY];
-            selectedTerminal = EMBEDDED_TERMINAL_ID;
+          state.terminalsError = "检测外部终端失败：" + errorMessage(error);
+          if (!state.terminalsLoaded) {
+            state.terminals = [EMBEDDED_TERMINAL_ENTRY];
+            state.selectedTerminal = EMBEDDED_TERMINAL_ID;
           }
           renderTerminalPills();
-          if (!opts.silent) setStatus(terminalsError, "error");
+          if (!opts.silent) setStatus(state.terminalsError, "error");
         }
       } finally {
-        loadingTerminals = false;
+        state.loadingTerminals = false;
         if (!backgroundRefresh) {
-          refreshTerminalsBtn.disabled = false;
-          if (cliRecheckBtn) cliRecheckBtn.disabled = false;
+          dom.refreshTerminalsBtn.disabled = false;
+          if (dom.cliRecheckBtn) dom.cliRecheckBtn.disabled = false;
           renderCliMissingCallout();
           syncSkipPermissionsUi();
         }
       }
     }
-    function syncSkipPermissionsUi() {
-      if (skipPermissionsToggle) {
-        skipPermissionsToggle.checked = skipPermissions;
-        skipPermissionsToggle.disabled = launching;
+    dom.skipPermissionsToggle?.addEventListener("change", () => {
+      setSkipPermissions(Boolean(dom.skipPermissionsToggle.checked));
+    });
+    dom.terminalSelect?.addEventListener("change", () => {
+      void selectTerminal(dom.terminalSelect.value);
+    });
+    dom.cliRecheckBtn?.addEventListener("click", () => void loadTerminals(true, { announceCli: true }));
+    dom.cliConnectBtn?.addEventListener("click", () => {
+      if (window.modelcatConnections?.openClientConnect) {
+        window.modelcatConnections.openClientConnect(dom.cliConnectBtn);
+      } else {
+        state.callbacks.openPool?.("all", null);
       }
-      if (skipPermissionsBox) {
-        skipPermissionsBox.dataset.active = skipPermissions ? "true" : "false";
-        skipPermissionsBox.title = SKIP_PERMISSIONS_TITLE;
-      }
-    }
-    function setSkipPermissions(enabled, opts = {}) {
-      skipPermissions = Boolean(enabled);
-      writeStorage(STORAGE_SKIP_PERMISSIONS_KEY, skipPermissions ? "1" : "0");
-      syncSkipPermissionsUi();
-      emitQuickLaunchChange();
-      if (opts.refresh !== false) {
-        if (isRemoteTarget()) {
-          void refreshPreview({ preserveValid: true });
-        } else if (projectDirInput.value.trim()) {
-          invalidatePlan();
-          void refreshPreview({ preserveValid: true });
-        }
-      }
-    }
-    function buildPayload() {
-      return {
-        project_dir: projectDirInput.value.trim(),
-        model: modelSelect.value || null,
-        terminal: selectedTerminal && selectedTerminal !== EMBEDDED_TERMINAL_ID ? selectedTerminal : null,
-        extra_args: [],
-        cross_pool_auto: isCrossPoolAutoEffective(),
-        skip_permissions: skipPermissions
-      };
-    }
-    function currentPreviewKey() {
-      return JSON.stringify([isRemoteTarget(), activeTool, buildPayload()]);
-    }
-    function schedulePreview(delay = 200, opts = {}) {
-      window.clearTimeout(previewTimer);
-      previewTimer = window.setTimeout(() => {
-        previewTimer = 0;
-        void refreshPreview(opts);
-      }, delay);
-    }
-    async function refreshPreview({ rememberOnSuccess = false, preserveValid = false, force = false } = {}) {
-      const payloadKey = currentPreviewKey();
-      if (!force && !rememberOnSuccess && previewLoading && inFlightPreviewPayloadKey === payloadKey) {
-        return;
-      }
-      window.clearTimeout(previewTimer);
-      previewTimer = 0;
-      previewController?.abort();
-      previewController = null;
-      previewLoading = false;
-      inFlightPreviewPayloadKey = "";
-      previewError = "";
-      if (isModelSelectionMissing()) {
-        lastValidPlan = false;
-        lastPreviewPayloadKey = "";
-        if (previewCode.textContent) previewCode.textContent = "";
-        updateActionButtons();
-        return;
-      }
-      if (isRemoteTarget()) {
-        lastValidPlan = isAccountReady();
-        lastPreviewPayloadKey = lastValidPlan ? payloadKey : "";
-        const nextCmd = buildRemoteShellCommand("••••");
-        if (previewCode.textContent !== nextCmd) previewCode.textContent = nextCmd;
-        updateActionButtons();
-        return;
-      }
-      const dir = projectDirInput.value.trim();
-      if (!dir) {
-        lastValidPlan = false;
-        lastPreviewPayloadKey = "";
-        if (previewCode.textContent) previewCode.textContent = "";
-        updateActionButtons();
-        return;
-      }
-      if (!api) return;
-      const keepValid = Boolean(preserveValid && lastValidPlan);
-      const controller = new AbortController();
-      previewController = controller;
-      previewLoading = true;
-      inFlightPreviewPayloadKey = payloadKey;
-      if (!keepValid) {
-        lastValidPlan = false;
-        lastPreviewPayloadKey = "";
-      }
-      updateActionButtons();
-      try {
-        const plan = await api(endpointBase() + "/preview", buildPayload(), controller.signal);
-        if (previewController !== controller) return;
-        previewLoading = false;
-        inFlightPreviewPayloadKey = "";
-        previewError = "";
-        lastValidPlan = true;
-        lastPreviewPayloadKey = payloadKey;
-        const nextCmd = plan.display_command || "";
-        if (previewCode.textContent !== nextCmd) previewCode.textContent = nextCmd;
-        if (rememberOnSuccess && normalizeDirForStorage(projectDirInput.value) === normalizeDirForStorage(dir)) {
-          rememberRecentDir(dir);
-        }
-      } catch (error) {
-        if (controller.signal.aborted || previewController !== controller) return;
-        const err = asApiError(error);
-        previewLoading = false;
-        inFlightPreviewPayloadKey = "";
-        lastValidPlan = false;
-        lastPreviewPayloadKey = "";
-        if (previewCode.textContent) previewCode.textContent = "";
-        previewError = err.status === 404 ? "当前节点尚未启用 " + toolLabel() + " 启动接口，请升级/重启节点后重试" : "无法生成启动命令：" + errorMessage(error);
-      } finally {
-        if (previewController === controller) {
-          previewController = null;
-          previewLoading = false;
-          inFlightPreviewPayloadKey = "";
-          updateActionButtons();
-        }
-      }
-    }
-    function computeToolStats(snapshot, tool) {
-      const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
-      const directAll = connections.filter((conn) => isDirectToolConn(conn, tool));
-      const directEnabled = directAll.filter((conn) => conn.enabled !== false);
-      const claudeApi = tool === "claude" ? getClaudeApiInfo(snapshot) : { exists: false, active: false, models: [] };
-      const catConns = connections.filter(isCatConn);
-      const catAllForTool = [];
-      const catEnabledForTool = [];
-      let catSelfFreeCount = 0;
-      let catPaidCount = 0;
-      for (const conn of catConns) {
-        const matching = (conn.models || []).filter(
-          (model) => catModelMatchesTool(model, tool) && !isNonChatUtilityModel(String(model.invoke_model || model.name || ""))
-        );
-        if (!matching.length) continue;
-        catAllForTool.push(conn);
-        if (conn.enabled === false) continue;
-        const usable = matching.filter(isCatModelUsable);
-        if (!usable.length) continue;
-        catEnabledForTool.push(conn);
-        for (const model of usable) {
-          if (isCatSelfFree(model)) catSelfFreeCount += 1;
-          else catPaidCount += 1;
-        }
-      }
-      let healthy = 0;
-      let cooling = 0;
-      let authFailed = 0;
-      let oauthCount = 0;
-      let officialApiCount = 0;
-      let customApiCount = 0;
-      let oauthTotalCount = 0;
-      let apiTotalCount = 0;
-      for (const conn of directAll) {
-        if (isOAuthConn(conn)) oauthTotalCount += 1;
-        else apiTotalCount += 1;
-      }
-      if (claudeApi.exists) {
-        apiTotalCount += 1;
-      }
-      for (const conn of directEnabled) {
-        if (isOAuthConn(conn)) oauthCount += 1;
-        else if (isOfficialApiConn(conn)) officialApiCount += 1;
-        else customApiCount += 1;
-        const st = conn.pool_health?.status || "healthy";
-        if (st === "cooldown") cooling += 1;
-        else if (st === "auth_failed") authFailed += 1;
-        else healthy += 1;
-      }
-      if (claudeApi.active) {
-        officialApiCount += 1;
-        healthy += 1;
-      }
-      const apiCount = officialApiCount + customApiCount;
-      for (const conn of catEnabledForTool) {
-        const st = conn.pool_health?.status || "healthy";
-        if (st === "cooldown") cooling += 1;
-        else if (st === "auth_failed") authFailed += 1;
-        else healthy += 1;
-      }
-      const total = directAll.length + (claudeApi.exists ? 1 : 0) + catAllForTool.length;
-      const enabled = directEnabled.length + (claudeApi.active ? 1 : 0) + catEnabledForTool.length;
-      return {
-        total,
-        enabled,
-        disabled: total - enabled,
-        healthy,
-        cooling,
-        authFailed,
-        issues: cooling + authFailed,
-        oauthCount,
-        apiCount,
-        officialApiCount,
-        customApiCount,
-        oauthTotalCount,
-        apiTotalCount,
-        catTotalCount: catAllForTool.length,
-        catCount: catEnabledForTool.length,
-        catSelfFreeCount,
-        catPaidCount,
-        hasDirect: directAll.length > 0 || claudeApi.exists
-      };
-    }
-    function lookupReferenceReleaseDate(snapshot, ...candidates) {
-      const prices = snapshot?.reference_prices?.prices;
-      if (!prices) return "";
-      for (const raw of candidates) {
-        const trimmed = String(raw || "").trim();
-        if (!trimmed) continue;
-        const bare = trimmed.replace(/^(?:my|models)\//i, "");
-        const direct = prices[trimmed]?.release_date || prices[bare]?.release_date;
-        if (direct) return String(direct).trim();
-      }
-      return "";
-    }
-    function compareByReleaseDateThenName(aName, aDate, bName, bDate) {
-      return compareModelsByPriority(aName, aDate, bName, bDate);
-    }
-    function buildModelGroups(snapshot, tool) {
-      const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
-      const matchingDirect = connections.filter((conn) => conn.enabled !== false && isDirectToolConn(conn, tool));
-      const pooledMap = /* @__PURE__ */ new Map();
-      const localAccountCountByModel = /* @__PURE__ */ new Map();
-      const releaseDateByDirectName = /* @__PURE__ */ new Map();
-      const pinnedCandidates = [];
-      const legacyIdMap = /* @__PURE__ */ new Map();
-      for (const conn of matchingDirect) {
-        const oauth = isOAuthConn(conn);
-        const officialApi = isOfficialApiConn(conn);
-        const customApi = !oauth && !officialApi;
-        const healthStatus = conn.pool_health?.status || "healthy";
-        const healthyConn = healthStatus === "healthy";
-        const nonAuthFailedConn = healthStatus !== "auth_failed";
-        for (const model of conn.models || []) {
-          const rawName = (tool === "agy" ? String(model.name || "").replace(/^models\//, "") : String(model.name || "")).trim();
-          if (!rawName || isNonChatUtilityModel(rawName)) continue;
-          const releaseDate = String(model.release_date || "").trim() || lookupReferenceReleaseDate(snapshot, rawName, model.name);
-          if (releaseDate) {
-            const prevDate = releaseDateByDirectName.get(rawName) || "";
-            if (!prevDate || releaseDate > prevDate) {
-              releaseDateByDirectName.set(rawName, releaseDate);
-            }
-          }
-          const legacyId = String(model.id || "").trim();
-          const cliModel = String(model.cli_model || legacyId).trim();
-          if (!cliModel) continue;
-          if (legacyId && legacyId !== cliModel) {
-            legacyIdMap.set(legacyId, cliModel);
-          }
-          const entry = pooledMap.get(rawName) || {
-            count: 0,
-            hasOAuth: false,
-            hasOfficialApi: false,
-            hasCustomApi: false,
-            hasHealthy: false,
-            hasNonAuthFailed: false,
-            singleLabel: conn.label || "",
-            singleModelId: cliModel,
-            singleRouteMeta: resolveModelOptionRoute("pin", cliModel, model)
-          };
-          entry.count += 1;
-          localAccountCountByModel.set(rawName, (localAccountCountByModel.get(rawName) || 0) + 1);
-          if (oauth) entry.hasOAuth = true;
-          if (officialApi) entry.hasOfficialApi = true;
-          if (customApi) entry.hasCustomApi = true;
-          if (healthyConn) entry.hasHealthy = true;
-          if (nonAuthFailedConn) entry.hasNonAuthFailed = true;
-          const pinRouteMeta = resolveModelOptionRoute("pin", cliModel, model);
-          if (entry.count === 1) {
-            entry.singleLabel = conn.label || "";
-            entry.singleModelId = cliModel;
-            entry.singleRouteMeta = pinRouteMeta;
-          }
-          pooledMap.set(rawName, entry);
-          pinnedCandidates.push({
-            rawName,
-            value: cliModel,
-            legacyId,
-            connLabel: conn.label || "",
-            releaseDate,
-            routeMeta: pinRouteMeta
-          });
-        }
-      }
-      const claudeApiModels = /* @__PURE__ */ new Set();
-      if (tool === "claude") {
-        const claudeApi = getClaudeApiInfo(snapshot);
-        if (claudeApi.active) {
-          for (const rawName of claudeApi.models) {
-            if (isNonChatUtilityModel(rawName)) continue;
-            claudeApiModels.add(rawName);
-            const rd = lookupReferenceReleaseDate(snapshot, rawName);
-            if (rd && !(releaseDateByDirectName.get(rawName) || "")) {
-              releaseDateByDirectName.set(rawName, rd);
-            }
-          }
-        }
-      }
-      const allDirectNames = [.../* @__PURE__ */ new Set([...pooledMap.keys(), ...claudeApiModels])].sort((a, b) => compareByReleaseDateThenName(
-        a,
-        releaseDateByDirectName.get(a) || "",
-        b,
-        releaseDateByDirectName.get(b) || ""
-      ));
-      const pooledItems = [];
-      const emittedIds = /* @__PURE__ */ new Set();
-      for (const name of allDirectNames) {
-        const hasClaudeApi = claudeApiModels.has(name);
-        const info = pooledMap.get(name);
-        if (hasClaudeApi) {
-          pooledItems.push({
-            value: name,
-            label: name + "（官方 API）",
-            displayName: name,
-            sourceBadge: "官方 API",
-            count: 1,
-            hasHealthy: true,
-            hasNonAuthFailed: true,
-            routeMeta: resolveModelOptionRoute("local", name)
-          });
-        }
-        if (info) {
-          if (hasClaudeApi) {
-            if (info.count > 1) {
-              pooledItems.push({
-                value: "pool/" + name,
-                label: name + "（自动轮换 " + info.count + " 个账号）",
-                displayName: name,
-                sourceBadge: "多号轮换",
-                searchExtra: "自动轮换 " + info.count + " 个账号",
-                count: info.count,
-                hasHealthy: info.hasHealthy,
-                hasNonAuthFailed: info.hasNonAuthFailed,
-                routeMeta: resolveModelOptionRoute("local", "pool/" + name)
-              });
-            } else if (info.singleModelId) {
-              const connTag = info.singleLabel || (info.hasOfficialApi ? "官方 API" : "自定义 API");
-              pooledItems.push({
-                value: info.singleModelId,
-                label: name + "（" + connTag + "）",
-                displayName: name,
-                sourceBadge: connTag,
-                count: 1,
-                hasHealthy: info.hasHealthy,
-                hasNonAuthFailed: info.hasNonAuthFailed,
-                routeMeta: info.singleRouteMeta || resolveModelOptionRoute("pin", info.singleModelId)
-              });
-              emittedIds.add(info.singleModelId);
-            }
-          } else {
-            let sourceBadge = "";
-            let searchExtra = "";
-            let label = name;
-            if (info.count > 1) {
-              sourceBadge = "多号轮换";
-              searchExtra = "自动轮换 " + info.count + " 个账号";
-              label = name + "（自动轮换 " + info.count + " 个账号）";
-            } else if (info.hasOfficialApi && !info.hasOAuth) {
-              sourceBadge = "官方 API";
-              searchExtra = info.singleLabel && info.singleLabel !== "官方 API" ? info.singleLabel : "";
-              label = name + "（官方 API）";
-            } else if (info.singleLabel) {
-              sourceBadge = info.singleLabel;
-              label = name + "（" + info.singleLabel + "）";
-            } else if (info.hasCustomApi && !info.hasOAuth) {
-              sourceBadge = "自定义 API";
-              label = name + "（自定义 API）";
-            }
-            pooledItems.push({
-              value: name,
-              label,
-              displayName: name,
-              sourceBadge,
-              searchExtra: searchExtra || void 0,
-              count: info.count,
-              hasHealthy: info.hasHealthy,
-              hasNonAuthFailed: info.hasNonAuthFailed,
-              routeMeta: resolveModelOptionRoute("local", name)
-            });
-          }
-        }
-      }
-      const filteredPinnedItems = [];
-      for (const candidate of pinnedCandidates) {
-        if (emittedIds.has(candidate.value)) continue;
-        const localCount = localAccountCountByModel.get(candidate.rawName) || 0;
-        if (localCount < 2) {
-          legacyIdMap.set(candidate.value, candidate.rawName);
-          if (candidate.legacyId) {
-            legacyIdMap.set(candidate.legacyId, candidate.rawName);
-          }
-          continue;
-        }
-        const sourceBadge = candidate.connLabel || "指定账号";
-        filteredPinnedItems.push({
-          value: candidate.value,
-          label: candidate.rawName + "（" + sourceBadge + " 指定账号）",
-          displayName: candidate.rawName,
-          sourceBadge,
-          releaseDate: candidate.releaseDate,
-          routeMeta: candidate.routeMeta
-        });
-      }
-      filteredPinnedItems.sort((a, b) => {
-        const cmp = compareByReleaseDateThenName(
-          a.displayName,
-          a.releaseDate || "",
-          b.displayName,
-          b.releaseDate || ""
-        );
-        return cmp !== 0 ? cmp : a.sourceBadge.localeCompare(b.sourceBadge);
-      });
-      const localBareToValue = /* @__PURE__ */ new Map();
-      for (const item of pooledItems) {
-        const bareKey = stripModelRoutePrefixes(item.displayName).toLowerCase();
-        if (bareKey && !localBareToValue.has(bareKey)) {
-          localBareToValue.set(bareKey, item.value);
-        }
-      }
-      const catSelfFreeRaw = [];
-      const catPaidRaw = [];
-      const selfFreeNameCounts = /* @__PURE__ */ new Map();
-      const paidNameCounts = /* @__PURE__ */ new Map();
-      for (const conn of connections) {
-        if (!isCatConn(conn) || conn.enabled === false) continue;
-        const catHealthy = (conn.pool_health?.status || "healthy") === "healthy";
-        for (const model of conn.models || []) {
-          if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model)) continue;
-          if (isNonChatUtilityModel(String(model.invoke_model || "")) || isNonChatUtilityModel(String(model.name || ""))) {
-            continue;
-          }
-          const legacyId = String(model.id || "").trim();
-          const cliModel = String(model.cli_model || legacyId).trim();
-          if (!cliModel) continue;
-          if (legacyId && legacyId !== cliModel) {
-            legacyIdMap.set(legacyId, cliModel);
-          }
-          const releaseDate = String(model.release_date || "").trim() || lookupReferenceReleaseDate(snapshot, model.name, model.invoke_model);
-          if (isCatSelfFree(model)) {
-            const displayName = String(model.invoke_model || model.name || "").trim();
-            if (!displayName) continue;
-            const bareKey = stripModelRoutePrefixes(
-              displayName || model.bare_model || cliModel
-            ).toLowerCase();
-            const localMatch = localBareToValue.get(bareKey);
-            if (localMatch) {
-              legacyIdMap.set(cliModel, localMatch);
-              if (legacyId) legacyIdMap.set(legacyId, localMatch);
-              continue;
-            }
-            selfFreeNameCounts.set(displayName, (selfFreeNameCounts.get(displayName) || 0) + 1);
-            catSelfFreeRaw.push({
-              value: cliModel,
-              displayName,
-              connLabel: conn.label || "CAT 平台",
-              hasHealthy: catHealthy,
-              releaseDate,
-              routeMeta: resolveModelOptionRoute("cat_my", cliModel, model)
-            });
-          } else {
-            const displayName = String(model.name || model.invoke_model || "").trim().replace(/^models\//, "");
-            if (!displayName) continue;
-            paidNameCounts.set(displayName, (paidNameCounts.get(displayName) || 0) + 1);
-            catPaidRaw.push({
-              value: cliModel,
-              displayName,
-              connLabel: conn.label || "CAT 平台",
-              hasHealthy: catHealthy,
-              releaseDate,
-              routeMeta: resolveModelOptionRoute("cat_paid", cliModel, model)
-            });
-          }
-        }
-      }
-      const catSelfFreeItems = catSelfFreeRaw.sort((a, b) => compareByReleaseDateThenName(
-        a.displayName,
-        a.releaseDate,
-        b.displayName,
-        b.releaseDate
-      )).map((item) => {
-        const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
-        const sourceBadge = dup ? item.connLabel : "自用";
-        return {
-          value: item.value,
-          hasHealthy: item.hasHealthy,
-          routeMeta: item.routeMeta,
-          displayName: item.displayName,
-          sourceBadge,
-          badgeTone: "free",
-          searchExtra: "云端自用 自用 不扣余额 my/ 远程访问 " + item.connLabel,
-          label: dup ? item.displayName + "（" + item.connLabel + " 云端自用）" : item.displayName + "（云端自用）"
-        };
-      });
-      const catPaidItems = catPaidRaw.sort((a, b) => compareByReleaseDateThenName(
-        a.displayName,
-        a.releaseDate,
-        b.displayName,
-        b.releaseDate
-      )).map((item) => {
-        const dup = (paidNameCounts.get(item.displayName) || 0) > 1;
-        const sourceBadge = dup ? item.connLabel : "按量";
-        return {
-          value: item.value,
-          hasHealthy: item.hasHealthy,
-          routeMeta: item.routeMeta,
-          displayName: item.displayName,
-          sourceBadge,
-          badgeTone: "paid",
-          searchExtra: "云端计费 按量 cat CAT 平台 按量计费 付费 " + item.connLabel,
-          label: dup ? item.displayName + "（" + item.connLabel + " 云端计费）" : item.displayName + "（云端计费）"
-        };
-      });
-      return {
-        stats: computeToolStats(snapshot, tool),
-        pooledItems,
-        catSelfFreeItems,
-        catPaidItems,
-        pinnedItems: filteredPinnedItems,
-        legacyIdMap
-      };
-    }
-    function formatCatCompactMicrosPrice(micros, currency = "USD") {
-      if (typeof micros !== "number" || !Number.isFinite(micros) || micros < 0) return null;
-      const cur = String(currency || "USD").trim().toUpperCase();
-      const sym = cur === "USD" ? "$" : cur === "CNY" || cur === "RMB" ? "¥" : "";
-      const suffix = sym ? "" : " " + cur;
-      const amount = micros / 1e6;
-      if (amount === 0) return sym + "0" + suffix;
-      const formatted = amount >= 1 ? amount.toFixed(2).replace(/\.00$/, "").replace(/(\.\d)0$/, "$1") : amount.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
-      return sym + formatted + suffix;
-    }
-    function findSelectedCatPaidRate(snapshot, tool, selectedValue) {
-      const val = String(selectedValue || "").trim();
-      if (!val || !snapshot) return "";
-      for (const conn of snapshot.connections || []) {
-        if (!isCatConn(conn) || conn.enabled === false) continue;
-        for (const model of conn.models || []) {
-          if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model) || isCatSelfFree(model)) continue;
-          const cliModel = String(model.cli_model || model.id || "").trim();
-          const legacyId = String(model.id || "").trim();
-          if (val !== cliModel && val !== legacyId) continue;
-          const cur = model.currency || "USD";
-          const inp = formatCatCompactMicrosPrice(model.ask_input_micros_per_m, cur);
-          const out = formatCatCompactMicrosPrice(model.ask_output_micros_per_m, cur);
-          if (inp && out) return inp + "/" + out + " /M";
-          return "";
-        }
-      }
-      return "";
-    }
+    });
+    dom.refreshTerminalsBtn.addEventListener("click", () => void loadTerminals(true));
+    actions.persistProjectDirToBackend = persistProjectDirToBackend;
+    actions.persistLauncherPrefs = persistLauncherPrefs;
+    actions.rememberRecentDir = rememberRecentDir;
+    actions.renderRecentDirs = renderRecentDirs;
+    actions.setStatus = setStatus;
+    actions.isEmbeddedTerminalSelected = isEmbeddedTerminalSelected;
+    actions.hasDetectedAvailableTerminal = hasDetectedAvailableTerminal;
+    actions.terminalDisplayName = terminalDisplayName;
+    actions.updatePrimaryButtonLabel = updatePrimaryButtonLabel;
+    actions.activeCliSpec = activeCliSpec;
+    actions.activeCliBin = activeCliBin;
+    actions.isActiveCliMissing = isActiveCliMissing;
+    actions.renderCliMissingCallout = renderCliMissingCallout;
+    actions.setTerminalDefaultProxy = setTerminalDefaultProxy;
+    actions.refreshEmbeddedProxyStatus = refreshEmbeddedProxyStatus;
+    actions.resolveLaunchProxyEnabled = resolveLaunchProxyEnabled;
+    actions.updateRemoteModeUi = updateRemoteModeUi;
+    actions.updateActionButtons = updateActionButtons;
+    actions.renderTerminalPills = renderTerminalPills;
+    actions.selectTerminal = selectTerminal;
+    actions.loadTerminals = loadTerminals;
+    actions.syncSkipPermissionsUi = syncSkipPermissionsUi;
+    actions.setSkipPermissions = setSkipPermissions;
+  }
+
+  // launcher/picker.ts
+  function registerPicker(ctx) {
+    const { dom, state, actions } = ctx;
     function renderModelHintLine(stats, _pooledItems) {
-      modelHint.replaceChildren();
+      dom.modelHint.replaceChildren();
       const manageLink = document.createElement("button");
       manageLink.type = "button";
       manageLink.className = "launcher-pool-link";
       manageLink.textContent = "管理来源 ›";
       manageLink.addEventListener("click", () => {
-        openModelConfig(false);
+        actions.openModelConfig(false);
       });
       let warnTone = null;
       let warnText = "";
-      if (!latestSnapshot || stats.total === 0) {
+      if (!state.latestSnapshot || stats.total === 0) {
         warnTone = "warn";
         warnText = "未配置模型";
-      } else if (stalePaidFallback) {
+      } else if (state.stalePaidFallback) {
         warnTone = "warn";
         warnText = "原模型离线";
       } else if (stats.enabled === 0) {
@@ -2245,120 +1901,120 @@
         badge.className = "launcher-pool-badge";
         badge.dataset.tone = warnTone;
         badge.textContent = warnText;
-        modelHint.append(badge);
+        dom.modelHint.append(badge);
       }
-      const paidRate = !stalePaidFallback ? findSelectedCatPaidRate(latestSnapshot, activeTool, modelSelect.value) : "";
+      const paidRate = !state.stalePaidFallback ? findSelectedCatPaidRate(state.latestSnapshot, state.activeTool, dom.modelSelect.value) : "";
       if (paidRate) {
         const rateEl = document.createElement("span");
         rateEl.className = "launcher-rate-pill";
         rateEl.textContent = paidRate;
         rateEl.title = "CAT 平台按量计费单价（输入 / 输出 每百万 Token）";
-        modelHint.append(rateEl);
+        dom.modelHint.append(rateEl);
       }
-      modelHint.append(manageLink);
+      dom.modelHint.append(manageLink);
     }
     function syncEmptyCatShortcut(showEmpty) {
-      if (!emptyCatBtn) return;
+      if (!dom.emptyCatBtn) return;
       if (!showEmpty) {
-        emptyCatBtn.hidden = true;
+        dom.emptyCatBtn.hidden = true;
         return;
       }
-      const hasCatConn = (latestSnapshot?.connections || []).some(isCatConn);
-      const catBound = Boolean(callbacks.hasCatBuyerKey?.()) || hasCatConn;
-      emptyCatBtn.hidden = hasAnyToolAccount || catBound || typeof callbacks.openCatKeySettings !== "function";
+      const hasCatConn = (state.latestSnapshot?.connections || []).some(isCatConn);
+      const catBound = Boolean(state.callbacks.hasCatBuyerKey?.()) || hasCatConn;
+      dom.emptyCatBtn.hidden = state.hasAnyToolAccount || catBound || typeof state.callbacks.openCatKeySettings !== "function";
     }
     function modelPickerOptions() {
-      if (!modelPickerResults) return [];
-      return [...modelPickerResults.querySelectorAll(".launcher-model-option")];
+      if (!dom.modelPickerResults) return [];
+      return [...dom.modelPickerResults.querySelectorAll(".launcher-model-option")];
     }
     function setModelPickerActiveIndex(nextIndex, scrollIntoView = true) {
-      if (!modelPickerSearch) return;
+      if (!dom.modelPickerSearch) return;
       const options = modelPickerOptions();
       if (!options.length) {
-        modelPickerActiveIndex = -1;
-        modelPickerSearch.removeAttribute("aria-activedescendant");
+        state.modelPickerActiveIndex = -1;
+        dom.modelPickerSearch.removeAttribute("aria-activedescendant");
         return;
       }
       const clamped = (nextIndex % options.length + options.length) % options.length;
-      modelPickerActiveIndex = clamped;
+      state.modelPickerActiveIndex = clamped;
       for (let i = 0; i < options.length; i++) {
         options[i].toggleAttribute("data-active", i === clamped);
       }
       const activeOption = options[clamped];
-      modelPickerSearch.setAttribute("aria-activedescendant", activeOption.id);
+      dom.modelPickerSearch.setAttribute("aria-activedescendant", activeOption.id);
       if (scrollIntoView) activeOption.scrollIntoView({ block: "nearest" });
     }
     function sizeModelPickerPanel() {
-      if (!modelPickerPanel || !modelPickerTrigger || !modelPickerResults || modelPickerPanel.hidden) return;
-      const triggerRect = modelPickerTrigger.getBoundingClientRect();
+      if (!dom.modelPickerPanel || !dom.modelPickerTrigger || !dom.modelPickerResults || dom.modelPickerPanel.hidden) return;
+      const triggerRect = dom.modelPickerTrigger.getBoundingClientRect();
       const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
       if (!viewportH || !triggerRect.top && !triggerRect.bottom) return;
       const spaceBelow = Math.floor(viewportH - triggerRect.bottom - 16);
       const spaceAbove = Math.floor(triggerRect.top - 16);
       const openAbove = spaceBelow < 200 && spaceAbove > spaceBelow;
-      modelPickerPanel.dataset.placement = openAbove ? "top" : "bottom";
+      dom.modelPickerPanel.dataset.placement = openAbove ? "top" : "bottom";
       const availableSpace = openAbove ? spaceAbove : spaceBelow;
       const chromeHeight = 56;
       const maxHeight = Math.max(96, Math.min(420, availableSpace - chromeHeight));
-      modelPickerResults.style.maxHeight = maxHeight + "px";
+      dom.modelPickerResults.style.maxHeight = maxHeight + "px";
     }
     function closeModelPicker(restoreFocus = false) {
-      if (!modelPickerPanel || !modelPickerTrigger || !modelPickerResults || !modelPickerSearch) return;
-      const wasOpen = !modelPickerPanel.hidden;
-      modelPickerPanel.hidden = true;
-      delete modelPickerPanel.dataset.placement;
-      modelPickerResults.style.maxHeight = "";
-      modelPickerTrigger.setAttribute("aria-expanded", "false");
-      modelPickerSearch.removeAttribute("aria-activedescendant");
-      modelPickerActiveIndex = -1;
-      if (wasOpen && restoreFocus && !modelPickerTrigger.disabled) {
-        modelPickerTrigger.focus({ preventScroll: true });
+      if (!dom.modelPickerPanel || !dom.modelPickerTrigger || !dom.modelPickerResults || !dom.modelPickerSearch) return;
+      const wasOpen = !dom.modelPickerPanel.hidden;
+      dom.modelPickerPanel.hidden = true;
+      delete dom.modelPickerPanel.dataset.placement;
+      dom.modelPickerResults.style.maxHeight = "";
+      dom.modelPickerTrigger.setAttribute("aria-expanded", "false");
+      dom.modelPickerSearch.removeAttribute("aria-activedescendant");
+      state.modelPickerActiveIndex = -1;
+      if (wasOpen && restoreFocus && !dom.modelPickerTrigger.disabled) {
+        dom.modelPickerTrigger.focus({ preventScroll: true });
       }
     }
     function syncModelPickerTrigger() {
-      if (!modelPickerTrigger || !modelPickerTriggerName || !modelPickerTriggerSource) return;
-      const currentVal = modelSelect.value;
-      if (stalePaidFallback && !currentVal) {
-        modelPickerTriggerName.textContent = "原模型已离线，请重新选择";
-        modelPickerTriggerName.dataset.auto = "true";
-        modelPickerTriggerSource.textContent = "";
-        modelPickerTriggerSource.hidden = true;
-        delete modelPickerTriggerSource.dataset.tone;
-        modelPickerTrigger.dataset.stale = "true";
-        modelPickerTrigger.title = "原模型已离线，请重新选择";
+      if (!dom.modelPickerTrigger || !dom.modelPickerTriggerName || !dom.modelPickerTriggerSource) return;
+      const currentVal = dom.modelSelect.value;
+      if (state.stalePaidFallback && !currentVal) {
+        dom.modelPickerTriggerName.textContent = "原模型已离线，请重新选择";
+        dom.modelPickerTriggerName.dataset.auto = "true";
+        dom.modelPickerTriggerSource.textContent = "";
+        dom.modelPickerTriggerSource.hidden = true;
+        delete dom.modelPickerTriggerSource.dataset.tone;
+        dom.modelPickerTrigger.dataset.stale = "true";
+        dom.modelPickerTrigger.title = "原模型已离线，请重新选择";
         return;
       }
-      delete modelPickerTrigger.dataset.stale;
-      const item = pickerItemsByValue.get(currentVal);
+      delete dom.modelPickerTrigger.dataset.stale;
+      const item = state.pickerItemsByValue.get(currentVal);
       if (item) {
-        modelPickerTriggerName.textContent = item.displayName;
+        dom.modelPickerTriggerName.textContent = item.displayName;
         if (item.isAuto) {
-          modelPickerTriggerName.dataset.auto = "true";
+          dom.modelPickerTriggerName.dataset.auto = "true";
         } else {
-          delete modelPickerTriggerName.dataset.auto;
+          delete dom.modelPickerTriggerName.dataset.auto;
         }
         if (item.sourceBadge) {
-          modelPickerTriggerSource.textContent = item.sourceBadge;
-          modelPickerTriggerSource.hidden = false;
-          if (item.badgeTone) modelPickerTriggerSource.dataset.tone = item.badgeTone;
-          else delete modelPickerTriggerSource.dataset.tone;
-          modelPickerTrigger.title = item.displayName + " " + item.sourceBadge;
+          dom.modelPickerTriggerSource.textContent = item.sourceBadge;
+          dom.modelPickerTriggerSource.hidden = false;
+          if (item.badgeTone) dom.modelPickerTriggerSource.dataset.tone = item.badgeTone;
+          else delete dom.modelPickerTriggerSource.dataset.tone;
+          dom.modelPickerTrigger.title = item.displayName + " " + item.sourceBadge;
         } else {
-          modelPickerTriggerSource.textContent = "";
-          modelPickerTriggerSource.hidden = true;
-          delete modelPickerTriggerSource.dataset.tone;
-          modelPickerTrigger.title = item.displayName;
+          dom.modelPickerTriggerSource.textContent = "";
+          dom.modelPickerTriggerSource.hidden = true;
+          delete dom.modelPickerTriggerSource.dataset.tone;
+          dom.modelPickerTrigger.title = item.displayName;
         }
         return;
       }
-      const autoLabel = "自动（使用 " + toolLabel() + " 默认模型）";
-      modelPickerTriggerName.textContent = currentVal || autoLabel;
-      if (!currentVal) modelPickerTriggerName.dataset.auto = "true";
-      else delete modelPickerTriggerName.dataset.auto;
-      modelPickerTriggerSource.textContent = "";
-      modelPickerTriggerSource.hidden = true;
-      delete modelPickerTriggerSource.dataset.tone;
-      modelPickerTrigger.title = currentVal || autoLabel;
+      const autoLabel = "自动（使用 " + actions.toolLabel() + " 默认模型）";
+      dom.modelPickerTriggerName.textContent = currentVal || autoLabel;
+      if (!currentVal) dom.modelPickerTriggerName.dataset.auto = "true";
+      else delete dom.modelPickerTriggerName.dataset.auto;
+      dom.modelPickerTriggerSource.textContent = "";
+      dom.modelPickerTriggerSource.hidden = true;
+      delete dom.modelPickerTriggerSource.dataset.tone;
+      dom.modelPickerTrigger.title = currentVal || autoLabel;
     }
     function renderModelPickerOption(item, optionSeq, isSelected) {
       const btn = document.createElement("button");
@@ -2392,13 +2048,13 @@
       return btn;
     }
     function refreshModelPicker(preferSelected = false) {
-      if (!modelPickerPanel || !modelPickerSearch || !modelPickerResults || modelPickerPanel.hidden) return;
-      const prevActiveBtn = preferSelected ? null : modelPickerOptions()[modelPickerActiveIndex] ?? null;
+      if (!dom.modelPickerPanel || !dom.modelPickerSearch || !dom.modelPickerResults || dom.modelPickerPanel.hidden) return;
+      const prevActiveBtn = preferSelected ? null : modelPickerOptions()[state.modelPickerActiveIndex] ?? null;
       const hasPrevActive = Boolean(prevActiveBtn && prevActiveBtn.dataset.value !== void 0);
       const prevActiveVal = hasPrevActive ? prevActiveBtn?.dataset.value ?? "" : "";
-      const rawQuery = modelPickerSearch.value.trim().toLowerCase();
+      const rawQuery = dom.modelPickerSearch.value.trim().toLowerCase();
       const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
-      const selectedVal = stalePaidFallback && !modelSelect.value ? null : modelSelect.value;
+      const selectedVal = state.stalePaidFallback && !dom.modelSelect.value ? null : dom.modelSelect.value;
       const matchesTokens = (item) => {
         if (!tokens.length) return true;
         const haystack = [
@@ -2414,17 +2070,17 @@
       let optionSeq = 0;
       let selectedOptionIndex = -1;
       let preservedActiveIndex = -1;
-      if (pickerAutoItem && matchesTokens(pickerAutoItem)) {
+      if (state.pickerAutoItem && matchesTokens(state.pickerAutoItem)) {
         const isSelected = selectedVal === "";
         if (isSelected) selectedOptionIndex = optionSeq;
         if (hasPrevActive && prevActiveVal === "") preservedActiveIndex = optionSeq;
         const autoWrap = document.createElement("div");
         autoWrap.className = "launcher-model-group launcher-model-group-auto";
-        autoWrap.append(renderModelPickerOption(pickerAutoItem, optionSeq, isSelected));
+        autoWrap.append(renderModelPickerOption(state.pickerAutoItem, optionSeq, isSelected));
         optionSeq += 1;
         content.append(autoWrap);
       }
-      for (const groupSpec of pickerGroups) {
+      for (const groupSpec of state.pickerGroups) {
         const matched = groupSpec.items.filter(matchesTokens);
         if (!matched.length) continue;
         const groupEl = document.createElement("div");
@@ -2455,7 +2111,7 @@
         empty.textContent = "未找到匹配的模型";
         content.append(empty);
       }
-      modelPickerResults.replaceChildren(content);
+      dom.modelPickerResults.replaceChildren(content);
       sizeModelPickerPanel();
       if (!optionSeq) {
         setModelPickerActiveIndex(-1, false);
@@ -2465,37 +2121,37 @@
       setModelPickerActiveIndex(targetIdx, preferSelected);
     }
     function openModelPicker() {
-      if (!modelPickerPanel || !modelPickerTrigger || !modelPickerSearch || modelPickerTrigger.disabled) return;
-      if (!modelPickerPanel.hidden) {
+      if (!dom.modelPickerPanel || !dom.modelPickerTrigger || !dom.modelPickerSearch || dom.modelPickerTrigger.disabled) return;
+      if (!dom.modelPickerPanel.hidden) {
         closeModelPicker(true);
         return;
       }
-      modelPickerSearch.value = "";
-      modelPickerPanel.hidden = false;
-      modelPickerTrigger.setAttribute("aria-expanded", "true");
+      dom.modelPickerSearch.value = "";
+      dom.modelPickerPanel.hidden = false;
+      dom.modelPickerTrigger.setAttribute("aria-expanded", "true");
       refreshModelPicker(true);
-      modelPickerSearch.focus({ preventScroll: true });
+      dom.modelPickerSearch.focus({ preventScroll: true });
     }
     function handleModelSelectionChanged() {
-      if (modelSelect.value.trim()) {
-        stalePaidFallback = false;
-        const staleOpt = modelSelect.querySelector('option[data-stale-placeholder="true"]');
+      if (dom.modelSelect.value.trim()) {
+        state.stalePaidFallback = false;
+        const staleOpt = dom.modelSelect.querySelector('option[data-stale-placeholder="true"]');
         if (staleOpt) staleOpt.remove();
       }
       syncModelPickerTrigger();
-      renderModelHintLine(latestAccountStats, latestPooledItems);
-      userPickedModelTools.add(activeTool);
-      const persistedVal = modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : "");
-      persistLauncherPrefs({
-        tool: activeTool,
+      renderModelHintLine(state.latestAccountStats, state.latestPooledItems);
+      state.userPickedModelTools.add(state.activeTool);
+      const persistedVal = dom.modelSelect.value || (state.allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : "");
+      actions.persistLauncherPrefs({
+        tool: state.activeTool,
         model: persistedVal,
-        last_tool: activeTool
+        last_tool: state.activeTool
       });
-      invalidatePlan();
-      if (isRemoteTarget() || projectDirInput.value.trim()) void refreshPreview();
+      actions.invalidatePlan();
+      if (actions.isRemoteTarget() || dom.projectDirInput.value.trim()) void actions.refreshPreview();
     }
     function selectModelPickerValue(nextVal) {
-      modelSelect.value = nextVal;
+      dom.modelSelect.value = nextVal;
       handleModelSelectionChanged();
       closeModelPicker(true);
     }
@@ -2507,36 +2163,36 @@
         catPaidItems,
         pinnedItems,
         legacyIdMap
-      } = buildModelGroups(latestSnapshot, activeTool);
-      latestAccountStats = stats;
-      latestPooledItems = pooledItems;
-      hasAnyToolAccount = stats.total > 0;
-      hasUsableAccount = stats.enabled > 0;
+      } = buildModelGroups(state.latestSnapshot, state.activeTool);
+      state.latestAccountStats = stats;
+      state.latestPooledItems = pooledItems;
+      state.hasAnyToolAccount = stats.total > 0;
+      state.hasUsableAccount = stats.enabled > 0;
       const nextSignature = JSON.stringify([
-        activeTool,
+        state.activeTool,
         stats,
         pooledItems,
         catSelfFreeItems,
         catPaidItems,
         pinnedItems
       ]);
-      if (!force && nextSignature === modelSignature) {
-        syncEmptyCatShortcut(Boolean(latestSnapshot) && !hasUsableAccount);
+      if (!force && nextSignature === state.modelSignature) {
+        syncEmptyCatShortcut(Boolean(state.latestSnapshot) && !state.hasUsableAccount);
         syncModelPickerTrigger();
         renderModelHintLine(stats, pooledItems);
-        updateActionButtons();
+        actions.updateActionButtons();
         return;
       }
-      modelSignature = nextSignature;
-      const storageKey = STORAGE_MODEL_PREFIX + activeTool;
-      const previous = force ? null : modelSelect.value;
-      const saved = rememberedModels[activeTool] || readStorage(storageKey);
+      state.modelSignature = nextSignature;
+      const storageKey = STORAGE_MODEL_PREFIX + state.activeTool;
+      const previous = force ? null : dom.modelSelect.value;
+      const saved = state.rememberedModels[state.activeTool] || readStorage(storageKey);
       const hadPriorSelection = Boolean(previous) || Boolean(saved);
       const allValues = /* @__PURE__ */ new Set();
       const hasCatModels = catSelfFreeItems.length > 0 || catPaidItems.length > 0;
       const includeAuto = pooledItems.length > 0 || !hasCatModels;
-      allowEmptyAutoModel = includeAuto;
-      stalePaidFallback = false;
+      state.allowEmptyAutoModel = includeAuto;
+      state.stalePaidFallback = false;
       const makeModelOption = (item) => {
         const opt = new Option(item.label, item.value);
         if (item.routeMeta) {
@@ -2550,7 +2206,7 @@
       };
       const nextPickerGroups = [];
       const nextItemsByValue = /* @__PURE__ */ new Map();
-      const autoLabel = "自动（使用 " + toolLabel() + " 默认模型）";
+      const autoLabel = "自动（使用 " + actions.toolLabel() + " 默认模型）";
       const fragment = document.createDocumentFragment();
       if (includeAuto) {
         allValues.add("");
@@ -2560,13 +2216,13 @@
           displayName: autoLabel,
           sourceBadge: "",
           groupLabel: "",
-          searchExtra: "自动 auto default " + toolLabel(),
+          searchExtra: "自动 auto default " + actions.toolLabel(),
           isAuto: true
         };
-        pickerAutoItem = autoItem;
+        state.pickerAutoItem = autoItem;
         nextItemsByValue.set("", autoItem);
       } else {
-        pickerAutoItem = null;
+        state.pickerAutoItem = null;
       }
       if (pooledItems.length) {
         const group = document.createElement("optgroup");
@@ -2654,483 +2310,131 @@
         nextPickerGroups.push({ label: groupLabel, items: pickerItems });
         fragment.append(group);
       }
-      pickerGroups = nextPickerGroups;
-      pickerItemsByValue = nextItemsByValue;
-      modelSelect.replaceChildren(fragment);
+      state.pickerGroups = nextPickerGroups;
+      state.pickerItemsByValue = nextItemsByValue;
+      dom.modelSelect.replaceChildren(fragment);
       const firstHealthyPooled = pooledItems.find((item) => item.hasHealthy);
       const firstHealthyCatSelfFree = catSelfFreeItems.find((item) => item.hasHealthy) || catSelfFreeItems[0];
       const firstFallbackPooled = pooledItems.find((item) => item.hasNonAuthFailed) || pooledItems[0];
       const migratedPrevious = previous && !allValues.has(previous) ? legacyIdMap.get(previous) || previous : previous;
       const migratedSaved = saved && saved !== AUTO_MODEL_SENTINEL && !allValues.has(saved) ? legacyIdMap.get(saved) || saved : saved;
       if (migratedPrevious && allValues.has(migratedPrevious)) {
-        modelSelect.value = migratedPrevious;
+        dom.modelSelect.value = migratedPrevious;
         if (migratedPrevious !== previous) {
-          persistLauncherPrefs({ tool: activeTool, model: migratedPrevious });
+          actions.persistLauncherPrefs({ tool: state.activeTool, model: migratedPrevious });
         }
       } else if (saved === AUTO_MODEL_SENTINEL && includeAuto && allValues.has("")) {
-        modelSelect.value = "";
+        dom.modelSelect.value = "";
       } else if (migratedSaved && migratedSaved !== AUTO_MODEL_SENTINEL && allValues.has(migratedSaved)) {
-        modelSelect.value = migratedSaved;
+        dom.modelSelect.value = migratedSaved;
         if (migratedSaved !== saved) {
-          persistLauncherPrefs({ tool: activeTool, model: migratedSaved });
+          actions.persistLauncherPrefs({ tool: state.activeTool, model: migratedSaved });
         }
       } else if (firstHealthyPooled) {
-        modelSelect.value = firstHealthyPooled.value;
+        dom.modelSelect.value = firstHealthyPooled.value;
       } else if (firstHealthyCatSelfFree) {
-        modelSelect.value = firstHealthyCatSelfFree.value;
+        dom.modelSelect.value = firstHealthyCatSelfFree.value;
       } else if (firstFallbackPooled) {
-        modelSelect.value = firstFallbackPooled.value;
+        dom.modelSelect.value = firstFallbackPooled.value;
       } else if (pinnedItems.length) {
-        modelSelect.value = pinnedItems[0].value;
+        dom.modelSelect.value = pinnedItems[0].value;
       } else if (catPaidItems.length) {
         if (hadPriorSelection) {
           const placeholder = new Option("原模型已离线，请重新选择", "");
           placeholder.disabled = true;
           placeholder.dataset.stalePlaceholder = "true";
-          modelSelect.insertBefore(placeholder, modelSelect.firstChild);
-          modelSelect.value = "";
-          stalePaidFallback = true;
+          dom.modelSelect.insertBefore(placeholder, dom.modelSelect.firstChild);
+          dom.modelSelect.value = "";
+          state.stalePaidFallback = true;
         } else {
           const firstHealthyCatPaid = catPaidItems.find((item) => item.hasHealthy) || catPaidItems[0];
           if (firstHealthyCatPaid) {
-            modelSelect.value = firstHealthyCatPaid.value;
+            dom.modelSelect.value = firstHealthyCatPaid.value;
           }
         }
       } else {
-        modelSelect.value = "";
+        dom.modelSelect.value = "";
       }
-      const showEmpty = Boolean(latestSnapshot) && !hasUsableAccount;
-      emptyCta.hidden = !showEmpty;
+      const showEmpty = Boolean(state.latestSnapshot) && !state.hasUsableAccount;
+      dom.emptyCta.hidden = !showEmpty;
       if (showEmpty) {
-        if (hasAnyToolAccount) {
-          emptyText.textContent = toolLabel() + " 的来源已停用或暂停，启用后即可启动";
-          emptyBtn.textContent = "启用来源 →";
-        } else if (activeTool === "claude") {
-          emptyText.textContent = "暂无可用于 Claude Code 的模型";
-          emptyBtn.textContent = "添加来源 →";
-        } else if (activeTool === "codex") {
-          emptyText.textContent = "暂无可用于 Codex 的模型";
-          emptyBtn.textContent = "添加来源 →";
+        if (state.hasAnyToolAccount) {
+          dom.emptyText.textContent = actions.toolLabel() + " 的来源已停用或暂停，启用后即可启动";
+          dom.emptyBtn.textContent = "启用来源 →";
+        } else if (state.activeTool === "claude") {
+          dom.emptyText.textContent = "暂无可用于 Claude Code 的模型";
+          dom.emptyBtn.textContent = "添加来源 →";
+        } else if (state.activeTool === "codex") {
+          dom.emptyText.textContent = "暂无可用于 Codex 的模型";
+          dom.emptyBtn.textContent = "添加来源 →";
         } else {
-          emptyText.textContent = "暂无可用于 Antigravity 的模型";
-          emptyBtn.textContent = "添加来源 →";
+          dom.emptyText.textContent = "暂无可用于 Antigravity 的模型";
+          dom.emptyBtn.textContent = "添加来源 →";
         }
       }
       syncEmptyCatShortcut(showEmpty);
       syncModelPickerTrigger();
-      if (modelPickerPanel && !modelPickerPanel.hidden) {
+      if (dom.modelPickerPanel && !dom.modelPickerPanel.hidden) {
         refreshModelPicker(false);
       }
       renderModelHintLine(stats, pooledItems);
-      updateActionButtons();
-      if (isRemoteTarget()) {
-        void refreshPreview({ preserveValid: true });
-      } else if (projectDirInput.value.trim()) {
-        if (!lastValidPlan && !previewLoading) {
-          void refreshPreview({ preserveValid: true });
-        } else if (lastPreviewPayloadKey !== currentPreviewKey()) {
-          schedulePreview(60, { preserveValid: true });
+      actions.updateActionButtons();
+      if (actions.isRemoteTarget()) {
+        void actions.refreshPreview({ preserveValid: true });
+      } else if (dom.projectDirInput.value.trim()) {
+        if (!state.lastValidPlan && !state.previewLoading) {
+          void actions.refreshPreview({ preserveValid: true });
+        } else if (state.lastPreviewPayloadKey !== actions.currentPreviewKey()) {
+          actions.schedulePreview(60, { preserveValid: true });
         }
       }
     }
-    function maybePrewarmLauncher() {
-      if (launcherPrewarmed || !api || !latestSnapshot) return;
-      launcherPrewarmed = true;
-      if (!isRemoteTarget()) {
-        if (!terminalsLoaded && !loadingTerminals) {
-          void loadTerminals(false, { silent: true });
-        }
-        void refreshEmbeddedProxyStatus();
-      }
-      if (isRemoteTarget() || projectDirInput.value.trim()) {
-        if (!lastValidPlan && !previewLoading) {
-          void refreshPreview({ preserveValid: true });
-        }
-      }
-    }
-    function sync(snapshot) {
-      const wasRemote = isRemoteTarget();
-      const nextSnapshot = snapshot;
-      latestSnapshot = nextSnapshot;
-      if (nextSnapshot && Object.prototype.hasOwnProperty.call(nextSnapshot, "non_chat_filters")) {
-        setActiveNonChatFilters(nextSnapshot.non_chat_filters);
-      }
-      if (!smartDefaultApplied && !userPickedTool && nextSnapshot) {
-        const strictlyHealthyTool = VALID_TOOLS.find((tool) => computeToolStats(nextSnapshot, tool).healthy > 0);
-        const readyTool = strictlyHealthyTool || VALID_TOOLS.find((tool) => {
-          const st = computeToolStats(nextSnapshot, tool);
-          return st.enabled > 0 && !(st.healthy === 0 && st.cooling === 0 && st.authFailed > 0);
-        });
-        if (readyTool) {
-          smartDefaultApplied = true;
-          if (readyTool !== activeTool) {
-            setActiveTool(readyTool, { persist: false });
-            maybePrewarmLauncher();
-            return;
-          }
-        }
-      }
-      syncModelsForTool(false);
-      if (wasRemote !== isRemoteTarget()) {
-        void refreshPreview({ preserveValid: true });
-      }
-      maybePrewarmLauncher();
-    }
-    function setActiveTool(tool, opts = {}) {
-      const next = normalizeToolId(tool) || "agy";
-      if (opts.persist !== false) {
-        persistLauncherPrefs({ last_tool: next });
-      }
-      if (next === activeTool) return;
-      closeModelPicker(false);
-      activeTool = next;
-      for (const btn of toolSwitcher.querySelectorAll("button[data-tool]")) {
-        btn.setAttribute("aria-pressed", String(btn.dataset.tool === activeTool));
-      }
-      invalidatePlan();
-      syncModelsForTool(true);
-      if (isRemoteTarget() || projectDirInput.value.trim()) {
-        void refreshPreview();
-      }
-    }
-    async function copyShellCommand() {
-      if (!api || copying) return;
-      if (!isAccountReady()) {
-        setStatus(
-          isAllAuthFailed() ? "所有已启用模型来源均需重新授权" : "请先配置并启用至少一个 " + toolLabel() + " 模型来源",
-          "error"
-        );
-        return;
-      }
-      if (isModelSelectionMissing()) {
-        setStatus(
-          stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型",
-          "error"
-        );
-        (modelPickerTrigger || modelSelect).focus();
-        return;
-      }
-      const remote = isRemoteTarget();
-      const dir = projectDirInput.value.trim();
-      if (!remote && !dir) {
-        setStatus("请先输入项目目录", "error");
-        projectDirInput.focus();
-        return;
-      }
-      copying = true;
-      updateActionButtons();
-      const payload = buildPayload();
-      try {
-        let copied = false;
-        if (remote) {
-          const { key } = await api("/api/local-key");
-          if (!key) throw new Error("无法读取本地网关密钥");
-          const command = buildRemoteShellCommand(key);
-          await navigator.clipboard.writeText(command);
-          copied = true;
-        } else {
-          if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
-            try {
-              const blobPromise = api(endpointBase() + "/preview", payload).then((plan) => {
-                if (!plan?.shell_command) throw new Error("未能生成启动命令");
-                return new Blob([plan.shell_command], { type: "text/plain" });
-              });
-              await navigator.clipboard.write([new ClipboardItem({ "text/plain": blobPromise })]);
-              copied = true;
-            } catch {
-            }
-          }
-          if (!copied) {
-            const plan = await api(endpointBase() + "/preview", payload);
-            if (!plan?.shell_command) throw new Error("未能生成启动命令");
-            await navigator.clipboard.writeText(plan.shell_command);
-          }
-        }
-        if (dir) rememberRecentDir(dir);
-        const msg = "已复制，可直接粘贴到终端回车";
-        setStatus(msg, "ok");
-        window.clearTimeout(copyTimer);
-        copyBtn.dataset.copied = "true";
-        copyBtn.replaceChildren(document.createTextNode("已复制"));
-        window.modelcatVisuals?.setIcon?.(copyBtn, "check");
-        if (inlineCopyBtn) {
-          inlineCopyBtn.dataset.copied = "true";
-          window.modelcatVisuals?.setIcon?.(inlineCopyBtn, "check");
-        }
-        copyTimer = window.setTimeout(() => {
-          delete copyBtn.dataset.copied;
-          copyBtn.replaceChildren(document.createTextNode("复制命令"));
-          window.modelcatVisuals?.setIcon?.(copyBtn, "copy");
-          if (inlineCopyBtn) {
-            delete inlineCopyBtn.dataset.copied;
-            window.modelcatVisuals?.setIcon?.(inlineCopyBtn, "copy");
-          }
-        }, 2200);
-      } catch (error) {
-        const msg = "复制失败：" + errorMessage(error);
-        setStatus(msg, "error");
-        notify(msg);
-      } finally {
-        copying = false;
-        updateActionButtons();
-      }
-    }
-    async function launchTerminal() {
-      if (!api || launching || isRemoteTarget()) return;
-      if (!isAccountReady()) {
-        setStatus(
-          isAllAuthFailed() ? "所有已启用模型来源均需重新授权" : "请先配置并启用至少一个 " + toolLabel() + " 模型来源",
-          "error"
-        );
-        return;
-      }
-      if (isModelSelectionMissing()) {
-        setStatus(
-          stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型",
-          "error"
-        );
-        (modelPickerTrigger || modelSelect).focus();
-        return;
-      }
-      if (isActiveCliMissing()) {
-        setStatus(`本机未检测到 ${activeCliBin()} 命令，请先安装后点击重新检测`, "error");
-        return;
-      }
-      if (!hasDetectedAvailableTerminal()) {
-        setStatus(terminalsError || "未检测到可用本机终端，请点击刷新重试", "error");
-        return;
-      }
-      const dir = projectDirInput.value.trim();
-      if (!dir) {
-        setStatus("请先输入项目目录", "error");
-        projectDirInput.focus();
-        return;
-      }
-      const launchSnapshot = {
-        tool: activeTool,
-        label: toolLabel(),
-        model: modelSelect.value || "",
-        allowEmptyAuto: allowEmptyAutoModel,
-        terminal: selectedTerminal,
-        embedded: isEmbeddedTerminalSelected(),
-        crossPoolAuto: isCrossPoolAutoEffective(),
-        skipPermissions,
-        endpoint: endpointBase(),
-        payload: buildPayload()
-      };
-      launching = true;
-      updateActionButtons();
-      if (launchSnapshot.embedded) {
-        setStatus("正在内置终端中启动 " + launchSnapshot.label + "…");
-        try {
-          const initialTermSize = window.modelcatTerminal?.estimateSize?.() || { cols: 120, rows: 36 };
-          const useProxy = await resolveLaunchProxyEnabled();
-          let session;
-          try {
-            session = await api("/api/terminal/sessions", {
-              tool: launchSnapshot.tool,
-              cwd: dir,
-              model_id: launchSnapshot.model || null,
-              cross_pool_auto: launchSnapshot.crossPoolAuto,
-              proxy_enabled: useProxy,
-              skip_permissions: launchSnapshot.skipPermissions,
-              cols: initialTermSize.cols,
-              rows: initialTermSize.rows
-            });
-          } catch (proxyErr) {
-            if (useProxy && isProxyUnavailableApiError(proxyErr)) {
-              embeddedProxyStatus = {
-                available: false,
-                egress_reason: asApiError(proxyErr).egress_reason || "unavailable",
-                note: errorMessage(proxyErr)
-              };
-              session = await api("/api/terminal/sessions", {
-                tool: launchSnapshot.tool,
-                cwd: dir,
-                model_id: launchSnapshot.model || null,
-                cross_pool_auto: launchSnapshot.crossPoolAuto,
-                proxy_enabled: false,
-                skip_permissions: launchSnapshot.skipPermissions,
-                cols: initialTermSize.cols,
-                rows: initialTermSize.rows
-              });
-              notify("固定出口暂不可用，已使用本机直连打开终端");
-            } else {
-              throw proxyErr;
-            }
-          }
-          rememberRecentDir(dir);
-          persistLauncherPrefs({
-            tool: launchSnapshot.tool,
-            model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ""),
-            last_tool: launchSnapshot.tool
-          });
-          const msg = "已在内置终端中启动 " + launchSnapshot.label;
-          setStatus(msg, "ok");
-          callbacks.openEmbeddedTerminal?.(session);
-        } catch (error) {
-          const err = asApiError(error);
-          const rawErrMsg = errorMessage(error);
-          const msg = "启动失败：" + rawErrMsg;
-          setStatus(msg, "error", { code: err.code, egress_reason: err.egress_reason });
-          notify(msg);
-        } finally {
-          launching = false;
-          updateActionButtons();
-        }
-        return;
-      }
-      setStatus("正在向 " + terminalDisplayName(launchSnapshot.terminal) + " 发送 " + launchSnapshot.label + " 启动命令…");
-      try {
-        const result = await api(launchSnapshot.endpoint + "/launch", launchSnapshot.payload);
-        rememberRecentDir(dir);
-        persistLauncherPrefs({
-          tool: launchSnapshot.tool,
-          model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ""),
-          last_tool: launchSnapshot.tool
-        });
-        const termName = terminalDisplayName(result?.terminal || launchSnapshot.terminal) || "终端";
-        const msg = "已向 " + termName + " 发送 " + launchSnapshot.label + " 启动命令";
-        setStatus(msg, "ok");
-        notify(msg);
-      } catch (error) {
-        const msg = "启动失败：" + errorMessage(error);
-        setStatus(msg, "error");
-        notify(msg);
-      } finally {
-        launching = false;
-        updateActionButtons();
-      }
-    }
-    for (const btn of toolSwitcher.querySelectorAll("button[data-tool]")) {
-      btn.setAttribute("aria-pressed", String(btn.dataset.tool === activeTool));
-      btn.addEventListener("click", () => {
-        userPickedTool = true;
-        userInteractedTool = true;
-        setActiveTool(btn.dataset.tool, { persist: true });
-      });
-    }
-    emptyBtn.addEventListener("click", () => {
-      openModelConfig(!hasAnyToolAccount);
-    });
-    emptyCatBtn?.addEventListener("click", () => {
-      callbacks.openCatKeySettings?.();
-    });
-    chooseDirBtn.addEventListener("click", async () => {
-      if (isSshHost()) {
-        if (!api) {
-          setStatus("远端连接尚未就绪，请稍候重试", "error");
-          return;
-        }
-        chooseDirBtn.disabled = true;
-        try {
-          const selected = await openRemoteDirPicker(projectDirInput.value.trim() || void 0);
-          if (selected) {
-            projectDirInput.value = selected;
-            writeStorage(STORAGE_DIR_KEY, selected);
-            rememberRecentDir(selected);
-            setStatus("");
-            invalidatePlan();
-            emitQuickLaunchChange();
-            await refreshPreview();
-          }
-        } catch (error) {
-          setStatus(errorMessage(error), "error");
-        } finally {
-          chooseDirBtn.disabled = false;
-        }
-        return;
-      }
-      const nav = window.modelcatNavigation;
-      if (typeof nav?.chooseProjectDir !== "function" || !nav?.canPickProjectDir?.()) {
-        setStatus("仅 ModelCat 桌面应用支持原生目录选择，请直接输入本机绝对路径", "error");
-        projectDirInput.focus();
-        return;
-      }
-      chooseDirBtn.disabled = true;
-      try {
-        const selected = await nav.chooseProjectDir(projectDirInput.value.trim() || void 0);
-        if (selected) {
-          projectDirInput.value = selected;
-          writeStorage(STORAGE_DIR_KEY, selected);
-          rememberRecentDir(selected);
-          setStatus("");
-          invalidatePlan();
-          emitQuickLaunchChange();
-          await refreshPreview();
-        }
-      } catch (error) {
-        setStatus(errorMessage(error), "error");
-      } finally {
-        chooseDirBtn.disabled = false;
-      }
-    });
-    projectDirInput.addEventListener("input", () => {
-      if (previewController) {
-        previewController.abort();
-        previewController = null;
-      }
-      persistProjectDirToBackend(projectDirInput.value.trim(), { recordRecent: false });
-      renderRecentDirs();
-      invalidatePlan();
-      schedulePreview(240);
-    });
-    projectDirInput.addEventListener("blur", () => {
-      const clean = normalizeDirForStorage(projectDirInput.value);
-      persistProjectDirToBackend(clean, { recordRecent: false });
-    });
-    projectDirInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !event.isComposing) {
-        event.preventDefault();
-        void refreshPreview({ rememberOnSuccess: true });
-      }
-    });
-    modelSelect.addEventListener("change", () => {
+    dom.modelSelect.addEventListener("change", () => {
       handleModelSelectionChanged();
     });
     const preventModelPickerBlurWhileOpen = (event) => {
-      if (modelPickerPanel && !modelPickerPanel.hidden) event.preventDefault();
+      if (dom.modelPickerPanel && !dom.modelPickerPanel.hidden) event.preventDefault();
     };
-    modelPickerTrigger?.addEventListener("mousedown", preventModelPickerBlurWhileOpen);
-    modelLabel?.addEventListener("mousedown", preventModelPickerBlurWhileOpen);
-    modelPickerTrigger?.addEventListener("click", () => openModelPicker());
-    modelPickerSearch?.addEventListener("input", () => refreshModelPicker(false));
-    modelPickerResults?.addEventListener("click", (event) => {
+    dom.modelPickerTrigger?.addEventListener("mousedown", preventModelPickerBlurWhileOpen);
+    dom.modelLabel?.addEventListener("mousedown", preventModelPickerBlurWhileOpen);
+    dom.modelPickerTrigger?.addEventListener("click", () => openModelPicker());
+    dom.modelPickerSearch?.addEventListener("input", () => refreshModelPicker(false));
+    dom.modelPickerResults?.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : null;
       const item = target?.closest(".launcher-model-option");
       if (!item || item.dataset.value === void 0) return;
       selectModelPickerValue(item.dataset.value);
     });
-    modelPickerResults?.addEventListener("pointermove", (event) => {
+    dom.modelPickerResults?.addEventListener("pointermove", (event) => {
       const target = event.target instanceof Element ? event.target : null;
       const item = target?.closest(".launcher-model-option");
       if (!item) return;
       const idx = modelPickerOptions().indexOf(item);
-      if (idx >= 0 && idx !== modelPickerActiveIndex) {
+      if (idx >= 0 && idx !== state.modelPickerActiveIndex) {
         setModelPickerActiveIndex(idx, false);
       }
     });
-    modelPickerPanel?.addEventListener("keydown", (event) => {
-      if (modelPickerPanel.hidden || event.isComposing || event.keyCode === 229) return;
+    dom.modelPickerPanel?.addEventListener("keydown", (event) => {
+      if (dom.modelPickerPanel.hidden || event.isComposing || event.keyCode === 229) return;
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        setModelPickerActiveIndex(modelPickerActiveIndex + 1, true);
+        setModelPickerActiveIndex(state.modelPickerActiveIndex + 1, true);
         return;
       }
       if (event.key === "ArrowUp") {
         event.preventDefault();
         setModelPickerActiveIndex(
-          modelPickerActiveIndex < 0 ? 0 : modelPickerActiveIndex - 1,
+          state.modelPickerActiveIndex < 0 ? 0 : state.modelPickerActiveIndex - 1,
           true
         );
         return;
       }
-      if (event.key === "Home" && (event.target !== modelPickerSearch || !modelPickerSearch?.value)) {
+      if (event.key === "Home" && (event.target !== dom.modelPickerSearch || !dom.modelPickerSearch?.value)) {
         event.preventDefault();
         setModelPickerActiveIndex(0, true);
         return;
       }
-      if (event.key === "End" && (event.target !== modelPickerSearch || !modelPickerSearch?.value)) {
+      if (event.key === "End" && (event.target !== dom.modelPickerSearch || !dom.modelPickerSearch?.value)) {
         event.preventDefault();
         const opts = modelPickerOptions();
         if (opts.length) setModelPickerActiveIndex(opts.length - 1, true);
@@ -3139,7 +2443,7 @@
       if (event.key === "Enter") {
         event.preventDefault();
         const opts = modelPickerOptions();
-        const picked = opts[modelPickerActiveIndex] || opts[0];
+        const picked = opts[state.modelPickerActiveIndex] || opts[0];
         if (picked && picked.dataset.value !== void 0) {
           selectModelPickerValue(picked.dataset.value);
         }
@@ -3153,38 +2457,478 @@
     });
     document.addEventListener("keydown", (event) => {
       if (event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape" && modelPickerPanel && !modelPickerPanel.hidden) {
+      if (event.key === "Escape" && dom.modelPickerPanel && !dom.modelPickerPanel.hidden) {
         event.preventDefault();
         event.stopPropagation();
         closeModelPicker(true);
       }
     });
     document.addEventListener("pointerdown", (event) => {
-      if (!modelPickerPanel || modelPickerPanel.hidden) return;
+      if (!dom.modelPickerPanel || dom.modelPickerPanel.hidden) return;
       const target = event.target instanceof Node ? event.target : null;
       if (!target) return;
-      if (modelPickerWrap?.contains(target) || modelLabel?.contains(target)) return;
+      if (dom.modelPickerWrap?.contains(target) || dom.modelLabel?.contains(target)) return;
       closeModelPicker(false);
     });
-    modelPickerWrap?.addEventListener("focusout", (event) => {
-      if (!modelPickerPanel || modelPickerPanel.hidden) return;
+    dom.modelPickerWrap?.addEventListener("focusout", (event) => {
+      if (!dom.modelPickerPanel || dom.modelPickerPanel.hidden) return;
       const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
-      if (next && !modelPickerWrap.contains(next) && !modelLabel?.contains(next)) {
+      if (next && !dom.modelPickerWrap.contains(next) && !dom.modelLabel?.contains(next)) {
         closeModelPicker(false);
       }
     });
     window.addEventListener("resize", () => {
-      if (modelPickerPanel && !modelPickerPanel.hidden) sizeModelPickerPanel();
+      if (dom.modelPickerPanel && !dom.modelPickerPanel.hidden) sizeModelPickerPanel();
     });
-    skipPermissionsToggle?.addEventListener("change", () => {
-      setSkipPermissions(Boolean(skipPermissionsToggle.checked));
-    });
-    terminalSelect?.addEventListener("change", () => {
-      void selectTerminal(terminalSelect.value);
-    });
+    actions.renderModelHintLine = renderModelHintLine;
+    actions.syncEmptyCatShortcut = syncEmptyCatShortcut;
+    actions.closeModelPicker = closeModelPicker;
+    actions.syncModelPickerTrigger = syncModelPickerTrigger;
+    actions.handleModelSelectionChanged = handleModelSelectionChanged;
+    actions.syncModelsForTool = syncModelsForTool;
+  }
+
+  // launcher/launch.ts
+  function registerLaunch(ctx) {
+    const { dom, state, actions } = ctx;
+    function buildRemoteShellCommand(apiKey) {
+      const dir = dom.projectDirInput.value.trim();
+      const origin = location.origin.replace(/\/+$/, "") + (window.MODELCAT_BASE_PATH || "");
+      const rawModel = dom.modelSelect.value.trim();
+      const { baseUrl: scopedOrigin, model, pinned } = actions.splitRemoteLauncherRouteScope(
+        origin,
+        rawModel,
+        actions.selectedModelRouteMeta()
+      );
+      const parts = [];
+      if (dir) parts.push("cd " + shellQuote(dir) + " &&");
+      if (state.activeTool === "codex") {
+        const baseUrl = scopedOrigin + "/v1";
+        const providerTable = 'model_providers.modelcat={ name="ModelCat", base_url="' + tomlEscapeBasic(baseUrl) + '", env_key="MODELCAT_API_KEY", wire_api="responses" }';
+        const cmd = [
+          "MODELCAT_API_KEY=" + shellQuote(apiKey),
+          "codex",
+          "-c",
+          shellQuote('model_provider="modelcat"'),
+          "-c",
+          shellQuote(providerTable)
+        ];
+        if (model) cmd.push("-m", shellQuote(model));
+        if (state.skipPermissions) cmd.push("--dangerously-bypass-approvals-and-sandbox");
+        parts.push(cmd.join(" "));
+      } else if (state.activeTool === "claude") {
+        const cmd = [
+          "env",
+          "-u",
+          "ANTHROPIC_API_KEY",
+          "ANTHROPIC_AUTH_TOKEN=" + shellQuote(apiKey),
+          "ANTHROPIC_BASE_URL=" + shellQuote(scopedOrigin)
+        ];
+        if (model) {
+          if (pinned) {
+            cmd.push("ANTHROPIC_DEFAULT_HAIKU_MODEL=" + shellQuote(model));
+          }
+          cmd.push("ANTHROPIC_MODEL=" + shellQuote(model));
+          if (pinned) {
+            cmd.push("ANTHROPIC_SMALL_FAST_MODEL=" + shellQuote(model));
+          }
+        }
+        cmd.push("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=" + shellQuote("1"));
+        cmd.push("claude");
+        if (model) cmd.push("--model", shellQuote(model));
+        if (state.skipPermissions) cmd.push("--dangerously-skip-permissions");
+        parts.push(cmd.join(" "));
+      } else {
+        const settings = { model_provider: "gemini" };
+        if (model) settings.model = model;
+        const cmd = [
+          "GEMINI_API_KEY=" + shellQuote(apiKey),
+          "GOOGLE_GEMINI_BASE_URL=" + shellQuote(scopedOrigin),
+          "agy",
+          "--settings",
+          shellQuote(JSON.stringify(settings))
+        ];
+        if (state.skipPermissions) cmd.push("--dangerously-skip-permissions");
+        parts.push(cmd.join(" "));
+      }
+      return parts.join(" ");
+    }
+    function invalidatePlan() {
+      state.lastValidPlan = false;
+      state.lastPreviewPayloadKey = "";
+      state.previewError = "";
+      actions.updateActionButtons();
+    }
+    function setCmdExpanded(expanded) {
+      state.cmdExpanded = Boolean(expanded);
+      if (dom.cmdBar) dom.cmdBar.dataset.expanded = String(state.cmdExpanded);
+      if (dom.expandBtn) {
+        dom.expandBtn.textContent = state.cmdExpanded ? "收起" : "展开";
+        dom.expandBtn.setAttribute("aria-expanded", String(state.cmdExpanded));
+      }
+    }
+    function renderActionHintAndCommandBar() {
+      const remote = actions.isRemoteTarget();
+      const dir = dom.projectDirInput.value.trim();
+      const hasDir = Boolean(dir);
+      const terminalReady = actions.hasDetectedAvailableTerminal();
+      const hasCommand = Boolean(dom.previewCode.textContent?.trim());
+      const allAuthFailed = actions.isAllAuthFailed();
+      const accountReady = actions.isAccountReady();
+      const modelMissing = actions.isModelSelectionMissing();
+      const cliMissing = !remote && actions.isActiveCliMissing();
+      const previewPending = state.previewLoading || state.previewTimer !== 0;
+      const initialTerminalsPending = !state.terminalsLoaded && state.loadingTerminals;
+      const readyForTerminalBar = remote ? accountReady && !modelMissing && hasCommand : accountReady && !modelMissing && hasDir && state.lastValidPlan && terminalReady && hasCommand;
+      let actionHint = "";
+      if (!remote && dom.launchBtn.disabled && !state.launching && state.latestSnapshot) {
+        if (allAuthFailed) {
+          actionHint = "所有已启用模型来源均需重新授权";
+        } else if (!state.hasUsableAccount) {
+          if (dom.emptyCta.hidden) {
+            actionHint = "请先配置可用的 " + actions.toolLabel() + " 模型来源";
+          }
+        } else if (modelMissing) {
+          actionHint = state.stalePaidFallback ? "原模型已离线，请重新选择" : "请先选择目标模型";
+        } else if (cliMissing) {
+          if (!dom.cliMissingBox || dom.cliMissingBox.hidden) {
+            actionHint = "请先安装本机命令";
+          }
+        } else if (!terminalReady) {
+          if (!initialTerminalsPending) {
+            actionHint = state.terminalsError || "未检测到可用终端";
+          }
+        } else if (!hasDir) {
+          if (!initialTerminalsPending) {
+            actionHint = "请先选择项目目录";
+          }
+        } else if (!state.lastValidPlan && !previewPending && !state.previewError) {
+          actionHint = "请等待启动命令校验通过";
+        }
+      }
+      if (dom.actionHintEl) {
+        dom.actionHintEl.textContent = actionHint;
+        dom.actionHintEl.hidden = !actionHint;
+      }
+      if (dom.cmdStrip) dom.cmdStrip.hidden = !(remote && readyForTerminalBar);
+      if (!readyForTerminalBar && state.cmdExpanded) setCmdExpanded(false);
+      if (dom.readinessErrorEl) {
+        const errText = !readyForTerminalBar && !remote && state.previewError ? state.previewError : "";
+        dom.readinessErrorEl.textContent = errText;
+        dom.readinessErrorEl.hidden = !errText;
+      }
+      if (dom.inlineCopyBtn) dom.inlineCopyBtn.disabled = dom.copyBtn.disabled;
+    }
+    function buildPayload() {
+      const { isCrossPoolAutoEffective } = actions;
+      return {
+        project_dir: dom.projectDirInput.value.trim(),
+        model: dom.modelSelect.value || null,
+        terminal: state.selectedTerminal && state.selectedTerminal !== EMBEDDED_TERMINAL_ID ? state.selectedTerminal : null,
+        extra_args: [],
+        cross_pool_auto: isCrossPoolAutoEffective(),
+        skip_permissions: state.skipPermissions
+      };
+    }
+    function currentPreviewKey() {
+      return JSON.stringify([actions.isRemoteTarget(), state.activeTool, buildPayload()]);
+    }
+    function schedulePreview(delay = 200, opts = {}) {
+      window.clearTimeout(state.previewTimer);
+      state.previewTimer = window.setTimeout(() => {
+        state.previewTimer = 0;
+        void refreshPreview(opts);
+      }, delay);
+    }
+    async function refreshPreview({ rememberOnSuccess = false, preserveValid = false, force = false } = {}) {
+      const payloadKey = currentPreviewKey();
+      if (!force && !rememberOnSuccess && state.previewLoading && state.inFlightPreviewPayloadKey === payloadKey) {
+        return;
+      }
+      window.clearTimeout(state.previewTimer);
+      state.previewTimer = 0;
+      state.previewController?.abort();
+      state.previewController = null;
+      state.previewLoading = false;
+      state.inFlightPreviewPayloadKey = "";
+      state.previewError = "";
+      if (actions.isModelSelectionMissing()) {
+        state.lastValidPlan = false;
+        state.lastPreviewPayloadKey = "";
+        if (dom.previewCode.textContent) dom.previewCode.textContent = "";
+        actions.updateActionButtons();
+        return;
+      }
+      if (actions.isRemoteTarget()) {
+        state.lastValidPlan = actions.isAccountReady();
+        state.lastPreviewPayloadKey = state.lastValidPlan ? payloadKey : "";
+        const nextCmd = buildRemoteShellCommand("••••");
+        if (dom.previewCode.textContent !== nextCmd) dom.previewCode.textContent = nextCmd;
+        actions.updateActionButtons();
+        return;
+      }
+      const dir = dom.projectDirInput.value.trim();
+      if (!dir) {
+        state.lastValidPlan = false;
+        state.lastPreviewPayloadKey = "";
+        if (dom.previewCode.textContent) dom.previewCode.textContent = "";
+        actions.updateActionButtons();
+        return;
+      }
+      if (!state.api) return;
+      const keepValid = Boolean(preserveValid && state.lastValidPlan);
+      const controller = new AbortController();
+      state.previewController = controller;
+      state.previewLoading = true;
+      state.inFlightPreviewPayloadKey = payloadKey;
+      if (!keepValid) {
+        state.lastValidPlan = false;
+        state.lastPreviewPayloadKey = "";
+      }
+      actions.updateActionButtons();
+      try {
+        const plan = await state.api(actions.endpointBase() + "/preview", buildPayload(), controller.signal);
+        if (state.previewController !== controller) return;
+        state.previewLoading = false;
+        state.inFlightPreviewPayloadKey = "";
+        state.previewError = "";
+        state.lastValidPlan = true;
+        state.lastPreviewPayloadKey = payloadKey;
+        const nextCmd = plan.display_command || "";
+        if (dom.previewCode.textContent !== nextCmd) dom.previewCode.textContent = nextCmd;
+        if (rememberOnSuccess && normalizeDirForStorage(dom.projectDirInput.value) === normalizeDirForStorage(dir)) {
+          actions.rememberRecentDir(dir);
+        }
+      } catch (error) {
+        if (controller.signal.aborted || state.previewController !== controller) return;
+        const err = asApiError(error);
+        state.previewLoading = false;
+        state.inFlightPreviewPayloadKey = "";
+        state.lastValidPlan = false;
+        state.lastPreviewPayloadKey = "";
+        if (dom.previewCode.textContent) dom.previewCode.textContent = "";
+        state.previewError = err.status === 404 ? "当前节点尚未启用 " + actions.toolLabel() + " 启动接口，请升级/重启节点后重试" : "无法生成启动命令：" + errorMessage(error);
+      } finally {
+        if (state.previewController === controller) {
+          state.previewController = null;
+          state.previewLoading = false;
+          state.inFlightPreviewPayloadKey = "";
+          actions.updateActionButtons();
+        }
+      }
+    }
+    async function copyShellCommand() {
+      if (!state.api || state.copying) return;
+      if (!actions.isAccountReady()) {
+        actions.setStatus(
+          actions.isAllAuthFailed() ? "所有已启用模型来源均需重新授权" : "请先配置并启用至少一个 " + actions.toolLabel() + " 模型来源",
+          "error"
+        );
+        return;
+      }
+      if (actions.isModelSelectionMissing()) {
+        actions.setStatus(
+          state.stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型",
+          "error"
+        );
+        (dom.modelPickerTrigger || dom.modelSelect).focus();
+        return;
+      }
+      const remote = actions.isRemoteTarget();
+      const dir = dom.projectDirInput.value.trim();
+      if (!remote && !dir) {
+        actions.setStatus("请先输入项目目录", "error");
+        dom.projectDirInput.focus();
+        return;
+      }
+      state.copying = true;
+      actions.updateActionButtons();
+      const payload = buildPayload();
+      try {
+        let copied = false;
+        if (remote) {
+          const { key } = await state.api("/api/local-key");
+          if (!key) throw new Error("无法读取本地网关密钥");
+          const command = buildRemoteShellCommand(key);
+          await navigator.clipboard.writeText(command);
+          copied = true;
+        } else {
+          if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
+            try {
+              const blobPromise = state.api(actions.endpointBase() + "/preview", payload).then((plan) => {
+                if (!plan?.shell_command) throw new Error("未能生成启动命令");
+                return new Blob([plan.shell_command], { type: "text/plain" });
+              });
+              await navigator.clipboard.write([new ClipboardItem({ "text/plain": blobPromise })]);
+              copied = true;
+            } catch {
+            }
+          }
+          if (!copied) {
+            const plan = await state.api(actions.endpointBase() + "/preview", payload);
+            if (!plan?.shell_command) throw new Error("未能生成启动命令");
+            await navigator.clipboard.writeText(plan.shell_command);
+          }
+        }
+        if (dir) actions.rememberRecentDir(dir);
+        const msg = "已复制，可直接粘贴到终端回车";
+        actions.setStatus(msg, "ok");
+        window.clearTimeout(state.copyTimer);
+        dom.copyBtn.dataset.copied = "true";
+        dom.copyBtn.replaceChildren(document.createTextNode("已复制"));
+        window.modelcatVisuals?.setIcon?.(dom.copyBtn, "check");
+        if (dom.inlineCopyBtn) {
+          dom.inlineCopyBtn.dataset.copied = "true";
+          window.modelcatVisuals?.setIcon?.(dom.inlineCopyBtn, "check");
+        }
+        state.copyTimer = window.setTimeout(() => {
+          delete dom.copyBtn.dataset.copied;
+          dom.copyBtn.replaceChildren(document.createTextNode("复制命令"));
+          window.modelcatVisuals?.setIcon?.(dom.copyBtn, "copy");
+          if (dom.inlineCopyBtn) {
+            delete dom.inlineCopyBtn.dataset.copied;
+            window.modelcatVisuals?.setIcon?.(dom.inlineCopyBtn, "copy");
+          }
+        }, 2200);
+      } catch (error) {
+        const msg = "复制失败：" + errorMessage(error);
+        actions.setStatus(msg, "error");
+        state.notify(msg);
+      } finally {
+        state.copying = false;
+        actions.updateActionButtons();
+      }
+    }
+    async function launchTerminal() {
+      if (!state.api || state.launching || actions.isRemoteTarget()) return;
+      if (!actions.isAccountReady()) {
+        actions.setStatus(
+          actions.isAllAuthFailed() ? "所有已启用模型来源均需重新授权" : "请先配置并启用至少一个 " + actions.toolLabel() + " 模型来源",
+          "error"
+        );
+        return;
+      }
+      if (actions.isModelSelectionMissing()) {
+        actions.setStatus(
+          state.stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型",
+          "error"
+        );
+        (dom.modelPickerTrigger || dom.modelSelect).focus();
+        return;
+      }
+      if (actions.isActiveCliMissing()) {
+        actions.setStatus(`本机未检测到 ${actions.activeCliBin()} 命令，请先安装后点击重新检测`, "error");
+        return;
+      }
+      if (!actions.hasDetectedAvailableTerminal()) {
+        actions.setStatus(state.terminalsError || "未检测到可用本机终端，请点击刷新重试", "error");
+        return;
+      }
+      const dir = dom.projectDirInput.value.trim();
+      if (!dir) {
+        actions.setStatus("请先输入项目目录", "error");
+        dom.projectDirInput.focus();
+        return;
+      }
+      const launchSnapshot = {
+        tool: state.activeTool,
+        label: actions.toolLabel(),
+        model: dom.modelSelect.value || "",
+        allowEmptyAuto: state.allowEmptyAutoModel,
+        terminal: state.selectedTerminal,
+        embedded: actions.isEmbeddedTerminalSelected(),
+        crossPoolAuto: actions.isCrossPoolAutoEffective(),
+        skipPermissions: state.skipPermissions,
+        endpoint: actions.endpointBase(),
+        payload: buildPayload()
+      };
+      state.launching = true;
+      actions.updateActionButtons();
+      if (launchSnapshot.embedded) {
+        actions.setStatus("正在内置终端中启动 " + launchSnapshot.label + "…");
+        try {
+          const initialTermSize = window.modelcatTerminal?.estimateSize?.() || { cols: 120, rows: 36 };
+          const useProxy = await actions.resolveLaunchProxyEnabled();
+          let session;
+          try {
+            session = await state.api("/api/terminal/sessions", {
+              tool: launchSnapshot.tool,
+              cwd: dir,
+              model_id: launchSnapshot.model || null,
+              cross_pool_auto: launchSnapshot.crossPoolAuto,
+              proxy_enabled: useProxy,
+              skip_permissions: launchSnapshot.skipPermissions,
+              cols: initialTermSize.cols,
+              rows: initialTermSize.rows
+            });
+          } catch (proxyErr) {
+            if (useProxy && isProxyUnavailableApiError(proxyErr)) {
+              state.embeddedProxyStatus = {
+                available: false,
+                egress_reason: asApiError(proxyErr).egress_reason || "unavailable",
+                note: errorMessage(proxyErr)
+              };
+              session = await state.api("/api/terminal/sessions", {
+                tool: launchSnapshot.tool,
+                cwd: dir,
+                model_id: launchSnapshot.model || null,
+                cross_pool_auto: launchSnapshot.crossPoolAuto,
+                proxy_enabled: false,
+                skip_permissions: launchSnapshot.skipPermissions,
+                cols: initialTermSize.cols,
+                rows: initialTermSize.rows
+              });
+              state.notify("固定出口暂不可用，已使用本机直连打开终端");
+            } else {
+              throw proxyErr;
+            }
+          }
+          actions.rememberRecentDir(dir);
+          actions.persistLauncherPrefs({
+            tool: launchSnapshot.tool,
+            model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ""),
+            last_tool: launchSnapshot.tool
+          });
+          const msg = "已在内置终端中启动 " + launchSnapshot.label;
+          actions.setStatus(msg, "ok");
+          state.callbacks.openEmbeddedTerminal?.(session);
+        } catch (error) {
+          const err = asApiError(error);
+          const rawErrMsg = errorMessage(error);
+          const msg = "启动失败：" + rawErrMsg;
+          actions.setStatus(msg, "error", { code: err.code, egress_reason: err.egress_reason });
+          state.notify(msg);
+        } finally {
+          state.launching = false;
+          actions.updateActionButtons();
+        }
+        return;
+      }
+      actions.setStatus("正在向 " + actions.terminalDisplayName(launchSnapshot.terminal) + " 发送 " + launchSnapshot.label + " 启动命令…");
+      try {
+        const result = await state.api(launchSnapshot.endpoint + "/launch", launchSnapshot.payload);
+        actions.rememberRecentDir(dir);
+        actions.persistLauncherPrefs({
+          tool: launchSnapshot.tool,
+          model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ""),
+          last_tool: launchSnapshot.tool
+        });
+        const termName = actions.terminalDisplayName(result?.terminal || launchSnapshot.terminal) || "终端";
+        const msg = "已向 " + termName + " 发送 " + launchSnapshot.label + " 启动命令";
+        actions.setStatus(msg, "ok");
+        state.notify(msg);
+      } catch (error) {
+        const msg = "启动失败：" + errorMessage(error);
+        actions.setStatus(msg, "error");
+        state.notify(msg);
+      } finally {
+        state.launching = false;
+        actions.updateActionButtons();
+      }
+    }
     async function copyCliInstallCommand() {
-      const cmd = activeCliSpec().installCommand;
-      if (!cmd || !cliInstallBtn) return;
+      const cmd = actions.activeCliSpec().installCommand;
+      if (!cmd || !dom.cliInstallBtn) return;
       let copied = false;
       if (navigator.clipboard?.writeText) {
         try {
@@ -3213,54 +2957,70 @@
         }
       }
       if (!copied) {
-        setStatus("复制失败，请手动执行：" + cmd, "error");
+        actions.setStatus("复制失败，请手动执行：" + cmd, "error");
         return;
       }
-      setStatus("已复制安装命令：" + cmd, "ok");
-      window.clearTimeout(cliInstallCopyTimer);
-      cliInstallBtn.dataset.copied = "true";
-      cliInstallBtn.replaceChildren(document.createTextNode("已复制"));
-      window.modelcatVisuals?.setIcon?.(cliInstallBtn, "check");
-      cliInstallCopyTimer = window.setTimeout(() => {
-        delete cliInstallBtn.dataset.copied;
-        cliInstallBtn.replaceChildren(document.createTextNode("复制安装命令"));
-        window.modelcatVisuals?.setIcon?.(cliInstallBtn, "copy");
+      actions.setStatus("已复制安装命令：" + cmd, "ok");
+      window.clearTimeout(state.cliInstallCopyTimer);
+      dom.cliInstallBtn.dataset.copied = "true";
+      dom.cliInstallBtn.replaceChildren(document.createTextNode("已复制"));
+      window.modelcatVisuals?.setIcon?.(dom.cliInstallBtn, "check");
+      state.cliInstallCopyTimer = window.setTimeout(() => {
+        if (!dom.cliInstallBtn) return;
+        delete dom.cliInstallBtn.dataset.copied;
+        dom.cliInstallBtn.replaceChildren(document.createTextNode("复制安装命令"));
+        window.modelcatVisuals?.setIcon?.(dom.cliInstallBtn, "copy");
       }, 2e3);
     }
-    cliInstallBtn?.addEventListener("click", () => void copyCliInstallCommand());
-    cliRecheckBtn?.addEventListener("click", () => void loadTerminals(true, { announceCli: true }));
-    cliConnectBtn?.addEventListener("click", () => {
-      if (window.modelcatConnections?.openClientConnect) {
-        window.modelcatConnections.openClientConnect(cliConnectBtn);
-      } else {
-        callbacks.openPool?.("all", null);
+    dom.cliInstallBtn?.addEventListener("click", () => void copyCliInstallCommand());
+    dom.launchBtn.addEventListener("click", () => void launchTerminal());
+    dom.copyBtn.addEventListener("click", () => void copyShellCommand());
+    dom.inlineCopyBtn?.addEventListener("click", () => void copyShellCommand());
+    dom.expandBtn?.addEventListener("click", () => setCmdExpanded(!state.cmdExpanded));
+    actions.buildRemoteShellCommand = buildRemoteShellCommand;
+    actions.invalidatePlan = invalidatePlan;
+    actions.setCmdExpanded = setCmdExpanded;
+    actions.renderActionHintAndCommandBar = renderActionHintAndCommandBar;
+    actions.buildPayload = buildPayload;
+    actions.currentPreviewKey = currentPreviewKey;
+    actions.schedulePreview = schedulePreview;
+    actions.refreshPreview = refreshPreview;
+    actions.copyShellCommand = copyShellCommand;
+    actions.launchTerminal = launchTerminal;
+    actions.copyCliInstallCommand = copyCliInstallCommand;
+  }
+
+  // launcher/quick-launch.ts
+  function registerQuickLaunch(ctx) {
+    const { dom, state, actions } = ctx;
+    function emitQuickLaunchChange() {
+      if (state.quickLaunchListeners.size === 0) return;
+      for (const listener of [...state.quickLaunchListeners]) {
+        try {
+          listener();
+        } catch {
+        }
       }
-    });
-    refreshTerminalsBtn.addEventListener("click", () => void loadTerminals(true));
-    launchBtn.addEventListener("click", () => void launchTerminal());
-    copyBtn.addEventListener("click", () => void copyShellCommand());
-    inlineCopyBtn?.addEventListener("click", () => void copyShellCommand());
-    expandBtn?.addEventListener("click", () => setCmdExpanded(!cmdExpanded));
-    const savedDir = readStorage(STORAGE_DIR_KEY);
-    if (savedDir) projectDirInput.value = savedDir;
-    renderRecentDirs();
-    renderTerminalPills();
-    syncModelPickerTrigger();
-    updateActionButtons();
+    }
+    function clearQuickLaunchError() {
+      state.quickLaunchError = "";
+      state.quickLaunchErrorCode = "";
+      state.quickLaunchErrorEgressReason = "";
+    }
     function getQuickLaunchState() {
-      const remote = isRemoteTarget();
-      const dir = projectDirInput.value;
+      const remote = actions.isRemoteTarget();
+      const dir = dom.projectDirInput.value;
       const trimmedDir = dir.trim();
       const hasDir = Boolean(trimmedDir);
-      const allAuthFailed = isAllAuthFailed();
-      const accountReady = isAccountReady();
-      const modelMissing = isModelSelectionMissing();
-      const cliMissing = !remote && isActiveCliMissing();
-      const spec = activeCliSpec();
-      const currentModelVal = modelSelect.value;
-      const isStale = Boolean(stalePaidFallback && !currentModelVal);
-      const selectedItem = isStale ? null : pickerItemsByValue.get(currentModelVal) ?? null;
-      const autoFallbackLabel = "自动（使用 " + toolLabel() + " 默认模型）";
+      const allAuthFailed = actions.isAllAuthFailed();
+      const accountReady = actions.isAccountReady();
+      const modelMissing = actions.isModelSelectionMissing();
+      const cliMissing = !remote && actions.isActiveCliMissing();
+      const spec = actions.activeCliSpec();
+      const currentModelVal = dom.modelSelect.value;
+      const isStale = Boolean(state.stalePaidFallback && !currentModelVal);
+      const selectedItem = isStale ? null : state.pickerItemsByValue.get(currentModelVal) ?? null;
+      const autoFallbackLabel = "自动（使用 " + actions.toolLabel() + " 默认模型）";
       let selectedModelDisplay = autoFallbackLabel;
       let selectedModelBadge = "";
       let selectedModelBadgeTone;
@@ -3277,36 +3037,36 @@
         selectedModelDisplay = currentModelVal;
         selectedModelIsAuto = false;
       }
-      const modelMissingReason = stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型";
+      const modelMissingReason = state.stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型";
       let disabledReason = "";
       if (remote) {
         disabledReason = "内置终端仅在本机可用，请前往完整启动器复制命令";
       } else if (allAuthFailed) {
         disabledReason = "所有已启用模型来源均需重新授权";
-      } else if (!hasUsableAccount) {
-        disabledReason = "请先配置并启用至少一个 " + toolLabel() + " 模型来源";
+      } else if (!state.hasUsableAccount) {
+        disabledReason = "请先配置并启用至少一个 " + actions.toolLabel() + " 模型来源";
       } else if (modelMissing) {
         disabledReason = modelMissingReason;
       } else if (cliMissing) {
-        disabledReason = "本机未检测到 " + activeCliBin() + " 命令，请先安装后重试";
+        disabledReason = "本机未检测到 " + actions.activeCliBin() + " 命令，请先安装后重试";
       } else if (!hasDir) {
         disabledReason = "请先输入或选择项目目录";
-      } else if (!lastValidPlan) {
-        disabledReason = previewError || "请等待启动目录校验通过";
+      } else if (!state.lastValidPlan) {
+        disabledReason = state.previewError || "请等待启动目录校验通过";
       }
-      const canLaunch = !remote && Boolean(api) && accountReady && !modelMissing && !cliMissing && hasDir && lastValidPlan && !launching;
-      const clonedAutoItem = pickerAutoItem ? { ...pickerAutoItem } : null;
-      const clonedGroups = pickerGroups.map((group) => ({
+      const canLaunch = !remote && Boolean(state.api) && accountReady && !modelMissing && !cliMissing && hasDir && state.lastValidPlan && !state.launching;
+      const clonedAutoItem = state.pickerAutoItem ? { ...state.pickerAutoItem } : null;
+      const clonedGroups = state.pickerGroups.map((group) => ({
         label: group.label,
         items: group.items.map((item) => ({ ...item }))
       }));
-      const activeErrorText = quickLaunchError || (!remote && hasDir ? previewError : "");
+      const activeErrorText = state.quickLaunchError || (!remote && hasDir ? state.previewError : "");
       return {
-        activeTool,
-        toolLabel: toolLabel(),
+        activeTool: state.activeTool,
+        toolLabel: actions.toolLabel(),
         projectDir: dir,
         recentDirs: readRecentDirs(5),
-        canPickDir: canPickProjectDir(),
+        canPickDir: actions.canPickProjectDir(),
         selectedModel: currentModelVal,
         selectedModelDisplay,
         selectedModelBadge,
@@ -3315,223 +3075,222 @@
         selectedModelStale: isStale,
         pickerAutoItem: clonedAutoItem,
         pickerGroups: clonedGroups,
-        skipPermissions,
+        skipPermissions: state.skipPermissions,
         skipPermissionsTitle: SKIP_PERMISSIONS_TITLE,
         cliMissing,
         cliMissingText: spec.missingText,
         cliInstallCommand: spec.installCommand || "",
-        hasUsableAccount,
-        hasAnyToolAccount,
+        hasUsableAccount: state.hasUsableAccount,
+        hasAnyToolAccount: state.hasAnyToolAccount,
         canLaunch,
-        launching,
+        launching: state.launching,
         disabledReason,
         errorText: activeErrorText,
-        errorCode: quickLaunchError ? quickLaunchErrorCode || void 0 : void 0,
-        errorEgressReason: quickLaunchError ? quickLaunchErrorEgressReason || void 0 : void 0,
+        errorCode: state.quickLaunchError ? state.quickLaunchErrorCode || void 0 : void 0,
+        errorEgressReason: state.quickLaunchError ? state.quickLaunchErrorEgressReason || void 0 : void 0,
         isRemote: remote
       };
     }
     function prepareQuickLaunch() {
       clearQuickLaunchError();
-      updateActionButtons();
-      if (!isRemoteTarget()) {
-        void loadTerminals(terminalsLoaded, { silent: true });
-        void refreshEmbeddedProxyStatus();
+      actions.updateActionButtons();
+      if (!actions.isRemoteTarget()) {
+        void actions.loadTerminals(state.terminalsLoaded, { silent: true });
+        void actions.refreshEmbeddedProxyStatus();
       }
-      if (isRemoteTarget() || projectDirInput.value.trim()) {
-        const payloadKey = currentPreviewKey();
-        const alreadyValidSame = lastValidPlan && lastPreviewPayloadKey === payloadKey;
-        const alreadyInFlightSame = previewLoading && inFlightPreviewPayloadKey === payloadKey;
+      if (actions.isRemoteTarget() || dom.projectDirInput.value.trim()) {
+        const payloadKey = actions.currentPreviewKey();
+        const alreadyValidSame = state.lastValidPlan && state.lastPreviewPayloadKey === payloadKey;
+        const alreadyInFlightSame = state.previewLoading && state.inFlightPreviewPayloadKey === payloadKey;
         if (!alreadyValidSame && !alreadyInFlightSame) {
-          void refreshPreview({ preserveValid: true });
+          void actions.refreshPreview({ preserveValid: true });
         }
       }
-      if (isSshHost() && !projectDirInput.value.trim()) {
-        void maybePrefillSshHomeDir();
+      if (actions.isSshHost() && !dom.projectDirInput.value.trim()) {
+        void actions.maybePrefillSshHomeDir();
       }
       void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
       emitQuickLaunchChange();
     }
     function setQuickLaunchTool(tool) {
       clearQuickLaunchError();
-      userPickedTool = true;
-      userInteractedTool = true;
-      setActiveTool(tool, { persist: true });
+      state.userPickedTool = true;
+      state.userInteractedTool = true;
+      actions.setActiveTool(tool, { persist: true });
       emitQuickLaunchChange();
     }
     function setQuickLaunchProjectDir(dir, opts = {}) {
       clearQuickLaunchError();
-      if (previewController) {
-        previewController.abort();
-        previewController = null;
+      if (state.previewController) {
+        state.previewController.abort();
+        state.previewController = null;
       }
       const nextVal = String(dir ?? "");
-      projectDirInput.value = nextVal;
+      dom.projectDirInput.value = nextVal;
       const trimmed = nextVal.trim();
       if (opts.immediate && trimmed) {
-        rememberRecentDir(trimmed, true);
+        actions.rememberRecentDir(trimmed, true);
       } else {
-        persistProjectDirToBackend(trimmed, { recordRecent: false });
-        renderRecentDirs();
+        actions.persistProjectDirToBackend(trimmed, { recordRecent: false });
+        actions.renderRecentDirs();
       }
-      invalidatePlan();
+      actions.invalidatePlan();
       if (opts.immediate) {
-        void refreshPreview();
+        void actions.refreshPreview();
       } else {
-        schedulePreview(200);
+        actions.schedulePreview(200);
       }
       emitQuickLaunchChange();
     }
-    let quickLaunchDirPickInFlight = false;
-    async function pickQuickLaunchDir() {
-      if (quickLaunchDirPickInFlight) return null;
-      quickLaunchDirPickInFlight = true;
-      try {
-        return await pickQuickLaunchDirInner();
-      } finally {
-        quickLaunchDirPickInFlight = false;
-      }
-    }
     async function pickQuickLaunchDirInner() {
-      if (isSshHost()) {
-        if (!api) {
-          quickLaunchError = "远端连接尚未就绪，请稍候重试";
-          quickLaunchErrorCode = "";
-          quickLaunchErrorEgressReason = "";
+      if (actions.isSshHost()) {
+        if (!state.api) {
+          state.quickLaunchError = "远端连接尚未就绪，请稍候重试";
+          state.quickLaunchErrorCode = "";
+          state.quickLaunchErrorEgressReason = "";
           emitQuickLaunchChange();
           return null;
         }
-        chooseDirBtn.disabled = true;
+        dom.chooseDirBtn.disabled = true;
         try {
-          const selected = await openRemoteDirPicker(projectDirInput.value.trim() || void 0);
+          const selected = await actions.openRemoteDirPicker(dom.projectDirInput.value.trim() || void 0);
           if (selected) {
             clearQuickLaunchError();
-            projectDirInput.value = selected;
+            dom.projectDirInput.value = selected;
             writeStorage(STORAGE_DIR_KEY, selected);
-            rememberRecentDir(selected);
-            setStatus("");
-            invalidatePlan();
+            actions.rememberRecentDir(selected);
+            actions.setStatus("");
+            actions.invalidatePlan();
             emitQuickLaunchChange();
-            await refreshPreview();
+            await actions.refreshPreview();
             return selected;
           }
           return null;
         } catch (error) {
-          quickLaunchError = errorMessage(error);
-          quickLaunchErrorCode = "";
-          quickLaunchErrorEgressReason = "";
+          state.quickLaunchError = errorMessage(error);
+          state.quickLaunchErrorCode = "";
+          state.quickLaunchErrorEgressReason = "";
           emitQuickLaunchChange();
           return null;
         } finally {
-          chooseDirBtn.disabled = false;
+          dom.chooseDirBtn.disabled = false;
         }
       }
       const nav = window.modelcatNavigation;
       if (typeof nav?.chooseProjectDir !== "function" || !nav?.canPickProjectDir?.()) {
-        quickLaunchError = "仅 ModelCat 桌面应用支持原生目录选择，请直接输入本机绝对路径";
-        quickLaunchErrorCode = "";
-        quickLaunchErrorEgressReason = "";
+        state.quickLaunchError = "仅 ModelCat 桌面应用支持原生目录选择，请直接输入本机绝对路径";
+        state.quickLaunchErrorCode = "";
+        state.quickLaunchErrorEgressReason = "";
         emitQuickLaunchChange();
         return null;
       }
-      chooseDirBtn.disabled = true;
+      dom.chooseDirBtn.disabled = true;
       try {
-        const selected = await nav.chooseProjectDir(projectDirInput.value.trim() || void 0);
+        const selected = await nav.chooseProjectDir(dom.projectDirInput.value.trim() || void 0);
         if (selected) {
           clearQuickLaunchError();
-          projectDirInput.value = selected;
+          dom.projectDirInput.value = selected;
           writeStorage(STORAGE_DIR_KEY, selected);
-          rememberRecentDir(selected);
-          setStatus("");
-          invalidatePlan();
+          actions.rememberRecentDir(selected);
+          actions.setStatus("");
+          actions.invalidatePlan();
           emitQuickLaunchChange();
-          await refreshPreview();
+          await actions.refreshPreview();
           return selected;
         }
         return null;
       } catch (error) {
-        quickLaunchError = errorMessage(error);
-        quickLaunchErrorCode = "";
-        quickLaunchErrorEgressReason = "";
+        state.quickLaunchError = errorMessage(error);
+        state.quickLaunchErrorCode = "";
+        state.quickLaunchErrorEgressReason = "";
         emitQuickLaunchChange();
         return null;
       } finally {
-        chooseDirBtn.disabled = false;
+        dom.chooseDirBtn.disabled = false;
+      }
+    }
+    async function pickQuickLaunchDir() {
+      if (state.quickLaunchDirPickInFlight) return null;
+      state.quickLaunchDirPickInFlight = true;
+      try {
+        return await pickQuickLaunchDirInner();
+      } finally {
+        state.quickLaunchDirPickInFlight = false;
       }
     }
     function setQuickLaunchModel(value) {
       clearQuickLaunchError();
-      modelSelect.value = value;
-      handleModelSelectionChanged();
+      dom.modelSelect.value = value;
+      actions.handleModelSelectionChanged();
       emitQuickLaunchChange();
     }
     function setQuickLaunchSkipPermissions(checked) {
       clearQuickLaunchError();
-      setSkipPermissions(Boolean(checked));
+      actions.setSkipPermissions(Boolean(checked));
     }
     async function launchEmbeddedFromQuickLaunch(opts = {}) {
-      if (!api || launching) {
-        return { ok: false, error: launching ? "正在启动中，请稍候" : "本地服务尚未就绪" };
+      if (!state.api || state.launching) {
+        return { ok: false, error: state.launching ? "正在启动中，请稍候" : "本地服务尚未就绪" };
       }
-      if (isRemoteTarget()) {
+      if (actions.isRemoteTarget()) {
         const msg = "内置终端仅在本机可用，请前往完整启动器复制命令";
-        quickLaunchError = msg;
-        quickLaunchErrorCode = "";
-        quickLaunchErrorEgressReason = "";
+        state.quickLaunchError = msg;
+        state.quickLaunchErrorCode = "";
+        state.quickLaunchErrorEgressReason = "";
         emitQuickLaunchChange();
         return { ok: false, error: msg };
       }
-      if (!isAccountReady()) {
-        const msg = isAllAuthFailed() ? "所有已启用模型来源均需重新授权" : "请先配置并启用至少一个 " + toolLabel() + " 模型来源";
-        quickLaunchError = msg;
-        quickLaunchErrorCode = "";
-        quickLaunchErrorEgressReason = "";
+      if (!actions.isAccountReady()) {
+        const msg = actions.isAllAuthFailed() ? "所有已启用模型来源均需重新授权" : "请先配置并启用至少一个 " + actions.toolLabel() + " 模型来源";
+        state.quickLaunchError = msg;
+        state.quickLaunchErrorCode = "";
+        state.quickLaunchErrorEgressReason = "";
         emitQuickLaunchChange();
         return { ok: false, error: msg };
       }
-      if (isModelSelectionMissing()) {
-        const msg = stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型";
-        quickLaunchError = msg;
-        quickLaunchErrorCode = "";
-        quickLaunchErrorEgressReason = "";
+      if (actions.isModelSelectionMissing()) {
+        const msg = state.stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型";
+        state.quickLaunchError = msg;
+        state.quickLaunchErrorCode = "";
+        state.quickLaunchErrorEgressReason = "";
         emitQuickLaunchChange();
         return { ok: false, error: msg };
       }
-      if (isActiveCliMissing()) {
-        const msg = `本机未检测到 ${activeCliBin()} 命令，请先安装后重试`;
-        quickLaunchError = msg;
-        quickLaunchErrorCode = "";
-        quickLaunchErrorEgressReason = "";
+      if (actions.isActiveCliMissing()) {
+        const msg = `本机未检测到 ${actions.activeCliBin()} 命令，请先安装后重试`;
+        state.quickLaunchError = msg;
+        state.quickLaunchErrorCode = "";
+        state.quickLaunchErrorEgressReason = "";
         emitQuickLaunchChange();
         return { ok: false, error: msg };
       }
-      const dir = projectDirInput.value.trim();
+      const dir = dom.projectDirInput.value.trim();
       if (!dir) {
         const msg = "请先输入项目目录";
-        quickLaunchError = msg;
-        quickLaunchErrorCode = "";
-        quickLaunchErrorEgressReason = "";
+        state.quickLaunchError = msg;
+        state.quickLaunchErrorCode = "";
+        state.quickLaunchErrorEgressReason = "";
         emitQuickLaunchChange();
         return { ok: false, error: msg };
       }
       const targetSlot = typeof opts.targetSlotIndex === "number" ? opts.targetSlotIndex : void 0;
       const launchSnapshot = {
-        tool: activeTool,
-        label: toolLabel(),
-        model: modelSelect.value || "",
-        allowEmptyAuto: allowEmptyAutoModel,
-        crossPoolAuto: isCrossPoolAutoEffective(),
-        skipPermissions
+        tool: state.activeTool,
+        label: actions.toolLabel(),
+        model: dom.modelSelect.value || "",
+        allowEmptyAuto: state.allowEmptyAutoModel,
+        crossPoolAuto: actions.isCrossPoolAutoEffective(),
+        skipPermissions: state.skipPermissions
       };
       clearQuickLaunchError();
-      launching = true;
-      updateActionButtons();
+      state.launching = true;
+      actions.updateActionButtons();
       try {
         const initialTermSize = window.modelcatTerminal?.estimateSize?.(targetSlot) || { cols: 120, rows: 36 };
-        const useProxy = await resolveLaunchProxyEnabled();
+        const useProxy = await actions.resolveLaunchProxyEnabled();
         let session;
         try {
-          session = await api("/api/terminal/sessions", {
+          session = await state.api("/api/terminal/sessions", {
             tool: launchSnapshot.tool,
             cwd: dir,
             model_id: launchSnapshot.model || null,
@@ -3543,12 +3302,12 @@
           });
         } catch (proxyErr) {
           if (useProxy && isProxyUnavailableApiError(proxyErr)) {
-            embeddedProxyStatus = {
+            state.embeddedProxyStatus = {
               available: false,
               egress_reason: asApiError(proxyErr).egress_reason || "unavailable",
               note: errorMessage(proxyErr)
             };
-            session = await api("/api/terminal/sessions", {
+            session = await state.api("/api/terminal/sessions", {
               tool: launchSnapshot.tool,
               cwd: dir,
               model_id: launchSnapshot.model || null,
@@ -3558,13 +3317,13 @@
               cols: initialTermSize.cols,
               rows: initialTermSize.rows
             });
-            notify("固定出口暂不可用，已使用本机直连打开终端");
+            state.notify("固定出口暂不可用，已使用本机直连打开终端");
           } else {
             throw proxyErr;
           }
         }
-        rememberRecentDir(dir);
-        persistLauncherPrefs({
+        actions.rememberRecentDir(dir);
+        actions.persistLauncherPrefs({
           tool: launchSnapshot.tool,
           model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ""),
           last_tool: launchSnapshot.tool
@@ -3575,9 +3334,9 @@
         const err = asApiError(error);
         const rawErrMsg = errorMessage(error);
         const msg = "启动失败：" + rawErrMsg;
-        quickLaunchError = msg;
-        quickLaunchErrorCode = err.code || "";
-        quickLaunchErrorEgressReason = err.egress_reason || "";
+        state.quickLaunchError = msg;
+        state.quickLaunchErrorCode = err.code || "";
+        state.quickLaunchErrorEgressReason = err.egress_reason || "";
         emitQuickLaunchChange();
         return {
           ok: false,
@@ -3586,80 +3345,478 @@
           egress_reason: err.egress_reason
         };
       } finally {
-        launching = false;
-        updateActionButtons();
+        state.launching = false;
+        actions.updateActionButtons();
       }
     }
     function subscribeQuickLaunch(listener) {
-      quickLaunchListeners.add(listener);
+      state.quickLaunchListeners.add(listener);
       return () => {
-        quickLaunchListeners.delete(listener);
+        state.quickLaunchListeners.delete(listener);
       };
     }
+    actions.emitQuickLaunchChange = emitQuickLaunchChange;
+    actions.clearQuickLaunchError = clearQuickLaunchError;
+    actions.getQuickLaunchState = getQuickLaunchState;
+    actions.prepareQuickLaunch = prepareQuickLaunch;
+    actions.setQuickLaunchTool = setQuickLaunchTool;
+    actions.setQuickLaunchProjectDir = setQuickLaunchProjectDir;
+    actions.pickQuickLaunchDir = pickQuickLaunchDir;
+    actions.setQuickLaunchModel = setQuickLaunchModel;
+    actions.setQuickLaunchSkipPermissions = setQuickLaunchSkipPermissions;
+    actions.launchEmbeddedFromQuickLaunch = launchEmbeddedFromQuickLaunch;
+    actions.subscribeQuickLaunch = subscribeQuickLaunch;
+  }
+
+  // launcher/index.ts
+  function initLauncher() {
+    const byId = (id) => document.getElementById(id);
+    const section = byId("agy-launcher");
+    if (!section) return;
+    const rawToolSwitcher = byId("launcher-tool-switcher");
+    const remoteNotice = byId("launcher-remote-notice");
+    const rawProjectDirInput = byId("launcher-project-dir");
+    const rawChooseDirBtn = byId("launcher-choose-dir");
+    const rawRecentDirsBox = byId("launcher-recent-dirs");
+    const rawModelSelect = byId("launcher-model");
+    const modelField = byId("launcher-model-field");
+    const modelLabel = byId("launcher-model-label") || modelField?.querySelector('label[for="launcher-model"], label[for="launcher-model-trigger"]') || null;
+    const modelPickerWrap = byId("launcher-model-picker");
+    const modelPickerTrigger = byId("launcher-model-trigger");
+    const modelPickerTriggerName = byId("launcher-model-trigger-name");
+    const modelPickerTriggerSource = byId("launcher-model-trigger-source");
+    const modelPickerPanel = byId("launcher-model-panel");
+    const modelPickerSearch = byId("launcher-model-search");
+    const modelPickerResults = byId("launcher-model-results");
+    const rawModelHint = byId("launcher-model-hint");
+    const rawEmptyCta = byId("launcher-empty-cta");
+    const rawEmptyText = byId("launcher-empty-text");
+    const rawEmptyBtn = byId("launcher-empty-btn");
+    const emptyCatBtn = byId("launcher-empty-cat-btn");
+    const cliMissingBox = byId("launcher-cli-missing");
+    const cliMissingText = byId("launcher-cli-missing-text");
+    const cliInstallBtn = byId("launcher-cli-install-btn");
+    const cliRecheckBtn = byId("launcher-cli-recheck-btn");
+    const cliConnectBtn = byId("launcher-cli-connect-btn");
+    const terminalField = byId("launcher-terminal-field");
+    const terminalSelect = byId("launcher-terminal-select");
+    const rawRefreshTerminalsBtn = byId("launcher-refresh-terminals");
+    const skipPermissionsBox = byId("launcher-skip-permissions-box");
+    const skipPermissionsToggle = byId("launcher-skip-permissions");
+    const actionHintEl = byId("launcher-action-hint");
+    const readinessErrorEl = byId("launcher-readiness-error");
+    const cmdStrip = byId("launcher-cmd-strip");
+    const cmdBar = byId("launcher-cmd-bar");
+    const rawPreviewCode = byId("launcher-preview-code");
+    const inlineCopyBtn = byId("launcher-inline-copy");
+    const expandBtn = byId("launcher-cmd-expand");
+    const rawLaunchBtn = byId("launcher-launch-btn");
+    const rawCopyBtn = byId("launcher-copy-btn");
+    const rawStatusEl = byId("launcher-status");
+    if (!rawToolSwitcher || !rawProjectDirInput || !rawChooseDirBtn || !rawRecentDirsBox || !rawModelSelect || !rawModelHint || !rawEmptyCta || !rawEmptyText || !rawEmptyBtn || !rawRefreshTerminalsBtn || !rawPreviewCode || !rawLaunchBtn || !rawCopyBtn || !rawStatusEl) {
+      return;
+    }
+    const dom = {
+      section,
+      toolSwitcher: rawToolSwitcher,
+      remoteNotice,
+      projectDirInput: rawProjectDirInput,
+      chooseDirBtn: rawChooseDirBtn,
+      recentDirsBox: rawRecentDirsBox,
+      modelSelect: rawModelSelect,
+      modelField,
+      modelLabel,
+      modelPickerWrap,
+      modelPickerTrigger,
+      modelPickerTriggerName,
+      modelPickerTriggerSource,
+      modelPickerPanel,
+      modelPickerSearch,
+      modelPickerResults,
+      modelHint: rawModelHint,
+      emptyCta: rawEmptyCta,
+      emptyText: rawEmptyText,
+      emptyBtn: rawEmptyBtn,
+      emptyCatBtn,
+      cliMissingBox,
+      cliMissingText,
+      cliInstallBtn,
+      cliRecheckBtn,
+      cliConnectBtn,
+      terminalField,
+      terminalSelect,
+      refreshTerminalsBtn: rawRefreshTerminalsBtn,
+      skipPermissionsBox,
+      skipPermissionsToggle,
+      actionHintEl,
+      readinessErrorEl,
+      cmdStrip,
+      cmdBar,
+      previewCode: rawPreviewCode,
+      inlineCopyBtn,
+      expandBtn,
+      launchBtn: rawLaunchBtn,
+      copyBtn: rawCopyBtn,
+      statusEl: rawStatusEl,
+      remoteDirDialog: byId("remote-dir-picker"),
+      remoteDirCloseBtn: byId("remote-dir-close"),
+      remoteDirUpBtn: byId("remote-dir-up"),
+      remoteDirCurrentEl: byId("remote-dir-current"),
+      remoteDirHomeChip: byId("remote-dir-home-chip"),
+      remoteDirVolumesChip: byId("remote-dir-volumes-chip"),
+      remoteDirFilterInput: byId("remote-dir-filter"),
+      remoteDirErrorEl: byId("remote-dir-error"),
+      remoteDirListEl: byId("remote-dir-list"),
+      remoteDirCountEl: byId("remote-dir-count"),
+      remoteDirCancelBtn: byId("remote-dir-cancel"),
+      remoteDirConfirmBtn: byId("remote-dir-confirm")
+    };
+    const storedTool = normalizeToolId(readStorage(STORAGE_TOOL_KEY));
+    const rememberedModels = {};
+    for (const t of VALID_TOOLS) {
+      const localSaved = readStorage(STORAGE_MODEL_PREFIX + t);
+      if (localSaved) rememberedModels[t] = localSaved;
+    }
+    const state = {
+      api: null,
+      notify: () => {
+      },
+      callbacks: {},
+      latestSnapshot: null,
+      hostTargetMode: "",
+      isSshHostParam: new URLSearchParams(location.search).get("ssh") === "1",
+      activeTool: storedTool || "agy",
+      userPickedTool: Boolean(storedTool),
+      userInteractedTool: false,
+      userPickedModelTools: /* @__PURE__ */ new Set(),
+      rememberedModels,
+      terminalDefaultProxy: readTerminalDefaultProxyPref(),
+      skipPermissions: readStorage(STORAGE_SKIP_PERMISSIONS_KEY) === "1",
+      smartDefaultApplied: false,
+      terminals: [EMBEDDED_TERMINAL_ENTRY],
+      selectedTerminal: EMBEDDED_TERMINAL_ID,
+      terminalsLoaded: false,
+      terminalsError: "",
+      loadingTerminals: false,
+      launcherPrewarmed: false,
+      cliTools: {},
+      cliInstallCopyTimer: 0,
+      embeddedProxyStatus: null,
+      embeddedProxyInFlight: null,
+      lastRecentDirsSignature: "",
+      lastLaunchBtnText: "",
+      modelSignature: "",
+      previewTimer: 0,
+      previewController: null,
+      previewLoading: false,
+      previewError: "",
+      lastValidPlan: false,
+      lastPreviewPayloadKey: "",
+      inFlightPreviewPayloadKey: "",
+      hasUsableAccount: false,
+      hasAnyToolAccount: false,
+      allowEmptyAutoModel: true,
+      stalePaidFallback: false,
+      latestAccountStats: createEmptyAccountStats(),
+      latestPooledItems: [],
+      pickerAutoItem: null,
+      pickerGroups: [],
+      pickerItemsByValue: /* @__PURE__ */ new Map(),
+      modelPickerActiveIndex: -1,
+      cmdExpanded: false,
+      launching: false,
+      copying: false,
+      statusTimer: 0,
+      copyTimer: 0,
+      persistDirTimer: void 0,
+      quickLaunchError: "",
+      quickLaunchErrorCode: "",
+      quickLaunchErrorEgressReason: "",
+      quickLaunchListeners: /* @__PURE__ */ new Set(),
+      quickLaunchDirPickInFlight: false,
+      remotePickerResolve: null,
+      remotePickerAbort: null,
+      remotePickerCurrentDir: "",
+      remotePickerParentDir: null,
+      remotePickerEntries: [],
+      remotePickerLoading: false,
+      remoteHomeDir: "",
+      remoteVolumesProbed: false,
+      remoteVolumesAvailable: false,
+      sshHomePrefillAttempted: false
+    };
+    const actions = {};
+    const ctx = { dom, state, actions };
+    function isSshHost() {
+      return state.isSshHostParam || state.hostTargetMode === "ssh_host";
+    }
+    function isRemoteTarget() {
+      if (isSshHost()) return false;
+      if (state.hostTargetMode === "remote_vps" || state.hostTargetMode === "legacy_vm") return true;
+      if (state.latestSnapshot?.vm_workspace === true) return true;
+      const host = location.hostname;
+      if (host && !["127.0.0.1", "localhost", "::1", "[::1]"].includes(host)) return true;
+      return false;
+    }
+    function canPickProjectDir() {
+      if (isSshHost()) return true;
+      return !isRemoteTarget() && Boolean(window.modelcatNavigation?.canPickProjectDir?.());
+    }
+    function toolLabel(tool = state.activeTool) {
+      if (tool === "codex") return "Codex";
+      if (tool === "claude") return "Claude Code";
+      return "Antigravity";
+    }
+    function endpointBase(tool = state.activeTool) {
+      if (tool === "codex") return "/api/launcher/codex";
+      if (tool === "claude") return "/api/launcher/claude";
+      return "/api/launcher/agy";
+    }
+    function openModelConfig(forAdd = false) {
+      if (forAdd) {
+        state.callbacks.openPool?.("all", "picker");
+        return;
+      }
+      let filter = "all";
+      if (state.activeTool === "codex") {
+        const oauthOnly = state.latestAccountStats.enabled > 0 ? state.latestAccountStats.oauthCount > 0 && state.latestAccountStats.apiCount === 0 && state.latestAccountStats.catCount === 0 : state.latestAccountStats.oauthTotalCount > 0 && state.latestAccountStats.apiTotalCount === 0 && state.latestAccountStats.catTotalCount === 0;
+        filter = oauthOnly ? "subscription" : "all";
+      } else if (state.activeTool === "agy") {
+        const directOnly = state.latestAccountStats.enabled > 0 ? state.latestAccountStats.hasDirect && state.latestAccountStats.catCount === 0 : state.latestAccountStats.hasDirect && state.latestAccountStats.catTotalCount === 0;
+        filter = directOnly ? "subscription" : "all";
+      }
+      state.callbacks.openPool?.(filter, null);
+    }
+    function maybePrewarmLauncher() {
+      if (state.launcherPrewarmed || !state.api || !state.latestSnapshot) return;
+      state.launcherPrewarmed = true;
+      if (!isRemoteTarget()) {
+        if (!state.terminalsLoaded && !state.loadingTerminals) {
+          void actions.loadTerminals(false, { silent: true });
+        }
+        void actions.refreshEmbeddedProxyStatus();
+      }
+      if (isRemoteTarget() || dom.projectDirInput.value.trim()) {
+        if (!state.lastValidPlan && !state.previewLoading) {
+          void actions.refreshPreview({ preserveValid: true });
+        }
+      }
+    }
+    function setActiveTool(tool, opts = {}) {
+      const next = normalizeToolId(tool) || "agy";
+      if (opts.persist !== false) {
+        actions.persistLauncherPrefs({ last_tool: next });
+      }
+      if (next === state.activeTool) return;
+      actions.closeModelPicker(false);
+      state.activeTool = next;
+      for (const btn of dom.toolSwitcher.querySelectorAll("button[data-tool]")) {
+        btn.setAttribute("aria-pressed", String(btn.dataset.tool === state.activeTool));
+      }
+      actions.invalidatePlan();
+      actions.syncModelsForTool(true);
+      if (isRemoteTarget() || dom.projectDirInput.value.trim()) {
+        void actions.refreshPreview();
+      }
+    }
+    function sync(snapshot) {
+      const wasRemote = isRemoteTarget();
+      const nextSnapshot = snapshot;
+      state.latestSnapshot = nextSnapshot;
+      if (nextSnapshot && Object.prototype.hasOwnProperty.call(nextSnapshot, "non_chat_filters")) {
+        setActiveNonChatFilters(nextSnapshot.non_chat_filters);
+      }
+      if (!state.smartDefaultApplied && !state.userPickedTool && nextSnapshot) {
+        const strictlyHealthyTool = VALID_TOOLS.find((tool) => computeToolStats(nextSnapshot, tool).healthy > 0);
+        const readyTool = strictlyHealthyTool || VALID_TOOLS.find((tool) => {
+          const st = computeToolStats(nextSnapshot, tool);
+          return st.enabled > 0 && !(st.healthy === 0 && st.cooling === 0 && st.authFailed > 0);
+        });
+        if (readyTool) {
+          state.smartDefaultApplied = true;
+          if (readyTool !== state.activeTool) {
+            setActiveTool(readyTool, { persist: false });
+            maybePrewarmLauncher();
+            return;
+          }
+        }
+      }
+      actions.syncModelsForTool(false);
+      if (wasRemote !== isRemoteTarget()) {
+        void actions.refreshPreview({ preserveValid: true });
+      }
+      maybePrewarmLauncher();
+    }
+    actions.isSshHost = isSshHost;
+    actions.isRemoteTarget = isRemoteTarget;
+    actions.canPickProjectDir = canPickProjectDir;
+    actions.toolLabel = toolLabel;
+    actions.endpointBase = endpointBase;
+    actions.openModelConfig = openModelConfig;
+    actions.maybePrewarmLauncher = maybePrewarmLauncher;
+    actions.sync = sync;
+    actions.setActiveTool = setActiveTool;
+    registerQuickLaunch(ctx);
+    registerModels(ctx);
+    registerRemoteDir(ctx);
+    registerTerminals(ctx);
+    registerPicker(ctx);
+    registerLaunch(ctx);
+    for (const btn of dom.toolSwitcher.querySelectorAll("button[data-tool]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.tool === state.activeTool));
+      btn.addEventListener("click", () => {
+        state.userPickedTool = true;
+        state.userInteractedTool = true;
+        setActiveTool(btn.dataset.tool, { persist: true });
+      });
+    }
+    dom.emptyBtn.addEventListener("click", () => {
+      openModelConfig(!state.hasAnyToolAccount);
+    });
+    dom.emptyCatBtn?.addEventListener("click", () => {
+      state.callbacks.openCatKeySettings?.();
+    });
+    dom.chooseDirBtn.addEventListener("click", async () => {
+      if (isSshHost()) {
+        if (!state.api) {
+          actions.setStatus("远端连接尚未就绪，请稍候重试", "error");
+          return;
+        }
+        dom.chooseDirBtn.disabled = true;
+        try {
+          const selected = await actions.openRemoteDirPicker(dom.projectDirInput.value.trim() || void 0);
+          if (selected) {
+            dom.projectDirInput.value = selected;
+            writeStorage(STORAGE_DIR_KEY, selected);
+            actions.rememberRecentDir(selected);
+            actions.setStatus("");
+            actions.invalidatePlan();
+            actions.emitQuickLaunchChange();
+            await actions.refreshPreview();
+          }
+        } catch (error) {
+          actions.setStatus(errorMessage(error), "error");
+        } finally {
+          dom.chooseDirBtn.disabled = false;
+        }
+        return;
+      }
+      const nav = window.modelcatNavigation;
+      if (typeof nav?.chooseProjectDir !== "function" || !nav?.canPickProjectDir?.()) {
+        actions.setStatus("仅 ModelCat 桌面应用支持原生目录选择，请直接输入本机绝对路径", "error");
+        dom.projectDirInput.focus();
+        return;
+      }
+      dom.chooseDirBtn.disabled = true;
+      try {
+        const selected = await nav.chooseProjectDir(dom.projectDirInput.value.trim() || void 0);
+        if (selected) {
+          dom.projectDirInput.value = selected;
+          writeStorage(STORAGE_DIR_KEY, selected);
+          actions.rememberRecentDir(selected);
+          actions.setStatus("");
+          actions.invalidatePlan();
+          actions.emitQuickLaunchChange();
+          await actions.refreshPreview();
+        }
+      } catch (error) {
+        actions.setStatus(errorMessage(error), "error");
+      } finally {
+        dom.chooseDirBtn.disabled = false;
+      }
+    });
+    dom.projectDirInput.addEventListener("input", () => {
+      if (state.previewController) {
+        state.previewController.abort();
+        state.previewController = null;
+      }
+      actions.persistProjectDirToBackend(dom.projectDirInput.value.trim(), { recordRecent: false });
+      actions.renderRecentDirs();
+      actions.invalidatePlan();
+      actions.schedulePreview(240);
+    });
+    dom.projectDirInput.addEventListener("blur", () => {
+      const clean = normalizeDirForStorage(dom.projectDirInput.value);
+      actions.persistProjectDirToBackend(clean, { recordRecent: false });
+    });
+    dom.projectDirInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        void actions.refreshPreview({ rememberOnSuccess: true });
+      }
+    });
+    const savedDir = readStorage(STORAGE_DIR_KEY);
+    if (savedDir) dom.projectDirInput.value = savedDir;
+    actions.renderRecentDirs();
+    actions.renderTerminalPills();
+    actions.syncModelPickerTrigger();
+    actions.updateActionButtons();
     window.modelcatLauncher = {
       configure(call, toast, opts = {}) {
-        api = call;
-        if (typeof toast === "function") notify = toast;
-        callbacks = opts || {};
-        updateActionButtons();
+        state.api = call;
+        if (typeof toast === "function") state.notify = toast;
+        state.callbacks = opts || {};
+        actions.updateActionButtons();
         maybePrewarmLauncher();
       },
       setHostMode(mode) {
         const next = String(mode || "");
-        if (next === hostTargetMode) return;
-        hostTargetMode = next;
+        if (next === state.hostTargetMode) return;
+        state.hostTargetMode = next;
         if (isSshHost()) {
-          selectedTerminal = EMBEDDED_TERMINAL_ID;
+          state.selectedTerminal = EMBEDDED_TERMINAL_ID;
         }
-        invalidatePlan();
-        renderTerminalPills();
-        updateActionButtons();
-        if (isRemoteTarget() || projectDirInput.value.trim()) {
-          void refreshPreview();
+        actions.invalidatePlan();
+        actions.renderTerminalPills();
+        actions.updateActionButtons();
+        if (isRemoteTarget() || dom.projectDirInput.value.trim()) {
+          void actions.refreshPreview();
         }
       },
       sync,
       refresh() {
-        if (latestSnapshot) sync(latestSnapshot);
-        updateActionButtons();
-        if (isRemoteTarget() || projectDirInput.value.trim()) {
-          const payloadKey = currentPreviewKey();
-          const alreadyValidSame = lastValidPlan && lastPreviewPayloadKey === payloadKey;
-          const alreadyInFlightSame = previewLoading && inFlightPreviewPayloadKey === payloadKey;
+        if (state.latestSnapshot) sync(state.latestSnapshot);
+        actions.updateActionButtons();
+        if (isRemoteTarget() || dom.projectDirInput.value.trim()) {
+          const payloadKey = actions.currentPreviewKey();
+          const alreadyValidSame = state.lastValidPlan && state.lastPreviewPayloadKey === payloadKey;
+          const alreadyInFlightSame = state.previewLoading && state.inFlightPreviewPayloadKey === payloadKey;
           if (!alreadyValidSame && !alreadyInFlightSame) {
-            void refreshPreview({ preserveValid: true });
+            void actions.refreshPreview({ preserveValid: true });
           }
         }
       },
       onShow() {
-        updateActionButtons();
+        actions.updateActionButtons();
         if (!isRemoteTarget()) {
-          void loadTerminals(terminalsLoaded, { silent: true });
-          void refreshEmbeddedProxyStatus();
+          void actions.loadTerminals(state.terminalsLoaded, { silent: true });
+          void actions.refreshEmbeddedProxyStatus();
         }
-        if (isRemoteTarget() || projectDirInput.value.trim()) {
-          const payloadKey = currentPreviewKey();
-          const alreadyInFlightSame = previewLoading && inFlightPreviewPayloadKey === payloadKey;
+        if (isRemoteTarget() || dom.projectDirInput.value.trim()) {
+          const payloadKey = actions.currentPreviewKey();
+          const alreadyInFlightSame = state.previewLoading && state.inFlightPreviewPayloadKey === payloadKey;
           if (!alreadyInFlightSame) {
-            void refreshPreview({ preserveValid: true });
+            void actions.refreshPreview({ preserveValid: true });
           }
         }
         void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
       },
       onHide() {
-        closeModelPicker(false);
+        actions.closeModelPicker(false);
       },
-      getQuickLaunchState,
-      prepareQuickLaunch,
-      setQuickLaunchTool,
-      setQuickLaunchProjectDir,
-      pickQuickLaunchDir,
-      setQuickLaunchModel,
-      setQuickLaunchSkipPermissions,
-      setTerminalDefaultProxy,
-      launchEmbeddedFromQuickLaunch,
-      subscribeQuickLaunch
+      getQuickLaunchState: actions.getQuickLaunchState,
+      prepareQuickLaunch: actions.prepareQuickLaunch,
+      setQuickLaunchTool: actions.setQuickLaunchTool,
+      setQuickLaunchProjectDir: actions.setQuickLaunchProjectDir,
+      pickQuickLaunchDir: actions.pickQuickLaunchDir,
+      setQuickLaunchModel: actions.setQuickLaunchModel,
+      setQuickLaunchSkipPermissions: actions.setQuickLaunchSkipPermissions,
+      setTerminalDefaultProxy: actions.setTerminalDefaultProxy,
+      launchEmbeddedFromQuickLaunch: actions.launchEmbeddedFromQuickLaunch,
+      subscribeQuickLaunch: actions.subscribeQuickLaunch
     };
   }
+
+  // launcher.ts
   initLauncher();
 })();
