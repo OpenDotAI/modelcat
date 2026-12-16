@@ -143,6 +143,8 @@ export function initTerminal(): void {
         sessionsOrder: [],
         tabs: new Map<string, TabEntry>(),
         closingSessionIds: new Set<string>(),
+        closingWorkspaceIds: new Set<string>(),
+        hasSyncedFromServer: false,
         lastCloseShortcutAt: 0,
         sessionListSeq: 0,
         creatingShell: false,

@@ -11673,7 +11673,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     position: absolute;
     right: 16px;
     bottom: 16px;
-    z-index: 40;
+    z-index: 20;
     width: 244px;
     max-width: calc(100% - 32px);
     display: flex;

@@ -512,6 +512,7 @@ export function registerWsController(ctx: TerminalContext): void {
             kittyKeyboardActive: Boolean(session.kitty_keyboard_active),
             pinBottomUntil: 0,
             wasAtBottomBeforeGeometry: false,
+            savedScrollTop: null,
             outputBytes: 0,
             outputDecoder: new TextDecoder('utf-8', { fatal: false }),
             outputLineBuf: '',

@@ -203,6 +203,7 @@ export function registerSessions(ctx: TerminalContext): void {
             state.sessionsOrder = nextOrder;
 
             if (state.sessionsOrder.length === 0) {
+                state.hasSyncedFromServer = true;
                 resetAllWorkspacesToEmpty();
                 actions.persistLayout();
                 actions.renderLayoutMenuState();
@@ -210,7 +211,7 @@ export function registerSessions(ctx: TerminalContext): void {
                 return;
             }
 
-            if (state.activeWorkspaceId) {
+            if (state.hasSyncedFromServer && state.activeWorkspaceId) {
                 actions.syncActiveWorkspaceFromState();
             }
 
@@ -278,6 +279,7 @@ export function registerSessions(ctx: TerminalContext): void {
             } else {
                 resetAllWorkspacesToEmpty();
             }
+            state.hasSyncedFromServer = true;
 
             actions.syncActiveFromFocusedSlot();
             actions.persistLayout();
@@ -396,16 +398,20 @@ export function registerSessions(ctx: TerminalContext): void {
         let targetSlot: number | null = null;
         if (!opts.newWorkspace) {
             if (typeof explicitSlotIndex === 'number' && actions.isMultiPane() && explicitSlotIndex >= 0 && explicitSlotIndex < count) {
-                targetSlot = explicitSlotIndex;
-            } else if (
-                explicitSlotIndex === undefined
-                && state.pendingTargetSlotIndex !== null
-                && actions.isMultiPane()
-                && state.pendingTargetSlotIndex >= 0
-                && state.pendingTargetSlotIndex < count
-            ) {
-                targetSlot = state.pendingTargetSlotIndex;
                 state.pendingTargetSlotIndex = null;
+                const existingInSlot = state.slotSessionIds[explicitSlotIndex];
+                if (!existingInSlot || !state.tabs.has(existingInSlot) || existingInSlot === termSession.id) {
+                    targetSlot = explicitSlotIndex;
+                }
+            } else if (explicitSlotIndex === undefined && state.pendingTargetSlotIndex !== null) {
+                const pendingSlot = state.pendingTargetSlotIndex;
+                state.pendingTargetSlotIndex = null;
+                if (actions.isMultiPane() && pendingSlot >= 0 && pendingSlot < count) {
+                    const existingInSlot = state.slotSessionIds[pendingSlot];
+                    if (!existingInSlot || !state.tabs.has(existingInSlot) || existingInSlot === termSession.id) {
+                        targetSlot = pendingSlot;
+                    }
+                }
             }
         } else {
             state.pendingTargetSlotIndex = null;
@@ -715,129 +721,160 @@ export function registerSessions(ctx: TerminalContext): void {
     }
 
     async function closeWorkspace(workspaceId: string): Promise<void> {
-        if (!workspaceId) return;
+        if (!workspaceId || state.closingWorkspaceIds.has(workspaceId)) return;
         if (state.activeWorkspaceId) {
             actions.syncActiveWorkspaceFromState();
         }
         const ws = state.workspaces.find(w => w.id === workspaceId);
         if (!ws) return;
 
-        const targetSids = actions.workspaceSessionIds(ws).filter(
-            sid => state.tabs.has(sid) && !state.closingSessionIds.has(sid)
-        );
+        const wsSids = actions.workspaceSessionIds(ws).filter(sid => state.tabs.has(sid));
+        if (wsSids.some(sid => state.closingSessionIds.has(sid))) return;
+        const targetSids = wsSids;
         if (targetSids.length > 0 && !state.api) return;
 
-        for (const sid of targetSids) {
-            if (state.proxyPopoverSessionId === sid) {
-                actions.closeProxyPopover(false);
+        state.closingWorkspaceIds.add(workspaceId);
+        try {
+            for (const sid of targetSids) {
+                if (state.proxyPopoverSessionId === sid) {
+                    actions.closeProxyPopover(false);
+                }
+                state.closingSessionIds.add(sid);
             }
-            state.closingSessionIds.add(sid);
-        }
-        state.sessionListSeq++;
+            state.sessionListSeq++;
 
-        const deletedIds = new Set<string>();
-        let firstError: unknown = null;
-        if (state.api && targetSids.length > 0) {
-            await Promise.all(
-                targetSids.map(async sid => {
-                    try {
-                        await state.api!.delete(`/api/terminal/sessions/${encodeURIComponent(sid)}`);
-                        deletedIds.add(sid);
-                    } catch (err: unknown) {
-                        const errInfo = asApiError(err);
-                        if (errInfo.status === 404) {
+            const deletedIds = new Set<string>();
+            let firstError: unknown = null;
+            if (state.api && targetSids.length > 0) {
+                await Promise.all(
+                    targetSids.map(async sid => {
+                        try {
+                            await state.api!.delete(`/api/terminal/sessions/${encodeURIComponent(sid)}`);
                             deletedIds.add(sid);
-                        } else if (!firstError) {
-                            firstError = err;
+                        } catch (err: unknown) {
+                            const errInfo = asApiError(err);
+                            if (errInfo.status === 404) {
+                                deletedIds.add(sid);
+                            } else if (!firstError) {
+                                firstError = err;
+                            }
+                        } finally {
+                            state.closingSessionIds.delete(sid);
                         }
-                    } finally {
-                        state.closingSessionIds.delete(sid);
+                    })
+                );
+            }
+            state.sessionListSeq++;
+
+            for (const sid of deletedIds) {
+                actions.disposeTab(sid);
+            }
+            if (deletedIds.size > 0) {
+                state.sessionsOrder = state.sessionsOrder.filter(sid => !deletedIds.has(sid));
+            }
+
+            const wsIdx = state.workspaces.findIndex(w => w.id === workspaceId);
+            const latestWs = wsIdx >= 0 ? state.workspaces[wsIdx] : null;
+
+            if (firstError) {
+                const msg = '关闭工作区部分会话失败：' + errorMessage(firstError);
+                actions.setBanner(msg, 'error');
+                state.notify(msg);
+                if (latestWs) {
+                    for (let i = 0; i < latestWs.slotSessionIds.length; i++) {
+                        const sid = latestWs.slotSessionIds[i];
+                        if (sid && deletedIds.has(sid)) latestWs.slotSessionIds[i] = null;
                     }
-                })
-            );
-        }
-        state.sessionListSeq++;
+                    actions.compactWorkspaceLayout(latestWs);
+                    if (actions.workspaceSessionIds(latestWs).filter(sid => state.tabs.has(sid)).length === 0) {
+                        state.workspaces.splice(wsIdx, 1);
+                    }
+                }
+                if (workspaceId === state.activeWorkspaceId) {
+                    const stillActive = state.workspaces.find(w => w.id === workspaceId);
+                    if (stillActive) {
+                        actions.loadWorkspaceIntoState(stillActive);
+                        actions.syncActiveFromFocusedSlot();
+                        actions.persistLayout();
+                        actions.commitLayoutAndRefresh(state.isPageVisible, true);
+                    } else if (state.workspaces.length > 0) {
+                        const nextWs = state.workspaces[Math.max(0, wsIdx - 1)] || state.workspaces[0];
+                        state.activeWorkspaceId = null;
+                        actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
+                    } else {
+                        resetAllWorkspacesToEmpty();
+                        actions.persistLayout();
+                        actions.renderLayoutMenuState();
+                        actions.commitLayoutAndRefresh(false, false);
+                    }
+                } else {
+                    actions.persistLayout();
+                    actions.renderTabBar();
+                    actions.renderSlotHeaders();
+                    actions.renderEmptyState();
+                    actions.emitBadgeUpdate();
+                    if (state.jumpPaletteOpen) actions.renderJumpPaletteList(false);
+                }
+                return;
+            }
 
-        for (const sid of deletedIds) {
-            actions.disposeTab(sid);
-        }
-        if (deletedIds.size > 0) {
-            state.sessionsOrder = state.sessionsOrder.filter(sid => !deletedIds.has(sid));
-        }
-
-        const wsIdx = state.workspaces.findIndex(w => w.id === workspaceId);
-        const latestWs = wsIdx >= 0 ? state.workspaces[wsIdx] : null;
-
-        if (firstError) {
-            const msg = '关闭工作区部分会话失败：' + errorMessage(firstError);
-            actions.setBanner(msg, 'error');
-            state.notify(msg);
             if (latestWs) {
                 for (let i = 0; i < latestWs.slotSessionIds.length; i++) {
                     const sid = latestWs.slotSessionIds[i];
                     if (sid && deletedIds.has(sid)) latestWs.slotSessionIds[i] = null;
                 }
-                actions.compactWorkspaceLayout(latestWs);
-                if (actions.workspaceSessionIds(latestWs).length === 0) {
-                    state.workspaces.splice(wsIdx, 1);
+                const remainingLive = actions.workspaceSessionIds(latestWs).filter(sid => state.tabs.has(sid));
+                if (remainingLive.length === 0) {
+                    if (wsIdx >= 0) {
+                        state.workspaces.splice(wsIdx, 1);
+                    }
+                } else {
+                    actions.compactWorkspaceLayout(latestWs);
+                    if (workspaceId === state.activeWorkspaceId) {
+                        actions.loadWorkspaceIntoState(latestWs);
+                        actions.syncActiveFromFocusedSlot();
+                        actions.persistLayout();
+                        actions.commitLayoutAndRefresh(state.isPageVisible, true);
+                    } else {
+                        actions.persistLayout();
+                        actions.renderTabBar();
+                        actions.renderSlotHeaders();
+                        actions.renderEmptyState();
+                        actions.emitBadgeUpdate();
+                        if (state.jumpPaletteOpen) actions.renderJumpPaletteList(false);
+                    }
+                    return;
                 }
             }
+
             if (workspaceId === state.activeWorkspaceId) {
-                const stillActive = state.workspaces.find(w => w.id === workspaceId);
-                if (stillActive) {
-                    actions.loadWorkspaceIntoState(stillActive);
-                    actions.syncActiveFromFocusedSlot();
-                    actions.persistLayout();
-                    actions.commitLayoutAndRefresh(state.isPageVisible, true);
-                } else if (state.workspaces.length > 0) {
-                    const nextWs = state.workspaces[Math.max(0, wsIdx - 1)] || state.workspaces[0];
-                    state.activeWorkspaceId = null;
-                    actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
-                } else {
+                state.activeWorkspaceId = null;
+                if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
                     resetAllWorkspacesToEmpty();
                     actions.persistLayout();
                     actions.renderLayoutMenuState();
                     actions.commitLayoutAndRefresh(false, false);
+                    return;
                 }
+                const nextWs = state.workspaces[Math.max(0, wsIdx - 1)] || state.workspaces[0];
+                actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
             } else {
+                if (state.sessionsOrder.length === 0 && state.workspaces.length === 0) {
+                    resetAllWorkspacesToEmpty();
+                    actions.persistLayout();
+                    actions.renderLayoutMenuState();
+                    actions.commitLayoutAndRefresh(false, false);
+                    return;
+                }
                 actions.persistLayout();
                 actions.renderTabBar();
                 actions.renderSlotHeaders();
                 actions.renderEmptyState();
                 actions.emitBadgeUpdate();
+                if (state.jumpPaletteOpen) actions.renderJumpPaletteList(false);
             }
-            return;
-        }
-
-        if (wsIdx >= 0) {
-            state.workspaces.splice(wsIdx, 1);
-        }
-
-        if (workspaceId === state.activeWorkspaceId) {
-            state.activeWorkspaceId = null;
-            if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
-                resetAllWorkspacesToEmpty();
-                actions.persistLayout();
-                actions.renderLayoutMenuState();
-                actions.commitLayoutAndRefresh(false, false);
-                return;
-            }
-            const nextWs = state.workspaces[Math.max(0, wsIdx - 1)] || state.workspaces[0];
-            actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
-        } else {
-            if (state.sessionsOrder.length === 0 && state.workspaces.length === 0) {
-                resetAllWorkspacesToEmpty();
-                actions.persistLayout();
-                actions.renderLayoutMenuState();
-                actions.commitLayoutAndRefresh(false, false);
-                return;
-            }
-            actions.persistLayout();
-            actions.renderTabBar();
-            actions.renderSlotHeaders();
-            actions.renderEmptyState();
-            actions.emitBadgeUpdate();
-            if (state.jumpPaletteOpen) actions.renderJumpPaletteList(false);
+        } finally {
+            state.closingWorkspaceIds.delete(workspaceId);
         }
     }
 

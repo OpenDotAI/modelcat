@@ -48,7 +48,7 @@ export interface TerminalImeController {
 }
 
 const POST_CE_ECHO_WINDOW_MS = 40;
-const POST_CE_CONFIRM_VETO_MS = 40;
+const POST_CE_CONFIRM_VETO_MS = 25;
 const POST_CE_TRIM_MS = 20;
 const XTERM_KEY_DEDUP_MS = 20;
 const XTERM_KEY_RECORD_MS = 25;
@@ -100,6 +100,7 @@ function isUnmodifiedEnter(ev: KeyboardEvent): boolean {
 
 function isPrintableKeyEvent(ev: KeyboardEvent): boolean {
     if (ev.metaKey || ev.ctrlKey || ev.altKey || isBareModifierEvent(ev) || isCapsLockEvent(ev)) return false;
+    if (ev.key === 'Dead') return false;
     if (ev.key && ev.key.length === 1 && ev.key !== 'Process' && ev.key !== 'Unidentified') return true;
     return Boolean(ev.code && PRINTABLE_CODE_RE.test(ev.code));
 }
@@ -181,6 +182,12 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
             action,
         });
         if (traceRing.length > MAX_TRACE_ENTRIES) traceRing.splice(0, traceRing.length - MAX_TRACE_ENTRIES);
+    }
+
+    function clearConfirmKeySuppression(): void {
+        suppressNextConfirmKeyAfterCe = false;
+        window.clearTimeout(confirmKeyTimer);
+        confirmKeyTimer = 0;
     }
 
     function clearTextareaAndHelperPosition(): void {
@@ -283,8 +290,12 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
             Boolean(core?._keyPressHandled) && now - lastKeydownAt <= XTERM_KEY_DEDUP_MS && lastKeydownKeyCode !== 229
             && (!lastXtermKeyEmission || lastXtermKeyEmission.text === text);
         const matchedXtermEmission =
-            lastXtermKeyEmission !== null && !lastXtermKeyEmission.consumed
-            && lastXtermKeyEmission.text === text && now - lastXtermKeyEmission.at <= XTERM_KEY_DEDUP_MS;
+            lastKeydownKeyCode !== 229
+            && lastXtermKeyEmission !== null
+            && !lastXtermKeyEmission.consumed
+            && lastXtermKeyEmission.at >= lastKeydownAt
+            && lastXtermKeyEmission.text === text
+            && now - lastXtermKeyEmission.at <= XTERM_KEY_DEDUP_MS;
 
         if (keyPressHandledThisTurn || matchedXtermEmission) {
             if (lastXtermKeyEmission && lastXtermKeyEmission.text === text) lastXtermKeyEmission.consumed = true;
@@ -297,6 +308,7 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
 
         // Step A5: Direct synchronous single delivery (0ms latency, kills ？->？？ / rollover drops / #6078).
         ev.stopImmediatePropagation();
+        clearConfirmKeySuppression();
         lastDirectEmitAt = now;
         sendInput(text);
         clearTextareaAndHelperPosition();
@@ -309,10 +321,28 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
         const now = performance.now();
         lastKeydownAt = now;
         lastKeydownKeyCode = ev.keyCode;
+        lastXtermKeyEmission = null;
         const core = getCore(term);
         if (core) {
             core._keyPressHandled = false;
             if (isBareModifierEvent(ev) || isCapsLockEvent(ev)) core._keyDownSeen = false;
+        }
+
+        if (!isUnmodifiedSpace(ev) && !isUnmodifiedEnter(ev) && !isBareModifierEvent(ev) && !isCapsLockEvent(ev)) {
+            clearConfirmKeySuppression();
+        }
+
+        // Clear any leftover committed text from ta.value before xterm._keyDown -> _handleAnyTextareaChanges()
+        // snapshots it, preventing spurious \x7f Backspace when direct-emit subsequently empties ta.value.
+        if (
+            !isTextareaComposing
+            && !isXtermComposing()
+            && !isXtermSendingComposition()
+            && !compositionJustEndedInTask
+            && ta.value.length > 0
+            && !term.options?.screenReaderMode
+        ) {
+            clearTextareaAndHelperPosition();
         }
 
         // Pillar C: Strictly last-resort async recovery after 2 consecutive completely dead printable keydowns.
@@ -398,24 +428,40 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
             deadKeydownStreak = 0;
             isTextareaComposing = false;
             compositionJustEndedInTask = true;
-            suppressNextConfirmKeyAfterCe = true;
             lastCompositionEventAt = now;
             lastCompositionEndAt = now;
             lastCommittedText = typeof ev.data === 'string' && ev.data.length > 0
                 ? ev.data
                 : (ta.value.startsWith(taValueBeforeComposition) ? ta.value.slice(taValueBeforeComposition.length) : ta.value);
+            const hasCommittedText = lastCommittedText.length > 0;
+            suppressNextConfirmKeyAfterCe = hasCommittedText;
 
             window.clearTimeout(ceTaskResetTimer);
             ceTaskResetTimer = window.setTimeout(() => {
                 ceTaskResetTimer = 0;
                 compositionJustEndedInTask = false;
+                if (
+                    !isDisposed()
+                    && ta.isConnected
+                    && !term.options?.screenReaderMode
+                    && !isTextareaComposing
+                    && !isXtermComposing()
+                    && !isXtermSendingComposition()
+                    && ta.value.length > 0
+                ) {
+                    clearTextareaAndHelperPosition();
+                    trace('trim-ta', 'timer');
+                }
             }, 0);
 
             window.clearTimeout(confirmKeyTimer);
-            confirmKeyTimer = window.setTimeout(() => {
-                confirmKeyTimer = 0;
-                suppressNextConfirmKeyAfterCe = false;
-            }, POST_CE_CONFIRM_VETO_MS);
+            confirmKeyTimer = 0;
+            if (hasCommittedText) {
+                confirmKeyTimer = window.setTimeout(() => {
+                    confirmKeyTimer = 0;
+                    suppressNextConfirmKeyAfterCe = false;
+                }, POST_CE_CONFIRM_VETO_MS);
+            }
 
             schedulePostCeTrim();
             trace('compend', 'compend', { len: lastCommittedText.length });
@@ -455,14 +501,13 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
         if (isUnmodifiedSpace(ev) || isUnmodifiedEnter(ev)) {
             // Rule B1: Veto trailing confirming Space/Enter after compositionend (WebKit Bug #165004).
             const inPostCeWindow =
-                compositionJustEndedInTask || isXtermSendingComposition()
+                (compositionJustEndedInTask && lastCommittedText.length > 0)
+                || isXtermSendingComposition()
                 || (suppressNextConfirmKeyAfterCe && now - lastCompositionEndAt <= POST_CE_CONFIRM_VETO_MS)
                 || (ev.type === 'keypress' && now - lastPostCeVetoKeydownAt <= 15);
             if (inPostCeWindow) {
                 if (ev.type === 'keydown') {
-                    suppressNextConfirmKeyAfterCe = false;
-                    window.clearTimeout(confirmKeyTimer);
-                    confirmKeyTimer = 0;
+                    clearConfirmKeySuppression();
                     lastPostCeVetoKeydownAt = now;
                 }
                 ev.preventDefault();
@@ -489,7 +534,7 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
             if (staleNon229 || stale229) {
                 isTextareaComposing = false;
                 resetXtermCompositionHelper();
-                trace('heal-leaked', ev.type, { kc: ev.keyCode, kind: classifyKeyKind(ev), evComposing: false });
+                trace('heal-leaked', ev.type, { kc: ev.keyCode === 229 ? 229 : 0, kind: classifyKeyKind(ev), evComposing: false });
             }
         }
 

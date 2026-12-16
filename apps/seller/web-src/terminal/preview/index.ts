@@ -1410,7 +1410,10 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         toggle: toggleDrawer,
         openFilePath: (rawPath: string, baseCwd?: string | null, opts?: OpenFilePreviewOptions) =>
             detail.loadFilePreview(rawPath, baseCwd, opts),
-        onFocusedSessionChanged(_sessionId: string | null, cwd: string | null): void {
+        onFocusedSessionChanged(sessionId: string | null, cwd: string | null): void {
+            if (peekSessionId && sessionId !== peekSessionId) {
+                dismissPastePeek();
+            }
             syncArtifactsCountBadge();
             if (!drawerOpen || viewMode !== 'browser') return;
             if (browserTab === 'artifacts') {

@@ -10,6 +10,7 @@ import {
     type LayoutPresetId,
     type SlotNode,
     type SplitterNode,
+    type TabEntry,
     type TerminalContext,
 } from './types';
 import {
@@ -567,8 +568,14 @@ export function registerGrid(ctx: TerminalContext): void {
         for (const removedNode of unclaimed) {
             for (const child of Array.from(removedNode.bodyEl.children)) {
                 if (child instanceof HTMLElement && child.classList.contains('term-pane')) {
-                    dom.parkingEl.append(child);
-                    child.hidden = true;
+                    const sid = child.dataset.sessionId;
+                    const tab = sid ? state.tabs.get(sid) : null;
+                    if (tab) {
+                        parkTabPane(tab);
+                    } else {
+                        dom.parkingEl.append(child);
+                        child.hidden = true;
+                    }
                 }
             }
             removedNode.mountedSessionId = null;
@@ -885,6 +892,33 @@ export function registerGrid(ctx: TerminalContext): void {
         }
     }
 
+    function parkTabPane(tab: TabEntry): void {
+        if (tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== dom.parkingEl) {
+            const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+            if (viewportEl) {
+                tab.savedScrollTop = viewportEl.scrollTop;
+            }
+        }
+        if (tab.paneEl.parentElement !== dom.parkingEl) {
+            dom.parkingEl.append(tab.paneEl);
+        }
+        tab.paneEl.hidden = true;
+    }
+
+    function mountTabPaneIntoSlot(tab: TabEntry, bodyEl: HTMLElement): void {
+        const wasHidden = tab.paneEl.hidden || tab.paneEl.parentElement !== bodyEl;
+        if (tab.paneEl.parentElement !== bodyEl) {
+            bodyEl.append(tab.paneEl);
+        }
+        tab.paneEl.hidden = false;
+        if (wasHidden && !tab.wasAtBottomBeforeGeometry && tab.savedScrollTop !== null && tab.pinBottomUntil <= performance.now()) {
+            const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+            if (viewportEl) {
+                viewportEl.scrollTop = tab.savedScrollTop;
+            }
+        }
+    }
+
     function reconcileStageLayout(): void {
         const multi = actions.isMultiPane();
         const hasSessions = state.sessionsOrder.length > 0;
@@ -903,14 +937,10 @@ export function registerGrid(ctx: TerminalContext): void {
         if (!multi) {
             const singleNode = state.slotNodes[0];
             const singleId = state.slotSessionIds[0] && state.tabs.has(state.slotSessionIds[0]) ? state.slotSessionIds[0] : null;
-            state.slotSessionIds = [singleId];
 
             for (const [sid, tab] of state.tabs.entries()) {
                 if (sid !== singleId) {
-                    if (tab.paneEl.parentElement !== dom.parkingEl) {
-                        dom.parkingEl.append(tab.paneEl);
-                    }
-                    tab.paneEl.hidden = true;
+                    parkTabPane(tab);
                 }
             }
 
@@ -931,10 +961,7 @@ export function registerGrid(ctx: TerminalContext): void {
                 if (singleId) {
                     const tab = state.tabs.get(singleId);
                     if (tab) {
-                        if (tab.paneEl.parentElement !== singleNode.bodyEl) {
-                            singleNode.bodyEl.append(tab.paneEl);
-                        }
-                        tab.paneEl.hidden = false;
+                        mountTabPaneIntoSlot(tab, singleNode.bodyEl);
                         singleNode.mountedSessionId = singleId;
                         singleNode.emptyEl.hidden = true;
                     } else {
@@ -954,7 +981,6 @@ export function registerGrid(ctx: TerminalContext): void {
         for (let i = 0; i < state.slotNodes.length; i++) {
             const rawId = state.slotSessionIds[i] ?? null;
             const validId = rawId && state.tabs.has(rawId) && !assignedSet.has(rawId) ? rawId : null;
-            state.slotSessionIds[i] = validId;
             if (validId) assignedSet.add(validId);
             desiredBySlot.set(i, validId);
         }
@@ -962,10 +988,7 @@ export function registerGrid(ctx: TerminalContext): void {
         // Park any panes that are no longer assigned to any slot
         for (const [sid, tab] of state.tabs.entries()) {
             if (!assignedSet.has(sid)) {
-                if (tab.paneEl.parentElement !== dom.parkingEl) {
-                    dom.parkingEl.append(tab.paneEl);
-                }
-                tab.paneEl.hidden = true;
+                parkTabPane(tab);
             }
         }
 
@@ -988,10 +1011,7 @@ export function registerGrid(ctx: TerminalContext): void {
             if (targetId) {
                 const tab = state.tabs.get(targetId);
                 if (tab) {
-                    if (tab.paneEl.parentElement !== node.bodyEl) {
-                        node.bodyEl.append(tab.paneEl);
-                    }
-                    tab.paneEl.hidden = false;
+                    mountTabPaneIntoSlot(tab, node.bodyEl);
                     node.mountedSessionId = targetId;
                 }
             } else {
@@ -1148,6 +1168,7 @@ export function registerGrid(ctx: TerminalContext): void {
             }
         }
         state.slotSessionIds[target] = sessionId;
+        state.pendingTargetSlotIndex = null;
         state.collapsedSlots.delete(target);
         state.focusedSlotIndex = target;
         if (state.zoomedSlotIndex !== null) {
@@ -1491,13 +1512,18 @@ export function registerGrid(ctx: TerminalContext): void {
         actions.syncTabStreams();
 
         const active = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
+        const bannerText = dom.statusBannerEl?.textContent || '';
+        const isConnectionBanner =
+            bannerText.startsWith('终端连接已中断')
+            || bannerText.startsWith('终端连接失败')
+            || bannerText.startsWith('终端连接中');
         if (active) {
             if (active.disconnected && state.isPageVisible) {
                 actions.showReconnectBanner(active);
-            } else if (!active.disconnected && !state.remoteMode && dom.statusBannerEl?.dataset.tone === 'error') {
+            } else if (!active.disconnected && !state.remoteMode && dom.statusBannerEl?.dataset.tone === 'error' && isConnectionBanner) {
                 actions.setBanner('');
             }
-        } else if (!state.remoteMode && dom.statusBannerEl?.dataset.tone === 'error' && actions.displayedSessionIds().length === 0) {
+        } else if (!state.remoteMode && dom.statusBannerEl?.dataset.tone === 'error' && isConnectionBanner && actions.displayedSessionIds().length === 0) {
             actions.setBanner('');
         }
 

@@ -152,6 +152,7 @@ export interface TabEntry {
     kittyKeyboardActive: boolean;
     pinBottomUntil: number;
     wasAtBottomBeforeGeometry: boolean;
+    savedScrollTop: number | null;
     outputBytes: number;
     outputDecoder: TextDecoder;
     outputLineBuf: string;
@@ -397,6 +398,8 @@ export interface TerminalState {
     sessionsOrder: string[];
     tabs: Map<string, TabEntry>;
     closingSessionIds: Set<string>;
+    closingWorkspaceIds: Set<string>;
+    hasSyncedFromServer: boolean;
     lastCloseShortcutAt: number;
     sessionListSeq: number;
     creatingShell: boolean;

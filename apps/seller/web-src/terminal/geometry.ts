@@ -626,6 +626,14 @@ export function registerGeometry(ctx: TerminalContext): void {
             if (!tab || tab.disposed || !tab.term) continue;
             const atBottom = isTerminalAtBottom(tab.term, 2);
             tab.wasAtBottomBeforeGeometry = atBottom || (forceFocusedBottom && sid === focusedId);
+            if (!tab.wasAtBottomBeforeGeometry && tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== dom.parkingEl) {
+                const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+                if (viewportEl) {
+                    tab.savedScrollTop = viewportEl.scrollTop;
+                }
+            } else if (tab.wasAtBottomBeforeGeometry) {
+                tab.savedScrollTop = null;
+            }
         }
     }
 
@@ -645,18 +653,37 @@ export function registerGeometry(ctx: TerminalContext): void {
         if (!state.isPageVisible) return;
         const focusedId = getFocusedSessionIdForPreview();
         const now = performance.now();
+        const restoreScrollList: Array<{ tab: TabEntry; scrollTop: number }> = [];
         for (const sid of displayedSessionIds()) {
             const tab = state.tabs.get(sid);
             if (!tab || tab.disposed || !tab.term) continue;
             const shouldPin = tab.wasAtBottomBeforeGeometry
                 || (forceFocusedBottom && sid === focusedId)
-                || isTerminalAtBottom(tab.term, 2);
+                || (tab.savedScrollTop === null && isTerminalAtBottom(tab.term, 2));
+            const savedTop = tab.savedScrollTop;
             tab.wasAtBottomBeforeGeometry = false;
+            tab.savedScrollTop = null;
             if (shouldPin) {
                 tab.pinBottomUntil = Math.max(tab.pinBottomUntil, now + PIN_BOTTOM_WINDOW_MS);
+            } else if (savedTop !== null) {
+                restoreScrollList.push({ tab, scrollTop: savedTop });
             }
         }
         fitVisibleTabs(forceResize, true);
+        const restoreSavedScroll = (): void => {
+            const ts = performance.now();
+            for (const { tab, scrollTop } of restoreScrollList) {
+                if (tab.disposed || !tab.term || tab.pinBottomUntil > ts) continue;
+                const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+                if (viewportEl) {
+                    viewportEl.scrollTop = scrollTop;
+                }
+                const core = (tab.term as unknown as {
+                    _core?: { viewport?: { syncScrollArea?: (immediate?: boolean) => void } };
+                })._core;
+                core?.viewport?.syncScrollArea?.(true);
+            }
+        };
         const pinDisplayed = (): void => {
             const ts = performance.now();
             for (const sid of displayedSessionIds()) {
@@ -667,7 +694,11 @@ export function registerGeometry(ctx: TerminalContext): void {
             }
         };
         pinDisplayed();
-        requestAnimationFrame(pinDisplayed);
+        restoreSavedScroll();
+        requestAnimationFrame(() => {
+            pinDisplayed();
+            restoreSavedScroll();
+        });
     }
 
     function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
