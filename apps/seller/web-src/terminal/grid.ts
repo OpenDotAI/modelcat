@@ -20,6 +20,7 @@ import {
     equalWeights,
     formatProxyBadge,
     pathBasename,
+    smallestPresetForSessionCount,
     toolBadgeText,
 } from './utils';
 
@@ -67,6 +68,7 @@ export function registerGrid(ctx: TerminalContext): void {
         const def = actions.currentPresetDef();
         state.colWeights = equalWeights(def.cols);
         state.rowWeights = equalWeights(def.rows);
+        actions.syncActiveWorkspaceFromState();
         actions.persistLayout();
         applyGridTrackTemplates();
         actions.renderLayoutMenuState();
@@ -182,6 +184,7 @@ export function registerGrid(ctx: TerminalContext): void {
                 delete dom.stageEl.dataset.resizing;
                 delete splitter.el.dataset.dragging;
                 delete document.documentElement.dataset.termResizing;
+                actions.syncActiveWorkspaceFromState();
                 actions.persistLayout();
                 actions.renderLayoutMenuState();
                 actions.applyPostGeometryPinAndFit(true, false);
@@ -668,6 +671,10 @@ export function registerGrid(ctx: TerminalContext): void {
         node.emptyAttachWrapEl.hidden = false;
 
         const frag = document.createDocumentFragment();
+        const attachLabel = document.createElement('span');
+        attachLabel.className = 'term-slot-attach-label';
+        attachLabel.textContent = '移入已有会话';
+        frag.append(attachLabel);
         const quickIds = unassigned.slice(0, 3);
         for (const sid of quickIds) {
             const t = state.tabs.get(sid);
@@ -676,7 +683,7 @@ export function registerGrid(ctx: TerminalContext): void {
             pill.type = 'button';
             pill.className = 'quiet-button term-slot-attach-pill';
             pill.dataset.slotAttachSession = sid;
-            pill.title = t.session.cwd || toolBadgeText(t.session.tool_kind);
+            pill.title = `移入此窗格：${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
             const toolSpan = document.createElement('span');
             toolSpan.className = 'term-slot-attach-tool';
             toolSpan.textContent = toolBadgeText(t.session.tool_kind);
@@ -694,10 +701,10 @@ export function registerGrid(ctx: TerminalContext): void {
         if (unassigned.length > 3) {
             const select = document.createElement('select');
             select.className = 'term-slot-attach-select';
-            select.setAttribute('aria-label', '选择已有会话放入此窗格');
+            select.setAttribute('aria-label', '移入已有会话到此窗格');
             const placeholder = document.createElement('option');
             placeholder.value = '';
-            placeholder.textContent = `更多会话 (${unassigned.length})`;
+            placeholder.textContent = `移入其他会话 (${unassigned.length})`;
             select.append(placeholder);
             for (const sid of unassigned) {
                 const t = state.tabs.get(sid);
@@ -1037,6 +1044,8 @@ export function registerGrid(ctx: TerminalContext): void {
             }
         }
         syncActiveFromFocusedSlot();
+        actions.syncActiveWorkspaceFromState();
+        actions.persistLayout();
         reconcileStageLayout();
         actions.renderTabBar();
         actions.renderInfoBar();
@@ -1057,6 +1066,8 @@ export function registerGrid(ctx: TerminalContext): void {
         state.collapsedSlots.delete(slotIdx);
         state.focusedSlotIndex = clampNumber(slotIdx, 0, Math.max(0, actions.slotCount() - 1));
         syncActiveFromFocusedSlot();
+        actions.syncActiveWorkspaceFromState();
+        actions.persistLayout();
         reconcileStageLayout();
         actions.renderTabBar();
         actions.renderInfoBar();
@@ -1090,6 +1101,7 @@ export function registerGrid(ctx: TerminalContext): void {
             }
         }
 
+        actions.syncActiveWorkspaceFromState();
         renderSlotHeaders();
         actions.renderTabBar();
         actions.renderInfoBar();
@@ -1105,8 +1117,30 @@ export function registerGrid(ctx: TerminalContext): void {
 
     function assignSessionToSlot(slotIdx: number, sessionId: string, focusTerm = true): void {
         if (!state.tabs.has(sessionId)) return;
+        actions.syncActiveWorkspaceFromState();
         const count = actions.slotCount();
         const target = clampNumber(slotIdx, 0, Math.max(0, count - 1));
+
+        // If the session lives in another workspace tab, move it out of that source workspace
+        // and remove the source workspace cleanly if it becomes empty.
+        for (let wIdx = state.workspaces.length - 1; wIdx >= 0; wIdx--) {
+            const otherWs = state.workspaces[wIdx];
+            if (otherWs.id === state.activeWorkspaceId) continue;
+            let removed = false;
+            for (let i = 0; i < otherWs.slotSessionIds.length; i++) {
+                if (otherWs.slotSessionIds[i] === sessionId) {
+                    otherWs.slotSessionIds[i] = null;
+                    removed = true;
+                }
+            }
+            if (removed) {
+                actions.compactWorkspaceLayout(otherWs);
+                if (actions.workspaceSessionIds(otherWs).length === 0) {
+                    state.workspaces.splice(wIdx, 1);
+                }
+            }
+        }
+
         // Prevent duplicate placement of the same session in two slots simultaneously
         for (let i = 0; i < state.slotSessionIds.length; i++) {
             if (i !== target && state.slotSessionIds[i] === sessionId) {
@@ -1120,6 +1154,8 @@ export function registerGrid(ctx: TerminalContext): void {
             state.zoomedSlotIndex = target;
         }
         syncActiveFromFocusedSlot();
+        actions.syncActiveWorkspaceFromState();
+        actions.persistLayout();
         commitLayoutAndRefresh(focusTerm, true);
     }
 
@@ -1148,6 +1184,8 @@ export function registerGrid(ctx: TerminalContext): void {
         }
 
         syncActiveFromFocusedSlot();
+        actions.syncActiveWorkspaceFromState();
+        actions.persistLayout();
         commitLayoutAndRefresh(true, true);
     }
 
@@ -1166,6 +1204,8 @@ export function registerGrid(ctx: TerminalContext): void {
             state.focusedSlotIndex = clamped;
         }
         syncActiveFromFocusedSlot();
+        actions.syncActiveWorkspaceFromState();
+        actions.persistLayout();
         commitLayoutAndRefresh(true, true);
     }
 
@@ -1176,14 +1216,6 @@ export function registerGrid(ctx: TerminalContext): void {
         } else {
             setZoomedSlot(slotIdx);
         }
-    }
-
-    function smallestPresetForSessionCount(occupiedCount: number, current: LayoutPresetId): LayoutPresetId {
-        if (occupiedCount <= 1) return '1x1';
-        if (occupiedCount <= 2) return current === '2x1' ? '2x1' : '1x2';
-        if (occupiedCount <= 4) return '2x2';
-        if (occupiedCount <= 6) return '2x3';
-        return '3x3';
     }
 
     function collapseSplitLayoutToFit(opts: {
@@ -1229,6 +1261,7 @@ export function registerGrid(ctx: TerminalContext): void {
         }
 
         syncActiveFromFocusedSlot();
+        actions.syncActiveWorkspaceFromState();
         actions.persistLayout();
         actions.renderLayoutMenuState();
         commitLayoutAndRefresh(opts.focusTerm ?? state.isPageVisible, true);
@@ -1275,7 +1308,7 @@ export function registerGrid(ctx: TerminalContext): void {
 
     function switchLayoutPreset(
         nextPreset: LayoutPresetId,
-        opts: { autoFillBackground?: boolean } = {}
+        _opts: { autoFillBackground?: boolean } = {}
     ): void {
         actions.closeProxyPopover(false);
         if (nextPreset === state.layoutPreset) {
@@ -1284,7 +1317,7 @@ export function registerGrid(ctx: TerminalContext): void {
         }
 
         actions.captureDisplayedBottomState(false);
-        const autoFillBackground = opts.autoFillBackground !== false;
+        actions.syncActiveWorkspaceFromState();
         const prevSlots = [...state.slotSessionIds];
         const prevFocusedSession = state.slotSessionIds[state.focusedSlotIndex] ?? state.activeSessionId;
         const nextDef = LAYOUT_PRESET_MAP[nextPreset];
@@ -1302,23 +1335,18 @@ export function registerGrid(ctx: TerminalContext): void {
         if (nextCount === 1) {
             const chosen = (prevFocusedSession && state.tabs.has(prevFocusedSession))
                 ? prevFocusedSession
-                : (prevSlots.find(sid => sid && state.tabs.has(sid)) || state.sessionsOrder[0] || null);
+                : (prevSlots.find(sid => sid && state.tabs.has(sid)) || null);
             nextSlots[0] = chosen;
             state.focusedSlotIndex = 0;
         } else if (nextCount >= prevSlots.length) {
+            // Keep existing sessions of this workspace in place; new slots start empty
+            // (never steal sessions from other independent Workspace Tabs).
             const used = new Set<string>();
             for (let i = 0; i < prevSlots.length; i++) {
                 const sid = prevSlots[i];
                 if (sid && state.tabs.has(sid) && !used.has(sid)) {
                     nextSlots[i] = sid;
                     used.add(sid);
-                }
-            }
-            if (autoFillBackground) {
-                const remaining = state.sessionsOrder.filter(sid => state.tabs.has(sid) && !used.has(sid));
-                let remCursor = 0;
-                for (let i = prevSlots.length; i < nextCount && remCursor < remaining.length; i++) {
-                    nextSlots[i] = remaining[remCursor++];
                 }
             }
             if (prevFocusedSession && nextSlots.includes(prevFocusedSession)) {
@@ -1347,12 +1375,102 @@ export function registerGrid(ctx: TerminalContext): void {
             }
         }
 
+        // Any live session displaced by shrinking this workspace pops out into its own
+        // independent 1x1 Workspace Tab right after this tab so nothing is orphaned.
+        const keptSet = new Set(nextSlots.filter((sid): sid is string => Boolean(sid)));
+        const displaced: string[] = [];
+        const seenDisplaced = new Set<string>();
+        for (const sid of prevSlots) {
+            if (sid && state.tabs.has(sid) && !keptSet.has(sid) && !seenDisplaced.has(sid)) {
+                seenDisplaced.add(sid);
+                displaced.push(sid);
+            }
+        }
+        if (displaced.length > 0) {
+            const activeIdx = state.workspaces.findIndex(w => w.id === state.activeWorkspaceId);
+            const insertAt = activeIdx >= 0 ? activeIdx + 1 : state.workspaces.length;
+            const popped = displaced.map(sid => actions.createWorkspaceTab(sid));
+            state.workspaces.splice(insertAt, 0, ...popped);
+        }
+
         state.slotSessionIds = nextSlots;
         syncActiveFromFocusedSlot();
+        actions.syncActiveWorkspaceFromState();
         actions.persistLayout();
         actions.renderLayoutMenuState();
         actions.closeLayoutMenu(false);
         commitLayoutAndRefresh(true, true);
+    }
+
+    function activateWorkspace(
+        workspaceId: string,
+        opts: { focus?: boolean; forceResize?: boolean } = {}
+    ): void {
+        const targetWs = state.workspaces.find(w => w.id === workspaceId);
+        if (!targetWs) return;
+        const focus = opts.focus !== false;
+        actions.closeProxyPopover(false);
+        actions.closeLayoutMenu(false);
+
+        if (workspaceId === state.activeWorkspaceId) {
+            actions.syncActiveWorkspaceFromState();
+            syncActiveFromFocusedSlot();
+            if (state.isPageVisible) {
+                for (const sid of actions.displayedSessionIds()) {
+                    const tab = state.tabs.get(sid);
+                    if (tab?.unread) tab.unread = false;
+                }
+            }
+            renderSlotHeaders();
+            actions.renderTabBar();
+            actions.renderInfoBar();
+            actions.scrollActiveTabIntoView();
+            actions.emitBadgeUpdate();
+            if (focus && state.isPageVisible && !state.quickLaunchOpen && !state.jumpPaletteOpen) {
+                if (state.activeSessionId) {
+                    actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
+                } else if (actions.isMultiPane()) {
+                    const node = state.slotNodes[state.focusedSlotIndex];
+                    if (node && !state.slotSessionIds[state.focusedSlotIndex] && !node.emptyLauncherBtn.disabled) {
+                        actions.requestGuestFrameFocus();
+                        node.emptyLauncherBtn.focus({ preventScroll: true });
+                    }
+                }
+            }
+            return;
+        }
+
+        if (state.activeWorkspaceId && state.workspaces.some(w => w.id === state.activeWorkspaceId)) {
+            actions.captureDisplayedBottomState(false);
+            actions.syncActiveWorkspaceFromState();
+        }
+        actions.loadWorkspaceIntoState(targetWs);
+        state.pendingTargetSlotIndex = null;
+        syncActiveFromFocusedSlot();
+        actions.persistLayout();
+        commitLayoutAndRefresh(focus, opts.forceResize ?? false);
+    }
+
+    function reorderWorkspaces(
+        sourceWorkspaceId: string,
+        targetWorkspaceId: string,
+        placeAfter: boolean
+    ): void {
+        if (!sourceWorkspaceId || !targetWorkspaceId || sourceWorkspaceId === targetWorkspaceId) return;
+        const fromIdx = state.workspaces.findIndex(w => w.id === sourceWorkspaceId);
+        if (fromIdx < 0) return;
+        if (!state.workspaces.some(w => w.id === targetWorkspaceId)) return;
+        const [moved] = state.workspaces.splice(fromIdx, 1);
+        let insertIdx = state.workspaces.findIndex(w => w.id === targetWorkspaceId);
+        if (insertIdx < 0) {
+            state.workspaces.push(moved);
+        } else {
+            if (placeAfter) insertIdx += 1;
+            state.workspaces.splice(insertIdx, 0, moved);
+        }
+        actions.persistLayout();
+        actions.renderTabBar();
+        actions.scrollActiveTabIntoView();
     }
 
     function commitLayoutAndRefresh(focusTerm: boolean, forceResize = false): void {
@@ -1387,8 +1505,16 @@ export function registerGrid(ctx: TerminalContext): void {
             requestAnimationFrame(() => {
                 actions.scrollActiveTabIntoView();
                 actions.applyPostGeometryPinAndFit(forceResize, false);
-                if (focusTerm && active && state.activeSessionId === active.id && !state.quickLaunchOpen && !state.jumpPaletteOpen) {
-                    actions.focusTerminalEntry(active);
+                if (focusTerm && !state.quickLaunchOpen && !state.jumpPaletteOpen) {
+                    if (active && state.activeSessionId === active.id) {
+                        actions.focusTerminalEntry(active);
+                    } else if (!active && actions.isMultiPane()) {
+                        const node = state.slotNodes[state.focusedSlotIndex];
+                        if (node && !state.slotSessionIds[state.focusedSlotIndex] && !node.emptyLauncherBtn.disabled) {
+                            actions.requestGuestFrameFocus();
+                            node.emptyLauncherBtn.focus({ preventScroll: true });
+                        }
+                    }
                 }
             });
         }
@@ -1530,6 +1656,8 @@ export function registerGrid(ctx: TerminalContext): void {
         focusPaneInDirection(direction);
     }
 
+    actions.activateWorkspace = activateWorkspace;
+    actions.reorderWorkspaces = reorderWorkspaces;
     actions.applyGridTrackTemplates = applyGridTrackTemplates;
     actions.resetWeightsToEqual = resetWeightsToEqual;
     actions.ensureGridSkeleton = ensureGridSkeleton;

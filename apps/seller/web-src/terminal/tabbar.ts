@@ -1,11 +1,15 @@
+import type { TerminalAgentState } from '../types';
 import {
     LAYOUT_PRESETS,
+    LAYOUT_PRESET_MAP,
     SLOT_ICONS,
+    TERM_WORKSPACE_TAB_DRAG_MIME,
+    type TabEntry,
     type TerminalContext,
 } from './types';
 import {
     agentStateLabel,
-    clampNumber,
+    agentStatePriority,
     effectiveAgentState,
     formatProxyBadge,
     pathBasename,
@@ -17,49 +21,64 @@ export function registerTabBar(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
 
     function scrollActiveTabIntoView(): void {
-        if (!state.activeSessionId || !dom.tabListEl || !state.isPageVisible) return;
+        if (!state.activeWorkspaceId || !dom.tabListEl || !state.isPageVisible) return;
         const activeTabEl = dom.tabListEl.querySelector<HTMLElement>(
-            `.term-tab[data-session-id="${CSS.escape(state.activeSessionId)}"]`
+            `.term-tab[data-workspace-id="${CSS.escape(state.activeWorkspaceId)}"]`
         );
         activeTabEl?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
     }
 
     function selectSession(id: string | null, focusTerm = true): void {
-        if (!actions.isMultiPane()) {
-            const chosen = id && state.tabs.has(id) ? id : (state.sessionsOrder[0] || null);
-            state.slotSessionIds = [chosen];
-            state.focusedSlotIndex = 0;
-            actions.syncActiveFromFocusedSlot();
-            actions.commitLayoutAndRefresh(focusTerm, false);
+        if (state.activeWorkspaceId) {
+            actions.syncActiveWorkspaceFromState();
+        }
+        if (!id || !state.tabs.has(id)) {
+            const fallbackWs = (state.activeWorkspaceId
+                ? state.workspaces.find(w => w.id === state.activeWorkspaceId)
+                : null) || state.workspaces[0] || null;
+            if (fallbackWs) {
+                actions.activateWorkspace(fallbackWs.id, { focus: focusTerm });
+            } else {
+                actions.syncActiveFromFocusedSlot();
+                actions.commitLayoutAndRefresh(focusTerm, false);
+            }
             return;
         }
 
-        if (id && state.tabs.has(id)) {
-            const existingIdx = state.slotSessionIds.indexOf(id);
-            if (existingIdx >= 0) {
-                state.collapsedSlots.delete(existingIdx);
-                state.focusedSlotIndex = existingIdx;
-                if (state.zoomedSlotIndex !== null && state.zoomedSlotIndex !== existingIdx) {
-                    state.zoomedSlotIndex = existingIdx;
-                }
+        let ownerWs = actions.findWorkspaceBySessionId(id);
+        if (!ownerWs) {
+            ownerWs = actions.createWorkspaceTab(id);
+            state.workspaces.push(ownerWs);
+        }
+        const slotIdx = Math.max(0, ownerWs.slotSessionIds.indexOf(id));
+
+        if (ownerWs.id === state.activeWorkspaceId) {
+            const wasCollapsed = state.collapsedSlots.has(slotIdx);
+            const wasZoomedElsewhere = state.zoomedSlotIndex !== null && state.zoomedSlotIndex !== slotIdx;
+            if (wasCollapsed) {
+                state.collapsedSlots.delete(slotIdx);
+            }
+            if (wasZoomedElsewhere) {
+                state.zoomedSlotIndex = null;
+            }
+            state.focusedSlotIndex = slotIdx;
+            actions.syncActiveFromFocusedSlot();
+            actions.syncActiveWorkspaceFromState();
+            if (wasCollapsed || wasZoomedElsewhere) {
+                actions.persistLayout();
+                actions.commitLayoutAndRefresh(focusTerm, true);
             } else {
-                const targetIdx = state.zoomedSlotIndex !== null
-                    ? state.zoomedSlotIndex
-                    : clampNumber(state.focusedSlotIndex, 0, Math.max(0, actions.slotCount() - 1));
-                state.collapsedSlots.delete(targetIdx);
-                state.slotSessionIds[targetIdx] = id;
-                state.focusedSlotIndex = targetIdx;
+                actions.focusSlot(slotIdx, focusTerm);
             }
-        } else if (state.sessionsOrder.length > 0 && state.slotSessionIds.every(s => !s || !state.tabs.has(s))) {
-            // Initial hydration of an empty multi-pane grid when sessions exist
-            for (let i = 0; i < state.slotSessionIds.length && i < state.sessionsOrder.length; i++) {
-                state.slotSessionIds[i] = state.sessionsOrder[i];
-            }
-            state.focusedSlotIndex = 0;
+            return;
         }
 
-        actions.syncActiveFromFocusedSlot();
-        actions.commitLayoutAndRefresh(focusTerm, false);
+        ownerWs.focusedSlotIndex = slotIdx;
+        ownerWs.collapsedSlots = ownerWs.collapsedSlots.filter(idx => idx !== slotIdx);
+        if (ownerWs.zoomedSlotIndex !== null && ownerWs.zoomedSlotIndex !== slotIdx) {
+            ownerWs.zoomedSlotIndex = null;
+        }
+        actions.activateWorkspace(ownerWs.id, { focus: focusTerm });
     }
 
     function renderEmptyState(): void {
@@ -77,57 +96,145 @@ export function registerTabBar(ctx: TerminalContext): void {
         actions.syncPolling();
     }
 
+    function clearWorkspaceTabDragCues(): void {
+        if (!dom.tabListEl) return;
+        for (const child of Array.from(dom.tabListEl.children)) {
+            if (child instanceof HTMLElement) {
+                delete child.dataset.dragging;
+                delete child.dataset.dragOver;
+            }
+        }
+    }
+
     function renderTabBar(): void {
         if (!dom.tabListEl) return;
+        if (state.activeWorkspaceId) {
+            actions.syncActiveWorkspaceFromState();
+        }
         const tabListEl = dom.tabListEl;
-        const existingById = new Map<string, HTMLElement>();
+        const existingByWsId = new Map<string, HTMLElement>();
         for (const child of Array.from(tabListEl.children)) {
             if (child instanceof HTMLElement) {
-                const sid = child.dataset.sessionId;
-                if (sid) existingById.set(sid, child);
+                const wid = child.dataset.workspaceId;
+                if (wid) existingByWsId.set(wid, child);
             }
         }
-        const activeIds = new Set(state.sessionsOrder);
-        for (const [sid, el] of existingById.entries()) {
-            if (!activeIds.has(sid)) {
+        const validWsIds = new Set(state.workspaces.map(w => w.id));
+        for (const [wid, el] of existingByWsId.entries()) {
+            if (!validWsIds.has(wid)) {
                 el.remove();
-                existingById.delete(sid);
-            }
-        }
-
-        const multi = actions.isMultiPane();
-        const visibleSet = new Set<string>();
-        if (multi) {
-            for (const sid of state.slotSessionIds) {
-                if (sid) visibleSet.add(sid);
+                existingByWsId.delete(wid);
             }
         }
 
         let prevNode: HTMLElement | null = null;
-        for (const id of state.sessionsOrder) {
-            const tab = state.tabs.get(id);
-            if (!tab) continue;
-            const s = tab.session;
-            const isActive = id === state.activeSessionId;
-            const isVisibleInGrid = multi && visibleSet.has(id);
-            const isDisplayedInPane = multi && actions.isTabDisplayed(id);
-            const agentState = effectiveAgentState(s);
-            const isExited = agentState === 'exited';
-            const dirName = pathBasename(s.cwd);
-            const toolName = toolBadgeText(s.tool_kind);
-            const titleKey = dirName ? `${toolName}\u0000${dirName}` : toolName;
-            const tooltipParts = [`${s.title || toolName} (${agentStateLabel(agentState)})`];
-            if (s.cwd) tooltipParts.push(s.cwd);
-            if (s.last_line) tooltipParts.push(s.last_line);
-            const tooltip = tooltipParts.join('\n');
-            const statusAttr = isExited ? 'exited' : (tab.unread ? 'unread' : 'running');
+        for (const ws of state.workspaces) {
+            const wsId = ws.id;
+            const def = LAYOUT_PRESET_MAP[ws.layoutPreset] || LAYOUT_PRESET_MAP['1x1'];
+            const wsSlotCount = def.cols * def.rows;
+            const isWsMulti = wsSlotCount > 1;
+            const isActive = wsId === state.activeWorkspaceId;
 
-            let item = existingById.get(id);
+            const occupied: Array<{ slotIdx: number; sid: string; tab: TabEntry; agentState: TerminalAgentState }> = [];
+            for (let i = 0; i < ws.slotSessionIds.length; i++) {
+                const sid = ws.slotSessionIds[i];
+                if (!sid) continue;
+                const tab = state.tabs.get(sid);
+                if (!tab) continue;
+                occupied.push({
+                    slotIdx: i,
+                    sid,
+                    tab,
+                    agentState: effectiveAgentState(tab.session),
+                });
+            }
+
+            // Highest priority state across occupied panes: blocked > done > working > idle > exited
+            let bestAgentState: TerminalAgentState = 'idle';
+            if (occupied.length > 0) {
+                bestAgentState = occupied[0].agentState;
+                let bestRank = agentStatePriority(bestAgentState);
+                for (let i = 1; i < occupied.length; i++) {
+                    const rank = agentStatePriority(occupied[i].agentState);
+                    if (rank < bestRank) {
+                        bestRank = rank;
+                        bestAgentState = occupied[i].agentState;
+                    }
+                }
+            }
+
+            // Focused pane's session (fallback: first occupied pane) for workspace title
+            const focusedSlotSid = ws.slotSessionIds[ws.focusedSlotIndex] ?? null;
+            const focusedEntry = (focusedSlotSid ? occupied.find(e => e.sid === focusedSlotSid) : null)
+                ?? occupied[0]
+                ?? null;
+
+            const hasUnread = occupied.some(e => e.tab.unread && (!isActive || !actions.isTabDisplayed(e.sid)));
+            const isAllExited = occupied.length > 0 && bestAgentState === 'exited';
+            const statusAttr = isAllExited ? 'exited' : (hasUnread ? 'unread' : 'running');
+
+            // Status pill logic:
+            // - 1x1 workspace: show blocked / done / exited pill (no duplicate infobar pill).
+            // - Inactive multi-pane workspace: show highest-priority blocked / done / exited pill.
+            // - Active multi-pane workspace: omit pill when all blocked/done sessions are visible
+            //   in non-collapsed/non-zoomed panes; show pill only if a hidden/collapsed/zoomed-out
+            //   pane needs attention (blocked > done).
+            let pillState: TerminalAgentState | null = null;
+            if (!isWsMulti) {
+                if (bestAgentState === 'blocked' || bestAgentState === 'done' || bestAgentState === 'exited') {
+                    pillState = bestAgentState;
+                }
+            } else if (!isActive) {
+                if (bestAgentState === 'blocked' || bestAgentState === 'done' || bestAgentState === 'exited') {
+                    pillState = bestAgentState;
+                }
+            } else {
+                for (const entry of occupied) {
+                    if (actions.isTabDisplayed(entry.sid)) continue;
+                    if (entry.agentState === 'blocked') {
+                        pillState = 'blocked';
+                        break;
+                    }
+                    if (entry.agentState === 'done') {
+                        pillState = 'done';
+                    }
+                }
+            }
+
+            let titleTool = '新工作区';
+            let titleDir = '';
+            if (focusedEntry) {
+                titleTool = toolBadgeText(focusedEntry.tab.session.tool_kind);
+                titleDir = pathBasename(focusedEntry.tab.session.cwd);
+            }
+            const titleKey = titleDir ? `${titleTool}\u0000${titleDir}` : titleTool;
+
+            const tooltipParts: string[] = [];
+            if (!isWsMulti && focusedEntry) {
+                const s = focusedEntry.tab.session;
+                tooltipParts.push(`${s.title || titleTool} (${agentStateLabel(bestAgentState)})`);
+                if (s.cwd) tooltipParts.push(s.cwd);
+                if (s.last_line) tooltipParts.push(s.last_line);
+            } else if (isWsMulti) {
+                tooltipParts.push(`${wsSlotCount} 栏工作区 (${occupied.length}/${wsSlotCount})`);
+                for (const entry of occupied) {
+                    const s = entry.tab.session;
+                    const tName = toolBadgeText(s.tool_kind);
+                    const dName = pathBasename(s.cwd);
+                    tooltipParts.push(`${tName} ${dName} (${agentStateLabel(entry.agentState)})`);
+                }
+            } else {
+                tooltipParts.push('新工作区');
+            }
+            const tooltip = tooltipParts.join('\n');
+
+            let item = existingByWsId.get(wsId);
             if (!item) {
                 item = document.createElement('div');
                 item.className = 'term-tab';
-                item.dataset.sessionId = id;
+                item.dataset.workspaceId = wsId;
                 item.setAttribute('role', 'presentation');
+                item.draggable = true;
 
                 const mainBtn = document.createElement('button');
                 mainBtn.type = 'button';
@@ -141,32 +248,40 @@ export function registerTabBar(ctx: TerminalContext): void {
                 const titleSpan = document.createElement('span');
                 titleSpan.className = 'term-tab-title';
 
+                const splitBadge = document.createElement('span');
+                splitBadge.className = 'term-tab-split-badge';
+                splitBadge.hidden = true;
+
                 const tabStatePill = document.createElement('span');
                 tabStatePill.className = 'term-state-pill term-tab-state';
                 tabStatePill.hidden = true;
 
-                mainBtn.append(dot, titleSpan, tabStatePill);
+                mainBtn.append(dot, titleSpan, splitBadge, tabStatePill);
                 mainBtn.addEventListener('click', () => {
-                    selectSession(id, true);
-                    actions.acknowledgeSession(id);
+                    actions.activateWorkspace(wsId, { focus: true });
+                    if (state.activeSessionId) {
+                        actions.acknowledgeSession(state.activeSessionId);
+                    }
                 });
                 mainBtn.addEventListener('keydown', (event: KeyboardEvent) => {
                     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-                    if (state.sessionsOrder.length < 2) return;
+                    if (state.workspaces.length < 2) return;
                     event.preventDefault();
-                    const curIdx = state.sessionsOrder.indexOf(id);
+                    const curIdx = state.workspaces.findIndex(w => w.id === wsId);
                     if (curIdx < 0) return;
                     let targetIdx = curIdx;
-                    if (event.key === 'ArrowRight') targetIdx = (curIdx + 1) % state.sessionsOrder.length;
-                    else if (event.key === 'ArrowLeft') targetIdx = (curIdx - 1 + state.sessionsOrder.length) % state.sessionsOrder.length;
+                    if (event.key === 'ArrowRight') targetIdx = (curIdx + 1) % state.workspaces.length;
+                    else if (event.key === 'ArrowLeft') targetIdx = (curIdx - 1 + state.workspaces.length) % state.workspaces.length;
                     else if (event.key === 'Home') targetIdx = 0;
-                    else if (event.key === 'End') targetIdx = state.sessionsOrder.length - 1;
-                    const targetId = state.sessionsOrder[targetIdx];
-                    if (targetId) {
-                        selectSession(targetId, false);
-                        actions.acknowledgeSession(targetId);
+                    else if (event.key === 'End') targetIdx = state.workspaces.length - 1;
+                    const targetWs = state.workspaces[targetIdx];
+                    if (targetWs) {
+                        actions.activateWorkspace(targetWs.id, { focus: false });
+                        if (state.activeSessionId) {
+                            actions.acknowledgeSession(state.activeSessionId);
+                        }
                         const nextBtn = tabListEl.querySelector<HTMLButtonElement>(
-                            `.term-tab[data-session-id="${CSS.escape(targetId)}"] .term-tab-main`
+                            `.term-tab[data-workspace-id="${CSS.escape(targetWs.id)}"] .term-tab-main`
                         );
                         nextBtn?.focus();
                     }
@@ -175,39 +290,109 @@ export function registerTabBar(ctx: TerminalContext): void {
                 const closeTabBtn = document.createElement('button');
                 closeTabBtn.type = 'button';
                 closeTabBtn.className = 'term-tab-close';
-                closeTabBtn.title = '关闭会话';
+                closeTabBtn.title = '关闭工作区';
                 closeTabBtn.textContent = '×';
                 closeTabBtn.addEventListener('click', (event: MouseEvent) => {
                     event.stopPropagation();
-                    void actions.closeSession(id);
+                    void actions.closeWorkspace(wsId);
+                });
+
+                // Drag-to-reorder workspace tabs
+                item.addEventListener('dragstart', (ev: DragEvent) => {
+                    if (ev.target instanceof Element && ev.target.closest('.term-tab-close')) {
+                        ev.preventDefault();
+                        return;
+                    }
+                    state.draggingWorkspaceId = wsId;
+                    item!.dataset.dragging = 'true';
+                    if (ev.dataTransfer) {
+                        ev.dataTransfer.effectAllowed = 'move';
+                        try {
+                            ev.dataTransfer.setData(TERM_WORKSPACE_TAB_DRAG_MIME, wsId);
+                        } catch {
+                            // Ignore restricted dataTransfer
+                        }
+                    }
+                });
+
+                item.addEventListener('dragend', () => {
+                    state.draggingWorkspaceId = null;
+                    clearWorkspaceTabDragCues();
+                });
+
+                item.addEventListener('dragover', (ev: DragEvent) => {
+                    const types = Array.from(ev.dataTransfer?.types || []);
+                    const isWsDrag = state.draggingWorkspaceId !== null || types.includes(TERM_WORKSPACE_TAB_DRAG_MIME);
+                    if (!isWsDrag || state.draggingWorkspaceId === wsId) return;
+                    ev.preventDefault();
+                    if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+                    const rect = item!.getBoundingClientRect();
+                    const placeAfter = ev.clientX > rect.left + rect.width / 2;
+                    item!.dataset.dragOver = placeAfter ? 'after' : 'before';
+                });
+
+                item.addEventListener('dragleave', (ev: DragEvent) => {
+                    if (!item!.contains(ev.relatedTarget as Node | null)) {
+                        delete item!.dataset.dragOver;
+                    }
+                });
+
+                item.addEventListener('drop', (ev: DragEvent) => {
+                    const dt = ev.dataTransfer;
+                    const types = Array.from(dt?.types || []);
+                    const hasMime = types.includes(TERM_WORKSPACE_TAB_DRAG_MIME);
+                    if (state.draggingWorkspaceId === null && !hasMime) return;
+                    ev.preventDefault();
+                    let sourceId = state.draggingWorkspaceId;
+                    if (!sourceId && dt) {
+                        sourceId = dt.getData(TERM_WORKSPACE_TAB_DRAG_MIME).trim() || null;
+                    }
+                    const rect = item!.getBoundingClientRect();
+                    const placeAfter = ev.clientX > rect.left + rect.width / 2;
+                    state.draggingWorkspaceId = null;
+                    clearWorkspaceTabDragCues();
+                    if (sourceId && sourceId !== wsId) {
+                        actions.reorderWorkspaces(sourceId, wsId, placeAfter);
+                    }
                 });
 
                 item.append(mainBtn, closeTabBtn);
             }
 
             item.dataset.active = String(isActive);
-            item.dataset.visibleInGrid = String(isVisibleInGrid);
+            item.dataset.multipane = String(isWsMulti);
             item.dataset.status = statusAttr;
-            item.dataset.agentState = agentState;
+            item.dataset.agentState = bestAgentState;
+            if (focusedEntry) {
+                item.dataset.sessionId = focusedEntry.sid;
+            } else {
+                delete item.dataset.sessionId;
+            }
+
             const mainBtn = item.querySelector<HTMLButtonElement>('.term-tab-main');
             const dotSpan = item.querySelector<HTMLSpanElement>('.term-tab-dot');
             const titleSpan = item.querySelector<HTMLSpanElement>('.term-tab-title');
+            const splitBadge = item.querySelector<HTMLSpanElement>('.term-tab-split-badge');
             const tabStatePill = item.querySelector<HTMLSpanElement>('.term-tab-state');
             const closeTabBtn = item.querySelector<HTMLButtonElement>('.term-tab-close');
+
             if (dotSpan) {
-                dotSpan.title = agentStateLabel(agentState);
+                dotSpan.title = occupied.length > 0 ? agentStateLabel(bestAgentState) : '';
+            }
+            if (splitBadge) {
+                if (isWsMulti) {
+                    const badgeText = `${wsSlotCount} 栏`;
+                    splitBadge.hidden = false;
+                    if (splitBadge.textContent !== badgeText) splitBadge.textContent = badgeText;
+                } else {
+                    splitBadge.hidden = true;
+                }
             }
             if (tabStatePill) {
-                // In multi-pane mode, panes currently visible on screen already render
-                // their own status pill in `.term-slot-head`, so omit the duplicate pill
-                // from the top tab bar. Keep it in single-pane mode or for hidden/background tabs.
-                const showTabPill =
-                    !isDisplayedInPane &&
-                    (agentState === 'blocked' || agentState === 'done' || agentState === 'exited');
-                if (showTabPill) {
-                    const label = agentStateLabel(agentState);
+                if (pillState) {
+                    const label = agentStateLabel(pillState);
                     tabStatePill.hidden = false;
-                    tabStatePill.dataset.agentState = agentState;
+                    tabStatePill.dataset.agentState = pillState;
                     if (tabStatePill.textContent !== label) tabStatePill.textContent = label;
                 } else {
                     tabStatePill.hidden = true;
@@ -223,18 +408,22 @@ export function registerTabBar(ctx: TerminalContext): void {
                 titleSpan.dataset.titleKey = titleKey;
                 const toolEl = document.createElement('span');
                 toolEl.className = 'term-tab-tool';
-                toolEl.textContent = toolName;
-                if (dirName) {
+                toolEl.textContent = titleTool;
+                if (titleDir) {
                     const dirEl = document.createElement('span');
                     dirEl.className = 'term-tab-dir';
-                    dirEl.textContent = dirName;
+                    dirEl.textContent = titleDir;
                     titleSpan.replaceChildren(toolEl, dirEl);
                 } else {
                     titleSpan.replaceChildren(toolEl);
                 }
             }
             if (closeTabBtn) {
-                const closeLabel = `关闭 ${s.title || toolBadgeText(s.tool_kind)}`;
+                const closeTitle = isWsMulti ? '关闭工作区' : '关闭会话';
+                const closeLabel = isWsMulti
+                    ? `关闭工作区（${wsSlotCount} 栏）`
+                    : `关闭 ${focusedEntry?.tab.session.title || titleTool}`;
+                if (closeTabBtn.title !== closeTitle) closeTabBtn.title = closeTitle;
                 if (closeTabBtn.getAttribute('aria-label') !== closeLabel) {
                     closeTabBtn.setAttribute('aria-label', closeLabel);
                 }

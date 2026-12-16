@@ -8316,7 +8316,9 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     display: inline-flex;
     align-items: center;
     height: 30px;
-    max-width: 246px;
+    min-width: 0;
+    max-width: 280px;
+    overflow: hidden;
     border: 1px solid transparent;
     border-bottom: 0;
     border-radius: 6px 6px 0 0;
@@ -8341,10 +8343,31 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     z-index: 1;
 }
 
+.term-tab[data-dragging="true"] {
+    opacity: 0.45;
+}
+
+.term-tab[data-drag-over="before"] {
+    box-shadow: inset 2px 0 0 var(--primary);
+}
+
+.term-tab[data-drag-over="after"] {
+    box-shadow: inset -2px 0 0 var(--primary);
+}
+
+.term-tab[data-active="true"][data-drag-over="before"] {
+    box-shadow: inset 0 2px 0 var(--primary), inset 2px 0 0 var(--primary);
+}
+
+.term-tab[data-active="true"][data-drag-over="after"] {
+    box-shadow: inset 0 2px 0 var(--primary), inset -2px 0 0 var(--primary);
+}
+
 .workspace-main .terminal-workspace .term-tab-main {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    flex: 1 1 auto;
+    gap: 6px;
     height: 100%;
     min-height: 0;
     padding: 0 4px 0 10px;
@@ -8356,6 +8379,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     font-size: 12.5px;
     font-weight: 500;
     min-width: 0;
+    overflow: hidden;
     white-space: nowrap;
 }
 
@@ -8387,21 +8411,61 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     display: inline-flex;
     align-items: baseline;
     gap: 6px;
+    flex: 0 1 auto;
     min-width: 0;
     max-width: 168px;
+    overflow: hidden;
 }
 
 .term-tab-tool {
-    flex: none;
+    flex: 0 0 auto;
+}
+
+.term-tab-tool:only-child {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .term-tab-dir {
+    flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     color: var(--ink-tertiary);
     font-weight: 450;
+}
+
+.term-tab-split-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    height: 16px;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 560;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    color: var(--muted);
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+    border: 1px solid color-mix(in srgb, var(--ink) 10%, transparent);
+}
+
+.term-tab-split-badge[hidden] {
+    display: none !important;
+}
+
+.term-tab[data-active="true"] .term-tab-split-badge {
+    color: var(--ink);
+    background: color-mix(in srgb, var(--ink) 8%, var(--surface-subtle));
+    border-color: var(--divider);
 }
 
 .workspace-main .terminal-workspace .term-tab-close {
@@ -9532,6 +9596,13 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     margin-top: 2px;
 }
 
+.term-slot-attach-label {
+    font-size: 11px;
+    color: var(--ink-tertiary);
+    margin-right: 2px;
+    white-space: nowrap;
+}
+
 .workspace-main .terminal-workspace .term-slot-attach-pill {
     display: inline-flex;
     align-items: center;
@@ -10577,11 +10648,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     user-select: none;
     touch-action: none;
     opacity: 1;
-    transition:
-        background-color 120ms ease,
-        flex-basis 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        width 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: background-color 120ms ease;
 }
 
 .term-preview-resizer[data-open="false"] {
@@ -10624,6 +10691,17 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     transition: none;
 }
 
+@keyframes term-preview-drawer-enter {
+    from {
+        opacity: 0;
+        transform: translateX(10px);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(0);
+    }
+}
+
 .term-preview-drawer {
     flex: 0 0 var(--term-preview-width, clamp(280px, 34%, 920px));
     width: var(--term-preview-width, clamp(280px, 34%, 920px));
@@ -10636,15 +10714,11 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     color: var(--ink);
     overflow: hidden;
     opacity: 1;
-    transform: translateX(0);
     visibility: visible;
-    transition:
-        flex-basis 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        width 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        min-width 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        visibility 0ms linear 0ms;
+}
+
+.term-preview-drawer[data-open="true"] > * {
+    animation: term-preview-drawer-enter 140ms ease-out both;
 }
 
 .term-preview-drawer[data-open="false"] {
@@ -10652,16 +10726,8 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     width: 0;
     min-width: 0;
     opacity: 0;
-    transform: translateX(10px);
     pointer-events: none;
     visibility: hidden;
-    transition:
-        flex-basis 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        width 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        min-width 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        opacity 140ms cubic-bezier(0.22, 1, 0.36, 1),
-        transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-        visibility 0ms linear 180ms;
 }
 
 .term-preview-view {
@@ -11589,13 +11655,188 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     cursor: inherit;
 }
 
+/* ============================================================================
+   Floating Screenshot Paste Peek Card (#term-paste-peek)
+   ============================================================================ */
+@keyframes term-paste-peek-in {
+    from {
+        opacity: 0;
+        transform: translateY(8px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.term-paste-peek {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    z-index: 40;
+    width: 244px;
+    max-width: calc(100% - 32px);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: 10px;
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--border);
+    box-shadow: var(--popover-shadow);
+    animation: term-paste-peek-in 160ms ease-out both;
+}
+
+.term-paste-peek-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+}
+
+.term-paste-peek-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.term-paste-peek-name {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.term-paste-peek-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 11px;
+    line-height: 1.3;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-tertiary);
+}
+
+.workspace-main .terminal-workspace .term-paste-peek-close {
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    min-height: 22px;
+    margin: -2px -2px 0 0;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 15px;
+    line-height: 1;
+}
+
+.workspace-main .terminal-workspace .term-paste-peek-close:hover {
+    background: var(--hover);
+    color: var(--ink);
+}
+
+.workspace-main .terminal-workspace .term-paste-peek-thumb-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 76px;
+    margin: 0;
+    padding: 4px;
+    border: 1px solid var(--divider);
+    border-radius: 7px;
+    overflow: hidden;
+    cursor: zoom-in;
+    background-color: var(--surface-subtle);
+    background-image:
+        linear-gradient(45deg, color-mix(in srgb, var(--ink) 5%, transparent) 25%, transparent 25%),
+        linear-gradient(-45deg, color-mix(in srgb, var(--ink) 5%, transparent) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, color-mix(in srgb, var(--ink) 5%, transparent) 75%),
+        linear-gradient(-45deg, transparent 75%, color-mix(in srgb, var(--ink) 5%, transparent) 75%);
+    background-size: 12px 12px;
+    background-position: 0 0, 0 6px, 6px -6px, -6px 0;
+}
+
+.workspace-main .terminal-workspace .term-paste-peek-thumb-btn:hover {
+    border-color: var(--control-border);
+    background-color: var(--surface-subtle);
+}
+
+.term-paste-peek-thumb {
+    display: block;
+    max-width: 220px;
+    max-height: 132px;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    border-radius: 4px;
+}
+
+.term-paste-peek-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.workspace-main .terminal-workspace .term-paste-peek-action {
+    flex: 1 1 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 26px;
+    min-height: 26px;
+    margin: 0;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--ink);
+    font-size: 11.5px;
+    font-weight: 560;
+    line-height: 1;
+    white-space: nowrap;
+}
+
+.workspace-main .terminal-workspace .term-paste-peek-action:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--control-border);
+    color: var(--ink);
+}
+
+.workspace-main .terminal-workspace .term-paste-peek-action-primary {
+    border-color: transparent;
+    background: var(--primary);
+    color: var(--on-primary);
+}
+
+.workspace-main .terminal-workspace .term-paste-peek-action-primary:hover:not(:disabled) {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--primary) 86%, var(--canvas));
+    color: var(--on-primary);
+}
+
 @media (prefers-reduced-motion: reduce) {
     .term-preview-drawer,
     .term-preview-drawer[data-open="false"],
+    .term-preview-drawer[data-open="true"] > *,
     .term-preview-resizer,
     .term-preview-resizer[data-open="false"],
+    .term-paste-peek,
     .term-preview-img {
         transition: none !important;
+        animation: none !important;
         transform: none !important;
     }
     .term-preview-img {

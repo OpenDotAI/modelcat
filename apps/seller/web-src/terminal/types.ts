@@ -171,10 +171,27 @@ export interface LayoutPresetDef {
     readonly dimText: string;
 }
 
+export interface WorkspaceTab {
+    id: string;
+    layoutPreset: LayoutPresetId;
+    slotSessionIds: Array<string | null>;
+    focusedSlotIndex: number;
+    zoomedSlotIndex: number | null;
+    collapsedSlots: number[];
+    colWeights: number[];
+    rowWeights: number[];
+}
+
 export interface PersistedLayoutState {
     preset: LayoutPresetId;
     colWeights: number[];
     rowWeights: number[];
+}
+
+export interface PersistedWorkspaceStateV2 {
+    version: 2;
+    activeWorkspaceId: string | null;
+    workspaces: WorkspaceTab[];
 }
 
 export interface SlotNode {
@@ -302,6 +319,7 @@ export const MIN_PANE_HEIGHT_PX = 100;
 export const MIN_COL_WEIGHT = 0.14;
 export const MIN_ROW_WEIGHT = 0.15;
 export const TERM_SLOT_DRAG_MIME = 'application/x-modelcat-term-slot';
+export const TERM_WORKSPACE_TAB_DRAG_MIME = 'application/x-modelcat-term-workspace-tab';
 export const CLOSE_SHORTCUT_DEDUP_MS = 150;
 export const PIN_BOTTOM_WINDOW_MS = 1200;
 export const WS_CONNECT_TIMEOUT_MS = 6000;
@@ -394,6 +412,11 @@ export interface TerminalState {
     focusedSlotIndex: number;
     zoomedSlotIndex: number | null;
     collapsedSlots: Set<number>;
+    workspaces: WorkspaceTab[];
+    activeWorkspaceId: string | null;
+    nextWorkspaceSeq: number;
+    legacyHydratePending: boolean;
+    draggingWorkspaceId: string | null;
     pendingTargetSlotIndex: number | null;
     layoutMenuOpen: boolean;
     builtGridCols: number;
@@ -406,6 +429,7 @@ export interface TerminalState {
     previewController: TerminalPreviewController | null;
     quickLaunchOpen: boolean;
     quickLaunchTargetSlotIndex: number | null;
+    quickLaunchNewWorkspace: boolean;
     quickLaunchTriggerEl: HTMLElement | null;
     qlUnsubscribe: (() => void) | null;
     qlModelActiveIndex: number;
@@ -490,6 +514,16 @@ export interface TerminalActions {
     connectTabWs: (tab: TabEntry) => Promise<void>;
     disposeTab: (id: string) => void;
 
+    // Workspaces (Model A)
+    createWorkspaceTab: (initialSessionId?: string | null) => WorkspaceTab;
+    workspaceSessionIds: (ws: WorkspaceTab) => string[];
+    findWorkspaceBySessionId: (sessionId: string) => WorkspaceTab | null;
+    syncActiveWorkspaceFromState: () => WorkspaceTab | null;
+    loadWorkspaceIntoState: (ws: WorkspaceTab) => void;
+    compactWorkspaceLayout: (ws: WorkspaceTab, preferredFocusSessionId?: string | null) => void;
+    activateWorkspace: (workspaceId: string, opts?: { focus?: boolean; forceResize?: boolean }) => void;
+    reorderWorkspaces: (sourceWorkspaceId: string, targetWorkspaceId: string, placeAfter: boolean) => void;
+
     // Grid & Slot operations
     applyGridTrackTemplates: () => void;
     resetWeightsToEqual: () => void;
@@ -535,7 +569,11 @@ export interface TerminalActions {
     closeQlModelPicker: (restoreFocus?: boolean) => void;
     renderQuickLaunch: () => void;
     resolveToolbarQuickLaunchSlot: () => number | null;
-    openQuickLaunch: (targetSlotIndex?: number | null, triggerEl?: HTMLElement | null) => void;
+    openQuickLaunch: (
+        targetSlotIndex?: number | null,
+        triggerEl?: HTMLElement | null,
+        opts?: { newWorkspace?: boolean }
+    ) => void;
     closeQuickLaunch: (restoreFocus?: boolean) => void;
 
     // Jump palette & Attention toast
@@ -552,12 +590,17 @@ export interface TerminalActions {
 
     // Sessions CRUD & Polling
     syncSessionsFromServer: (fromPoll?: boolean) => Promise<void>;
-    createShellSession: (targetSlotIndex?: number) => Promise<void>;
-    attachSession: (session: TerminalSessionSummary, targetSlotIndex?: number | null) => void;
+    createShellSession: (targetSlotIndex?: number, opts?: { newWorkspace?: boolean }) => Promise<void>;
+    attachSession: (
+        session: TerminalSessionSummary,
+        targetSlotIndex?: number | null,
+        opts?: { newWorkspace?: boolean }
+    ) => void;
     closeTopOpenGuestDialog: () => boolean;
     closeTransientOverlay: () => boolean;
     closeFocusedSession: () => boolean;
     closeSession: (id: string) => Promise<void>;
+    closeWorkspace: (workspaceId: string) => Promise<void>;
     restartSession: (
         sessionId: string,
         triggerBtn?: HTMLButtonElement | null,

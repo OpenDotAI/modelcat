@@ -3,7 +3,6 @@ import {
     ARTIFACT_STAT_MAX_BATCH,
     basenameOf,
     detectTerminalFilePaths,
-    DRAWER_TRANSITION_FALLBACK_MS,
     errorMessageOf,
     extractClipboardImageFile,
     formatArtifactLocation,
@@ -27,6 +26,7 @@ import {
     type PreviewBrowserTab,
     type SessionArtifactItem,
     type SessionArtifactSource,
+    type TerminalClipboardImageResponse,
     type TerminalFileEntry,
     type TerminalFilesListResponse,
     type TerminalFilesStatResponse,
@@ -104,17 +104,262 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
 
     const sessionArtifacts = new Map<string, SessionArtifactItem[]>();
 
+    const PASTE_PEEK_AUTO_DISMISS_MS = 7000;
+    const PASTE_PEEK_LEAVE_GRACE_MS = 2500;
+
     let persistedWidthPx: number | null = null;
-    let transitionTimer = 0;
-    let transitionGen = 0;
-    let transitionActive = false;
-    let pendingTransitionPinBottom = false;
+    let geometryRaf = 0;
+    let geometryGen = 0;
+    let pendingGeometryPinBottom = false;
     let pendingCloseReset = false;
 
+    let peekEl: HTMLDivElement | null = null;
+    let peekObjectUrl: string | null = null;
+    let peekSessionId: string | null = null;
+    let peekTimer = 0;
+    let peekHovered = false;
+    let peekFocused = false;
+
+    let standaloneLightboxUrl: string | null = null;
+    let standaloneLightboxPath = '';
+    let standaloneLightboxSessionId: string | null = null;
+
+    function revokeStandaloneLightboxUrl(): void {
+        if (standaloneLightboxUrl) {
+            try {
+                URL.revokeObjectURL(standaloneLightboxUrl);
+            } catch {
+                // Ignore revoke errors
+            }
+            standaloneLightboxUrl = null;
+        }
+        standaloneLightboxPath = '';
+        standaloneLightboxSessionId = null;
+    }
+
     const lightbox = createImageLightboxController({
-        getCurrentFilePath: () => detail.getCurrentFilePath(),
+        getCurrentFilePath: () => standaloneLightboxPath || detail.getCurrentFilePath(),
         isPageVisible: () => host.isPageVisible(),
         focusActiveTerminal: () => host.focusActiveTerminal(),
+    });
+
+    const lightboxDomEl = byId<HTMLDivElement>('term-image-lightbox');
+    if (lightboxDomEl && typeof MutationObserver === 'function') {
+        const lightboxObserver = new MutationObserver(() => {
+            if (lightboxDomEl.hidden && standaloneLightboxUrl) {
+                revokeStandaloneLightboxUrl();
+            }
+        });
+        lightboxObserver.observe(lightboxDomEl, {
+            attributes: true,
+            attributeFilter: ['hidden'],
+        });
+    }
+
+    function clearPeekTimer(): void {
+        if (peekTimer) {
+            window.clearTimeout(peekTimer);
+            peekTimer = 0;
+        }
+    }
+
+    function dismissPastePeek(opts?: { keepObjectUrl?: boolean }): void {
+        clearPeekTimer();
+        peekHovered = false;
+        peekFocused = false;
+        peekSessionId = null;
+        if (peekEl) {
+            peekEl.remove();
+            peekEl = null;
+        }
+        if (!opts?.keepObjectUrl && peekObjectUrl) {
+            try {
+                URL.revokeObjectURL(peekObjectUrl);
+            } catch {
+                // Ignore revoke errors
+            }
+        }
+        peekObjectUrl = null;
+    }
+
+    function schedulePeekDismiss(delayMs: number): void {
+        clearPeekTimer();
+        if (!peekEl) return;
+        peekTimer = window.setTimeout(() => {
+            peekTimer = 0;
+            dismissPastePeek();
+        }, delayMs);
+    }
+
+    function setPeekMetaItems(metaContainer: HTMLElement, items: string[]): void {
+        metaContainer.replaceChildren();
+        for (const text of items) {
+            if (!text) continue;
+            const span = document.createElement('span');
+            span.textContent = text;
+            metaContainer.append(span);
+        }
+    }
+
+    function showPastePeek(
+        saved: TerminalClipboardImageResponse,
+        blob: Blob,
+        sessionId: string | null
+    ): void {
+        if (!host.isPageVisible() || host.isRemoteMode() || !host.hasSessions()) return;
+        dismissPastePeek();
+
+        const displayName = saved.name || basenameOf(saved.path);
+        const finalSize = Number.isFinite(saved.size) && saved.size > 0 ? saved.size : blob.size;
+        const objUrl = URL.createObjectURL(blob);
+        peekObjectUrl = objUrl;
+        peekSessionId = sessionId;
+
+        const card = document.createElement('div');
+        card.id = 'term-paste-peek';
+        card.className = 'term-paste-peek';
+        card.setAttribute('role', 'region');
+        card.setAttribute('aria-label', '已粘贴截图预览');
+
+        const head = document.createElement('div');
+        head.className = 'term-paste-peek-head';
+
+        const info = document.createElement('div');
+        info.className = 'term-paste-peek-info';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'term-paste-peek-name';
+        nameEl.textContent = displayName;
+        nameEl.title = displayName;
+
+        const peekMetaEl = document.createElement('div');
+        peekMetaEl.className = 'term-paste-peek-meta';
+        setPeekMetaItems(peekMetaEl, finalSize > 0 ? [formatFileSize(finalSize)] : ['剪贴板图片']);
+
+        info.append(nameEl, peekMetaEl);
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'quiet-button term-paste-peek-close';
+        closeBtn.textContent = '×';
+        closeBtn.title = '关闭预览卡片';
+        closeBtn.setAttribute('aria-label', '关闭预览卡片');
+
+        head.append(info, closeBtn);
+
+        const thumbBtn = document.createElement('button');
+        thumbBtn.type = 'button';
+        thumbBtn.className = 'term-paste-peek-thumb-btn';
+        thumbBtn.title = '点击全屏预览';
+        thumbBtn.setAttribute('aria-label', `全屏预览 ${displayName}`);
+
+        const thumbImg = document.createElement('img');
+        thumbImg.className = 'term-paste-peek-thumb';
+        thumbImg.alt = displayName;
+        thumbImg.decoding = 'async';
+        thumbImg.draggable = false;
+        thumbImg.src = objUrl;
+        thumbBtn.append(thumbImg);
+
+        const actions = document.createElement('div');
+        actions.className = 'term-paste-peek-actions';
+
+        const fullscreenBtn = document.createElement('button');
+        fullscreenBtn.type = 'button';
+        fullscreenBtn.className = 'term-paste-peek-action term-paste-peek-action-primary';
+        fullscreenBtn.textContent = '全屏';
+        fullscreenBtn.title = '全屏预览图片';
+
+        const drawerBtn = document.createElement('button');
+        drawerBtn.type = 'button';
+        drawerBtn.className = 'term-paste-peek-action';
+        drawerBtn.textContent = '产物栏';
+        drawerBtn.title = '在右侧产物栏中查看';
+
+        actions.append(fullscreenBtn, drawerBtn);
+        card.append(head, thumbBtn, actions);
+
+        const openInLightboxDirectly = (): void => {
+            const natW = thumbImg.naturalWidth;
+            const natH = thumbImg.naturalHeight;
+            const transferUrl = peekObjectUrl;
+            revokeStandaloneLightboxUrl();
+            dismissPastePeek({ keepObjectUrl: Boolean(transferUrl) });
+            const lbUrl = transferUrl || URL.createObjectURL(blob);
+            standaloneLightboxUrl = lbUrl;
+            standaloneLightboxPath = saved.path;
+            standaloneLightboxSessionId = sessionId;
+            lightbox.open(lbUrl, displayName, natW, natH);
+            if (!lightbox.isOpen()) {
+                revokeStandaloneLightboxUrl();
+            }
+        };
+
+        thumbImg.addEventListener('load', () => {
+            const w = thumbImg.naturalWidth;
+            const h = thumbImg.naturalHeight;
+            const metaItems: string[] = [];
+            if (w > 0 && h > 0) {
+                metaItems.push(`${w} × ${h}`);
+                updateArtifactDimensions(sessionId, saved.path, w, h);
+            }
+            if (finalSize > 0) metaItems.push(formatFileSize(finalSize));
+            if (metaItems.length > 0) {
+                setPeekMetaItems(peekMetaEl, metaItems);
+            }
+        });
+
+        thumbBtn.addEventListener('click', openInLightboxDirectly);
+        fullscreenBtn.addEventListener('click', openInLightboxDirectly);
+        drawerBtn.addEventListener('click', () => {
+            dismissPastePeek();
+            detail.showLocalImagePreview(saved, blob, { sessionId, pinBottom: true });
+            refocusTerminalIfAppropriate();
+        });
+        closeBtn.addEventListener('click', () => {
+            dismissPastePeek();
+            refocusTerminalIfAppropriate();
+        });
+
+        card.addEventListener('pointerenter', () => {
+            peekHovered = true;
+            clearPeekTimer();
+        });
+        card.addEventListener('pointerleave', () => {
+            peekHovered = false;
+            if (!peekFocused) {
+                schedulePeekDismiss(PASTE_PEEK_LEAVE_GRACE_MS);
+            }
+        });
+        card.addEventListener('focusin', () => {
+            peekFocused = true;
+            clearPeekTimer();
+        });
+        card.addEventListener('focusout', (ev: FocusEvent) => {
+            const next = ev.relatedTarget instanceof Node ? ev.relatedTarget : null;
+            if (next && card.contains(next)) return;
+            peekFocused = false;
+            if (!peekHovered) {
+                schedulePeekDismiss(PASTE_PEEK_LEAVE_GRACE_MS);
+            }
+        });
+        card.addEventListener('keydown', (ev: KeyboardEvent) => {
+            if (ev.key === 'Escape') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                dismissPastePeek();
+                refocusTerminalIfAppropriate();
+            }
+        });
+
+        peekEl = card;
+        host.workspaceBodyEl.append(card);
+        schedulePeekDismiss(PASTE_PEEK_AUTO_DISMISS_MS);
+    }
+
+    window.addEventListener('pagehide', () => {
+        dismissPastePeek();
+        revokeStandaloneLightboxUrl();
     });
 
     function loadPersistedWidth(): void {
@@ -181,39 +426,14 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         host.toggleBtn.disabled = host.isRemoteMode();
     }
 
-    function finishDrawerTransition(expectedGen: number): void {
-        if (!transitionActive || expectedGen !== transitionGen) return;
-        transitionActive = false;
-        window.clearTimeout(transitionTimer);
-        transitionTimer = 0;
-        const pinBottom = pendingTransitionPinBottom;
-        pendingTransitionPinBottom = false;
-        const shouldReset = pendingCloseReset && !drawerOpen;
-        pendingCloseReset = false;
-        delete host.workspaceBodyEl.dataset.previewAnimating;
-        if (shouldReset) {
-            detail.resetDetailState();
+    function cancelPendingGeometrySync(): void {
+        if (geometryRaf) {
+            cancelAnimationFrame(geometryRaf);
+            geometryRaf = 0;
         }
-        host.onDrawerGeometryChange(true, pinBottom);
-    }
-
-    function scheduleDrawerTransitionCompletion(pinBottom: boolean): void {
-        transitionGen += 1;
-        transitionActive = true;
-        const gen = transitionGen;
-        pendingTransitionPinBottom = pendingTransitionPinBottom || pinBottom;
-        window.clearTimeout(transitionTimer);
-        transitionTimer = window.setTimeout(() => {
-            finishDrawerTransition(gen);
-        }, DRAWER_TRANSITION_FALLBACK_MS);
-    }
-
-    if (drawerEl) {
-        drawerEl.addEventListener('transitionend', (ev: TransitionEvent) => {
-            if (ev.target !== drawerEl) return;
-            if (ev.propertyName !== 'width' && ev.propertyName !== 'flex-basis') return;
-            finishDrawerTransition(transitionGen);
-        });
+        geometryGen += 1;
+        pendingGeometryPinBottom = false;
+        delete host.workspaceBodyEl.dataset.previewAnimating;
     }
 
     function syncDrawerVisibility(
@@ -224,17 +444,20 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
         const visibilityChanged = visible !== wasVisible;
         const pinBottom = Boolean(opts?.pinBottom);
-        const shouldAnimate = visibilityChanged && !opts?.immediateCleanup;
+        const shouldReflowOnNextFrame = visibilityChanged && !opts?.immediateCleanup;
 
-        if (shouldAnimate) {
+        if (shouldReflowOnNextFrame) {
             host.onDrawerGeometryStart(pinBottom);
             host.workspaceBodyEl.dataset.previewAnimating = 'true';
         }
         if (visible) {
             pendingCloseReset = false;
+            dismissPastePeek();
             applyDrawerWidth();
-        } else if (opts?.immediateCleanup) {
+        } else if (pendingCloseReset) {
             pendingCloseReset = false;
+            detail.resetDetailState();
+        } else if (opts?.immediateCleanup) {
             detail.revokeActiveImageUrl();
         }
         if (drawerEl) {
@@ -258,10 +481,25 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         }
         host.workspaceBodyEl.dataset.previewOpen = String(visible);
         syncToggleButton();
-        if (shouldAnimate) {
-            scheduleDrawerTransitionCompletion(pinBottom);
+        if (shouldReflowOnNextFrame) {
+            if (geometryRaf) {
+                cancelAnimationFrame(geometryRaf);
+                geometryRaf = 0;
+            }
+            const gen = ++geometryGen;
+            pendingGeometryPinBottom = pendingGeometryPinBottom || pinBottom;
+            geometryRaf = requestAnimationFrame(() => {
+                if (gen !== geometryGen) return;
+                geometryRaf = 0;
+                const pin = pendingGeometryPinBottom;
+                pendingGeometryPinBottom = false;
+                delete host.workspaceBodyEl.dataset.previewAnimating;
+                host.onDrawerGeometryChange(true, pin);
+            });
         } else {
-            delete host.workspaceBodyEl.dataset.previewAnimating;
+            if (opts?.immediateCleanup) {
+                cancelPendingGeometrySync();
+            }
             if (visibilityChanged && forceResize) {
                 host.onDrawerGeometryChange(forceResize, pinBottom);
             } else if (pinBottom) {
@@ -450,6 +688,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         lightbox,
         getDrawerOpen: () => drawerOpen,
         openDrawerForDetail: (pinBottom = false) => {
+            dismissPastePeek();
             drawerOpen = true;
             syncDrawerVisibility(true, { pinBottom });
         },
@@ -460,6 +699,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         updateArtifactDimensions,
         insertPathToFocusedTerminal,
         refocusTerminalIfAppropriate,
+        showPastePeek,
     });
 
     function syncBrowserModeUi(): void {
@@ -790,6 +1030,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
 
     function openDrawer(opts?: { forceRefresh?: boolean }): void {
         if (host.isRemoteMode() || !host.hasSessions()) return;
+        dismissPastePeek();
         const wasOpen = drawerOpen;
         drawerOpen = true;
         if (!wasOpen) {
@@ -813,8 +1054,10 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     }
 
     function closeDrawer(restoreFocus = false): void {
+        dismissPastePeek();
         cancelActiveResize?.();
         lightbox.close(false);
+        revokeStandaloneLightboxUrl();
         if (!drawerOpen) return;
         drawerOpen = false;
         browserAbort?.abort();
@@ -938,6 +1181,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         resizerEl.addEventListener('pointerdown', (ev: PointerEvent) => {
             if (ev.button !== 0 || !drawerOpen) return;
             ev.preventDefault();
+            cancelPendingGeometrySync();
             if (activeDragPointerId !== null) {
                 finishDrag();
             }
@@ -1155,7 +1399,11 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     return {
         isOpen: () => drawerOpen && host.hasSessions() && !host.isRemoteMode(),
         isLightboxOpen: () => lightbox.isOpen(),
-        closeLightbox: (restoreFocus?: boolean) => lightbox.close(restoreFocus),
+        closeLightbox: (restoreFocus?: boolean) => {
+            const closed = lightbox.close(restoreFocus);
+            revokeStandaloneLightboxUrl();
+            return closed;
+        },
         zoomLightbox: (mode: 'in' | 'out' | 'reset') => lightbox.zoom(mode),
         open: openDrawer,
         close: closeDrawer,
@@ -1175,6 +1423,13 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         },
         onSessionClosed(sessionId: string): void {
             closedSessionIds.add(sessionId);
+            if (peekSessionId === sessionId) {
+                dismissPastePeek();
+            }
+            if (standaloneLightboxSessionId === sessionId) {
+                lightbox.close(false);
+                revokeStandaloneLightboxUrl();
+            }
             const batch = pendingArtifactBatches.get(sessionId);
             if (batch) {
                 window.clearTimeout(batch.timer);
@@ -1223,6 +1478,11 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         },
         syncRemoteMode(isRemote: boolean): void {
+            if (isRemote) {
+                dismissPastePeek();
+                lightbox.close(false);
+                revokeStandaloneLightboxUrl();
+            }
             if (isRemote && drawerOpen) {
                 drawerOpen = false;
                 browserAbort?.abort();
@@ -1232,6 +1492,9 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         },
         syncHasSessions(hasSessions: boolean): void {
             if (!hasSessions) {
+                dismissPastePeek();
+                lightbox.close(false);
+                revokeStandaloneLightboxUrl();
                 browserAbort?.abort();
                 detail.resetDetailState();
             }
@@ -1248,8 +1511,11 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         },
         onWorkspaceHide(): void {
+            cancelPendingGeometrySync();
+            dismissPastePeek();
             cancelActiveResize?.();
             lightbox.close(false);
+            revokeStandaloneLightboxUrl();
             clearStageDropHighlight();
             browserAbort?.abort();
             detail.abortDetailLoad();

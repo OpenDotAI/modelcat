@@ -15,6 +15,14 @@ export function isLayoutPresetId(value: unknown): value is LayoutPresetId {
     return typeof value === 'string' && Object.prototype.hasOwnProperty.call(LAYOUT_PRESET_MAP, value);
 }
 
+export function smallestPresetForSessionCount(occupiedCount: number, current: LayoutPresetId): LayoutPresetId {
+    if (occupiedCount <= 1) return '1x1';
+    if (occupiedCount <= 2) return current === '2x1' ? '2x1' : '1x2';
+    if (occupiedCount <= 4) return '2x2';
+    if (occupiedCount <= 6) return '2x3';
+    return '3x3';
+}
+
 export function equalWeights(count: number): number[] {
     const safeCount = Math.max(1, Math.floor(count));
     const unit = 1 / safeCount;

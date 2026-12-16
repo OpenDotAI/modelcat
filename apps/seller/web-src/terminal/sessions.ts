@@ -8,7 +8,6 @@ import {
 } from './types';
 import {
     asApiError,
-    clampNumber,
     effectiveAgentState,
     errorMessage,
     isProxyStatusRunning,
@@ -18,6 +17,21 @@ import {
 
 export function registerSessions(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
+
+    function resetAllWorkspacesToEmpty(): void {
+        state.workspaces = [];
+        state.activeWorkspaceId = null;
+        state.legacyHydratePending = false;
+        state.layoutPreset = '1x1';
+        state.colWeights = [1];
+        state.rowWeights = [1];
+        state.zoomedSlotIndex = null;
+        state.collapsedSlots.clear();
+        state.pendingTargetSlotIndex = null;
+        state.slotSessionIds = [null];
+        state.focusedSlotIndex = 0;
+        state.activeSessionId = null;
+    }
 
     function isWindowVisible(): boolean {
         return !document.hidden && document.documentElement.dataset.windowHidden !== 'true';
@@ -167,7 +181,7 @@ export function registerSessions(ctx: TerminalContext): void {
             }
             state.hasSeededInitialAgentStates = true;
 
-            if (fromPoll && !structuralChanged) {
+            if (fromPoll && !structuralChanged && state.workspaces.length > 0) {
                 actions.renderTabBar();
                 actions.renderSlotHeaders();
                 actions.renderInfoBar();
@@ -188,44 +202,86 @@ export function registerSessions(ctx: TerminalContext): void {
             }
             state.sessionsOrder = nextOrder;
 
-            // Clean removed session IDs from slots
-            for (let i = 0; i < state.slotSessionIds.length; i++) {
-                const sid = state.slotSessionIds[i];
-                if (sid && !state.tabs.has(sid)) {
-                    state.slotSessionIds[i] = null;
-                }
-            }
-
             if (state.sessionsOrder.length === 0) {
-                state.zoomedSlotIndex = null;
-                state.slotSessionIds = Array.from({ length: actions.slotCount() }, () => null);
-                state.focusedSlotIndex = 0;
-                state.activeSessionId = null;
+                resetAllWorkspacesToEmpty();
+                actions.persistLayout();
+                actions.renderLayoutMenuState();
                 actions.commitLayoutAndRefresh(false, false);
                 return;
             }
 
-            if (!actions.isMultiPane()) {
-                const keep = state.slotSessionIds[0] && state.tabs.has(state.slotSessionIds[0])
-                    ? state.slotSessionIds[0]
-                    : (state.activeSessionId && state.tabs.has(state.activeSessionId)
-                        ? state.activeSessionId
-                        : state.sessionsOrder[0]);
-                state.slotSessionIds = [keep];
-                state.focusedSlotIndex = 0;
-            } else if (state.slotSessionIds.every(sid => !sid)) {
-                // Hydrate empty multi-pane slots from server session list
-                for (let i = 0; i < state.slotSessionIds.length && i < state.sessionsOrder.length; i++) {
-                    state.slotSessionIds[i] = state.sessionsOrder[i];
-                }
-                state.focusedSlotIndex = 0;
+            if (state.activeWorkspaceId) {
+                actions.syncActiveWorkspaceFromState();
             }
 
-            if (state.zoomedSlotIndex !== null && !state.slotSessionIds[state.zoomedSlotIndex]) {
-                state.zoomedSlotIndex = null;
+            // Legacy v1 layout migration: hydrate initial empty persisted layout once from server sessions.
+            if (
+                state.legacyHydratePending
+                && state.workspaces.length === 1
+                && state.workspaces[0].slotSessionIds.every(sid => !sid)
+            ) {
+                const ws0 = state.workspaces[0];
+                for (let i = 0; i < ws0.slotSessionIds.length && i < state.sessionsOrder.length; i++) {
+                    ws0.slotSessionIds[i] = state.sessionsOrder[i];
+                }
+                ws0.focusedSlotIndex = 0;
+                state.legacyHydratePending = false;
+            }
+
+            const prevActiveWsIdx = state.activeWorkspaceId
+                ? state.workspaces.findIndex(w => w.id === state.activeWorkspaceId)
+                : -1;
+
+            // Remove dead/duplicate session IDs across all workspaces and auto-collapse vanished splits.
+            const assignedAcrossWorkspaces = new Set<string>();
+            for (let wIdx = state.workspaces.length - 1; wIdx >= 0; wIdx--) {
+                const ws = state.workspaces[wIdx];
+                let removedAny = false;
+                for (let i = 0; i < ws.slotSessionIds.length; i++) {
+                    const sid = ws.slotSessionIds[i];
+                    if (sid && (!state.tabs.has(sid) || assignedAcrossWorkspaces.has(sid))) {
+                        ws.slotSessionIds[i] = null;
+                        removedAny = true;
+                    } else if (sid) {
+                        assignedAcrossWorkspaces.add(sid);
+                    }
+                }
+                if (removedAny) {
+                    actions.compactWorkspaceLayout(ws);
+                }
+                if (actions.workspaceSessionIds(ws).length === 0) {
+                    state.workspaces.splice(wIdx, 1);
+                }
+            }
+
+            // Any newly discovered server session (e.g. `modelcat term run` CLI) gets its own 1x1 Workspace Tab.
+            for (const sid of state.sessionsOrder) {
+                if (!assignedAcrossWorkspaces.has(sid) && state.tabs.has(sid)) {
+                    const ws = actions.createWorkspaceTab(sid);
+                    state.workspaces.push(ws);
+                    assignedAcrossWorkspaces.add(sid);
+                }
+            }
+
+            let activeWs = state.activeWorkspaceId
+                ? (state.workspaces.find(w => w.id === state.activeWorkspaceId) ?? null)
+                : null;
+            if (!activeWs && state.workspaces.length > 0) {
+                const fallbackIdx = prevActiveWsIdx >= 0
+                    ? Math.min(prevActiveWsIdx, state.workspaces.length - 1)
+                    : 0;
+                activeWs = state.workspaces[Math.max(0, fallbackIdx)] || state.workspaces[0];
+            }
+
+            if (activeWs) {
+                actions.loadWorkspaceIntoState(activeWs);
+            } else {
+                resetAllWorkspacesToEmpty();
             }
 
             actions.syncActiveFromFocusedSlot();
+            actions.persistLayout();
+            actions.renderLayoutMenuState();
             actions.commitLayoutAndRefresh(false, false);
             if (state.jumpPaletteOpen) {
                 actions.renderJumpPaletteList(false);
@@ -238,28 +294,6 @@ export function registerSessions(ctx: TerminalContext): void {
         }
     }
 
-    function resolveTargetSlotForNewSession(explicitSlotIndex?: number): number {
-        const count = actions.slotCount();
-        if (!actions.isMultiPane()) return 0;
-        if (typeof explicitSlotIndex === 'number' && explicitSlotIndex >= 0 && explicitSlotIndex < count) {
-            return explicitSlotIndex;
-        }
-        if (state.pendingTargetSlotIndex !== null && state.pendingTargetSlotIndex >= 0 && state.pendingTargetSlotIndex < count) {
-            const picked = state.pendingTargetSlotIndex;
-            state.pendingTargetSlotIndex = null;
-            return picked;
-        }
-        if (state.zoomedSlotIndex !== null) {
-            return state.zoomedSlotIndex;
-        }
-        if (!state.slotSessionIds[state.focusedSlotIndex]) {
-            return state.focusedSlotIndex;
-        }
-        const firstEmpty = state.slotSessionIds.findIndex(sid => !sid);
-        if (firstEmpty >= 0) return firstEmpty;
-        return clampNumber(state.focusedSlotIndex, 0, Math.max(0, count - 1));
-    }
-
     function setCreatingShellUi(busy: boolean): void {
         state.creatingShell = busy;
         if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || busy;
@@ -269,15 +303,22 @@ export function registerSessions(ctx: TerminalContext): void {
         }
     }
 
-    async function createShellSession(targetSlotIndex?: number): Promise<void> {
+    async function createShellSession(
+        targetSlotIndex?: number,
+        opts: { newWorkspace?: boolean } = {}
+    ): Promise<void> {
         if (!state.api || state.creatingShell || state.remoteMode) return;
+        const explicitSlot = opts.newWorkspace ? undefined : targetSlotIndex;
+        if (opts.newWorkspace) {
+            state.pendingTargetSlotIndex = null;
+        }
         setCreatingShellUi(true);
         actions.setBanner('正在打开终端…');
         try {
             const focusedTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
             const fallbackTab = focusedTab || (state.slotSessionIds.map(id => (id ? state.tabs.get(id) : null)).find(Boolean) ?? null);
             const preferredCwd = fallbackTab?.session?.cwd || null;
-            const initialSize = actions.estimateSize(targetSlotIndex);
+            const initialSize = actions.estimateSize(explicitSlot);
             let useProxy = false;
             if (state.terminalDefaultProxy) {
                 try {
@@ -316,7 +357,7 @@ export function registerSessions(ctx: TerminalContext): void {
             if (dom.statusBannerEl?.textContent === '正在打开终端…') {
                 actions.setBanner('');
             }
-            attachSessionIntoSlot(session, targetSlotIndex);
+            attachSessionIntoSlot(session, explicitSlot, opts);
         } catch (err: unknown) {
             const errInfo = asApiError(err);
             const msg = errorMessage(err);
@@ -330,9 +371,14 @@ export function registerSessions(ctx: TerminalContext): void {
         }
     }
 
-    function attachSessionIntoSlot(session: TerminalSessionSummary, explicitSlotIndex?: number): void {
+    function attachSessionIntoSlot(
+        session: TerminalSessionSummary,
+        explicitSlotIndex?: number,
+        opts: { newWorkspace?: boolean } = {}
+    ): void {
         if (!session?.id) return;
         state.sessionListSeq++;
+        state.legacyHydratePending = false;
         const termSession = session as TerminalSession;
         if (!state.sessionsOrder.includes(termSession.id)) {
             state.sessionsOrder.push(termSession.id);
@@ -346,32 +392,85 @@ export function registerSessions(ctx: TerminalContext): void {
             actions.setBanner('');
         }
 
-        if (!actions.isMultiPane()) {
-            state.slotSessionIds = [termSession.id];
-            state.focusedSlotIndex = 0;
+        const count = actions.slotCount();
+        let targetSlot: number | null = null;
+        if (!opts.newWorkspace) {
+            if (typeof explicitSlotIndex === 'number' && actions.isMultiPane() && explicitSlotIndex >= 0 && explicitSlotIndex < count) {
+                targetSlot = explicitSlotIndex;
+            } else if (
+                explicitSlotIndex === undefined
+                && state.pendingTargetSlotIndex !== null
+                && actions.isMultiPane()
+                && state.pendingTargetSlotIndex >= 0
+                && state.pendingTargetSlotIndex < count
+            ) {
+                targetSlot = state.pendingTargetSlotIndex;
+                state.pendingTargetSlotIndex = null;
+            }
+        } else {
+            state.pendingTargetSlotIndex = null;
+        }
+
+        if (targetSlot !== null) {
+            if (state.activeWorkspaceId) {
+                actions.syncActiveWorkspaceFromState();
+            }
+            const existingSlot = state.slotSessionIds.indexOf(termSession.id);
+            if (existingSlot >= 0) {
+                state.collapsedSlots.delete(existingSlot);
+                state.focusedSlotIndex = existingSlot;
+                if (state.zoomedSlotIndex !== null) state.zoomedSlotIndex = existingSlot;
+            } else {
+                state.collapsedSlots.delete(targetSlot);
+                state.slotSessionIds[targetSlot] = termSession.id;
+                state.focusedSlotIndex = targetSlot;
+                if (state.zoomedSlotIndex !== null) state.zoomedSlotIndex = targetSlot;
+            }
             actions.syncActiveFromFocusedSlot();
+            actions.syncActiveWorkspaceFromState();
+            actions.persistLayout();
             actions.commitLayoutAndRefresh(true, true);
             return;
         }
 
-        const existingSlot = state.slotSessionIds.indexOf(termSession.id);
-        if (existingSlot >= 0) {
-            state.collapsedSlots.delete(existingSlot);
-            state.focusedSlotIndex = existingSlot;
-            if (state.zoomedSlotIndex !== null) state.zoomedSlotIndex = existingSlot;
-        } else {
-            const targetSlot = resolveTargetSlotForNewSession(explicitSlotIndex);
-            state.collapsedSlots.delete(targetSlot);
-            state.slotSessionIds[targetSlot] = termSession.id;
-            state.focusedSlotIndex = targetSlot;
-            if (state.zoomedSlotIndex !== null) state.zoomedSlotIndex = targetSlot;
+        // If the session already belongs to an existing workspace tab, focus it there.
+        const existingOwner = actions.findWorkspaceBySessionId(termSession.id);
+        if (existingOwner) {
+            actions.selectSession(termSession.id, true);
+            return;
         }
-        actions.syncActiveFromFocusedSlot();
-        actions.commitLayoutAndRefresh(true, true);
+
+        // Reuse active workspace if it is a single empty 1x1 workspace; otherwise create a new 1x1 Workspace Tab.
+        const activeIsSingleEmpty = (
+            state.workspaces.length > 0
+            && state.layoutPreset === '1x1'
+            && state.slotSessionIds.length === 1
+            && !state.slotSessionIds[0]
+        );
+        if (activeIsSingleEmpty) {
+            state.slotSessionIds = [termSession.id];
+            state.focusedSlotIndex = 0;
+            actions.syncActiveFromFocusedSlot();
+            actions.syncActiveWorkspaceFromState();
+            actions.persistLayout();
+            actions.commitLayoutAndRefresh(true, true);
+            return;
+        }
+
+        if (state.activeWorkspaceId && state.workspaces.some(w => w.id === state.activeWorkspaceId)) {
+            actions.syncActiveWorkspaceFromState();
+        }
+        const nextWs = actions.createWorkspaceTab(termSession.id);
+        state.workspaces.push(nextWs);
+        actions.activateWorkspace(nextWs.id, { focus: true, forceResize: true });
     }
 
-    function attachSession(session: TerminalSessionSummary, targetSlotIndex?: number | null): void {
-        attachSessionIntoSlot(session, typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined);
+    function attachSession(
+        session: TerminalSessionSummary,
+        targetSlotIndex?: number | null,
+        opts?: { newWorkspace?: boolean }
+    ): void {
+        attachSessionIntoSlot(session, typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined, opts);
     }
 
     function closeTopOpenGuestDialog(): boolean {
@@ -428,7 +527,7 @@ export function registerSessions(ctx: TerminalContext): void {
         if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) {
             return true;
         }
-        if (state.sessionsOrder.length === 0) {
+        if (state.sessionsOrder.length === 0 && state.workspaces.length === 0) {
             return false;
         }
         const targetId = actions.isMultiPane()
@@ -447,7 +546,11 @@ export function registerSessions(ctx: TerminalContext): void {
             actions.collapseEmptySlot(targetSlot);
             return true;
         }
-        return true;
+        if (state.activeWorkspaceId) {
+            void closeWorkspace(state.activeWorkspaceId);
+            return true;
+        }
+        return false;
     }
 
     async function closeSession(id: string): Promise<void> {
@@ -457,7 +560,6 @@ export function registerSessions(ctx: TerminalContext): void {
         }
         state.closingSessionIds.add(id);
         state.sessionListSeq++;
-        const idx = state.sessionsOrder.indexOf(id);
         try {
             await state.api.delete(`/api/terminal/sessions/${encodeURIComponent(id)}`);
         } catch (err: unknown) {
@@ -472,49 +574,113 @@ export function registerSessions(ctx: TerminalContext): void {
         }
         state.closingSessionIds.delete(id);
         state.sessionListSeq++;
+        if (state.activeWorkspaceId) {
+            actions.syncActiveWorkspaceFromState();
+        }
         const prevFocusedSession = state.slotSessionIds[state.focusedSlotIndex] ?? state.activeSessionId;
+        const ownerWs = actions.findWorkspaceBySessionId(id);
+        const ownerWsIdx = ownerWs ? state.workspaces.indexOf(ownerWs) : -1;
+
         actions.disposeTab(id);
         state.sessionsOrder = state.sessionsOrder.filter(sid => sid !== id);
 
-        if (!actions.isMultiPane()) {
-            const fallback = state.sessionsOrder[Math.max(0, idx - 1)] || state.sessionsOrder[0] || null;
-            state.slotSessionIds = [fallback];
-            state.focusedSlotIndex = 0;
-            actions.syncActiveFromFocusedSlot();
-            actions.commitLayoutAndRefresh(state.isPageVisible, false);
+        // Defensively clear id from any non-owner workspace too
+        for (let wIdx = state.workspaces.length - 1; wIdx >= 0; wIdx--) {
+            const ws = state.workspaces[wIdx];
+            if (ws === ownerWs) continue;
+            let removed = false;
+            for (let i = 0; i < ws.slotSessionIds.length; i++) {
+                if (ws.slotSessionIds[i] === id) {
+                    ws.slotSessionIds[i] = null;
+                    removed = true;
+                }
+            }
+            if (removed) {
+                actions.compactWorkspaceLayout(ws);
+                if (actions.workspaceSessionIds(ws).length === 0) {
+                    state.workspaces.splice(wIdx, 1);
+                }
+            }
+        }
+
+        if (!ownerWs) {
+            if (state.sessionsOrder.length === 0) {
+                resetAllWorkspacesToEmpty();
+                actions.persistLayout();
+                actions.renderLayoutMenuState();
+                actions.commitLayoutAndRefresh(false, false);
+            } else {
+                actions.persistLayout();
+                actions.renderTabBar();
+                actions.renderSlotHeaders();
+                actions.emitBadgeUpdate();
+            }
             return;
         }
 
+        // Closed session belonged to an inactive background workspace
+        if (ownerWs.id !== state.activeWorkspaceId) {
+            for (let i = 0; i < ownerWs.slotSessionIds.length; i++) {
+                if (ownerWs.slotSessionIds[i] === id) ownerWs.slotSessionIds[i] = null;
+            }
+            actions.compactWorkspaceLayout(ownerWs);
+            if (actions.workspaceSessionIds(ownerWs).length === 0) {
+                const idx = state.workspaces.indexOf(ownerWs);
+                if (idx >= 0) state.workspaces.splice(idx, 1);
+            }
+            actions.persistLayout();
+            actions.renderTabBar();
+            actions.renderSlotHeaders();
+            actions.renderEmptyState();
+            actions.emitBadgeUpdate();
+            if (state.jumpPaletteOpen) actions.renderJumpPaletteList(false);
+            return;
+        }
+
+        // Active workspace is single-pane (1x1): remove this workspace tab and switch to adjacent workspace
+        if (!actions.isMultiPane()) {
+            const curWsIdx = state.workspaces.indexOf(ownerWs);
+            if (curWsIdx >= 0) state.workspaces.splice(curWsIdx, 1);
+            if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
+                resetAllWorkspacesToEmpty();
+                actions.persistLayout();
+                actions.renderLayoutMenuState();
+                actions.commitLayoutAndRefresh(false, false);
+                return;
+            }
+            const nextWs = state.workspaces[Math.max(0, (curWsIdx >= 0 ? curWsIdx : ownerWsIdx) - 1)] || state.workspaces[0];
+            state.activeWorkspaceId = null;
+            actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
+            return;
+        }
+
+        // Active workspace is multi-pane: close ONLY this pane (never steal from other workspaces!)
         const closedSlotIdx = state.slotSessionIds.indexOf(id);
-        let filledFromBackground = false;
         if (closedSlotIdx >= 0) {
             state.slotSessionIds[closedSlotIdx] = null;
-            const unassigned = actions.unassignedSessionIds();
-            if (unassigned.length > 0) {
-                state.slotSessionIds[closedSlotIdx] = unassigned[0];
-                filledFromBackground = true;
-            } else if (state.zoomedSlotIndex === closedSlotIdx) {
+            if (state.zoomedSlotIndex === closedSlotIdx) {
                 state.zoomedSlotIndex = null;
             }
         }
 
-        if (state.sessionsOrder.length === 0) {
-            state.layoutPreset = '1x1';
-            state.colWeights = [1];
-            state.rowWeights = [1];
-            state.zoomedSlotIndex = null;
-            state.collapsedSlots.clear();
-            state.pendingTargetSlotIndex = null;
-            state.slotSessionIds = [null];
-            state.focusedSlotIndex = 0;
-            actions.syncActiveFromFocusedSlot();
-            actions.persistLayout();
-            actions.renderLayoutMenuState();
-            actions.commitLayoutAndRefresh(false, false);
+        const remainingInActiveWs = state.slotSessionIds.filter(sid => Boolean(sid && state.tabs.has(sid)));
+        if (remainingInActiveWs.length === 0) {
+            const curWsIdx = state.workspaces.indexOf(ownerWs);
+            if (curWsIdx >= 0) state.workspaces.splice(curWsIdx, 1);
+            if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
+                resetAllWorkspacesToEmpty();
+                actions.persistLayout();
+                actions.renderLayoutMenuState();
+                actions.commitLayoutAndRefresh(false, false);
+                return;
+            }
+            const nextWs = state.workspaces[Math.max(0, (curWsIdx >= 0 ? curWsIdx : ownerWsIdx) - 1)] || state.workspaces[0];
+            state.activeWorkspaceId = null;
+            actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
             return;
         }
 
-        if (closedSlotIdx >= 0 && !filledFromBackground) {
+        if (closedSlotIdx >= 0) {
             const preferredFocus = prevFocusedSession && prevFocusedSession !== id && state.tabs.has(prevFocusedSession)
                 ? prevFocusedSession
                 : null;
@@ -543,7 +709,136 @@ export function registerSessions(ctx: TerminalContext): void {
         }
 
         actions.syncActiveFromFocusedSlot();
+        actions.syncActiveWorkspaceFromState();
+        actions.persistLayout();
         actions.commitLayoutAndRefresh(state.isPageVisible, true);
+    }
+
+    async function closeWorkspace(workspaceId: string): Promise<void> {
+        if (!workspaceId) return;
+        if (state.activeWorkspaceId) {
+            actions.syncActiveWorkspaceFromState();
+        }
+        const ws = state.workspaces.find(w => w.id === workspaceId);
+        if (!ws) return;
+
+        const targetSids = actions.workspaceSessionIds(ws).filter(
+            sid => state.tabs.has(sid) && !state.closingSessionIds.has(sid)
+        );
+        if (targetSids.length > 0 && !state.api) return;
+
+        for (const sid of targetSids) {
+            if (state.proxyPopoverSessionId === sid) {
+                actions.closeProxyPopover(false);
+            }
+            state.closingSessionIds.add(sid);
+        }
+        state.sessionListSeq++;
+
+        const deletedIds = new Set<string>();
+        let firstError: unknown = null;
+        if (state.api && targetSids.length > 0) {
+            await Promise.all(
+                targetSids.map(async sid => {
+                    try {
+                        await state.api!.delete(`/api/terminal/sessions/${encodeURIComponent(sid)}`);
+                        deletedIds.add(sid);
+                    } catch (err: unknown) {
+                        const errInfo = asApiError(err);
+                        if (errInfo.status === 404) {
+                            deletedIds.add(sid);
+                        } else if (!firstError) {
+                            firstError = err;
+                        }
+                    } finally {
+                        state.closingSessionIds.delete(sid);
+                    }
+                })
+            );
+        }
+        state.sessionListSeq++;
+
+        for (const sid of deletedIds) {
+            actions.disposeTab(sid);
+        }
+        if (deletedIds.size > 0) {
+            state.sessionsOrder = state.sessionsOrder.filter(sid => !deletedIds.has(sid));
+        }
+
+        const wsIdx = state.workspaces.findIndex(w => w.id === workspaceId);
+        const latestWs = wsIdx >= 0 ? state.workspaces[wsIdx] : null;
+
+        if (firstError) {
+            const msg = '关闭工作区部分会话失败：' + errorMessage(firstError);
+            actions.setBanner(msg, 'error');
+            state.notify(msg);
+            if (latestWs) {
+                for (let i = 0; i < latestWs.slotSessionIds.length; i++) {
+                    const sid = latestWs.slotSessionIds[i];
+                    if (sid && deletedIds.has(sid)) latestWs.slotSessionIds[i] = null;
+                }
+                actions.compactWorkspaceLayout(latestWs);
+                if (actions.workspaceSessionIds(latestWs).length === 0) {
+                    state.workspaces.splice(wsIdx, 1);
+                }
+            }
+            if (workspaceId === state.activeWorkspaceId) {
+                const stillActive = state.workspaces.find(w => w.id === workspaceId);
+                if (stillActive) {
+                    actions.loadWorkspaceIntoState(stillActive);
+                    actions.syncActiveFromFocusedSlot();
+                    actions.persistLayout();
+                    actions.commitLayoutAndRefresh(state.isPageVisible, true);
+                } else if (state.workspaces.length > 0) {
+                    const nextWs = state.workspaces[Math.max(0, wsIdx - 1)] || state.workspaces[0];
+                    state.activeWorkspaceId = null;
+                    actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
+                } else {
+                    resetAllWorkspacesToEmpty();
+                    actions.persistLayout();
+                    actions.renderLayoutMenuState();
+                    actions.commitLayoutAndRefresh(false, false);
+                }
+            } else {
+                actions.persistLayout();
+                actions.renderTabBar();
+                actions.renderSlotHeaders();
+                actions.renderEmptyState();
+                actions.emitBadgeUpdate();
+            }
+            return;
+        }
+
+        if (wsIdx >= 0) {
+            state.workspaces.splice(wsIdx, 1);
+        }
+
+        if (workspaceId === state.activeWorkspaceId) {
+            state.activeWorkspaceId = null;
+            if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
+                resetAllWorkspacesToEmpty();
+                actions.persistLayout();
+                actions.renderLayoutMenuState();
+                actions.commitLayoutAndRefresh(false, false);
+                return;
+            }
+            const nextWs = state.workspaces[Math.max(0, wsIdx - 1)] || state.workspaces[0];
+            actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
+        } else {
+            if (state.sessionsOrder.length === 0 && state.workspaces.length === 0) {
+                resetAllWorkspacesToEmpty();
+                actions.persistLayout();
+                actions.renderLayoutMenuState();
+                actions.commitLayoutAndRefresh(false, false);
+                return;
+            }
+            actions.persistLayout();
+            actions.renderTabBar();
+            actions.renderSlotHeaders();
+            actions.renderEmptyState();
+            actions.emitBadgeUpdate();
+            if (state.jumpPaletteOpen) actions.renderJumpPaletteList(false);
+        }
     }
 
     async function restartSession(
@@ -558,9 +853,13 @@ export function registerSessions(ctx: TerminalContext): void {
             actions.closeProxyPopover(false);
         }
         state.sessionListSeq++;
+        if (state.activeWorkspaceId) {
+            actions.syncActiveWorkspaceFromState();
+        }
         const s = tab.session;
         const oldId = tab.id;
-        const slotIdx = state.slotSessionIds.indexOf(oldId);
+        const initialOwnerWs = actions.findWorkspaceBySessionId(oldId);
+        const initialSlotIdx = initialOwnerWs ? initialOwnerWs.slotSessionIds.indexOf(oldId) : -1;
         const nextProxyEnabled = typeof opts?.proxyEnabled === 'boolean'
             ? opts.proxyEnabled
             : Boolean(s.proxy_enabled);
@@ -570,7 +869,8 @@ export function registerSessions(ctx: TerminalContext): void {
         if (dom.restartBtn) dom.restartBtn.disabled = true;
         actions.setBanner('');
         try {
-            const fallbackSize = actions.estimateSize(slotIdx >= 0 ? slotIdx : undefined);
+            const isSlotInActive = initialOwnerWs?.id === state.activeWorkspaceId && initialSlotIdx >= 0;
+            const fallbackSize = actions.estimateSize(isSlotInActive ? initialSlotIdx : undefined);
             const created = await state.api<TerminalSession>('/api/terminal/sessions', {
                 tool: s.tool_kind,
                 cwd: s.cwd,
@@ -608,13 +908,27 @@ export function registerSessions(ctx: TerminalContext): void {
             nextTab.disconnected = false;
             nextTab.reconnectAttempts = 0;
 
-            if (slotIdx >= 0 && slotIdx < state.slotSessionIds.length) {
-                state.slotSessionIds[slotIdx] = created.id;
-                state.focusedSlotIndex = slotIdx;
+            if (state.activeWorkspaceId) {
+                actions.syncActiveWorkspaceFromState();
+            }
+            const currentOwnerWs = actions.findWorkspaceBySessionId(oldId) ?? initialOwnerWs;
+            const currentSlotIdx = currentOwnerWs ? currentOwnerWs.slotSessionIds.indexOf(oldId) : -1;
+            const resolvedSlotIdx = currentSlotIdx >= 0 ? currentSlotIdx : initialSlotIdx;
+
+            if (currentOwnerWs && currentOwnerWs.id === state.activeWorkspaceId && resolvedSlotIdx >= 0 && resolvedSlotIdx < state.slotSessionIds.length) {
+                state.slotSessionIds[resolvedSlotIdx] = created.id;
+                state.focusedSlotIndex = resolvedSlotIdx;
                 actions.syncActiveFromFocusedSlot();
+                actions.syncActiveWorkspaceFromState();
+                actions.persistLayout();
                 actions.commitLayoutAndRefresh(true, true);
+            } else if (currentOwnerWs && resolvedSlotIdx >= 0 && resolvedSlotIdx < currentOwnerWs.slotSessionIds.length) {
+                currentOwnerWs.slotSessionIds[resolvedSlotIdx] = created.id;
+                actions.persistLayout();
+                actions.renderTabBar();
+                actions.emitBadgeUpdate();
             } else {
-                actions.selectSession(created.id, true);
+                actions.attachSession(created);
             }
             if (proxyModeChanged) {
                 state.notify(nextProxyEnabled ? '已切换为代理分流并重启当前终端' : '已切换为本机直连并重启当前终端');
@@ -640,6 +954,7 @@ export function registerSessions(ctx: TerminalContext): void {
     actions.closeTransientOverlay = closeTransientOverlay;
     actions.closeFocusedSession = closeFocusedSession;
     actions.closeSession = closeSession;
+    actions.closeWorkspace = closeWorkspace;
     actions.restartSession = restartSession;
     actions.isWindowVisible = isWindowVisible;
     actions.syncPolling = syncPolling;

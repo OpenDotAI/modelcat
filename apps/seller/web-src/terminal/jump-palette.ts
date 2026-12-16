@@ -228,7 +228,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
             state.callbacks.openTerminalPage?.();
         }
         if (entry.action === 'new-shell') {
-            void actions.createShellSession();
+            void actions.createShellSession(undefined, { newWorkspace: true });
         } else if (entry.action === 'quick-launch') {
             requestAnimationFrame(() => {
                 actions.openQuickLaunch(actions.resolveToolbarQuickLaunchSlot(), dom.jumpBtn || dom.quickLaunchBtn);

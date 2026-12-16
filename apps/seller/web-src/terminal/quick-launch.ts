@@ -292,7 +292,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         state.qlLastState = qlState;
 
         if (dom.qlTitleEl) {
-            const titleText = state.quickLaunchTargetSlotIndex !== null && actions.isMultiPane()
+            const titleText = !state.quickLaunchNewWorkspace && state.quickLaunchTargetSlotIndex !== null && actions.isMultiPane()
                 ? `在窗格 ${state.quickLaunchTargetSlotIndex + 1} 启动工具`
                 : '启动工具';
             if (dom.qlTitleEl.textContent !== titleText) dom.qlTitleEl.textContent = titleText;
@@ -410,21 +410,30 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         return firstEmpty >= 0 ? firstEmpty : null;
     }
 
-    function openQuickLaunch(targetSlotIndex: number | null = null, triggerEl: HTMLElement | null = null): void {
+    function openQuickLaunch(
+        targetSlotIndex: number | null = null,
+        triggerEl: HTMLElement | null = null,
+        opts: { newWorkspace?: boolean } = {}
+    ): void {
+        const newWorkspace = Boolean(opts.newWorkspace);
         if (state.remoteMode || !dom.qlOverlayEl || !window.modelcatLauncher?.getQuickLaunchState) {
-            if (typeof targetSlotIndex === 'number') {
+            if (!newWorkspace && typeof targetSlotIndex === 'number') {
                 state.pendingTargetSlotIndex = targetSlotIndex;
+            } else {
+                state.pendingTargetSlotIndex = null;
             }
             state.callbacks.openLauncher?.();
             return;
         }
         actions.closeLayoutMenu(false);
-        const validSlot = typeof targetSlotIndex === 'number'
+        const validSlot = !newWorkspace
+            && typeof targetSlotIndex === 'number'
             && actions.isMultiPane()
             && targetSlotIndex >= 0
             && targetSlotIndex < actions.slotCount()
             ? targetSlotIndex
             : null;
+        state.quickLaunchNewWorkspace = newWorkspace;
         state.quickLaunchTargetSlotIndex = validSlot;
         state.quickLaunchTriggerEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
         if (state.jumpPaletteOpen) {
@@ -459,6 +468,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         closeQlModelPicker(false);
         state.quickLaunchOpen = false;
         state.quickLaunchTargetSlotIndex = null;
+        state.quickLaunchNewWorkspace = false;
         state.qlUnsubscribe?.();
         state.qlUnsubscribe = null;
         state.qlLastState = null;
@@ -485,7 +495,10 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         if (!state.quickLaunchOpen) return;
         const launcher = window.modelcatLauncher;
         if (!launcher?.launchEmbeddedFromQuickLaunch) return;
-        const targetSlot = state.quickLaunchTargetSlotIndex;
+        const targetSlot = state.quickLaunchNewWorkspace ? null : state.quickLaunchTargetSlotIndex;
+        if (targetSlot === null) {
+            state.pendingTargetSlotIndex = null;
+        }
         const result = await launcher.launchEmbeddedFromQuickLaunch({ targetSlotIndex: targetSlot });
         if (result.ok) {
             closeQuickLaunch(false);
@@ -563,9 +576,9 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         closeQuickLaunch(true);
     });
     dom.qlOpenLauncherBtn?.addEventListener('click', () => {
-        const slot = state.quickLaunchTargetSlotIndex;
+        const slot = state.quickLaunchNewWorkspace ? null : state.quickLaunchTargetSlotIndex;
         closeQuickLaunch(false);
-        if (slot !== null) state.pendingTargetSlotIndex = slot;
+        state.pendingTargetSlotIndex = slot;
         state.callbacks.openLauncher?.();
     });
     dom.qlSubmitBtn?.addEventListener('click', () => {

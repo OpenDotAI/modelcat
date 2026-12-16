@@ -158,6 +158,11 @@ export function initTerminal(): void {
         focusedSlotIndex: 0,
         zoomedSlotIndex: null,
         collapsedSlots: new Set<number>(),
+        workspaces: [],
+        activeWorkspaceId: null,
+        nextWorkspaceSeq: 1,
+        legacyHydratePending: false,
+        draggingWorkspaceId: null,
         pendingTargetSlotIndex: null,
         layoutMenuOpen: false,
         builtGridCols: 0,
@@ -170,6 +175,7 @@ export function initTerminal(): void {
         previewController: null,
         quickLaunchOpen: false,
         quickLaunchTargetSlotIndex: null,
+        quickLaunchNewWorkspace: false,
         quickLaunchTriggerEl: null,
         qlUnsubscribe: null,
         qlModelActiveIndex: -1,
@@ -401,40 +407,45 @@ export function initTerminal(): void {
 
     function switchToTabByNumber(tabIndex: number): void {
         if (state.remoteMode || !Number.isInteger(tabIndex) || tabIndex < 1 || tabIndex > 9) return;
-        const targetId = state.sessionsOrder[tabIndex - 1];
-        if (!targetId || !state.tabs.has(targetId)) return;
-        if (state.jumpPaletteOpen) actions.closeJumpPalette(false);
-        if (state.quickLaunchOpen) actions.closeQuickLaunch(false);
-        if (!state.isPageVisible) {
-            state.callbacks.openTerminalPage?.();
-        }
-        actions.selectSession(targetId, true);
-        actions.acknowledgeSession(targetId);
-    }
-
-    function cycleTerminalTab(delta: -1 | 1): void {
-        if (state.remoteMode) return;
-        if (state.sessionsOrder.length === 0) return;
+        const targetWs = state.workspaces[tabIndex - 1];
+        if (!targetWs) return;
         if (state.jumpPaletteOpen) actions.closeJumpPalette(false);
         if (state.quickLaunchOpen) actions.closeQuickLaunch(false);
         if (state.proxyPopoverOpen) actions.closeProxyPopover(false);
         if (!state.isPageVisible) {
             state.callbacks.openTerminalPage?.();
         }
-        if (state.sessionsOrder.length === 1) {
-            actions.selectSession(state.sessionsOrder[0], true);
-            actions.acknowledgeSession(state.sessionsOrder[0]);
+        actions.activateWorkspace(targetWs.id, { focus: true });
+        if (state.activeSessionId) {
+            actions.acknowledgeSession(state.activeSessionId);
+        }
+    }
+
+    function cycleTerminalTab(delta: -1 | 1): void {
+        if (state.remoteMode) return;
+        if (state.workspaces.length === 0) return;
+        if (state.jumpPaletteOpen) actions.closeJumpPalette(false);
+        if (state.quickLaunchOpen) actions.closeQuickLaunch(false);
+        if (state.proxyPopoverOpen) actions.closeProxyPopover(false);
+        if (!state.isPageVisible) {
+            state.callbacks.openTerminalPage?.();
+        }
+        if (state.workspaces.length === 1) {
+            actions.activateWorkspace(state.workspaces[0].id, { focus: true });
+            if (state.activeSessionId) {
+                actions.acknowledgeSession(state.activeSessionId);
+            }
             return;
         }
-        const curId = state.activeSessionId && state.sessionsOrder.includes(state.activeSessionId)
-            ? state.activeSessionId
-            : (state.slotSessionIds[state.focusedSlotIndex] ?? state.sessionsOrder[0]);
-        const curIdx = Math.max(0, state.sessionsOrder.indexOf(curId));
-        const nextIdx = (curIdx + delta + state.sessionsOrder.length) % state.sessionsOrder.length;
-        const nextId = state.sessionsOrder[nextIdx];
-        if (!nextId) return;
-        actions.selectSession(nextId, true);
-        actions.acknowledgeSession(nextId);
+        const curIdx = state.workspaces.findIndex(w => w.id === state.activeWorkspaceId);
+        const baseIdx = curIdx >= 0 ? curIdx : 0;
+        const nextIdx = (baseIdx + delta + state.workspaces.length) % state.workspaces.length;
+        const nextWs = state.workspaces[nextIdx];
+        if (!nextWs) return;
+        actions.activateWorkspace(nextWs.id, { focus: true });
+        if (state.activeSessionId) {
+            actions.acknowledgeSession(state.activeSessionId);
+        }
     }
 
     function applyTerminalFontSize(
@@ -502,11 +513,11 @@ export function initTerminal(): void {
                 if (!state.isPageVisible) state.callbacks.openTerminalPage?.();
                 if (state.shortcutsConfig.newTabAction === 'quick_launch') {
                     if (!state.quickLaunchOpen) {
-                        actions.openQuickLaunch(actions.resolveToolbarQuickLaunchSlot(), dom.quickLaunchBtn || dom.newShellBtn);
+                        actions.openQuickLaunch(null, dom.quickLaunchBtn || dom.newShellBtn, { newWorkspace: true });
                     }
                 } else {
                     if (state.quickLaunchOpen) actions.closeQuickLaunch(false);
-                    void actions.createShellSession();
+                    void actions.createShellSession(undefined, { newWorkspace: true });
                 }
                 return;
             case 'quick_launch':
@@ -869,10 +880,10 @@ export function initTerminal(): void {
     dom.quickLaunchBtn?.addEventListener('click', () => {
         actions.openQuickLaunch(actions.resolveToolbarQuickLaunchSlot(), dom.quickLaunchBtn);
     });
-    dom.newShellBtn?.addEventListener('click', () => void actions.createShellSession());
-    dom.emptyNewShellBtn?.addEventListener('click', () => void actions.createShellSession());
+    dom.newShellBtn?.addEventListener('click', () => void actions.createShellSession(undefined, { newWorkspace: true }));
+    dom.emptyNewShellBtn?.addEventListener('click', () => void actions.createShellSession(undefined, { newWorkspace: true }));
     dom.emptyLauncherBtn?.addEventListener('click', () => {
-        actions.openQuickLaunch(null, dom.emptyLauncherBtn);
+        actions.openQuickLaunch(null, dom.emptyLauncherBtn, { newWorkspace: true });
     });
     dom.restartBtn?.addEventListener('click', () => {
         if (state.activeSessionId) void actions.restartSession(state.activeSessionId, dom.restartBtn);
