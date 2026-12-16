@@ -1,0 +1,899 @@
+use super::*;
+
+#[test]
+fn embedded_terminal_routes_enforce_auth_origin_proxy_fail_closed_and_live_ws() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("embedded-terminal-http-ws", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = App::open_for_mode(false).await.unwrap();
+                let project_dir = app.data_dir_path().join("term-proj");
+                std::fs::create_dir_all(&project_dir).unwrap();
+                let r = router(Arc::clone(&app));
+
+                // 1) Vendored xterm.js assets + terminal.js served offline with 200 OK.
+                for asset in [
+                    "/terminal.js",
+                    "/vendor/xterm/xterm.js",
+                    "/vendor/xterm/xterm.css",
+                    "/vendor/xterm/addon-fit.js",
+                    "/vendor/xterm/addon-web-links.js",
+                ] {
+                    let resp = r
+                        .clone()
+                        .oneshot(Request::builder().uri(asset).body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK, "asset {asset} failed");
+                }
+
+                // 2) Unauthenticated /api/terminal/sessions -> 401
+                let unauth = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/terminal/sessions")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+                // 2b) Non-loopback Host & forwarded requests rejected with 403!
+                let remote_host = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/terminal/sessions")
+                            .header("host", "remote.example.com:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(remote_host.status(), StatusCode::FORBIDDEN);
+
+                let forwarded = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("x-forwarded-for", "203.0.113.5")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(forwarded.status(), StatusCode::FORBIDDEN);
+
+                // 3) proxy_enabled: true when no local proxy is running -> 400 fail-closed!
+                let proxy_fail = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "tool": "shell",
+                                    "cwd": project_dir.display().to_string(),
+                                    "proxy_enabled": true
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(proxy_fail.status(), StatusCode::BAD_REQUEST);
+                let pf_body: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(proxy_fail.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    pf_body["error"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("固定出口 IP"),
+                    "pf_body={pf_body}"
+                );
+
+                // 4) Create live shell session via REST API.
+                let create_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "tool": "shell",
+                                    "cwd": project_dir.display().to_string(),
+                                    "proxy_enabled": false,
+                                    "cols": 100,
+                                    "rows": 30
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(create_resp.status(), StatusCode::CREATED);
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                let sid = created["id"].as_str().unwrap().to_owned();
+                assert_eq!(created["tool_kind"], "shell");
+                assert_eq!(created["status"], "running");
+
+                // 5) WS Origin security: cross-origin rejected with 403 BEFORE auth/upgrade.
+                let evil_origin = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/terminal/sessions/{sid}/ws"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("origin", "https://evil.example.com")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(evil_origin.status(), StatusCode::FORBIDDEN);
+
+                // 6) WS auth security: allowed origin without token/ticket -> 401.
+                let ws_unauth = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/terminal/sessions/{sid}/ws"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("origin", "http://127.0.0.1:19701")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(ws_unauth.status(), StatusCode::UNAUTHORIZED);
+
+                // 7) Issue single-use WS ticket & perform real live WebSocket PTY I/O!
+                let ticket_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/terminal/sessions/{sid}/ticket"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(ticket_resp.status(), StatusCode::OK);
+                let ticket_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(ticket_resp.into_body(), 4096).await.unwrap(),
+                )
+                .unwrap();
+                let ticket = ticket_json["ticket"].as_str().unwrap().to_owned();
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv_router = r.clone();
+                let srv = tokio::spawn(async move {
+                    let _ = axum::serve(
+                        listener,
+                        srv_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await;
+                });
+
+                let ws_url = format!("ws://{addr}/api/terminal/sessions/{sid}/ws?ticket={ticket}");
+                let mut req = ws_url.into_client_request().unwrap();
+                req.headers_mut().insert(
+                    "origin",
+                    format!("http://{addr}").parse().unwrap(),
+                );
+                let (mut ws_stream, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+                // First message is JSON ready frame.
+                let first = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    ws_stream.next(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+                let TWsMsg::Text(ready_text) = first else {
+                    panic!("expected ready text frame, got {first:?}");
+                };
+                let ready_val: Value = serde_json::from_str(&ready_text).unwrap();
+                assert_eq!(ready_val["type"], "ready");
+                assert_eq!(ready_val["session"]["id"], sid);
+
+                // Send input + resize over WS and verify PTY output returns as binary frame!
+                ws_stream
+                    .send(TWsMsg::Text(
+                        json!({ "type": "resize", "cols": 110, "rows": 32 }).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                ws_stream
+                    .send(TWsMsg::Text(
+                        json!({ "type": "input", "data": "echo WS_PTY_LIVE_OK\n" }).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let mut captured = Vec::new();
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while tokio::time::Instant::now() < deadline {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(200),
+                        ws_stream.next(),
+                    )
+                    .await
+                    {
+                        Ok(Some(Ok(TWsMsg::Binary(b)))) => {
+                            captured.extend_from_slice(&b);
+                            if String::from_utf8_lossy(&captured).contains("WS_PTY_LIVE_OK") {
+                                break;
+                            }
+                        }
+                        Ok(Some(Ok(_))) => {}
+                        _ => {}
+                    }
+                }
+                assert!(
+                    String::from_utf8_lossy(&captured).contains("WS_PTY_LIVE_OK"),
+                    "expected WS_PTY_LIVE_OK in ws output, got: {:?}",
+                    String::from_utf8_lossy(&captured)
+                );
+                let _ = ws_stream.close(None).await;
+
+                // 8) DELETE session cleans up cleanly.
+                let del_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("DELETE")
+                            .uri(format!("/api/terminal/sessions/{sid}"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(del_resp.status(), StatusCode::OK);
+                assert_eq!(app.embedded_terminals.active_count(), 0);
+
+                // 9) Default preferred terminal is "embedded", and switching works both ways.
+                let terms_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/launcher/terminals")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(terms_resp.status(), StatusCode::OK);
+                let terms_val: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(terms_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                assert_eq!(terms_val["preferred"], "embedded");
+                for (tool_id, expected_bin) in
+                    [("agy", "agy"), ("codex", "codex"), ("claude", "claude")]
+                {
+                    assert_eq!(
+                        terms_val["cli_tools"][tool_id]["bin"], expected_bin,
+                        "GET /api/launcher/terminals must report cli_tools.{tool_id}.bin"
+                    );
+                    assert!(
+                        terms_val["cli_tools"][tool_id]["installed"].is_boolean(),
+                        "GET /api/launcher/terminals must report boolean cli_tools.{tool_id}.installed"
+                    );
+                }
+
+                let pref_resp = r
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/launcher/terminals/preferred")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(json!({ "terminal": "embedded" }).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(pref_resp.status(), StatusCode::OK);
+
+                srv.abort();
+            });
+    });
+}
+
+#[test]
+fn terminal_ws_multi_subscriber_live_sync_detach_and_scrollback() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("modelcat-term-multi-sync", || {
+        let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = Arc::new(App::open().await.unwrap());
+                let r = router(Arc::clone(&app));
+
+                // 1) Spawn a real PTY shell session via REST API.
+                let create_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "tool": "shell",
+                                    "cwd": project_dir.display().to_string(),
+                                    "proxy_enabled": false,
+                                    "cols": 100,
+                                    "rows": 30
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(create_resp.status(), StatusCode::CREATED);
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                let sid = created["id"].as_str().unwrap().to_owned();
+
+                // 2) Scrollback endpoint enforces Bearer auth (401) and local boundary (403).
+                let unauth_sb = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/terminal/sessions/{sid}/scrollback"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(unauth_sb.status(), StatusCode::UNAUTHORIZED);
+
+                let remote_sb = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/terminal/sessions/{sid}/scrollback"))
+                            .header("host", "remote.example.com:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(remote_sb.status(), StatusCode::FORBIDDEN);
+
+                // 3) Start local TCP listener and attach TWO concurrent WS clients
+                //    (Client A = Desktop UI, Client B = `modelcat term attach`).
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv_router = r.clone();
+                let srv = tokio::spawn(async move {
+                    let _ = axum::serve(
+                        listener,
+                        srv_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await;
+                });
+
+                let issue_ticket = |router: Router, token: String, session_id: String| async move {
+                    let resp = router
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(format!("/api/terminal/sessions/{session_id}/ticket"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {token}"))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let v: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp.into_body(), 4096).await.unwrap(),
+                    )
+                    .unwrap();
+                    v["ticket"].as_str().unwrap().to_owned()
+                };
+
+                let ticket_a = issue_ticket(r.clone(), app.token.clone(), sid.clone()).await;
+                let ticket_b = issue_ticket(r.clone(), app.token.clone(), sid.clone()).await;
+
+                let connect_ws = |session_id: String, ticket: String| async move {
+                    let ws_url = format!(
+                        "ws://{addr}/api/terminal/sessions/{session_id}/ws?ticket={ticket}"
+                    );
+                    let mut req = ws_url.into_client_request().unwrap();
+                    req.headers_mut()
+                        .insert("origin", format!("http://{addr}").parse().unwrap());
+                    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+                    let first = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        ws.next(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                    let TWsMsg::Text(ready_text) = first else {
+                        panic!("expected ready text frame, got {first:?}");
+                    };
+                    let ready_val: Value = serde_json::from_str(&ready_text).unwrap();
+                    assert_eq!(ready_val["type"], "ready");
+                    ws
+                };
+
+                let mut client_a = connect_ws(sid.clone(), ticket_a).await;
+                let mut client_b = connect_ws(sid.clone(), ticket_b).await;
+
+                // 4) Send `echo SYNC_OK` from Client B and verify BOTH A and B receive it!
+                client_b
+                    .send(TWsMsg::Text(
+                        json!({ "type": "input", "data": "echo SYNC_OK\n" }).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                async fn wait_for_marker(
+                    ws: &mut tokio_tungstenite::WebSocketStream<
+                        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+                    >,
+                    marker: &str,
+                ) -> String {
+                    let mut buf = Vec::new();
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while tokio::time::Instant::now() < deadline {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(200),
+                            ws.next(),
+                        )
+                        .await
+                        {
+                            Ok(Some(Ok(TWsMsg::Binary(b)))) => {
+                                buf.extend_from_slice(&b);
+                                let s = String::from_utf8_lossy(&buf);
+                                if s.contains(marker) {
+                                    return s.into_owned();
+                                }
+                            }
+                            Ok(Some(Ok(_))) => {}
+                            _ => {}
+                        }
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                }
+
+                let (out_a, out_b) = tokio::join!(
+                    wait_for_marker(&mut client_a, "SYNC_OK"),
+                    wait_for_marker(&mut client_b, "SYNC_OK")
+                );
+                assert!(out_a.contains("SYNC_OK"), "client A missed SYNC_OK: {out_a:?}");
+                assert!(out_b.contains("SYNC_OK"), "client B missed SYNC_OK: {out_b:?}");
+
+                // 5) Authenticated GET /scrollback returns buffered output containing SYNC_OK.
+                let sb_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/terminal/sessions/{sid}/scrollback"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(sb_resp.status(), StatusCode::OK);
+                let sb_val: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(sb_resp.into_body(), 256 * 1024)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(sb_val["id"], sid);
+                assert!(
+                    sb_val["text"].as_str().unwrap_or("").contains("SYNC_OK"),
+                    "scrollback missing SYNC_OK: {sb_val}"
+                );
+
+                // 6) Disconnect Client B (detach) -> session stays running & Client A stays alive!
+                let _ = client_b.close(None).await;
+                drop(client_b);
+
+                let list_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(list_resp.status(), StatusCode::OK);
+                let list_val: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(list_resp.into_body(), 16 * 1024)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                let sessions = list_val["sessions"].as_array().unwrap();
+                let found = sessions.iter().find(|s| s["id"] == sid).unwrap();
+                assert_eq!(found["status"], "running");
+
+                client_a
+                    .send(TWsMsg::Text(
+                        json!({ "type": "input", "data": "echo STILL_ALIVE\n" }).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                let out_after_detach = wait_for_marker(&mut client_a, "STILL_ALIVE").await;
+                assert!(
+                    out_after_detach.contains("STILL_ALIVE"),
+                    "client A not responsive after B detached: {out_after_detach:?}"
+                );
+                let _ = client_a.close(None).await;
+
+                // 7) Cleanup session.
+                let del_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("DELETE")
+                            .uri(format!("/api/terminal/sessions/{sid}"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(del_resp.status(), StatusCode::OK);
+                assert_eq!(app.embedded_terminals.active_count(), 0);
+
+                srv.abort();
+            });
+    });
+}
+
+#[test]
+fn terminal_direct_input_and_ack_drive_real_pty_blocked_done_idle_lifecycle() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("modelcat-term-agent-lifecycle", || {
+        let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = Arc::new(App::open().await.unwrap());
+                let r = router(Arc::clone(&app));
+
+                let create_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "tool": "shell",
+                                    "cwd": project_dir.display().to_string(),
+                                    "proxy_enabled": false,
+                                    "cols": 100,
+                                    "rows": 30
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(create_resp.status(), StatusCode::CREATED);
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                let sid = created["id"].as_str().unwrap().to_owned();
+                assert_eq!(created["agent_state"], "idle");
+
+                // Security boundary checks for /input and /ack (401 unauthenticated, 403 forwarded).
+                let unauth_input = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/terminal/sessions/{sid}/input"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(json!({"data": "ls", "press_enter": true}).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(unauth_input.status(), StatusCode::UNAUTHORIZED);
+
+                let fwd_ack = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/terminal/sessions/{sid}/ack"))
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("x-forwarded-for", "203.0.113.9")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(fwd_ack.status(), StatusCode::FORBIDDEN);
+
+                // Wait briefly for login shell prompt initialization before sending interactive command.
+                let init_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
+                while tokio::time::Instant::now() < init_deadline {
+                    if let Some(sess) = app.embedded_terminals.get_session(&sid) {
+                        if !sess.snapshot_scrollback().is_empty() {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+                // 1) Send interactive confirmation prompt -> settles into `blocked` with clean `last_line`.
+                let send_prompt = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/terminal/sessions/{sid}/input"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "data": "printf 'Allow action? [y/N] '; read ans && echo DONE_WORK",
+                                    "press_enter": true
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(send_prompt.status(), StatusCode::OK);
+
+                let mut blocked_summary = Value::Null;
+                let blocked_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while tokio::time::Instant::now() < blocked_deadline {
+                    let list_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let list_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(list_resp.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    let cur = list_json["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|s| s["id"] == sid)
+                        .unwrap()
+                        .clone();
+                    if cur["agent_state"] == "blocked" {
+                        blocked_summary = cur;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                }
+                assert_eq!(
+                    blocked_summary["agent_state"], "blocked",
+                    "expected session to settle into blocked state, got: {blocked_summary}"
+                );
+                assert!(
+                    blocked_summary["last_line"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("Allow action? [y/N]"),
+                    "expected last_line to contain prompt, got: {blocked_summary}"
+                );
+
+                // 2) Send "y" -> command outputs DONE_WORK -> settles into `done`.
+                let send_yes = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/terminal/sessions/{sid}/input"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "data": "y",
+                                    "press_enter": true
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(send_yes.status(), StatusCode::OK);
+
+                let mut done_summary = Value::Null;
+                let done_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+                while tokio::time::Instant::now() < done_deadline {
+                    let list_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let list_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(list_resp.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    let cur = list_json["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|s| s["id"] == sid)
+                        .unwrap()
+                        .clone();
+                    if cur["agent_state"] == "done" {
+                        done_summary = cur;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
+                assert_eq!(
+                    done_summary["agent_state"], "done",
+                    "expected session to settle into done state after answering prompt, got: {done_summary}"
+                );
+
+                let sb_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/terminal/sessions/{sid}/scrollback"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let sb_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(sb_resp.into_body(), 32768).await.unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    sb_json["text"].as_str().unwrap_or("").contains("DONE_WORK"),
+                    "expected DONE_WORK in scrollback, got: {sb_json}"
+                );
+
+                // 3) POST /api/terminal/sessions/:id/ack -> transitions cleanly to `idle`!
+                let ack_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/terminal/sessions/{sid}/ack"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(ack_resp.status(), StatusCode::OK);
+                let ack_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(ack_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                assert_eq!(ack_json["ok"], true);
+                assert_eq!(ack_json["session"]["agent_state"], "idle");
+
+                // Cleanup
+                let del_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("DELETE")
+                            .uri(format!("/api/terminal/sessions/{sid}"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(del_resp.status(), StatusCode::OK);
+            });
+    });
+}

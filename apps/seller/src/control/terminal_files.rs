@@ -1,0 +1,724 @@
+use super::terminal_api::{require_local_terminal_boundary, MaybeConnectInfo};
+use crate::state::App;
+use axum::{
+    body::Body,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+const TERMINAL_FILES_DEFAULT_LIMIT: usize = 250;
+const TERMINAL_FILES_MAX_LIMIT: usize = 500;
+const TERMINAL_FILES_STAT_MAX_PATHS: usize = 32;
+const TERMINAL_FILES_STAT_MAX_PATH_LEN: usize = 4096;
+const TERMINAL_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+pub(super) const TERMINAL_TEXT_MAX_BYTES: usize = 512 * 1024;
+
+#[derive(serde::Deserialize, Default)]
+pub(super) struct TerminalFilesQuery {
+    #[serde(default)]
+    dir: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    show_hidden: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct TerminalFilesStatInput {
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct TerminalFileStatItem {
+    input: String,
+    path: String,
+    name: String,
+    size: u64,
+    is_image: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct TerminalFileContentQuery {
+    path: String,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+
+#[derive(serde::Serialize)]
+struct TerminalFileEntry {
+    name: String,
+    path: String,
+    kind: &'static str,
+    ext: String,
+    size: u64,
+    modified_ms: u64,
+}
+
+pub(super) fn preview_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+pub(super) fn expand_tilde_path(raw: &str, home: Option<&std::path::Path>) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(h) = home {
+            return h.to_path_buf();
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(h) = home {
+            return h.join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+pub(super) fn canonicalize_or_parent_join(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    while let Some(name) = cur.file_name() {
+        missing_tail.push(name.to_os_string());
+        if !cur.pop() {
+            break;
+        }
+        if let Ok(mut base) = std::fs::canonicalize(&cur) {
+            for part in missing_tail.iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+    }
+    path.to_path_buf()
+}
+
+pub(super) fn is_forbidden_preview_path(canonical: &std::path::Path, data_dir: &std::path::Path) -> bool {
+    // Dotfiles matching `.env` or `.env.*` are strictly blocked except explicit template examples.
+    if let Some(fname) = canonical.file_name().and_then(|n| n.to_str()) {
+        let lower = fname.to_ascii_lowercase();
+        if (lower == ".env" || lower.starts_with(".env."))
+            && !matches!(
+                lower.as_str(),
+                ".env.example" | ".env.sample" | ".env.template"
+            )
+        {
+            return true;
+        }
+    }
+
+    // Explicit carve-out for ModelCat's own `clipboard-images/` directory so pasted screenshots
+    // remain previewable while all other ModelCat secret/data files stay strictly blocked.
+    let clipboard_raw = data_dir.join("clipboard-images");
+    let clipboard_canon = canonicalize_or_parent_join(&clipboard_raw);
+    let in_clipboard_images =
+        canonical.starts_with(&clipboard_raw) || canonical.starts_with(&clipboard_canon);
+
+    if !in_clipboard_images {
+        let mut modelcat_roots: Vec<std::path::PathBuf> = vec![
+            data_dir.to_path_buf(),
+            canonicalize_or_parent_join(data_dir),
+        ];
+        if let Some(home) = preview_home_dir() {
+            for rel in [
+                "Library/Application Support/ai.opendot.modelcat.experiment",
+                "Library/Application Support/ModelCat",
+                "Library/Application Support/com.modelcat.desktop",
+                ".config/ai.opendot.modelcat.experiment",
+                ".local/share/modelcat",
+                ".channel-node",
+                ".modelcat",
+            ] {
+                let raw = home.join(rel);
+                let resolved = canonicalize_or_parent_join(&raw);
+                modelcat_roots.push(raw);
+                modelcat_roots.push(resolved);
+            }
+        }
+        if modelcat_roots.iter().any(|root| canonical.starts_with(root)) {
+            return true;
+        }
+    }
+
+    let mut roots: Vec<std::path::PathBuf> = vec![
+        std::path::PathBuf::from("/etc/shadow"),
+        std::path::PathBuf::from("/etc/sudoers"),
+        std::path::PathBuf::from("/private/etc/shadow"),
+        std::path::PathBuf::from("/private/etc/sudoers"),
+    ];
+    if let Some(home) = preview_home_dir() {
+        for rel in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            "Library/Keychains",
+            ".netrc",
+            ".git-credentials",
+            ".kube",
+            ".docker/config.json",
+            ".config/gh",
+            ".config/gcloud",
+            ".azure",
+            ".npmrc",
+            ".pypirc",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".codex/auth.json",
+            ".claude/.credentials.json",
+            ".claude.json",
+            "Library/Cookies",
+            "Library/Safari",
+            "Library/Application Support/Google/Chrome",
+        ] {
+            let raw = home.join(rel);
+            let resolved = canonicalize_or_parent_join(&raw);
+            roots.push(raw);
+            roots.push(resolved);
+        }
+    }
+    roots.iter().any(|root| canonical.starts_with(root))
+}
+
+pub(super) fn open_regular_preview_file_nofollow(
+    path: &std::path::Path,
+) -> Result<(std::fs::File, std::fs::Metadata), (StatusCode, String)> {
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open_opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return (
+                StatusCode::FORBIDDEN,
+                "安全策略禁止读取符号链接目标".to_owned(),
+            );
+        }
+        match err.kind() {
+            std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "文件不存在".to_owned()),
+            std::io::ErrorKind::PermissionDenied => {
+                (StatusCode::FORBIDDEN, "无权读取该文件".to_owned())
+            }
+            _ => (StatusCode::BAD_REQUEST, format!("打开文件失败：{err}")),
+        }
+    })?;
+    let meta = file.metadata().map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "文件不存在".to_owned()),
+        std::io::ErrorKind::PermissionDenied => {
+            (StatusCode::FORBIDDEN, "无权读取该文件".to_owned())
+        }
+        _ => (StatusCode::BAD_REQUEST, format!("无法读取文件信息：{err}")),
+    })?;
+    if !meta.is_file() {
+        return Err((StatusCode::BAD_REQUEST, "目标路径不是普通文件".to_owned()));
+    }
+    Ok((file, meta))
+}
+
+fn classify_preview_file(path: &std::path::Path, is_dir: bool) -> (&'static str, String) {
+    if is_dir {
+        return ("dir", String::new());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico" => "image",
+        "md" | "mdx" => "markdown",
+        "txt" | "log" | "json" | "jsonl" | "yaml" | "yml" | "toml" | "rs" | "ts" | "tsx"
+        | "js" | "jsx" | "mjs" | "cjs" | "go" | "py" | "sh" | "bash" | "zsh" | "fish" | "css"
+        | "scss" | "less" | "html" | "htm" | "csv" | "tsv" | "diff" | "patch" | "xml" | "sql"
+        | "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "kt" | "swift" | "rb" | "php" | "lua"
+        | "ini" | "cfg" | "conf" | "env" | "lock" | "proto" | "graphql" | "gql" | "vue"
+        | "svelte" | "astro" | "gitignore" | "dockerignore" | "editorconfig" => "text",
+        "" => {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match fname.as_str() {
+                "readme" | "license" | "changelog" | "makefile" | "dockerfile" | "justfile"
+                | "gemfile" | "procfile" | ".gitignore" | ".env" | ".env.example"
+                | ".editorconfig" | ".zshrc" | ".bashrc" | ".profile" => "text",
+                _ => "binary",
+            }
+        }
+        _ => "binary",
+    };
+    (kind, ext)
+}
+
+fn image_mime_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+pub(super) fn percent_encode_header_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+        if safe {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{:02X}", b);
+        }
+    }
+    out
+}
+
+fn truncate_utf8_boundary(buf: &[u8]) -> &[u8] {
+    if buf.is_empty() {
+        return buf;
+    }
+    if std::str::from_utf8(buf).is_ok() {
+        return buf;
+    }
+    // Trim up to 3 trailing bytes if a multi-byte UTF-8 character was split at the cap boundary.
+    let max_trim = buf.len().min(3);
+    for trim in 1..=max_trim {
+        let end = buf.len() - trim;
+        if std::str::from_utf8(&buf[..end]).is_ok() {
+            return &buf[..end];
+        }
+    }
+    // Fallback: if invalid bytes exist earlier in the file, still trim an incomplete trailing sequence.
+    let mut end = buf.len();
+    let mut back = 0usize;
+    while end > 0 && back < 4 && (buf[end - 1] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+        back += 1;
+    }
+    if end > 0 && back > 0 {
+        let lead = buf[end - 1];
+        let expected_len = if (lead & 0b1110_0000) == 0b1100_0000 {
+            2
+        } else if (lead & 0b1111_0000) == 0b1110_0000 {
+            3
+        } else if (lead & 0b1111_1000) == 0b1111_0000 {
+            4
+        } else {
+            1
+        };
+        if 1 + back < expected_len {
+            return &buf[..end - 1];
+        }
+    }
+    buf
+}
+
+pub(super) async fn terminal_files_list(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+    Query(query): Query<TerminalFilesQuery>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
+        return resp;
+    }
+    let limit = query
+        .limit
+        .unwrap_or(TERMINAL_FILES_DEFAULT_LIMIT)
+        .clamp(1, TERMINAL_FILES_MAX_LIMIT);
+    let show_hidden = query.show_hidden.unwrap_or(false);
+    let raw_dir = query.dir.unwrap_or_default();
+    let data_dir = app.data_dir_path();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let home = preview_home_dir();
+        let target = if raw_dir.trim().is_empty() {
+            home.clone()
+                .or_else(|| std::env::current_dir().ok())
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "无法解析默认主目录".to_owned()))?
+        } else {
+            expand_tilde_path(&raw_dir, home.as_deref())
+        };
+        let canonical = std::fs::canonicalize(&target).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "目录不存在".to_owned()),
+            std::io::ErrorKind::PermissionDenied => {
+                (StatusCode::FORBIDDEN, "无权访问该目录".to_owned())
+            }
+            _ => (StatusCode::BAD_REQUEST, format!("无法打开目录：{err}")),
+        })?;
+        if is_forbidden_preview_path(&canonical, &data_dir) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "安全策略禁止浏览此敏感目录".to_owned(),
+            ));
+        }
+        let meta = std::fs::metadata(&canonical).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "目录不存在".to_owned()),
+            std::io::ErrorKind::PermissionDenied => {
+                (StatusCode::FORBIDDEN, "无权访问该目录".to_owned())
+            }
+            _ => (StatusCode::BAD_REQUEST, format!("无法读取目录信息：{err}")),
+        })?;
+        if !meta.is_dir() {
+            return Err((StatusCode::BAD_REQUEST, "目标路径不是目录".to_owned()));
+        }
+
+        let read_dir = std::fs::read_dir(&canonical).map_err(|err| match err.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                (StatusCode::FORBIDDEN, "无权读取该目录内容".to_owned())
+            }
+            _ => (StatusCode::BAD_REQUEST, format!("无法读取目录内容：{err}")),
+        })?;
+
+        let mut entries: Vec<TerminalFileEntry> = Vec::new();
+        for item in read_dir {
+            let Ok(entry) = item else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let entry_path = entry.path();
+            if is_forbidden_preview_path(&entry_path, &data_dir) {
+                continue;
+            }
+            let Ok(entry_meta) = std::fs::metadata(&entry_path) else {
+                continue;
+            };
+            let Ok(entry_canon) = std::fs::canonicalize(&entry_path) else {
+                continue;
+            };
+            if is_forbidden_preview_path(&entry_canon, &data_dir) {
+                continue;
+            }
+            let is_dir = entry_meta.is_dir();
+            let (kind, ext) = classify_preview_file(&entry_path, is_dir);
+            let size = if is_dir { 0 } else { entry_meta.len() };
+            let modified_ms = entry_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+                .unwrap_or(0);
+            entries.push(TerminalFileEntry {
+                name,
+                path: entry_path.to_string_lossy().into_owned(),
+                kind,
+                ext,
+                size,
+                modified_ms,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            let a_dir = a.kind == "dir";
+            let b_dir = b.kind == "dir";
+            b_dir
+                .cmp(&a_dir)
+                .then_with(|| b.modified_ms.cmp(&a.modified_ms))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        entries.truncate(limit);
+
+        let parent = canonical
+            .parent()
+            .filter(|p| !is_forbidden_preview_path(p, &data_dir))
+            .map(|p| p.to_string_lossy().into_owned());
+
+        Ok(json!({
+            "dir": canonical.to_string_lossy().into_owned(),
+            "parent": parent,
+            "entries": entries,
+        }))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => ([("cache-control", "no-store")], Json(payload)).into_response(),
+        Ok(Err((status, msg))) => (status, Json(json!({ "error": msg }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("读取目录任务失败：{err}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub(super) async fn terminal_files_stat(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+    Json(input): Json<TerminalFilesStatInput>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
+        return resp;
+    }
+
+    let raw_paths = input.paths;
+    let raw_cwd = input.cwd.unwrap_or_default();
+    let data_dir = app.data_dir_path();
+
+    let res = tokio::task::spawn_blocking(move || -> Vec<TerminalFileStatItem> {
+        let home = preview_home_dir();
+        let cwd_base = if !raw_cwd.trim().is_empty() {
+            Some(expand_tilde_path(&raw_cwd, home.as_deref()))
+        } else {
+            None
+        };
+        let mut seen_inputs = std::collections::HashSet::new();
+        let mut existing = Vec::new();
+
+        for raw in raw_paths.into_iter().take(TERMINAL_FILES_STAT_MAX_PATHS) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > TERMINAL_FILES_STAT_MAX_PATH_LEN
+                || trimmed.chars().any(char::is_control)
+            {
+                continue;
+            }
+            if !seen_inputs.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let expanded = expand_tilde_path(trimmed, home.as_deref());
+            let candidate = if expanded.is_relative() {
+                let Some(base) = cwd_base.as_ref() else {
+                    continue;
+                };
+                base.join(expanded)
+            } else {
+                expanded
+            };
+            let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if is_forbidden_preview_path(&canonical, &data_dir) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&canonical) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let canonical_str = canonical.to_string_lossy().into_owned();
+            let name = canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| canonical_str.clone());
+            let (kind, _ext) = classify_preview_file(&canonical, false);
+            existing.push(TerminalFileStatItem {
+                input: raw,
+                path: canonical_str,
+                name,
+                size: meta.len(),
+                is_image: kind == "image",
+            });
+        }
+        existing
+    })
+    .await;
+
+    match res {
+        Ok(existing) => (
+            [("cache-control", "no-store")],
+            Json(json!({ "existing": existing })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("检查文件状态任务失败：{err}") })),
+        )
+            .into_response(),
+    }
+}
+
+enum PreviewFilePayload {
+    Image {
+        bytes: Vec<u8>,
+        mime: &'static str,
+        is_svg: bool,
+        canonical_path: String,
+        size: u64,
+    },
+    Json(Value),
+}
+
+pub(super) async fn terminal_file_content(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+    Query(query): Query<TerminalFileContentQuery>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
+        return resp;
+    }
+    let raw_path = query.path.trim().to_owned();
+    if raw_path.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "缺少文件路径参数" })),
+        )
+            .into_response();
+    }
+    let raw_cwd = query.cwd.unwrap_or_default();
+    let data_dir = app.data_dir_path();
+
+    let res =
+        tokio::task::spawn_blocking(move || -> Result<PreviewFilePayload, (StatusCode, String)> {
+            let home = preview_home_dir();
+            let expanded = expand_tilde_path(&raw_path, home.as_deref());
+            let candidate = if expanded.is_relative() && !raw_cwd.trim().is_empty() {
+                expand_tilde_path(&raw_cwd, home.as_deref()).join(expanded)
+            } else {
+                expanded
+            };
+            let canonical = std::fs::canonicalize(&candidate).map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "文件不存在".to_owned()),
+                std::io::ErrorKind::PermissionDenied => {
+                    (StatusCode::FORBIDDEN, "无权访问该文件".to_owned())
+                }
+                _ => (StatusCode::BAD_REQUEST, format!("无法解析文件路径：{err}")),
+            })?;
+            if is_forbidden_preview_path(&canonical, &data_dir) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "安全策略禁止预览此敏感文件".to_owned(),
+                ));
+            }
+            let (file, meta) = open_regular_preview_file_nofollow(&canonical)?;
+            let size = meta.len();
+            let canonical_path = canonical.to_string_lossy().into_owned();
+            let name = canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| canonical_path.clone());
+            let (kind, ext) = classify_preview_file(&canonical, false);
+
+            if kind == "image" {
+                use std::io::Read;
+                if size > TERMINAL_IMAGE_MAX_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "图片大小超过 20 MiB 预览限制".to_owned(),
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(size.min(TERMINAL_IMAGE_MAX_BYTES) as usize);
+                file.take(TERMINAL_IMAGE_MAX_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|err| match err.kind() {
+                        std::io::ErrorKind::PermissionDenied => {
+                            (StatusCode::FORBIDDEN, "无权读取图片文件".to_owned())
+                        }
+                        _ => (StatusCode::BAD_REQUEST, format!("读取图片失败：{err}")),
+                    })?;
+                if bytes.len() as u64 > TERMINAL_IMAGE_MAX_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "图片大小超过 20 MiB 预览限制".to_owned(),
+                    ));
+                }
+                let actual_size = bytes.len() as u64;
+                return Ok(PreviewFilePayload::Image {
+                    bytes,
+                    mime: image_mime_for_ext(&ext),
+                    is_svg: ext == "svg",
+                    canonical_path,
+                    size: actual_size,
+                });
+            }
+
+            if kind == "markdown" || kind == "text" {
+                use std::io::Read;
+                let mut buf = Vec::with_capacity(size.min(TERMINAL_TEXT_MAX_BYTES as u64) as usize);
+                file.take((TERMINAL_TEXT_MAX_BYTES as u64) + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|err| (StatusCode::BAD_REQUEST, format!("读取文件失败：{err}")))?;
+                let truncated =
+                    buf.len() > TERMINAL_TEXT_MAX_BYTES || size > TERMINAL_TEXT_MAX_BYTES as u64;
+                if buf.len() > TERMINAL_TEXT_MAX_BYTES {
+                    buf.truncate(TERMINAL_TEXT_MAX_BYTES);
+                }
+                let valid_slice = if truncated {
+                    truncate_utf8_boundary(&buf)
+                } else {
+                    &buf[..]
+                };
+                let content = String::from_utf8_lossy(valid_slice).into_owned();
+                return Ok(PreviewFilePayload::Json(json!({
+                    "path": canonical_path,
+                    "name": name,
+                    "kind": kind,
+                    "size": size,
+                    "truncated": truncated,
+                    "content": content,
+                })));
+            }
+
+            Ok(PreviewFilePayload::Json(json!({
+                "path": canonical_path,
+                "name": name,
+                "kind": "binary",
+                "size": size,
+                "truncated": false,
+                "content": Value::Null,
+            })))
+        })
+        .await;
+
+    match res {
+        Ok(Ok(PreviewFilePayload::Image {
+            bytes,
+            mime,
+            is_svg,
+            canonical_path,
+            size,
+        })) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_TYPE, mime)
+                .header(axum::http::header::CACHE_CONTROL, "no-store")
+                .header("x-content-type-options", "nosniff")
+                .header(
+                    "x-modelcat-file-path",
+                    percent_encode_header_value(&canonical_path),
+                )
+                .header("x-modelcat-file-size", size.to_string());
+            if is_svg {
+                builder = builder.header(
+                    "content-security-policy",
+                    "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                );
+            }
+            builder
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(Ok(PreviewFilePayload::Json(payload))) => {
+            ([("cache-control", "no-store")], Json(payload)).into_response()
+        }
+        Ok(Err((status, msg))) => (status, Json(json!({ "error": msg }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("读取文件任务失败：{err}") })),
+        )
+            .into_response(),
+    }
+}

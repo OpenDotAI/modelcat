@@ -8326,7 +8326,22 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     let request_history_js = include_str!("../web/request-history.js");
     let workspace_css = include_str!("../web/workspace.css");
     let embedded_terminal_rs = include_str!("embedded_terminal.rs");
-    let control_rs = include_str!("control.rs");
+    let control_rs = concat!(
+        include_str!("control/mod.rs"),
+        include_str!("control/accounts_api.rs"),
+        include_str!("control/assets.rs"),
+        include_str!("control/auth.rs"),
+        include_str!("control/bridge_api.rs"),
+        include_str!("control/cat_api.rs"),
+        include_str!("control/cat_check_api.rs"),
+        include_str!("control/launcher_api.rs"),
+        include_str!("control/local_router.rs"),
+        include_str!("control/status.rs"),
+        include_str!("control/terminal_api.rs"),
+        include_str!("control/terminal_clipboard.rs"),
+        include_str!("control/terminal_files.rs"),
+        include_str!("control/terminal_ws.rs"),
+    );
 
     // 1. Sidebar groups & order: 运行 -> 工作台 (模型来源 -> 启动器 -> 终端) -> 网络 (固定出口)
     let idx_group_run = navigation_js
