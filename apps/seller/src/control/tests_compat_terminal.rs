@@ -800,7 +800,7 @@ fn terminal_direct_input_and_ack_drive_real_pty_blocked_done_idle_lifecycle() {
 
                 let mut done_summary = Value::Null;
                 let done_deadline =
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(8);
                 while tokio::time::Instant::now() < done_deadline {
                     let list_resp = r
                         .clone()

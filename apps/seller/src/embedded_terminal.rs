@@ -697,8 +697,11 @@ impl ScrollbackBuffer {
 
 const LAST_LINE_MAX_CHARS: usize = 120;
 const ROLLING_TAIL_MAX_CHARS: usize = 512;
+const RECENT_TAIL_LINE_LIMIT: usize = 6;
 const BLOCKED_SETTLE_MS: i64 = 350;
-const WORKING_SETTLE_MS: i64 = 1800;
+const WORKING_SETTLE_MS: i64 = 3500;
+const ACTIVE_WORKING_STALL_TIMEOUT_MS: i64 = 120_000;
+const WORKING_SPLIT_FRAME_COALESCE_MS: i64 = 100;
 const AI_OUTPUT_BURST_VISIBLE_BYTES: usize = 32;
 const POST_INPUT_ECHO_GUARD_MS: i64 = 50;
 
@@ -821,6 +824,10 @@ pub fn is_blocked_prompt(line: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_lowercase();
+    // Note: `"esc to cancel"` is intentionally excluded here because `agy` / `claude` / `codex`
+    // display it as the active-working interrupt hint while generating or running tools; real
+    // interactive confirmation dialogs carry explicit approval cues (`[y/n]`, `enter to confirm`,
+    // `allow `, `approve`, `请确认`, etc.).
     const PATTERNS: &[&str] = &[
         "[y/n]",
         "(y/n)",
@@ -833,7 +840,6 @@ pub fn is_blocked_prompt(line: &str) -> bool {
         "continue?",
         "press enter",
         "enter to confirm",
-        "esc to cancel",
         "yes, allow",
         "password:",
         "passphrase",
@@ -853,6 +859,360 @@ pub fn is_blocked_prompt(line: &str) -> bool {
         let before = &lower[..idx];
         if !before.ends_with('已') {
             return true;
+        }
+    }
+    false
+}
+
+fn is_braille_or_wheel_spinner(ch: char) -> bool {
+    matches!(
+        ch,
+        '⠋' | '⠙'
+            | '⠹'
+            | '⠸'
+            | '⠼'
+            | '⠴'
+            | '⠦'
+            | '⠧'
+            | '⠇'
+            | '⠏'
+            | '⣾'
+            | '⣽'
+            | '⣻'
+            | '⢿'
+            | '⡿'
+            | '⣟'
+            | '⣯'
+            | '⣷'
+            | '◐'
+            | '◓'
+            | '◑'
+            | '◒'
+    )
+}
+
+fn is_leading_status_decor(ch: char) -> bool {
+    ch.is_whitespace()
+        || is_braille_or_wheel_spinner(ch)
+        || matches!(
+            ch,
+            '⋮' | '✶'
+                | '✳'
+                | '✢'
+                | '✽'
+                | '✻'
+                | '●'
+                | '○'
+                | '◉'
+                | '◎'
+                | '•'
+                | '·'
+                | '▸'
+                | '▹'
+                | '▶'
+                | '›'
+                | '»'
+                | '⏳'
+                | '⚙'
+                | '⚡'
+                | '🔄'
+                | '*'
+                | '-'
+        )
+}
+
+fn is_duration_token(tok: &str) -> bool {
+    if tok.is_empty() || !tok.is_ascii() {
+        return false;
+    }
+    if tok.contains(':') {
+        let parts: Vec<&str> = tok.split(':').collect();
+        return (parts.len() == 2 || parts.len() == 3)
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            && parts.last().is_some_and(|p| p.len() == 2);
+    }
+    let bytes = tok.as_bytes();
+    let mut i = 0;
+    let mut segments = 0usize;
+    let mut has_seconds = false;
+    let mut last_unit_rank = 0u8;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return false;
+        }
+        let mut has_dot = false;
+        if i < bytes.len() && bytes[i] == b'.' {
+            has_dot = true;
+            i += 1;
+            let frac_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == frac_start {
+                return false;
+            }
+        }
+        if i >= bytes.len() {
+            return false;
+        }
+        let rank = match bytes[i] {
+            b'h' if !has_dot => 1,
+            b'm' if !has_dot => 2,
+            b's' => {
+                has_seconds = true;
+                3
+            }
+            _ => return false,
+        };
+        if rank <= last_unit_rank {
+            return false;
+        }
+        last_unit_rank = rank;
+        segments += 1;
+        i += 1;
+    }
+    has_seconds || segments >= 2
+}
+
+fn has_elapsed_timer(lower: &str) -> bool {
+    lower
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '·' | '•' | '|' | ',' | ';')
+        })
+        .any(is_duration_token)
+}
+
+fn has_active_cancel_hint(lower: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "esc to cancel",
+        "esc to interrupt",
+        "ctrl+c to interrupt",
+        "ctrl-c to interrupt",
+        "ctrl+c to cancel",
+        "ctrl-c to cancel",
+    ];
+    let char_len = lower.chars().count();
+    for pat in HINTS {
+        for (idx, _) in lower.match_indices(pat) {
+            let before_ok = lower[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            if !before_ok {
+                continue;
+            }
+            let after = lower[idx + pat.len()..].trim_start();
+            let after_ok = after.is_empty()
+                || after.starts_with(|c: char| {
+                    matches!(c, ')' | ']' | '·' | '•' | '|' | '/' | ',' | '—' | '–' | '-')
+                })
+                || (after == "." && char_len <= 36);
+            if after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn starts_with_word(s: &str, prefix: &str) -> bool {
+    s.strip_prefix(prefix)
+        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+}
+
+/// Case-insensitive matcher for active agent/subagent progress lines in `agy` / `claude` / `codex`
+/// TUIs (e.g. `Generating · 8m27s`, `Running command...`, `esc to cancel`, `1 subagent running`,
+/// Braille spinners) while avoiding false positives on normal completed prose such as
+/// `"Thought for 31.6s"` or `"I finished generating the report."`.
+pub fn is_active_working_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let char_len = trimmed.chars().count();
+    if char_len > LAST_LINE_MAX_CHARS || is_blocked_prompt(trimmed) {
+        return false;
+    }
+    // Active Braille / quarter-circle spinner prefix on a short status line.
+    if trimmed
+        .chars()
+        .next()
+        .is_some_and(is_braille_or_wheel_spinner)
+    {
+        let after = trimmed.trim_start_matches(|c: char| {
+            is_braille_or_wheel_spinner(c) || c.is_whitespace()
+        });
+        if !after.is_empty() {
+            return true;
+        }
+    }
+
+    let lower = trimmed.to_lowercase();
+    if has_active_cancel_hint(&lower) {
+        return true;
+    }
+    if char_len > 100 {
+        return false;
+    }
+
+    let body = lower.trim_start_matches(is_leading_status_decor);
+    if body.is_empty() {
+        return false;
+    }
+
+    // Active subagent status lines (e.g. `1 subagent running`, `2 subagents running · 3m12s`,
+    // `Subagent working...`, `Waiting for subagent`), excluding completed summaries.
+    if body.contains("subagent") {
+        const SUBAGENT_DONE_WORDS: &[&str] = &[
+            "finished",
+            "completed",
+            "done",
+            "stopped",
+            "failed",
+            "exited",
+            "cancelled",
+            "canceled",
+        ];
+        if !SUBAGENT_DONE_WORDS.iter().any(|w| body.contains(w))
+            && (body.contains("subagent running")
+                || body.contains("subagents running")
+                || body.contains("subagent active")
+                || body.contains("subagents active")
+                || body.contains("subagent working")
+                || body.contains("subagents working")
+                || body.starts_with("waiting for ")
+                || body.contains("...")
+                || body.contains('…')
+                || has_elapsed_timer(body))
+        {
+            return true;
+        }
+    }
+
+    // Active progress headers (must start with a present-participle progress verb AND carry a
+    // live-progress cue such as `...`, `…`, `·`, `•`, or an elapsed timer).
+    const ACTIVE_VERBS: &[&str] = &[
+        "generating",
+        "running command",
+        "running tool",
+        "running",
+        "thinking",
+        "reasoning",
+        "working",
+        "streaming",
+        "compacting",
+        "waiting for",
+        "executing",
+        "analyzing",
+        "searching",
+        "reading",
+        "editing",
+    ];
+    let has_progress_cue = body.contains("...")
+        || body.contains('…')
+        || body.contains('·')
+        || body.contains('•')
+        || has_elapsed_timer(body);
+    has_progress_cue && ACTIVE_VERBS.iter().any(|verb| starts_with_word(body, verb))
+}
+
+/// Detect TUI footer / input-chrome lines that frequently render below an active working
+/// spinner or `esc to cancel` hint (e.g. `Gemini 4 Neon · medium   ~/proj`, `>`, `? for shortcuts`)
+/// without matching substantive completed prose.
+fn is_tui_footer_or_chrome_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(trimmed, ">" | "❯" | "›" | "»" | "$" | "%") {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if let Some(after_prompt) = lower
+        .strip_prefix("> ")
+        .or_else(|| lower.strip_prefix("❯ "))
+        .or_else(|| lower.strip_prefix("› "))
+    {
+        let ap = after_prompt.trim();
+        if ap.is_empty()
+            || ap.starts_with("type ")
+            || ap.starts_with("ask ")
+            || ap.starts_with("send ")
+            || ap.starts_with("enter ")
+            || ap.starts_with("try ")
+            || ap.starts_with("describe ")
+            || ap.starts_with("message")
+        {
+            return true;
+        }
+    }
+    const SHORTCUT_HINTS: &[&str] = &[
+        "? for shortcuts",
+        "shift+tab",
+        "ctrl+",
+        "ctrl-",
+        "alt+",
+        "cmd+",
+        "tab to ",
+        "enter to send",
+        "enter to submit",
+    ];
+    if SHORTCUT_HINTS.iter().any(|pat| lower.contains(pat)) {
+        return true;
+    }
+    if trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?') {
+        return false;
+    }
+    if trimmed.starts_with("~/") || (trimmed.starts_with('/') && !trimmed.contains("  ")) {
+        return true;
+    }
+    const COMPLETION_STARTERS: &[&str] = &[
+        "done",
+        "finished",
+        "completed",
+        "fixed",
+        "all ",
+        "passed",
+        "failed",
+        "error",
+        "thought for",
+        "worked for",
+    ];
+    if (trimmed.contains(" · ") || trimmed.contains(" | "))
+        && !COMPLETION_STARTERS
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    const STATUS_BAR_MARKERS: &[&str] = &[
+        "% context",
+        "% left",
+        "tokens",
+        "bypass permissions",
+        "auto-accept",
+        "plan mode",
+        "yolo",
+    ];
+    STATUS_BAR_MARKERS.iter().any(|pat| lower.contains(pat))
+}
+
+/// Scan the bottom of a visible line window (`<= RECENT_TAIL_LINE_LIMIT` lines) to determine
+/// whether an active working indicator is currently live (possibly sitting 1–4 lines above
+/// TUI footer chrome), stopping as soon as substantive non-working output supersedes it.
+fn tail_has_active_working_indicator(lines: &[String]) -> bool {
+    for line in lines.iter().rev().take(RECENT_TAIL_LINE_LIMIT) {
+        if is_active_working_line(line) {
+            return true;
+        }
+        if !is_tui_footer_or_chrome_line(line) {
+            return false;
         }
     }
     false
@@ -922,17 +1282,26 @@ struct ChunkScanOutcome {
     attention_bell: bool,
     visible_bytes: usize,
     last_line: Option<String>,
+    chunk_lines: Vec<String>,
+    recent_lines: Vec<String>,
+    had_erase: bool,
 }
 
 impl PtyOutputTracker {
     fn feed(&mut self, bytes: &[u8]) -> ChunkScanOutcome {
         let mut bell = false;
         let mut visible_bytes = 0usize;
+        let mut chunk_lines = Vec::new();
+        let mut current_line_touched = false;
+        let mut had_erase = false;
         if bytes.is_empty() {
             return ChunkScanOutcome {
                 attention_bell: false,
                 visible_bytes: 0,
                 last_line: self.extract_last_line(),
+                chunk_lines,
+                recent_lines: self.recent_visible_lines(RECENT_TAIL_LINE_LIMIT),
+                had_erase: false,
             };
         }
 
@@ -982,13 +1351,16 @@ impl PtyOutputTracker {
                     '\n' => {
                         self.cr_pending = false;
                         self.last_cup_row = None;
-                        self.commit_current_line();
+                        if let Some(clean) = self.commit_current_line() {
+                            chunk_lines.push(clean);
+                        }
+                        current_line_touched = false;
                         visible_bytes += 1;
                         AnsiParseState::Ground
                     }
                     '\x08' => {
-                        if !self.cr_pending {
-                            self.current_line.pop();
+                        if !self.cr_pending && self.current_line.pop().is_some() {
+                            current_line_touched = true;
                         }
                         AnsiParseState::Ground
                     }
@@ -998,6 +1370,7 @@ impl PtyOutputTracker {
                             self.cr_pending = false;
                         }
                         self.current_line.push(' ');
+                        current_line_touched = true;
                         visible_bytes += 1;
                         AnsiParseState::Ground
                     }
@@ -1008,6 +1381,7 @@ impl PtyOutputTracker {
                             self.cr_pending = false;
                         }
                         self.push_current_char(c);
+                        current_line_touched = true;
                         if !c.is_whitespace() {
                             visible_bytes += c.len_utf8();
                         }
@@ -1044,7 +1418,13 @@ impl PtyOutputTracker {
                         }
                         AnsiParseState::Csi { params }
                     } else if ('\x40'..='\x7e').contains(&ch) {
-                        self.handle_csi_final(ch, &params);
+                        self.handle_csi_final(
+                            ch,
+                            &params,
+                            &mut chunk_lines,
+                            &mut current_line_touched,
+                            &mut had_erase,
+                        );
                         AnsiParseState::Ground
                     } else if ch == '\x1b' {
                         AnsiParseState::Esc
@@ -1116,10 +1496,19 @@ impl PtyOutputTracker {
             };
         }
 
+        if current_line_touched {
+            if let Some(cur) = sanitize_preview_line(&self.current_line) {
+                chunk_lines.push(cur);
+            }
+        }
+
         ChunkScanOutcome {
             attention_bell: bell,
             visible_bytes,
             last_line: self.extract_last_line(),
+            chunk_lines,
+            recent_lines: self.recent_visible_lines(RECENT_TAIL_LINE_LIMIT),
+            had_erase,
         }
     }
 
@@ -1139,7 +1528,14 @@ impl PtyOutputTracker {
         }
     }
 
-    fn handle_csi_final(&mut self, final_ch: char, params: &str) {
+    fn handle_csi_final(
+        &mut self,
+        final_ch: char,
+        params: &str,
+        chunk_lines: &mut Vec<String>,
+        current_line_touched: &mut bool,
+        had_erase: &mut bool,
+    ) {
         match final_ch {
             // Cursor Forward (CUF): TUI apps frequently emit `\x1b[1C` instead of literal space.
             'C' => {
@@ -1149,13 +1545,18 @@ impl PtyOutputTracker {
                 }
                 if !self.current_line.is_empty() && !self.current_line.ends_with(' ') {
                     self.current_line.push(' ');
+                    *current_line_touched = true;
                 }
             }
             // Erase in Line (EL): `\x1b[2K` or `\r\x1b[K` clears the active line.
             'K' => {
+                if params.is_empty() || params == "0" || params == "2" {
+                    *had_erase = true;
+                }
                 if params == "2" || (self.cr_pending && (params.is_empty() || params == "0")) {
                     self.current_line.clear();
                     self.cr_pending = false;
+                    *current_line_touched = false;
                 }
             }
             // Cursor Horizontal Absolute (CHA) col 1 acts like `\r`.
@@ -1164,8 +1565,11 @@ impl PtyOutputTracker {
                     self.cr_pending = true;
                 }
             }
-            // Erase in Display (ED) full screen marks current line replaceable on next write.
+            // Erase in Display (ED): marks current line replaceable on full clear and records erase.
             'J' => {
+                if params.is_empty() || params == "0" || params == "2" || params == "3" {
+                    *had_erase = true;
+                }
                 if params == "2" || params == "3" {
                     self.cr_pending = true;
                 }
@@ -1174,7 +1578,10 @@ impl PtyOutputTracker {
             'B' | 'E' => {
                 self.cr_pending = false;
                 self.last_cup_row = None;
-                self.commit_current_line();
+                if let Some(clean) = self.commit_current_line() {
+                    chunk_lines.push(clean);
+                }
+                *current_line_touched = false;
             }
             // Cursor Position (CUP `row;colH` / `f`) in full-screen TUIs:
             'H' | 'f' => {
@@ -1184,24 +1591,26 @@ impl PtyOutputTracker {
                     .and_then(|s| if s.is_empty() { Some(1u16) } else { s.parse::<u16>().ok() });
                 if row != self.last_cup_row {
                     self.cr_pending = false;
-                    self.commit_current_line();
+                    if let Some(clean) = self.commit_current_line() {
+                        chunk_lines.push(clean);
+                    }
+                    *current_line_touched = false;
                     self.last_cup_row = row;
                 } else if !self.current_line.is_empty() && !self.current_line.ends_with(' ') {
                     self.current_line.push(' ');
+                    *current_line_touched = true;
                 }
             }
             _ => {}
         }
     }
 
-    fn commit_current_line(&mut self) {
+    fn commit_current_line(&mut self) -> Option<String> {
         let raw = std::mem::take(&mut self.current_line);
-        let Some(clean) = sanitize_preview_line(&raw) else {
-            return;
-        };
+        let clean = sanitize_preview_line(&raw)?;
         let char_len = clean.chars().count();
         self.completed_chars += char_len;
-        self.completed_lines.push_back(clean);
+        self.completed_lines.push_back(clean.clone());
         while self.completed_lines.len() > 1
             && (self.completed_chars > ROLLING_TAIL_MAX_CHARS || self.completed_lines.len() > 12)
         {
@@ -1209,6 +1618,7 @@ impl PtyOutputTracker {
                 self.completed_chars = self.completed_chars.saturating_sub(removed.chars().count());
             }
         }
+        Some(clean)
     }
 
     fn extract_last_line(&self) -> Option<String> {
@@ -1216,6 +1626,25 @@ impl PtyOutputTracker {
             return Some(current);
         }
         self.completed_lines.back().cloned()
+    }
+
+    fn recent_visible_lines(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let current = sanitize_preview_line(&self.current_line);
+        let from_completed = limit.saturating_sub(usize::from(current.is_some()));
+        let skip = self.completed_lines.len().saturating_sub(from_completed);
+        let mut lines: Vec<String> = self
+            .completed_lines
+            .iter()
+            .skip(skip)
+            .cloned()
+            .collect();
+        if let Some(cur) = current {
+            lines.push(cur);
+        }
+        lines
     }
 
     #[cfg(test)]
@@ -1377,6 +1806,8 @@ struct SessionMeta {
     command_armed: bool,
     visible_bytes_since_input: usize,
     last_line: Option<String>,
+    active_working_indicator: bool,
+    last_working_indicator_at: Option<DateTime<Utc>>,
     output_tracker: PtyOutputTracker,
     unread_since: Option<DateTime<Utc>>,
     active_subscribers: usize,
@@ -1408,12 +1839,19 @@ fn compute_agent_state(
         return "blocked";
     }
 
-    // 3. Actively producing output.
-    if since_output_ms < WORKING_SETTLE_MS && meta.has_worked_since_ack {
+    // 3. Actively producing output, or visible screen tail still shows an explicit
+    //    active-working indicator (e.g. `Generating · 8m27s`, `Running command...`,
+    //    `esc to cancel`, `1 subagent running`, Braille spinner) within the stall safety cap.
+    let active_working_fresh = meta.active_working_indicator
+        && meta.last_working_indicator_at.is_some_and(|ts| {
+            now.signed_duration_since(ts).num_milliseconds().max(0)
+                < ACTIVE_WORKING_STALL_TIMEOUT_MS
+        });
+    if meta.has_worked_since_ack && (since_output_ms < WORKING_SETTLE_MS || active_working_fresh) {
         return "working";
     }
 
-    // 4. Output has settled >= 1800ms after work and awaits user acknowledgment.
+    // 4. Output has settled >= WORKING_SETTLE_MS after work and awaits user acknowledgment.
     if !meta.acknowledged && meta.has_worked_since_ack {
         return "done";
     }
@@ -1516,6 +1954,8 @@ impl TerminalSession {
         meta.has_worked_since_ack = false;
         meta.command_armed = false;
         meta.visible_bytes_since_input = 0;
+        meta.active_working_indicator = false;
+        meta.last_working_indicator_at = None;
         meta.unread_since = None;
     }
 
@@ -1595,6 +2035,8 @@ impl TerminalSession {
             meta.input_after_last_output = true;
             meta.attention_bell = false;
             meta.acknowledged = true;
+            meta.active_working_indicator = false;
+            meta.last_working_indicator_at = None;
             if submits_turn {
                 meta.has_worked_since_ack = false;
                 meta.visible_bytes_since_input = 0;
@@ -1695,6 +2137,35 @@ impl TerminalSession {
         if scan.last_line.is_some() {
             meta.last_line = scan.last_line;
         }
+        let chunk_has_blocked = scan
+            .chunk_lines
+            .iter()
+            .rev()
+            .take(RECENT_TAIL_LINE_LIMIT)
+            .any(|l| is_blocked_prompt(l));
+        let chunk_has_working =
+            !chunk_has_blocked && tail_has_active_working_indicator(&scan.chunk_lines);
+        let tail_has_working =
+            !chunk_has_blocked && tail_has_active_working_indicator(&scan.recent_lines);
+        let can_track_working = self.tool_kind != TerminalToolKind::Shell || meta.command_armed;
+        let since_working_ms = meta
+            .last_working_indicator_at
+            .map(|ts| now.signed_duration_since(ts).num_milliseconds().max(0));
+
+        if can_track_working && chunk_has_working {
+            meta.active_working_indicator = true;
+            meta.last_working_indicator_at = Some(now);
+        } else if meta.active_working_indicator {
+            if !tail_has_working
+                || ((!scan.chunk_lines.is_empty() || scan.had_erase)
+                    && since_working_ms
+                        .is_some_and(|ms| ms >= WORKING_SPLIT_FRAME_COALESCE_MS))
+            {
+                meta.active_working_indicator = false;
+                meta.last_working_indicator_at = None;
+            }
+        }
+
         if scan.attention_bell {
             meta.attention_bell = true;
             meta.has_worked_since_ack = true;
@@ -1710,7 +2181,8 @@ impl TerminalSession {
             let activates_work = if meta.command_armed {
                 true
             } else if self.tool_kind != TerminalToolKind::Shell {
-                meta.visible_bytes_since_input > AI_OUTPUT_BURST_VISIBLE_BYTES
+                chunk_has_working
+                    || meta.visible_bytes_since_input > AI_OUTPUT_BURST_VISIBLE_BYTES
                     || (since_input_ms > POST_INPUT_ECHO_GUARD_MS && scan.visible_bytes > 8)
             } else {
                 false
@@ -2046,6 +2518,8 @@ impl EmbeddedTerminalManager {
                 command_armed: false,
                 visible_bytes_since_input: 0,
                 last_line: None,
+                active_working_indicator: false,
+                last_working_indicator_at: None,
                 output_tracker: PtyOutputTracker::default(),
                 unread_since: None,
                 active_subscribers: 0,
@@ -3256,6 +3730,10 @@ mod tests {
             "test result: ok. 42 passed; 0 failed",
             "All changes approved.",
             "已确认所有测试通过",
+            "esc to cancel",
+            "Esc to cancel",
+            "Generating · 8m27s",
+            "Running command...",
         ] {
             assert!(
                 !is_blocked_prompt(non_prompt),
@@ -3360,14 +3838,19 @@ mod tests {
             session.summary_at(t3 + chrono::Duration::milliseconds(600)).agent_state,
             "working"
         );
-        let s_done = session.summary_at(t3 + chrono::Duration::milliseconds(2100));
+        assert_eq!(
+            session.summary_at(t3 + chrono::Duration::milliseconds(2100)).agent_state,
+            "working",
+            "output within WORKING_SETTLE_MS (3500ms) must remain working"
+        );
+        let s_done = session.summary_at(t3 + chrono::Duration::milliseconds(3700));
         assert_eq!(s_done.agent_state, "done");
         assert_eq!(s_done.last_line.as_deref(), Some("DONE_WORK"));
 
         // 5) `acknowledge()` transitions `done` -> `idle` ("seen -> idle").
         session.acknowledge();
         assert_eq!(
-            session.summary_at(t3 + chrono::Duration::milliseconds(2200)).agent_state,
+            session.summary_at(t3 + chrono::Duration::milliseconds(3800)).agent_state,
             "idle"
         );
 
@@ -3389,19 +3872,221 @@ mod tests {
             t4 + chrono::Duration::milliseconds(100),
         );
         assert_eq!(
-            ai_session.summary_at(t4 + chrono::Duration::milliseconds(500)).agent_state,
+            ai_session.summary_at(t4 + chrono::Duration::milliseconds(2500)).agent_state,
             "working"
         );
         assert_eq!(
-            ai_session.summary_at(t4 + chrono::Duration::milliseconds(2500)).agent_state,
+            ai_session.summary_at(t4 + chrono::Duration::milliseconds(3800)).agent_state,
             "done"
         );
 
         // 7) Exited session reports `agent_state == "exited"`.
         ai_session.record_exit(Some(0));
         assert_eq!(
-            ai_session.summary_at(t4 + chrono::Duration::milliseconds(2600)).agent_state,
+            ai_session.summary_at(t4 + chrono::Duration::milliseconds(3900)).agent_state,
             "exited"
+        );
+
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_active_working_line_matches_agent_indicators_and_ignores_completed_prose() {
+        for active in [
+            "Generating · 8m27s",
+            "Generating...",
+            "Generating…",
+            "Running command...",
+            "Running tool · 12s",
+            "Thinking...",
+            "Thinking · 1m05s",
+            "Reasoning...",
+            "Working · 4s",
+            "Compacting conversation…",
+            "Waiting for subagent...",
+            "esc to cancel",
+            "Esc to cancel",
+            "Press Esc to cancel",
+            "Running command... (esc to cancel)",
+            "esc to interrupt · ctrl+t to hide",
+            "ctrl+c to interrupt",
+            "ctrl-c to interrupt",
+            "1 subagent running",
+            "2 subagents running · 3m12s",
+            "Subagent working...",
+            "Waiting for subagent",
+            "⠋ Working...",
+            "⠙ Generating · 12s",
+            "⠹ Reading src/main.rs",
+            "✳ Thinking…",
+            "✻ Brewing… (1m 12s · esc to interrupt)",
+        ] {
+            assert!(
+                is_active_working_line(active),
+                "expected active working line match for: {active:?}"
+            );
+        }
+
+        for inactive in [
+            "",
+            "Thought for 31.6s",
+            "Worked for 2m 15s",
+            "Generated 3 files.",
+            "I finished generating the report.",
+            "Finished running command.",
+            "Done! All tests passed.",
+            "Here is the answer.",
+            "Working directory: /Users/creek/proj",
+            "Reading the documentation helped.",
+            "Gemini 4 Neon · medium",
+            "~/proj",
+            "> ",
+            "1 subagent finished in 12s",
+            "Subagent completed.",
+            "You can press Esc to cancel the operation.",
+            "Enter to confirm · Esc to cancel",
+            "Allow running rm -rf? [y/n]",
+            "请确认是否执行",
+        ] {
+            assert!(
+                !is_active_working_line(inactive),
+                "must NOT match inactive/completed/prompt line as active working: {inactive:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_state_stays_working_during_subagent_and_transitions_cleanly_on_completion_or_approval() {
+        let dir = temp_dir("subagent_working");
+        let mgr = EmbeddedTerminalManager::new();
+        let spawn_agy = || {
+            let spec = base_spec(&dir, TerminalToolKind::Agy);
+            let resolved = ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            };
+            let created = mgr.create_session_with_command(spec, resolved).unwrap();
+            mgr.get_session(&created.id).unwrap()
+        };
+
+        // 1) "Generating · 8m27s" after 5s silence stays "working" (NOT "done").
+        let s1 = spawn_agy();
+        let t0 = Utc::now();
+        s1.record_output_at(b"\r\x1b[2KGenerating \xc2\xb7 8m27s".to_vec(), t0);
+        assert_eq!(
+            s1.summary_at(t0 + chrono::Duration::seconds(5)).agent_state,
+            "working",
+            "Generating · 8m27s must remain working after 5s silence"
+        );
+        // Safety stall cap (>120s total silence) prevents a frozen spinner from pinning working forever.
+        assert_eq!(
+            s1.summary_at(t0 + chrono::Duration::seconds(125)).agent_state,
+            "done",
+            "stale spinner past stall cap must fall back to done"
+        );
+
+        // 2) "Running command..." + "esc to cancel" (even above a footer bar) stays "working"
+        //    after 5s silence (NOT "blocked" and NOT "done").
+        let s2 = spawn_agy();
+        let t1 = Utc::now();
+        s2.record_output_at(
+            b"Running command...\r\nesc to cancel\r\n\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\r\nGemini 4 Neon \xc2\xb7 medium   ~/proj"
+                .to_vec(),
+            t1,
+        );
+        let sum2 = s2.summary_at(t1 + chrono::Duration::seconds(5));
+        assert_eq!(
+            sum2.agent_state, "working",
+            "Running command... + esc to cancel above footer must stay working, not blocked/done"
+        );
+        assert_eq!(
+            sum2.last_line.as_deref(),
+            Some("Gemini 4 Neon · medium ~/proj")
+        );
+
+        // Also verify bare "Running command...\r\nesc to cancel" where `last_line` IS "esc to cancel".
+        let s2b = spawn_agy();
+        s2b.record_output_at(b"Running command...\r\nesc to cancel".to_vec(), t1);
+        assert_eq!(
+            s2b.summary_at(t1 + chrono::Duration::seconds(5)).agent_state,
+            "working",
+            "esc to cancel must stay working (NOT blocked and NOT done)"
+        );
+
+        // 3) "1 subagent running" and Braille spinner "⠋ Working..." after 5s silence stay "working".
+        let s3 = spawn_agy();
+        s3.record_output_at(b"1 subagent running\r\nGemini 4 Neon \xc2\xb7 medium".to_vec(), t1);
+        assert_eq!(
+            s3.summary_at(t1 + chrono::Duration::seconds(5)).agent_state,
+            "working"
+        );
+        let s3b = spawn_agy();
+        s3b.record_output_at("⠋ Working...".as_bytes().to_vec(), t1);
+        assert_eq!(
+            s3b.summary_at(t1 + chrono::Duration::seconds(5)).agent_state,
+            "working"
+        );
+
+        // 4) Completed turn ("Done! All tests passed.\n> ") after WORKING_SETTLE_MS transitions cleanly to "done",
+        //    even right after an active working spinner.
+        let s4 = spawn_agy();
+        s4.record_output_at(b"Generating \xc2\xb7 0m12s\r\nesc to cancel\r\n".to_vec(), t1);
+        assert_eq!(
+            s4.summary_at(t1 + chrono::Duration::seconds(5)).agent_state,
+            "working"
+        );
+        let t_finish = t1 + chrono::Duration::seconds(6);
+        s4.record_output_at(b"Done! All tests passed.\r\n> ".to_vec(), t_finish);
+        assert_eq!(
+            s4.summary_at(t_finish + chrono::Duration::seconds(1)).agent_state,
+            "working"
+        );
+        assert_eq!(
+            s4.summary_at(t_finish + chrono::Duration::milliseconds(3600)).agent_state,
+            "done",
+            "completed turn must transition cleanly to done after WORKING_SETTLE_MS"
+        );
+
+        // 4b) TUI redraw that clears spinner and renders only idle prompt + footer also clears working indicator.
+        let s4b = spawn_agy();
+        s4b.record_output_at(b"Generating \xc2\xb7 0m12s\r\nesc to cancel\r\n".to_vec(), t1);
+        let t_redraw = t1 + chrono::Duration::milliseconds(600);
+        s4b.record_output_at(
+            b"\x1b[20;1H\x1b[2K> \r\n\x1b[2KGemini 4 Neon \xc2\xb7 medium".to_vec(),
+            t_redraw,
+        );
+        assert_eq!(
+            s4b.summary_at(t_redraw + chrono::Duration::milliseconds(3600)).agent_state,
+            "done",
+            "idle prompt/footer redraw without spinner must transition cleanly to done"
+        );
+
+        // 5) Past-tense "Thought for 31.6s\nHere is the answer." transitions cleanly to "done" (NOT stuck in working).
+        let s5 = spawn_agy();
+        s5.record_output_at(b"Thought for 31.6s\r\nHere is the answer.\r\n".to_vec(), t1);
+        assert_eq!(
+            s5.summary_at(t1 + chrono::Duration::milliseconds(3600)).agent_state,
+            "done",
+            "past-tense Thought for 31.6s must not stick in working"
+        );
+
+        // 6) Real interactive approval prompts still transition cleanly to "blocked".
+        let s6 = spawn_agy();
+        s6.record_output_at(b"Allow running rm -rf? [y/n]".to_vec(), t1);
+        assert_eq!(
+            s6.summary_at(t1 + chrono::Duration::milliseconds(450)).agent_state,
+            "blocked"
+        );
+
+        let s6b = spawn_agy();
+        s6b.record_output_at("请确认是否执行".as_bytes().to_vec(), t1);
+        assert_eq!(
+            s6b.summary_at(t1 + chrono::Duration::milliseconds(450)).agent_state,
+            "blocked"
         );
 
         mgr.shutdown_all();
