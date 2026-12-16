@@ -16,11 +16,19 @@ import {
     TERM_PANE_PAD_Y,
     TERM_SLOT_HEAD_HEIGHT,
     type LayoutPresetDef,
-    type PersistedLayoutState,
+    type LayoutPresetId,
+    type PersistedWorkspaceStateV2,
     type TabEntry,
     type TerminalContext,
+    type WorkspaceTab,
 } from './types';
-import { clampNumber, isLayoutPresetId, normalizeWeights } from './utils';
+import {
+    clampNumber,
+    equalWeights,
+    isLayoutPresetId,
+    normalizeWeights,
+    smallestPresetForSessionCount,
+} from './utils';
 
 export function registerGeometry(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
@@ -53,6 +61,263 @@ export function registerGeometry(ctx: TerminalContext): void {
         return false;
     }
 
+    function createWorkspaceTab(initialSessionId: string | null = null): WorkspaceTab {
+        const existingIds = new Set(state.workspaces.map(w => w.id));
+        let id = `ws-${state.nextWorkspaceSeq++}`;
+        while (existingIds.has(id)) {
+            id = `ws-${state.nextWorkspaceSeq++}`;
+        }
+        return {
+            id,
+            layoutPreset: '1x1',
+            slotSessionIds: [initialSessionId ?? null],
+            focusedSlotIndex: 0,
+            zoomedSlotIndex: null,
+            collapsedSlots: [],
+            colWeights: [1],
+            rowWeights: [1],
+        };
+    }
+
+    function workspaceSessionIds(ws: WorkspaceTab): string[] {
+        const ids: string[] = [];
+        const seen = new Set<string>();
+        for (const sid of ws.slotSessionIds) {
+            if (sid && !seen.has(sid)) {
+                seen.add(sid);
+                ids.push(sid);
+            }
+        }
+        return ids;
+    }
+
+    function findWorkspaceBySessionId(sessionId: string): WorkspaceTab | null {
+        if (!sessionId) return null;
+        for (const ws of state.workspaces) {
+            if (ws.slotSessionIds.includes(sessionId)) {
+                return ws;
+            }
+        }
+        return null;
+    }
+
+    function loadWorkspaceIntoState(ws: WorkspaceTab): void {
+        const preset: LayoutPresetId = isLayoutPresetId(ws.layoutPreset) ? ws.layoutPreset : '1x1';
+        const def = LAYOUT_PRESET_MAP[preset];
+        const count = def.cols * def.rows;
+        state.activeWorkspaceId = ws.id;
+        state.layoutPreset = preset;
+        state.colWeights = normalizeWeights(ws.colWeights, def.cols, MIN_COL_WEIGHT);
+        state.rowWeights = normalizeWeights(ws.rowWeights, def.rows, MIN_ROW_WEIGHT);
+        state.slotSessionIds = Array.from({ length: count }, (_, i) => ws.slotSessionIds[i] ?? null);
+        state.focusedSlotIndex = clampNumber(
+            Number.isInteger(ws.focusedSlotIndex) ? ws.focusedSlotIndex : 0,
+            0,
+            Math.max(0, count - 1)
+        );
+        state.zoomedSlotIndex = (
+            count > 1
+            && typeof ws.zoomedSlotIndex === 'number'
+            && Number.isInteger(ws.zoomedSlotIndex)
+            && ws.zoomedSlotIndex >= 0
+            && ws.zoomedSlotIndex < count
+        ) ? ws.zoomedSlotIndex : null;
+        const nextCollapsed = new Set<number>();
+        if (count > 1 && Array.isArray(ws.collapsedSlots)) {
+            for (const idx of ws.collapsedSlots) {
+                if (Number.isInteger(idx) && idx >= 0 && idx < count) {
+                    nextCollapsed.add(idx);
+                }
+            }
+        }
+        if (nextCollapsed.size >= count) {
+            nextCollapsed.clear();
+        }
+        state.collapsedSlots = nextCollapsed;
+    }
+
+    function syncActiveWorkspaceFromState(): WorkspaceTab | null {
+        if (state.workspaces.length === 0) {
+            const hasOccupied = state.slotSessionIds.some(sid => Boolean(sid));
+            if (!hasOccupied && state.sessionsOrder.length === 0) {
+                state.activeWorkspaceId = null;
+                return null;
+            }
+            const created = createWorkspaceTab(null);
+            state.workspaces.push(created);
+            state.activeWorkspaceId = created.id;
+        }
+        let activeWs = state.activeWorkspaceId
+            ? (state.workspaces.find(w => w.id === state.activeWorkspaceId) ?? null)
+            : null;
+        if (!activeWs) {
+            activeWs = state.workspaces[0] ?? null;
+            state.activeWorkspaceId = activeWs ? activeWs.id : null;
+        }
+        if (!activeWs) return null;
+
+        const def = currentPresetDef();
+        const count = def.cols * def.rows;
+        activeWs.layoutPreset = state.layoutPreset;
+        activeWs.slotSessionIds = Array.from({ length: count }, (_, i) => state.slotSessionIds[i] ?? null);
+        activeWs.focusedSlotIndex = clampNumber(state.focusedSlotIndex, 0, Math.max(0, count - 1));
+        activeWs.zoomedSlotIndex = (
+            count > 1
+            && state.zoomedSlotIndex !== null
+            && state.zoomedSlotIndex >= 0
+            && state.zoomedSlotIndex < count
+        ) ? state.zoomedSlotIndex : null;
+        activeWs.collapsedSlots = count > 1
+            ? [...state.collapsedSlots].filter(i => Number.isInteger(i) && i >= 0 && i < count).sort((a, b) => a - b)
+            : [];
+        activeWs.colWeights = [...state.colWeights];
+        activeWs.rowWeights = [...state.rowWeights];
+        return activeWs;
+    }
+
+    function compactWorkspaceLayout(ws: WorkspaceTab, preferredFocusSessionId: string | null = null): void {
+        const def = LAYOUT_PRESET_MAP[ws.layoutPreset] || LAYOUT_PRESET_MAP['1x1'];
+        const curCount = def.cols * def.rows;
+        const surviving: string[] = [];
+        const seen = new Set<string>();
+        for (const sid of ws.slotSessionIds) {
+            if (sid && state.tabs.has(sid) && !seen.has(sid)) {
+                seen.add(sid);
+                surviving.push(sid);
+            }
+        }
+        const prevFocusedSid = ws.slotSessionIds[ws.focusedSlotIndex] ?? null;
+        const focusCandidate = preferredFocusSessionId && surviving.includes(preferredFocusSessionId)
+            ? preferredFocusSessionId
+            : (prevFocusedSid && surviving.includes(prevFocusedSid) ? prevFocusedSid : null);
+
+        if (curCount <= 1) {
+            ws.layoutPreset = '1x1';
+            ws.colWeights = [1];
+            ws.rowWeights = [1];
+            ws.slotSessionIds = [surviving[0] ?? null];
+            ws.focusedSlotIndex = 0;
+            ws.zoomedSlotIndex = null;
+            ws.collapsedSlots = [];
+            return;
+        }
+
+        const targetPreset = smallestPresetForSessionCount(surviving.length, ws.layoutPreset);
+        if (targetPreset !== ws.layoutPreset || surviving.length === 0) {
+            const nextDef = LAYOUT_PRESET_MAP[targetPreset];
+            const nextCount = nextDef.cols * nextDef.rows;
+            ws.layoutPreset = targetPreset;
+            ws.colWeights = equalWeights(nextDef.cols);
+            ws.rowWeights = equalWeights(nextDef.rows);
+            ws.slotSessionIds = Array.from({ length: nextCount }, (_, i) => surviving[i] ?? null);
+            ws.zoomedSlotIndex = null;
+            ws.collapsedSlots = [];
+            if (focusCandidate && ws.slotSessionIds.includes(focusCandidate)) {
+                ws.focusedSlotIndex = ws.slotSessionIds.indexOf(focusCandidate);
+            } else {
+                ws.focusedSlotIndex = 0;
+            }
+            return;
+        }
+
+        // Cannot shrink preset further (e.g. 2x2 with 3 remaining): keep layout and fix zoom/focus.
+        if (ws.zoomedSlotIndex !== null && !ws.slotSessionIds[ws.zoomedSlotIndex]) {
+            ws.zoomedSlotIndex = null;
+        }
+        if (!ws.slotSessionIds[ws.focusedSlotIndex]) {
+            const firstOccupied = ws.slotSessionIds.findIndex(sid => Boolean(sid && state.tabs.has(sid)));
+            ws.focusedSlotIndex = firstOccupied >= 0 ? firstOccupied : 0;
+            ws.collapsedSlots = ws.collapsedSlots.filter(i => i !== ws.focusedSlotIndex);
+        }
+    }
+
+    function resetLiveStateToSingleEmpty(): void {
+        state.layoutPreset = '1x1';
+        state.colWeights = [1];
+        state.rowWeights = [1];
+        state.slotSessionIds = [null];
+        state.focusedSlotIndex = 0;
+        state.zoomedSlotIndex = null;
+        state.collapsedSlots.clear();
+    }
+
+    function sanitizeLoadedWorkspace(
+        raw: unknown,
+        seenWorkspaceIds: Set<string>,
+        seenSessionIds: Set<string>
+    ): WorkspaceTab | null {
+        if (!raw || typeof raw !== 'object') return null;
+        const rec = raw as Record<string, unknown>;
+        const preset: LayoutPresetId = isLayoutPresetId(rec.layoutPreset) ? rec.layoutPreset : '1x1';
+        const def = LAYOUT_PRESET_MAP[preset];
+        const count = def.cols * def.rows;
+
+        let id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+        if (!id || seenWorkspaceIds.has(id)) {
+            id = `ws-${state.nextWorkspaceSeq++}`;
+            while (seenWorkspaceIds.has(id)) {
+                id = `ws-${state.nextWorkspaceSeq++}`;
+            }
+        } else {
+            const m = /^ws-(\d+)$/.exec(id);
+            if (m) {
+                const parsedNum = Number.parseInt(m[1], 10);
+                if (Number.isFinite(parsedNum) && parsedNum >= state.nextWorkspaceSeq) {
+                    state.nextWorkspaceSeq = parsedNum + 1;
+                }
+            }
+        }
+        seenWorkspaceIds.add(id);
+
+        const rawSlots = Array.isArray(rec.slotSessionIds) ? rec.slotSessionIds : [];
+        const slotSessionIds: Array<string | null> = Array.from({ length: count }, (_, i) => {
+            const val = rawSlots[i];
+            if (typeof val === 'string' && val.trim() && !seenSessionIds.has(val)) {
+                seenSessionIds.add(val);
+                return val;
+            }
+            return null;
+        });
+
+        const colWeights = normalizeWeights(rec.colWeights, def.cols, MIN_COL_WEIGHT);
+        const rowWeights = normalizeWeights(rec.rowWeights, def.rows, MIN_ROW_WEIGHT);
+        const focusedSlotIndex = clampNumber(
+            typeof rec.focusedSlotIndex === 'number' && Number.isFinite(rec.focusedSlotIndex)
+                ? Math.floor(rec.focusedSlotIndex)
+                : 0,
+            0,
+            Math.max(0, count - 1)
+        );
+        const zoomedSlotIndex = (
+            count > 1
+            && typeof rec.zoomedSlotIndex === 'number'
+            && Number.isInteger(rec.zoomedSlotIndex)
+            && rec.zoomedSlotIndex >= 0
+            && rec.zoomedSlotIndex < count
+        ) ? rec.zoomedSlotIndex : null;
+
+        const collapsedSet = new Set<number>();
+        if (count > 1 && Array.isArray(rec.collapsedSlots)) {
+            for (const item of rec.collapsedSlots) {
+                if (typeof item === 'number' && Number.isInteger(item) && item >= 0 && item < count) {
+                    collapsedSet.add(item);
+                }
+            }
+        }
+        if (collapsedSet.size >= count) collapsedSet.clear();
+
+        return {
+            id,
+            layoutPreset: preset,
+            slotSessionIds,
+            focusedSlotIndex,
+            zoomedSlotIndex,
+            collapsedSlots: [...collapsedSet].sort((a, b) => a - b),
+            colWeights,
+            rowWeights,
+        };
+    }
+
     function loadPersistedLayout(): void {
         try {
             const raw = localStorage.getItem(STORAGE_LAYOUT_KEY);
@@ -60,30 +325,81 @@ export function registerGeometry(ctx: TerminalContext): void {
             const parsed: unknown = JSON.parse(raw);
             if (!parsed || typeof parsed !== 'object') return;
             const rec = parsed as Record<string, unknown>;
-            const preset = isLayoutPresetId(rec.preset) ? rec.preset : '1x1';
+
+            if (rec.version === 2 && Array.isArray(rec.workspaces)) {
+                const seenWorkspaceIds = new Set<string>();
+                const seenSessionIds = new Set<string>();
+                const loaded: WorkspaceTab[] = [];
+                for (const item of rec.workspaces) {
+                    const ws = sanitizeLoadedWorkspace(item, seenWorkspaceIds, seenSessionIds);
+                    if (ws) loaded.push(ws);
+                }
+                state.workspaces = loaded;
+                state.legacyHydratePending = false;
+                if (loaded.length > 0) {
+                    const wantedActive = typeof rec.activeWorkspaceId === 'string' ? rec.activeWorkspaceId : null;
+                    const activeWs = (wantedActive && loaded.find(w => w.id === wantedActive)) || loaded[0];
+                    loadWorkspaceIntoState(activeWs);
+                } else {
+                    state.activeWorkspaceId = null;
+                    resetLiveStateToSingleEmpty();
+                }
+                return;
+            }
+
+            // Migrate legacy v1 ({ preset, colWeights, rowWeights, slotSessionIds? }) into a single WorkspaceTab
+            const preset: LayoutPresetId = isLayoutPresetId(rec.preset) ? rec.preset : '1x1';
             const def = LAYOUT_PRESET_MAP[preset];
-            state.layoutPreset = preset;
-            state.colWeights = normalizeWeights(rec.colWeights, def.cols, MIN_COL_WEIGHT);
-            state.rowWeights = normalizeWeights(rec.rowWeights, def.rows, MIN_ROW_WEIGHT);
-            state.slotSessionIds = Array.from({ length: def.cols * def.rows }, () => null);
-            state.focusedSlotIndex = 0;
-            state.zoomedSlotIndex = null;
+            const count = def.cols * def.rows;
+            const rawSlots = Array.isArray(rec.slotSessionIds) ? rec.slotSessionIds : [];
+            const seenSessionIds = new Set<string>();
+            const slotSessionIds: Array<string | null> = Array.from({ length: count }, (_, i) => {
+                const val = rawSlots[i];
+                if (typeof val === 'string' && val.trim() && !seenSessionIds.has(val)) {
+                    seenSessionIds.add(val);
+                    return val;
+                }
+                return null;
+            });
+            const migrated: WorkspaceTab = {
+                id: `ws-${state.nextWorkspaceSeq++}`,
+                layoutPreset: preset,
+                slotSessionIds,
+                focusedSlotIndex: 0,
+                zoomedSlotIndex: null,
+                collapsedSlots: [],
+                colWeights: normalizeWeights(rec.colWeights, def.cols, MIN_COL_WEIGHT),
+                rowWeights: normalizeWeights(rec.rowWeights, def.rows, MIN_ROW_WEIGHT),
+            };
+            state.workspaces = [migrated];
+            state.legacyHydratePending = slotSessionIds.every(s => !s);
+            loadWorkspaceIntoState(migrated);
         } catch {
-            state.layoutPreset = '1x1';
-            state.colWeights = [1];
-            state.rowWeights = [1];
-            state.slotSessionIds = [null];
-            state.focusedSlotIndex = 0;
-            state.zoomedSlotIndex = null;
+            state.workspaces = [];
+            state.activeWorkspaceId = null;
+            state.legacyHydratePending = false;
+            resetLiveStateToSingleEmpty();
         }
     }
 
     function persistLayout(): void {
         try {
-            const payload: PersistedLayoutState = {
-                preset: state.layoutPreset,
-                colWeights: state.colWeights.map(w => Number(w.toFixed(6))),
-                rowWeights: state.rowWeights.map(w => Number(w.toFixed(6))),
+            if (state.activeWorkspaceId) {
+                syncActiveWorkspaceFromState();
+            }
+            const payload: PersistedWorkspaceStateV2 = {
+                version: 2,
+                activeWorkspaceId: state.activeWorkspaceId,
+                workspaces: state.workspaces.map(ws => ({
+                    id: ws.id,
+                    layoutPreset: ws.layoutPreset,
+                    slotSessionIds: [...ws.slotSessionIds],
+                    focusedSlotIndex: ws.focusedSlotIndex,
+                    zoomedSlotIndex: ws.zoomedSlotIndex,
+                    collapsedSlots: [...ws.collapsedSlots],
+                    colWeights: ws.colWeights.map(w => Number(w.toFixed(6))),
+                    rowWeights: ws.rowWeights.map(w => Number(w.toFixed(6))),
+                })),
             };
             localStorage.setItem(STORAGE_LAYOUT_KEY, JSON.stringify(payload));
         } catch {
@@ -200,14 +516,15 @@ export function registerGeometry(ctx: TerminalContext): void {
 
     function estimateSize(targetSlotIndex?: number): { cols: number; rows: number } {
         const def = currentPresetDef();
-        const multi = def.cols * def.rows > 1;
+        const isExplicitSlot = typeof targetSlotIndex === 'number' || state.pendingTargetSlotIndex !== null;
+        const multi = def.cols * def.rows > 1 && isExplicitSlot;
         const resolvedSlot = clampNumber(
             targetSlotIndex ?? state.pendingTargetSlotIndex ?? state.focusedSlotIndex,
             0,
             Math.max(0, def.cols * def.rows - 1)
         );
 
-        if (!multi) {
+        if (!multi && !(def.cols * def.rows > 1)) {
             const active = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
             if (
                 active
@@ -233,7 +550,7 @@ export function registerGeometry(ctx: TerminalContext): void {
                     return { cols: active.term.cols, rows: active.term.rows };
                 }
             }
-        } else {
+        } else if (multi) {
             const slotNode = state.zoomedSlotIndex !== null
                 ? state.slotNodes[state.zoomedSlotIndex]
                 : state.slotNodes[resolvedSlot];
@@ -309,6 +626,14 @@ export function registerGeometry(ctx: TerminalContext): void {
             if (!tab || tab.disposed || !tab.term) continue;
             const atBottom = isTerminalAtBottom(tab.term, 2);
             tab.wasAtBottomBeforeGeometry = atBottom || (forceFocusedBottom && sid === focusedId);
+            if (!tab.wasAtBottomBeforeGeometry && tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== dom.parkingEl) {
+                const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+                if (viewportEl) {
+                    tab.savedScrollTop = viewportEl.scrollTop;
+                }
+            } else if (tab.wasAtBottomBeforeGeometry) {
+                tab.savedScrollTop = null;
+            }
         }
     }
 
@@ -328,18 +653,37 @@ export function registerGeometry(ctx: TerminalContext): void {
         if (!state.isPageVisible) return;
         const focusedId = getFocusedSessionIdForPreview();
         const now = performance.now();
+        const restoreScrollList: Array<{ tab: TabEntry; scrollTop: number }> = [];
         for (const sid of displayedSessionIds()) {
             const tab = state.tabs.get(sid);
             if (!tab || tab.disposed || !tab.term) continue;
             const shouldPin = tab.wasAtBottomBeforeGeometry
                 || (forceFocusedBottom && sid === focusedId)
-                || isTerminalAtBottom(tab.term, 2);
+                || (tab.savedScrollTop === null && isTerminalAtBottom(tab.term, 2));
+            const savedTop = tab.savedScrollTop;
             tab.wasAtBottomBeforeGeometry = false;
+            tab.savedScrollTop = null;
             if (shouldPin) {
                 tab.pinBottomUntil = Math.max(tab.pinBottomUntil, now + PIN_BOTTOM_WINDOW_MS);
+            } else if (savedTop !== null) {
+                restoreScrollList.push({ tab, scrollTop: savedTop });
             }
         }
         fitVisibleTabs(forceResize, true);
+        const restoreSavedScroll = (): void => {
+            const ts = performance.now();
+            for (const { tab, scrollTop } of restoreScrollList) {
+                if (tab.disposed || !tab.term || tab.pinBottomUntil > ts) continue;
+                const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+                if (viewportEl) {
+                    viewportEl.scrollTop = scrollTop;
+                }
+                const core = (tab.term as unknown as {
+                    _core?: { viewport?: { syncScrollArea?: (immediate?: boolean) => void } };
+                })._core;
+                core?.viewport?.syncScrollArea?.(true);
+            }
+        };
         const pinDisplayed = (): void => {
             const ts = performance.now();
             for (const sid of displayedSessionIds()) {
@@ -350,7 +694,11 @@ export function registerGeometry(ctx: TerminalContext): void {
             }
         };
         pinDisplayed();
-        requestAnimationFrame(pinDisplayed);
+        restoreSavedScroll();
+        requestAnimationFrame(() => {
+            pinDisplayed();
+            restoreSavedScroll();
+        });
     }
 
     function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
@@ -486,6 +834,12 @@ export function registerGeometry(ctx: TerminalContext): void {
 
     loadPersistedLayout();
 
+    actions.createWorkspaceTab = createWorkspaceTab;
+    actions.workspaceSessionIds = workspaceSessionIds;
+    actions.findWorkspaceBySessionId = findWorkspaceBySessionId;
+    actions.syncActiveWorkspaceFromState = syncActiveWorkspaceFromState;
+    actions.loadWorkspaceIntoState = loadWorkspaceIntoState;
+    actions.compactWorkspaceLayout = compactWorkspaceLayout;
     actions.currentPresetDef = currentPresetDef;
     actions.isMultiPane = isMultiPane;
     actions.slotCount = slotCount;

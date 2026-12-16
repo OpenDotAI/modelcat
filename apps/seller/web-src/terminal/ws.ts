@@ -512,6 +512,7 @@ export function registerWsController(ctx: TerminalContext): void {
             kittyKeyboardActive: Boolean(session.kitty_keyboard_active),
             pinBottomUntil: 0,
             wasAtBottomBeforeGeometry: false,
+            savedScrollTop: null,
             outputBytes: 0,
             outputDecoder: new TextDecoder('utf-8', { fatal: false }),
             outputLineBuf: '',
@@ -528,8 +529,12 @@ export function registerWsController(ctx: TerminalContext): void {
 
             // Smooth Shift+Enter, Cmd+C / Cmd+V / Cmd+W / Cmd+1..9, and customizable shortcuts while preserving IME & Ctrl+key codes.
             term.attachCustomKeyEventHandler?.(ev => {
+                if (ev.type === 'keydown' || ev.type === 'keypress') {
+                    if (entry.imeController && !entry.imeController.handleCustomKeyEvent(ev)) {
+                        return false;
+                    }
+                }
                 if (ev.type !== 'keydown') return true;
-                entry.imeController?.beforeCustomKeyEvent(ev);
                 if (ev.isComposing || ev.keyCode === 229) return true;
 
                 if (ev.key === 'Enter' && ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {

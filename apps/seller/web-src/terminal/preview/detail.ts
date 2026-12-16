@@ -61,6 +61,11 @@ export interface PreviewDetailDeps {
     updateArtifactDimensions: (sessionId: string | null, filePath: string, width: number, height: number) => void;
     insertPathToFocusedTerminal: (filePath: string) => void;
     refocusTerminalIfAppropriate: () => void;
+    showPastePeek: (
+        saved: TerminalClipboardImageResponse,
+        blob: Blob,
+        sessionId: string | null
+    ) => void;
 }
 
 export interface PreviewDetailController {
@@ -672,7 +677,11 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
                 host.scrollFocusedToBottom();
                 deps.refocusTerminalIfAppropriate();
                 host.notify('已保存截图并填入路径');
-                showLocalImagePreview(saved, file, { sessionId: targetSessionId, pinBottom: true });
+                if (deps.getDrawerOpen()) {
+                    showLocalImagePreview(saved, file, { sessionId: targetSessionId, pinBottom: true });
+                } else {
+                    deps.showPastePeek(saved, file, targetSessionId);
+                }
                 host.scrollFocusedToBottom();
                 deps.refocusTerminalIfAppropriate();
                 requestAnimationFrame(() => {
