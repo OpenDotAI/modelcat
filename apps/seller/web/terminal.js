@@ -2714,56 +2714,18 @@
     };
   }
 
-  // terminal/preview/index.ts
-  function createTerminalPreviewController(host) {
-    const byId = (id) => document.getElementById(id);
-    const resizerEl = byId("term-preview-resizer");
-    const drawerEl = byId("term-preview-drawer");
-    const browserViewEl = byId("term-preview-browser");
-    const detailViewEl = byId("term-preview-detail");
-    const artifactsTabBtn = byId("term-preview-tab-artifacts");
-    const artifactsCountEl = byId("term-preview-artifacts-count");
-    const workspaceTabBtn = byId("term-preview-tab-workspace");
-    const workspaceBarEl = byId("term-preview-workspace-bar");
-    const upBtn = byId("term-preview-up");
-    const homeBtn = byId("term-preview-home");
-    const refreshBtn = byId("term-preview-refresh");
-    const dirEl = byId("term-preview-dir");
-    const closeBrowserBtn = byId("term-preview-close");
-    const filterAllBtn = byId("term-preview-filter-all");
-    const filterImagesBtn = byId("term-preview-filter-images");
-    const searchInput = byId("term-preview-search");
-    const listEl = byId("term-preview-list");
-    const backBtn = byId("term-preview-back");
-    const filenameEl = byId("term-preview-filename");
-    const insertBtn = byId("term-preview-insert");
-    const copyBtn = byId("term-preview-copy");
-    const closeDetailBtn = byId("term-preview-detail-close");
-    const subbarEl = byId("term-preview-subbar");
-    const metaEl = byId("term-preview-meta");
-    const modeActionsEl = byId("term-preview-mode-actions");
-    const contentEl = byId("term-preview-content");
-    let cancelActiveResize = null;
-    let drawerOpen = false;
-    let viewMode = "browser";
-    let browserTab = "artifacts";
-    let filterMode = "all";
-    let followSessionCwd = true;
-    let currentDir = "";
-    let parentDir = null;
-    let dirEntries = [];
-    let browserLoading = false;
-    let browserError = "";
-    let browserSeq = 0;
-    let browserAbort = null;
-    const sessionArtifacts = /* @__PURE__ */ new Map();
-    const PASTE_PEEK_AUTO_DISMISS_MS = 7e3;
-    const PASTE_PEEK_LEAVE_GRACE_MS = 2500;
-    let persistedWidthPx = null;
-    let geometryRaf = 0;
-    let geometryGen = 0;
-    let pendingGeometryPinBottom = false;
-    let pendingCloseReset = false;
+  // terminal/preview/paste-peek.ts
+  var PASTE_PEEK_AUTO_DISMISS_MS = 7e3;
+  var PASTE_PEEK_LEAVE_GRACE_MS = 2500;
+  function createPastePeekController(deps) {
+    const {
+      host,
+      lightbox,
+      lightboxDomEl,
+      updateArtifactDimensions,
+      showLocalImagePreview,
+      refocusTerminalIfAppropriate
+    } = deps;
     let peekEl = null;
     let peekObjectUrl = null;
     let peekSessionId = null;
@@ -2784,12 +2746,6 @@
       standaloneLightboxPath = "";
       standaloneLightboxSessionId = null;
     }
-    const lightbox = createImageLightboxController({
-      getCurrentFilePath: () => standaloneLightboxPath || detail.getCurrentFilePath(),
-      isPageVisible: () => host.isPageVisible(),
-      focusActiveTerminal: () => host.focusActiveTerminal()
-    });
-    const lightboxDomEl = byId("term-image-lightbox");
     if (lightboxDomEl && typeof MutationObserver === "function") {
       const lightboxObserver = new MutationObserver(() => {
         if (lightboxDomEl.hidden && standaloneLightboxUrl) {
@@ -2931,7 +2887,7 @@
       fullscreenBtn.addEventListener("click", openInLightboxDirectly);
       drawerBtn.addEventListener("click", () => {
         dismissPastePeek();
-        detail.showLocalImagePreview(saved, blob, { sessionId, pinBottom: true });
+        showLocalImagePreview(saved, blob, { sessionId, pinBottom: true });
         refocusTerminalIfAppropriate();
       });
       closeBtn.addEventListener("click", () => {
@@ -2976,6 +2932,21 @@
       dismissPastePeek();
       revokeStandaloneLightboxUrl();
     });
+    return {
+      showPastePeek,
+      dismissPastePeek,
+      getPeekSessionId: () => peekSessionId,
+      getStandaloneLightboxPath: () => standaloneLightboxPath,
+      getStandaloneLightboxSessionId: () => standaloneLightboxSessionId,
+      revokeStandaloneLightboxUrl
+    };
+  }
+
+  // terminal/preview/resizer.ts
+  function createPreviewResizerController(deps) {
+    const { host, resizerEl, drawerEl, isDrawerOpen, cancelPendingGeometrySync } = deps;
+    let persistedWidthPx = null;
+    let cancelResizeImpl = null;
     function loadPersistedWidth() {
       try {
         const raw = localStorage.getItem(STORAGE_PREVIEW_WIDTH_KEY);
@@ -3024,98 +2995,137 @@
     }
     loadPersistedWidth();
     applyDrawerWidth();
-    function syncToggleButton() {
-      if (!host.toggleBtn) return;
-      const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
-      host.toggleBtn.setAttribute("aria-pressed", String(visible));
-      host.toggleBtn.dataset.active = String(visible);
-      host.toggleBtn.disabled = host.isRemoteMode();
-    }
-    function cancelPendingGeometrySync() {
-      if (geometryRaf) {
-        cancelAnimationFrame(geometryRaf);
-        geometryRaf = 0;
-      }
-      geometryGen += 1;
-      pendingGeometryPinBottom = false;
-      delete host.workspaceBodyEl.dataset.previewAnimating;
-    }
-    function syncDrawerVisibility(forceResize, opts) {
-      const wasVisible = host.workspaceBodyEl.dataset.previewOpen === "true";
-      const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
-      const visibilityChanged = visible !== wasVisible;
-      const pinBottom = Boolean(opts?.pinBottom);
-      const shouldReflowOnNextFrame = visibilityChanged && !opts?.immediateCleanup;
-      if (shouldReflowOnNextFrame) {
-        host.onDrawerGeometryStart(pinBottom);
-        host.workspaceBodyEl.dataset.previewAnimating = "true";
-      }
-      if (visible) {
-        pendingCloseReset = false;
-        dismissPastePeek();
+    if (resizerEl && drawerEl) {
+      let activeDragPointerId = null;
+      let dragStartX = 0;
+      let dragStartWidth = 0;
+      let dragCurrentWidth = null;
+      const onWindowPointerMove = (ev) => {
+        if (activeDragPointerId === null || ev.pointerId !== activeDragPointerId) return;
+        ev.preventDefault();
+        const deltaX = dragStartX - ev.clientX;
+        const nextWidth = clampPreviewWidth(dragStartWidth + deltaX);
+        dragCurrentWidth = nextWidth;
+        drawerEl.style.setProperty("--term-preview-width", `${nextWidth}px`);
+      };
+      const finishDrag = (ev) => {
+        if (activeDragPointerId === null) return;
+        if (ev && ev.pointerId !== activeDragPointerId) return;
+        const releasedPointerId = activeDragPointerId;
+        activeDragPointerId = null;
+        if (dragCurrentWidth !== null) {
+          savePersistedWidth(dragCurrentWidth);
+          dragCurrentWidth = null;
+        }
+        resizerEl.dataset.dragging = "false";
+        host.workspaceBodyEl.dataset.previewResizing = "false";
+        window.removeEventListener("pointermove", onWindowPointerMove);
+        window.removeEventListener("pointerup", finishDrag);
+        window.removeEventListener("pointercancel", finishDrag);
+        window.removeEventListener("blur", onWindowBlur);
+        try {
+          if (resizerEl.hasPointerCapture?.(releasedPointerId)) {
+            resizerEl.releasePointerCapture(releasedPointerId);
+          }
+        } catch {
+        }
+        host.onDrawerGeometryChange(true);
+      };
+      const onWindowBlur = () => {
+        finishDrag();
+      };
+      cancelResizeImpl = () => {
+        finishDrag();
+      };
+      resizerEl.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 || !isDrawerOpen()) return;
+        ev.preventDefault();
+        cancelPendingGeometrySync();
+        if (activeDragPointerId !== null) {
+          finishDrag();
+        }
+        host.onDrawerGeometryStart(false);
+        activeDragPointerId = ev.pointerId;
+        dragStartX = ev.clientX;
+        dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
+        dragCurrentWidth = dragStartWidth;
+        resizerEl.dataset.dragging = "true";
+        host.workspaceBodyEl.dataset.previewResizing = "true";
+        window.addEventListener("pointermove", onWindowPointerMove);
+        window.addEventListener("pointerup", finishDrag);
+        window.addEventListener("pointercancel", finishDrag);
+        window.addEventListener("blur", onWindowBlur);
+        try {
+          resizerEl.setPointerCapture(ev.pointerId);
+        } catch {
+        }
+      });
+      resizerEl.addEventListener("lostpointercapture", finishDrag);
+      resizerEl.addEventListener("dblclick", () => {
+        if (!isDrawerOpen()) return;
+        host.onDrawerGeometryStart(false);
+        savePersistedWidth(null);
         applyDrawerWidth();
-      } else if (pendingCloseReset) {
-        pendingCloseReset = false;
-        detail.resetDetailState();
-      } else if (opts?.immediateCleanup) {
-        detail.revokeActiveImageUrl();
-      }
-      if (drawerEl) {
-        drawerEl.dataset.open = String(visible);
-        if (visible) {
-          drawerEl.removeAttribute("aria-hidden");
-          drawerEl.removeAttribute("inert");
-        } else {
-          drawerEl.setAttribute("aria-hidden", "true");
-          drawerEl.setAttribute("inert", "");
-        }
-      }
-      if (resizerEl) {
-        resizerEl.dataset.open = String(visible);
-        resizerEl.tabIndex = visible ? 0 : -1;
-        if (visible) {
-          resizerEl.removeAttribute("aria-hidden");
-        } else {
-          resizerEl.setAttribute("aria-hidden", "true");
-        }
-      }
-      host.workspaceBodyEl.dataset.previewOpen = String(visible);
-      syncToggleButton();
-      if (shouldReflowOnNextFrame) {
-        if (geometryRaf) {
-          cancelAnimationFrame(geometryRaf);
-          geometryRaf = 0;
-        }
-        const gen = ++geometryGen;
-        pendingGeometryPinBottom = pendingGeometryPinBottom || pinBottom;
-        geometryRaf = requestAnimationFrame(() => {
-          if (gen !== geometryGen) return;
-          geometryRaf = 0;
-          const pin = pendingGeometryPinBottom;
-          pendingGeometryPinBottom = false;
-          delete host.workspaceBodyEl.dataset.previewAnimating;
-          host.onDrawerGeometryChange(true, pin);
-        });
-      } else {
-        if (opts?.immediateCleanup) {
-          cancelPendingGeometrySync();
-        }
-        if (visibilityChanged && forceResize) {
-          host.onDrawerGeometryChange(forceResize, pinBottom);
-        } else if (pinBottom) {
-          host.scrollFocusedToBottom();
-        }
-      }
+        host.onDrawerGeometryChange(true);
+      });
+      resizerEl.addEventListener("keydown", (ev) => {
+        if (!isDrawerOpen()) return;
+        if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+        ev.preventDefault();
+        host.onDrawerGeometryStart(false);
+        const current = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
+        const delta = ev.key === "ArrowLeft" ? 24 : -24;
+        const nextWidth = clampPreviewWidth(current + delta);
+        savePersistedWidth(nextWidth);
+        drawerEl.style.setProperty("--term-preview-width", `${nextWidth}px`);
+        host.onDrawerGeometryChange(true);
+      });
     }
-    function setViewMode(next) {
-      viewMode = next;
-      if (browserViewEl) browserViewEl.hidden = next !== "browser";
-      if (detailViewEl) detailViewEl.hidden = next !== "detail";
-      if (next === "browser") {
-        detail.revokeActiveImageUrl();
-        detail.setContentMode(null);
-      }
-    }
+    return {
+      applyDrawerWidth,
+      cancelActiveResize: () => cancelResizeImpl?.()
+    };
+  }
+
+  // terminal/preview/artifacts.ts
+  function createPreviewArtifactsController(deps) {
+    const {
+      host,
+      dom,
+      isDrawerOpen,
+      getViewMode,
+      insertPathToFocusedTerminal,
+      openArtifactDetail,
+      openWorkspaceFileDetail
+    } = deps;
+    const {
+      browserViewEl,
+      artifactsTabBtn,
+      artifactsCountEl,
+      workspaceTabBtn,
+      workspaceBarEl,
+      upBtn,
+      homeBtn,
+      refreshBtn,
+      dirEl,
+      filterAllBtn,
+      filterImagesBtn,
+      searchInput,
+      listEl
+    } = dom;
+    let browserTab = "artifacts";
+    let filterMode = "all";
+    let followSessionCwd = true;
+    let currentDir = "";
+    let parentDir = null;
+    let dirEntries = [];
+    let browserLoading = false;
+    let browserError = "";
+    let browserSeq = 0;
+    let browserAbort = null;
+    const sessionArtifacts = /* @__PURE__ */ new Map();
+    const pendingArtifactBatches = /* @__PURE__ */ new Map();
+    const closedSessionIds = /* @__PURE__ */ new Set();
     function getFocusedArtifacts() {
       const sid = host.getFocusedSessionId();
       if (!sid) return [];
@@ -3148,7 +3158,7 @@
           break;
         }
       }
-      if (changed && viewMode === "browser" && browserTab === "artifacts" && host.getFocusedSessionId() === sessionId) {
+      if (changed && getViewMode() === "browser" && browserTab === "artifacts" && host.getFocusedSessionId() === sessionId) {
         renderArtifactsList();
       }
     }
@@ -3212,62 +3222,11 @@
       }
       if (host.getFocusedSessionId() === sessionId) {
         syncArtifactsCountBadge();
-        if (drawerOpen && viewMode === "browser" && browserTab === "artifacts") {
+        if (isDrawerOpen() && getViewMode() === "browser" && browserTab === "artifacts") {
           renderArtifactsList();
         }
       }
     }
-    function insertPathToFocusedTerminal(filePath) {
-      if (!filePath) return;
-      const escaped = shellEscapePath(filePath);
-      if (host.insertInputToFocused(`${escaped} `)) {
-        host.focusActiveTerminal();
-        host.scrollFocusedToBottom();
-        host.notify("已将路径插入终端");
-      } else {
-        host.notify("当前没有可输入的运行中终端会话", "error");
-      }
-    }
-    function isFocusInsidePreviewInteractive() {
-      const active = document.activeElement;
-      if (!(active instanceof HTMLElement) || !drawerEl || !drawerEl.contains(active)) {
-        return false;
-      }
-      return active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT" || active.isContentEditable;
-    }
-    function refocusTerminalIfAppropriate() {
-      if (!host.isPageVisible() || host.isQuickLaunchOpen()) return;
-      if (isFocusInsidePreviewInteractive()) return;
-      host.focusActiveTerminal();
-    }
-    const detail = createPreviewDetailController({
-      host,
-      dom: {
-        backBtn,
-        filenameEl,
-        insertBtn,
-        copyBtn,
-        subbarEl,
-        metaEl,
-        modeActionsEl,
-        contentEl
-      },
-      lightbox,
-      getDrawerOpen: () => drawerOpen,
-      openDrawerForDetail: (pinBottom = false) => {
-        dismissPastePeek();
-        drawerOpen = true;
-        syncDrawerVisibility(true, { pinBottom });
-      },
-      setViewMode,
-      getCurrentDir: () => currentDir,
-      setBrowserTab: (next) => setBrowserTab(next),
-      upsertSessionArtifact,
-      updateArtifactDimensions,
-      insertPathToFocusedTerminal,
-      refocusTerminalIfAppropriate,
-      showPastePeek
-    });
     function syncBrowserModeUi() {
       if (browserViewEl) {
         browserViewEl.dataset.browserTab = browserTab;
@@ -3390,25 +3349,7 @@
         bodySpan.append(topSpan, subSpan);
         mainBtn.append(iconSpan, bodySpan);
         mainBtn.addEventListener("click", () => {
-          detail.setDetailReturnTab("artifacts");
-          if (item.source === "pasted" && item.previewBlob) {
-            detail.showLocalImagePreview(
-              {
-                path: item.path,
-                name: item.name,
-                size: item.size ?? item.previewBlob.size,
-                mime: item.previewBlob.type || "image/png"
-              },
-              item.previewBlob,
-              { sessionId: focusedSessionId, pinBottom: false }
-            );
-          } else {
-            void detail.loadFilePreview(item.path, item.baseCwd, {
-              sessionId: focusedSessionId,
-              returnTab: "artifacts",
-              recordArtifact: false
-            });
-          }
+          openArtifactDetail(item, focusedSessionId);
         });
         const quickInsertBtn = document.createElement("button");
         quickInsertBtn.type = "button";
@@ -3510,11 +3451,7 @@
             followSessionCwd = false;
             void loadDirectory(entry.path);
           } else {
-            void detail.loadFilePreview(entry.path, currentDir, {
-              sessionId: host.getFocusedSessionId(),
-              returnTab: "workspace",
-              recordArtifact: false
-            });
+            openWorkspaceFileDetail(entry.path, currentDir);
           }
         });
         frag.append(item);
@@ -3554,57 +3491,88 @@
         if (browserTab === "workspace") renderWorkspaceList();
       }
     }
-    function openDrawer(opts) {
-      if (host.isRemoteMode() || !host.hasSessions()) return;
-      dismissPastePeek();
-      const wasOpen = drawerOpen;
-      drawerOpen = true;
-      if (!wasOpen) {
-        syncDrawerVisibility(true);
+    function hasMatchingPastedArtifact(sessionId, candidatePath) {
+      const list = sessionArtifacts.get(sessionId);
+      if (!list || list.length === 0) return false;
+      const base = basenameOf(candidatePath);
+      if (!base) return false;
+      const isBare = !candidatePath.includes("/");
+      const isClip = isClipboardImagePath(candidatePath);
+      return list.some(
+        (item) => item.source === "pasted" && item.name === base && (isBare || isClip || item.path === candidatePath)
+      );
+    }
+    function hasExistingArtifact(sessionId, candidatePath, cwd) {
+      const list = sessionArtifacts.get(sessionId);
+      if (!list || list.length === 0) return false;
+      const resolved = resolveArtifactPath(candidatePath, cwd);
+      return list.some((item) => item.id === resolved || item.path === resolved);
+    }
+    async function flushArtifactStatBatch(sessionId) {
+      const batch = pendingArtifactBatches.get(sessionId);
+      if (!batch) return;
+      batch.timer = 0;
+      const paths = Array.from(batch.paths).slice(0, ARTIFACT_STAT_MAX_BATCH);
+      const cwd = batch.cwd;
+      for (const p of paths) {
+        batch.paths.delete(p);
       }
-      if (viewMode === "browser") {
-        syncBrowserModeUi();
-        if (browserTab === "artifacts") {
-          renderArtifactsList();
-        } else {
-          const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
-          if (!wasOpen || opts?.forceRefresh || target !== currentDir || !dirEntries.length) {
-            void loadDirectory(target);
-          } else {
-            renderWorkspaceList();
-          }
+      if (batch.paths.size === 0) {
+        pendingArtifactBatches.delete(sessionId);
+      } else {
+        batch.timer = window.setTimeout(() => {
+          void flushArtifactStatBatch(sessionId);
+        }, ARTIFACT_STAT_DEBOUNCE_MS);
+      }
+      if (paths.length === 0 || closedSessionIds.has(sessionId) || host.isRemoteMode()) return;
+      const api = host.getApi();
+      if (!api) return;
+      try {
+        const resp = await api("/api/terminal/files-stat", {
+          paths,
+          cwd
+        });
+        if (closedSessionIds.has(sessionId)) return;
+        const existing = Array.isArray(resp?.existing) ? resp.existing : [];
+        for (const item of existing) {
+          if (!item?.path) continue;
+          if (hasMatchingPastedArtifact(sessionId, item.path)) continue;
+          upsertSessionArtifact(sessionId, {
+            path: item.path,
+            baseCwd: cwd,
+            name: item.name || basenameOf(item.path),
+            source: "output",
+            size: typeof item.size === "number" ? item.size : void 0
+          });
+        }
+      } catch {
+      }
+    }
+    function recordTerminalOutputLine(sessionId, strippedLine, cwd) {
+      if (!sessionId || !strippedLine || host.isRemoteMode()) return;
+      closedSessionIds.delete(sessionId);
+      const found = detectTerminalFilePaths(strippedLine);
+      if (!found.length) return;
+      let batch = pendingArtifactBatches.get(sessionId);
+      for (const match of found) {
+        if (isNoisyOutputArtifactPath(match.path)) continue;
+        if (hasMatchingPastedArtifact(sessionId, match.path)) continue;
+        if (hasExistingArtifact(sessionId, match.path, cwd)) continue;
+        if (!batch) {
+          batch = { cwd, paths: /* @__PURE__ */ new Set(), timer: 0 };
+          pendingArtifactBatches.set(sessionId, batch);
+        }
+        batch.cwd = cwd ?? batch.cwd;
+        if (batch.paths.size < ARTIFACT_STAT_MAX_BATCH * 2) {
+          batch.paths.add(match.path);
         }
       }
-    }
-    function closeDrawer(restoreFocus = false) {
-      dismissPastePeek();
-      cancelActiveResize?.();
-      lightbox.close(false);
-      revokeStandaloneLightboxUrl();
-      if (!drawerOpen) return;
-      drawerOpen = false;
-      browserAbort?.abort();
-      detail.abortDetailLoad();
-      pendingCloseReset = true;
-      syncDrawerVisibility(true);
-      if (restoreFocus) {
-        host.focusActiveTerminal();
+      if (batch && batch.paths.size > 0 && !batch.timer) {
+        batch.timer = window.setTimeout(() => {
+          void flushArtifactStatBatch(sessionId);
+        }, ARTIFACT_STAT_DEBOUNCE_MS);
       }
     }
-    function toggleDrawer() {
-      if (drawerOpen) {
-        closeDrawer(true);
-      } else {
-        setViewMode("browser");
-        openDrawer({ forceRefresh: true });
-      }
-    }
-    host.toggleBtn?.addEventListener("click", () => toggleDrawer());
-    closeBrowserBtn?.addEventListener("click", () => closeDrawer(true));
-    closeDetailBtn?.addEventListener("click", () => closeDrawer(true));
-    backBtn?.addEventListener("click", () => detail.returnToBrowser());
-    insertBtn?.addEventListener("click", () => detail.insertCurrentPath());
-    copyBtn?.addEventListener("click", () => void detail.copyCurrentPath());
     artifactsTabBtn?.addEventListener("click", () => {
       setBrowserTab("artifacts");
     });
@@ -3637,99 +3605,367 @@
     searchInput?.addEventListener("input", () => {
       renderWorkspaceList();
     });
+    syncBrowserModeUi();
+    return {
+      getCurrentDir: () => currentDir,
+      syncBrowserModeUi,
+      syncArtifactsCountBadge,
+      setBrowserTab,
+      renderArtifactsList,
+      renderWorkspaceList,
+      loadDirectory,
+      abortBrowserLoad: () => browserAbort?.abort(),
+      upsertSessionArtifact,
+      updateArtifactDimensions,
+      recordTerminalOutputLine,
+      onFocusedSessionChanged(cwd) {
+        syncArtifactsCountBadge();
+        if (!isDrawerOpen() || getViewMode() !== "browser") return;
+        if (browserTab === "artifacts") {
+          renderArtifactsList();
+          return;
+        }
+        if (followSessionCwd && cwd && cwd !== currentDir) {
+          void loadDirectory(cwd);
+        }
+      },
+      onSessionClosed(sessionId) {
+        closedSessionIds.add(sessionId);
+        const batch = pendingArtifactBatches.get(sessionId);
+        if (batch) {
+          window.clearTimeout(batch.timer);
+          pendingArtifactBatches.delete(sessionId);
+        }
+        const list = sessionArtifacts.get(sessionId);
+        if (list) {
+          for (const item of list) {
+            item.previewBlob = void 0;
+          }
+          sessionArtifacts.delete(sessionId);
+        }
+        syncArtifactsCountBadge();
+        if (isDrawerOpen() && getViewMode() === "browser" && browserTab === "artifacts") {
+          renderArtifactsList();
+        }
+      },
+      refreshForDrawerOpen(wasOpen, forceRefresh) {
+        syncBrowserModeUi();
+        if (browserTab === "artifacts") {
+          renderArtifactsList();
+        } else {
+          const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
+          if (!wasOpen || forceRefresh || target !== currentDir || !dirEntries.length) {
+            void loadDirectory(target);
+          } else {
+            renderWorkspaceList();
+          }
+        }
+      },
+      refreshOnHasSessions() {
+        if (browserTab === "artifacts") {
+          renderArtifactsList();
+        } else if (!dirEntries.length) {
+          const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
+          void loadDirectory(target);
+        }
+      }
+    };
+  }
+
+  // terminal/preview/index.ts
+  function createTerminalPreviewController(host) {
+    const byId = (id) => document.getElementById(id);
+    const resizerEl = byId("term-preview-resizer");
+    const drawerEl = byId("term-preview-drawer");
+    const browserViewEl = byId("term-preview-browser");
+    const detailViewEl = byId("term-preview-detail");
+    const artifactsTabBtn = byId("term-preview-tab-artifacts");
+    const artifactsCountEl = byId("term-preview-artifacts-count");
+    const workspaceTabBtn = byId("term-preview-tab-workspace");
+    const workspaceBarEl = byId("term-preview-workspace-bar");
+    const upBtn = byId("term-preview-up");
+    const homeBtn = byId("term-preview-home");
+    const refreshBtn = byId("term-preview-refresh");
+    const dirEl = byId("term-preview-dir");
+    const closeBrowserBtn = byId("term-preview-close");
+    const filterAllBtn = byId("term-preview-filter-all");
+    const filterImagesBtn = byId("term-preview-filter-images");
+    const searchInput = byId("term-preview-search");
+    const listEl = byId("term-preview-list");
+    const backBtn = byId("term-preview-back");
+    const filenameEl = byId("term-preview-filename");
+    const insertBtn = byId("term-preview-insert");
+    const copyBtn = byId("term-preview-copy");
+    const closeDetailBtn = byId("term-preview-detail-close");
+    const subbarEl = byId("term-preview-subbar");
+    const metaEl = byId("term-preview-meta");
+    const modeActionsEl = byId("term-preview-mode-actions");
+    const contentEl = byId("term-preview-content");
+    let drawerOpen = false;
+    let viewMode = "browser";
+    let geometryRaf = 0;
+    let geometryGen = 0;
+    let pendingGeometryPinBottom = false;
+    let pendingCloseReset = false;
+    const lightbox = createImageLightboxController({
+      getCurrentFilePath: () => pastePeek.getStandaloneLightboxPath() || detail.getCurrentFilePath(),
+      isPageVisible: () => host.isPageVisible(),
+      focusActiveTerminal: () => host.focusActiveTerminal()
+    });
+    function insertPathToFocusedTerminal(filePath) {
+      if (!filePath) return;
+      const escaped = shellEscapePath(filePath);
+      if (host.insertInputToFocused(`${escaped} `)) {
+        host.focusActiveTerminal();
+        host.scrollFocusedToBottom();
+        host.notify("已将路径插入终端");
+      } else {
+        host.notify("当前没有可输入的运行中终端会话", "error");
+      }
+    }
+    function isFocusInsidePreviewInteractive() {
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !drawerEl || !drawerEl.contains(active)) {
+        return false;
+      }
+      return active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT" || active.isContentEditable;
+    }
+    function refocusTerminalIfAppropriate() {
+      if (!host.isPageVisible() || host.isQuickLaunchOpen()) return;
+      if (isFocusInsidePreviewInteractive()) return;
+      host.focusActiveTerminal();
+    }
+    function cancelPendingGeometrySync() {
+      if (geometryRaf) {
+        cancelAnimationFrame(geometryRaf);
+        geometryRaf = 0;
+      }
+      geometryGen += 1;
+      pendingGeometryPinBottom = false;
+      delete host.workspaceBodyEl.dataset.previewAnimating;
+    }
+    const resizer = createPreviewResizerController({
+      host,
+      resizerEl,
+      drawerEl,
+      isDrawerOpen: () => drawerOpen,
+      cancelPendingGeometrySync
+    });
+    const pastePeek = createPastePeekController({
+      host,
+      lightbox,
+      lightboxDomEl: byId("term-image-lightbox"),
+      updateArtifactDimensions: (sessionId, filePath, width, height) => artifacts.updateArtifactDimensions(sessionId, filePath, width, height),
+      showLocalImagePreview: (saved, blob, opts) => detail.showLocalImagePreview(saved, blob, opts),
+      refocusTerminalIfAppropriate
+    });
+    const artifacts = createPreviewArtifactsController({
+      host,
+      dom: {
+        browserViewEl,
+        artifactsTabBtn,
+        artifactsCountEl,
+        workspaceTabBtn,
+        workspaceBarEl,
+        upBtn,
+        homeBtn,
+        refreshBtn,
+        dirEl,
+        filterAllBtn,
+        filterImagesBtn,
+        searchInput,
+        listEl
+      },
+      isDrawerOpen: () => drawerOpen,
+      getViewMode: () => viewMode,
+      insertPathToFocusedTerminal,
+      openArtifactDetail: (item, focusedSessionId) => {
+        detail.setDetailReturnTab("artifacts");
+        if (item.source === "pasted" && item.previewBlob) {
+          detail.showLocalImagePreview(
+            {
+              path: item.path,
+              name: item.name,
+              size: item.size ?? item.previewBlob.size,
+              mime: item.previewBlob.type || "image/png"
+            },
+            item.previewBlob,
+            { sessionId: focusedSessionId, pinBottom: false }
+          );
+        } else {
+          void detail.loadFilePreview(item.path, item.baseCwd, {
+            sessionId: focusedSessionId,
+            returnTab: "artifacts",
+            recordArtifact: false
+          });
+        }
+      },
+      openWorkspaceFileDetail: (filePath, currentDir) => {
+        void detail.loadFilePreview(filePath, currentDir, {
+          sessionId: host.getFocusedSessionId(),
+          returnTab: "workspace",
+          recordArtifact: false
+        });
+      }
+    });
+    function syncToggleButton() {
+      if (!host.toggleBtn) return;
+      const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
+      host.toggleBtn.setAttribute("aria-pressed", String(visible));
+      host.toggleBtn.dataset.active = String(visible);
+      host.toggleBtn.disabled = host.isRemoteMode();
+    }
+    function syncDrawerVisibility(forceResize, opts) {
+      const wasVisible = host.workspaceBodyEl.dataset.previewOpen === "true";
+      const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
+      const visibilityChanged = visible !== wasVisible;
+      const pinBottom = Boolean(opts?.pinBottom);
+      const shouldReflowOnNextFrame = visibilityChanged && !opts?.immediateCleanup;
+      if (shouldReflowOnNextFrame) {
+        host.onDrawerGeometryStart(pinBottom);
+        host.workspaceBodyEl.dataset.previewAnimating = "true";
+      }
+      if (visible) {
+        pendingCloseReset = false;
+        pastePeek.dismissPastePeek();
+        resizer.applyDrawerWidth();
+      } else if (pendingCloseReset) {
+        pendingCloseReset = false;
+        detail.resetDetailState();
+      } else if (opts?.immediateCleanup) {
+        detail.revokeActiveImageUrl();
+      }
+      if (drawerEl) {
+        drawerEl.dataset.open = String(visible);
+        if (visible) {
+          drawerEl.removeAttribute("aria-hidden");
+          drawerEl.removeAttribute("inert");
+        } else {
+          drawerEl.setAttribute("aria-hidden", "true");
+          drawerEl.setAttribute("inert", "");
+        }
+      }
+      if (resizerEl) {
+        resizerEl.dataset.open = String(visible);
+        resizerEl.tabIndex = visible ? 0 : -1;
+        if (visible) {
+          resizerEl.removeAttribute("aria-hidden");
+        } else {
+          resizerEl.setAttribute("aria-hidden", "true");
+        }
+      }
+      host.workspaceBodyEl.dataset.previewOpen = String(visible);
+      syncToggleButton();
+      if (shouldReflowOnNextFrame) {
+        if (geometryRaf) {
+          cancelAnimationFrame(geometryRaf);
+          geometryRaf = 0;
+        }
+        const gen = ++geometryGen;
+        pendingGeometryPinBottom = pendingGeometryPinBottom || pinBottom;
+        geometryRaf = requestAnimationFrame(() => {
+          if (gen !== geometryGen) return;
+          geometryRaf = 0;
+          const pin = pendingGeometryPinBottom;
+          pendingGeometryPinBottom = false;
+          delete host.workspaceBodyEl.dataset.previewAnimating;
+          host.onDrawerGeometryChange(true, pin);
+        });
+      } else {
+        if (opts?.immediateCleanup) {
+          cancelPendingGeometrySync();
+        }
+        if (visibilityChanged && forceResize) {
+          host.onDrawerGeometryChange(forceResize, pinBottom);
+        } else if (pinBottom) {
+          host.scrollFocusedToBottom();
+        }
+      }
+    }
+    function setViewMode(next) {
+      viewMode = next;
+      if (browserViewEl) browserViewEl.hidden = next !== "browser";
+      if (detailViewEl) detailViewEl.hidden = next !== "detail";
+      if (next === "browser") {
+        detail.revokeActiveImageUrl();
+        detail.setContentMode(null);
+      }
+    }
+    const detail = createPreviewDetailController({
+      host,
+      dom: {
+        backBtn,
+        filenameEl,
+        insertBtn,
+        copyBtn,
+        subbarEl,
+        metaEl,
+        modeActionsEl,
+        contentEl
+      },
+      lightbox,
+      getDrawerOpen: () => drawerOpen,
+      openDrawerForDetail: (pinBottom = false) => {
+        pastePeek.dismissPastePeek();
+        drawerOpen = true;
+        syncDrawerVisibility(true, { pinBottom });
+      },
+      setViewMode,
+      getCurrentDir: () => artifacts.getCurrentDir(),
+      setBrowserTab: (next) => artifacts.setBrowserTab(next),
+      upsertSessionArtifact: (sessionId, entry) => artifacts.upsertSessionArtifact(sessionId, entry),
+      updateArtifactDimensions: (sessionId, filePath, width, height) => artifacts.updateArtifactDimensions(sessionId, filePath, width, height),
+      insertPathToFocusedTerminal,
+      refocusTerminalIfAppropriate,
+      showPastePeek: (saved, blob, sessionId) => pastePeek.showPastePeek(saved, blob, sessionId)
+    });
+    function openDrawer(opts) {
+      if (host.isRemoteMode() || !host.hasSessions()) return;
+      pastePeek.dismissPastePeek();
+      const wasOpen = drawerOpen;
+      drawerOpen = true;
+      if (!wasOpen) {
+        syncDrawerVisibility(true);
+      }
+      if (viewMode === "browser") {
+        artifacts.refreshForDrawerOpen(wasOpen, opts?.forceRefresh);
+      }
+    }
+    function closeDrawer(restoreFocus = false) {
+      pastePeek.dismissPastePeek();
+      resizer.cancelActiveResize();
+      lightbox.close(false);
+      pastePeek.revokeStandaloneLightboxUrl();
+      if (!drawerOpen) return;
+      drawerOpen = false;
+      artifacts.abortBrowserLoad();
+      detail.abortDetailLoad();
+      pendingCloseReset = true;
+      syncDrawerVisibility(true);
+      if (restoreFocus) {
+        host.focusActiveTerminal();
+      }
+    }
+    function toggleDrawer() {
+      if (drawerOpen) {
+        closeDrawer(true);
+      } else {
+        setViewMode("browser");
+        openDrawer({ forceRefresh: true });
+      }
+    }
+    host.toggleBtn?.addEventListener("click", () => toggleDrawer());
+    closeBrowserBtn?.addEventListener("click", () => closeDrawer(true));
+    closeDetailBtn?.addEventListener("click", () => closeDrawer(true));
+    backBtn?.addEventListener("click", () => detail.returnToBrowser());
+    insertBtn?.addEventListener("click", () => detail.insertCurrentPath());
+    copyBtn?.addEventListener("click", () => void detail.copyCurrentPath());
     window.addEventListener("resize", () => {
       if (drawerOpen) {
-        applyDrawerWidth();
+        resizer.applyDrawerWidth();
       }
       lightbox.onWindowResize();
     });
-    syncBrowserModeUi();
-    if (resizerEl && drawerEl) {
-      let activeDragPointerId = null;
-      let dragStartX = 0;
-      let dragStartWidth = 0;
-      let dragCurrentWidth = null;
-      const onWindowPointerMove = (ev) => {
-        if (activeDragPointerId === null || ev.pointerId !== activeDragPointerId) return;
-        ev.preventDefault();
-        const deltaX = dragStartX - ev.clientX;
-        const nextWidth = clampPreviewWidth(dragStartWidth + deltaX);
-        dragCurrentWidth = nextWidth;
-        drawerEl.style.setProperty("--term-preview-width", `${nextWidth}px`);
-      };
-      const finishDrag = (ev) => {
-        if (activeDragPointerId === null) return;
-        if (ev && ev.pointerId !== activeDragPointerId) return;
-        const releasedPointerId = activeDragPointerId;
-        activeDragPointerId = null;
-        if (dragCurrentWidth !== null) {
-          savePersistedWidth(dragCurrentWidth);
-          dragCurrentWidth = null;
-        }
-        resizerEl.dataset.dragging = "false";
-        host.workspaceBodyEl.dataset.previewResizing = "false";
-        window.removeEventListener("pointermove", onWindowPointerMove);
-        window.removeEventListener("pointerup", finishDrag);
-        window.removeEventListener("pointercancel", finishDrag);
-        window.removeEventListener("blur", onWindowBlur);
-        try {
-          if (resizerEl.hasPointerCapture?.(releasedPointerId)) {
-            resizerEl.releasePointerCapture(releasedPointerId);
-          }
-        } catch {
-        }
-        host.onDrawerGeometryChange(true);
-      };
-      const onWindowBlur = () => {
-        finishDrag();
-      };
-      cancelActiveResize = () => {
-        finishDrag();
-      };
-      resizerEl.addEventListener("pointerdown", (ev) => {
-        if (ev.button !== 0 || !drawerOpen) return;
-        ev.preventDefault();
-        cancelPendingGeometrySync();
-        if (activeDragPointerId !== null) {
-          finishDrag();
-        }
-        host.onDrawerGeometryStart(false);
-        activeDragPointerId = ev.pointerId;
-        dragStartX = ev.clientX;
-        dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
-        dragCurrentWidth = dragStartWidth;
-        resizerEl.dataset.dragging = "true";
-        host.workspaceBodyEl.dataset.previewResizing = "true";
-        window.addEventListener("pointermove", onWindowPointerMove);
-        window.addEventListener("pointerup", finishDrag);
-        window.addEventListener("pointercancel", finishDrag);
-        window.addEventListener("blur", onWindowBlur);
-        try {
-          resizerEl.setPointerCapture(ev.pointerId);
-        } catch {
-        }
-      });
-      resizerEl.addEventListener("lostpointercapture", finishDrag);
-      resizerEl.addEventListener("dblclick", () => {
-        if (!drawerOpen) return;
-        host.onDrawerGeometryStart(false);
-        savePersistedWidth(null);
-        applyDrawerWidth();
-        host.onDrawerGeometryChange(true);
-      });
-      resizerEl.addEventListener("keydown", (ev) => {
-        if (!drawerOpen) return;
-        if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
-        ev.preventDefault();
-        host.onDrawerGeometryStart(false);
-        const current = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
-        const delta = ev.key === "ArrowLeft" ? 24 : -24;
-        const nextWidth = clampPreviewWidth(current + delta);
-        savePersistedWidth(nextWidth);
-        drawerEl.style.setProperty("--term-preview-width", `${nextWidth}px`);
-        host.onDrawerGeometryChange(true);
-      });
-    }
     host.root.addEventListener("paste", (ev) => {
       if (!host.isPageVisible() || host.isRemoteMode() || host.isQuickLaunchOpen() || !host.hasSessions()) {
         return;
@@ -3806,71 +4042,12 @@
       host.focusSlotElement(ev.target);
       void detail.handleClipboardImageFile(imageFile);
     });
-    const pendingArtifactBatches = /* @__PURE__ */ new Map();
-    const closedSessionIds = /* @__PURE__ */ new Set();
-    function hasMatchingPastedArtifact(sessionId, candidatePath) {
-      const list = sessionArtifacts.get(sessionId);
-      if (!list || list.length === 0) return false;
-      const base = basenameOf(candidatePath);
-      if (!base) return false;
-      const isBare = !candidatePath.includes("/");
-      const isClip = isClipboardImagePath(candidatePath);
-      return list.some(
-        (item) => item.source === "pasted" && item.name === base && (isBare || isClip || item.path === candidatePath)
-      );
-    }
-    function hasExistingArtifact(sessionId, candidatePath, cwd) {
-      const list = sessionArtifacts.get(sessionId);
-      if (!list || list.length === 0) return false;
-      const resolved = resolveArtifactPath(candidatePath, cwd);
-      return list.some((item) => item.id === resolved || item.path === resolved);
-    }
-    async function flushArtifactStatBatch(sessionId) {
-      const batch = pendingArtifactBatches.get(sessionId);
-      if (!batch) return;
-      batch.timer = 0;
-      const paths = Array.from(batch.paths).slice(0, ARTIFACT_STAT_MAX_BATCH);
-      const cwd = batch.cwd;
-      for (const p of paths) {
-        batch.paths.delete(p);
-      }
-      if (batch.paths.size === 0) {
-        pendingArtifactBatches.delete(sessionId);
-      } else {
-        batch.timer = window.setTimeout(() => {
-          void flushArtifactStatBatch(sessionId);
-        }, ARTIFACT_STAT_DEBOUNCE_MS);
-      }
-      if (paths.length === 0 || closedSessionIds.has(sessionId) || host.isRemoteMode()) return;
-      const api = host.getApi();
-      if (!api) return;
-      try {
-        const resp = await api("/api/terminal/files-stat", {
-          paths,
-          cwd
-        });
-        if (closedSessionIds.has(sessionId)) return;
-        const existing = Array.isArray(resp?.existing) ? resp.existing : [];
-        for (const item of existing) {
-          if (!item?.path) continue;
-          if (hasMatchingPastedArtifact(sessionId, item.path)) continue;
-          upsertSessionArtifact(sessionId, {
-            path: item.path,
-            baseCwd: cwd,
-            name: item.name || basenameOf(item.path),
-            source: "output",
-            size: typeof item.size === "number" ? item.size : void 0
-          });
-        }
-      } catch {
-      }
-    }
     return {
       isOpen: () => drawerOpen && host.hasSessions() && !host.isRemoteMode(),
       isLightboxOpen: () => lightbox.isOpen(),
       closeLightbox: (restoreFocus) => {
         const closed = lightbox.close(restoreFocus);
-        revokeStandaloneLightboxUrl();
+        pastePeek.revokeStandaloneLightboxUrl();
         return closed;
       },
       zoomLightbox: (mode) => lightbox.zoom(mode),
@@ -3879,114 +4056,62 @@
       toggle: toggleDrawer,
       openFilePath: (rawPath, baseCwd, opts) => detail.loadFilePreview(rawPath, baseCwd, opts),
       onFocusedSessionChanged(sessionId, cwd) {
-        if (peekSessionId && sessionId !== peekSessionId) {
-          dismissPastePeek();
+        const peekSid = pastePeek.getPeekSessionId();
+        if (peekSid && sessionId !== peekSid) {
+          pastePeek.dismissPastePeek();
         }
-        syncArtifactsCountBadge();
-        if (!drawerOpen || viewMode !== "browser") return;
-        if (browserTab === "artifacts") {
-          renderArtifactsList();
-          return;
-        }
-        if (followSessionCwd && cwd && cwd !== currentDir) {
-          void loadDirectory(cwd);
-        }
+        artifacts.onFocusedSessionChanged(cwd);
       },
       onSessionClosed(sessionId) {
-        closedSessionIds.add(sessionId);
-        if (peekSessionId === sessionId) {
-          dismissPastePeek();
+        if (pastePeek.getPeekSessionId() === sessionId) {
+          pastePeek.dismissPastePeek();
         }
-        if (standaloneLightboxSessionId === sessionId) {
+        if (pastePeek.getStandaloneLightboxSessionId() === sessionId) {
           lightbox.close(false);
-          revokeStandaloneLightboxUrl();
-        }
-        const batch = pendingArtifactBatches.get(sessionId);
-        if (batch) {
-          window.clearTimeout(batch.timer);
-          pendingArtifactBatches.delete(sessionId);
+          pastePeek.revokeStandaloneLightboxUrl();
         }
         const viewingClosedSession = detail.getCurrentDetailSessionId() === sessionId && viewMode === "detail";
         detail.revokeSessionObjectUrls(sessionId);
-        const list = sessionArtifacts.get(sessionId);
-        if (list) {
-          for (const item of list) {
-            item.previewBlob = void 0;
-          }
-          sessionArtifacts.delete(sessionId);
-        }
         if (viewingClosedSession) {
           detail.resetDetailState();
         }
-        syncArtifactsCountBadge();
-        if (drawerOpen && viewMode === "browser" && browserTab === "artifacts") {
-          renderArtifactsList();
-        }
+        artifacts.onSessionClosed(sessionId);
       },
-      recordTerminalOutputLine(sessionId, strippedLine, cwd) {
-        if (!sessionId || !strippedLine || host.isRemoteMode()) return;
-        closedSessionIds.delete(sessionId);
-        const found = detectTerminalFilePaths(strippedLine);
-        if (!found.length) return;
-        let batch = pendingArtifactBatches.get(sessionId);
-        for (const match of found) {
-          if (isNoisyOutputArtifactPath(match.path)) continue;
-          if (hasMatchingPastedArtifact(sessionId, match.path)) continue;
-          if (hasExistingArtifact(sessionId, match.path, cwd)) continue;
-          if (!batch) {
-            batch = { cwd, paths: /* @__PURE__ */ new Set(), timer: 0 };
-            pendingArtifactBatches.set(sessionId, batch);
-          }
-          batch.cwd = cwd ?? batch.cwd;
-          if (batch.paths.size < ARTIFACT_STAT_MAX_BATCH * 2) {
-            batch.paths.add(match.path);
-          }
-        }
-        if (batch && batch.paths.size > 0 && !batch.timer) {
-          batch.timer = window.setTimeout(() => {
-            void flushArtifactStatBatch(sessionId);
-          }, ARTIFACT_STAT_DEBOUNCE_MS);
-        }
-      },
+      recordTerminalOutputLine: (sessionId, strippedLine, cwd) => artifacts.recordTerminalOutputLine(sessionId, strippedLine, cwd),
       syncRemoteMode(isRemote) {
         if (isRemote) {
-          dismissPastePeek();
+          pastePeek.dismissPastePeek();
           lightbox.close(false);
-          revokeStandaloneLightboxUrl();
+          pastePeek.revokeStandaloneLightboxUrl();
         }
         if (isRemote && drawerOpen) {
           drawerOpen = false;
-          browserAbort?.abort();
+          artifacts.abortBrowserLoad();
           detail.resetDetailState();
         }
         syncDrawerVisibility(false, { immediateCleanup: true });
       },
       syncHasSessions(hasSessions) {
         if (!hasSessions) {
-          dismissPastePeek();
+          pastePeek.dismissPastePeek();
           lightbox.close(false);
-          revokeStandaloneLightboxUrl();
-          browserAbort?.abort();
+          pastePeek.revokeStandaloneLightboxUrl();
+          artifacts.abortBrowserLoad();
           detail.resetDetailState();
         }
         syncDrawerVisibility(false, { immediateCleanup: !hasSessions });
         if (hasSessions && drawerOpen && !host.isRemoteMode() && viewMode === "browser") {
-          if (browserTab === "artifacts") {
-            renderArtifactsList();
-          } else if (!dirEntries.length) {
-            const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
-            void loadDirectory(target);
-          }
+          artifacts.refreshOnHasSessions();
         }
       },
       onWorkspaceHide() {
         cancelPendingGeometrySync();
-        dismissPastePeek();
-        cancelActiveResize?.();
+        pastePeek.dismissPastePeek();
+        resizer.cancelActiveResize();
         lightbox.close(false);
-        revokeStandaloneLightboxUrl();
+        pastePeek.revokeStandaloneLightboxUrl();
         clearStageDropHighlight();
-        browserAbort?.abort();
+        artifacts.abortBrowserLoad();
         detail.abortDetailLoad();
       },
       handleClipboardImageFile: (file) => detail.handleClipboardImageFile(file)
@@ -6710,427 +6835,886 @@
     actions.disposeTab = disposeTab;
   }
 
+  // terminal/splitters.ts
+  function applyGridTrackTemplates(ctx) {
+    const { dom, state, actions } = ctx;
+    const def = actions.currentPresetDef();
+    if (def.cols * def.rows <= 1) {
+      dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
+      dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
+      return;
+    }
+    if (state.zoomedSlotIndex !== null) {
+      dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
+      dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
+      return;
+    }
+    const colTracks = [];
+    for (let c = 0; c < def.cols; c++) {
+      if (actions.isColumnCollapsed(c)) {
+        colTracks.push("34px");
+      } else {
+        const w = state.colWeights[c] ?? 1 / def.cols;
+        colTracks.push(`minmax(0, ${(w * 100).toFixed(4)}fr)`);
+      }
+      if (c < def.cols - 1) colTracks.push("1px");
+    }
+    const rowTracks = [];
+    for (let r = 0; r < def.rows; r++) {
+      if (actions.isRowCollapsed(r)) {
+        rowTracks.push("32px");
+      } else {
+        const h = state.rowWeights[r] ?? 1 / def.rows;
+        rowTracks.push(`minmax(0, ${(h * 100).toFixed(4)}fr)`);
+      }
+      if (r < def.rows - 1) rowTracks.push("1px");
+    }
+    dom.stageEl.style.gridTemplateColumns = colTracks.join(" ");
+    dom.stageEl.style.gridTemplateRows = rowTracks.join(" ");
+  }
+  function resetWeightsToEqual(ctx) {
+    const { state, actions } = ctx;
+    actions.captureDisplayedBottomState(false);
+    const def = actions.currentPresetDef();
+    state.colWeights = equalWeights(def.cols);
+    state.rowWeights = equalWeights(def.rows);
+    actions.syncActiveWorkspaceFromState();
+    actions.persistLayout();
+    applyGridTrackTemplates(ctx);
+    actions.renderLayoutMenuState();
+    if (state.isPageVisible) {
+      requestAnimationFrame(() => actions.applyPostGeometryPinAndFit(true, false));
+    }
+  }
+  function attachSplitterEvents(ctx, splitter) {
+    const { dom, state, actions } = ctx;
+    splitter.el.addEventListener("dblclick", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      resetWeightsToEqual(ctx);
+    });
+    splitter.el.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || state.zoomedSlotIndex !== null) return;
+      if ((splitter.kind === "col" || splitter.kind === "corner") && (actions.isColumnCollapsed(splitter.colIndex) || actions.isColumnCollapsed(splitter.colIndex + 1))) {
+        return;
+      }
+      if ((splitter.kind === "row" || splitter.kind === "corner") && (actions.isRowCollapsed(splitter.rowIndex) || actions.isRowCollapsed(splitter.rowIndex + 1))) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      const def = actions.currentPresetDef();
+      const stageRect = dom.stageEl.getBoundingClientRect();
+      const availW = Math.max(1, stageRect.width - Math.max(0, def.cols - 1));
+      const availH = Math.max(1, stageRect.height - Math.max(0, def.rows - 1));
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const startCols = [...state.colWeights];
+      const startRows = [...state.rowWeights];
+      const pointerId = ev.pointerId;
+      try {
+        splitter.el.setPointerCapture(pointerId);
+      } catch {
+      }
+      actions.captureDisplayedBottomState(false);
+      dom.stageEl.dataset.resizing = "true";
+      splitter.el.dataset.dragging = "true";
+      document.documentElement.dataset.termResizing = splitter.kind;
+      let dragFinished = false;
+      const onPointerMove = (moveEv) => {
+        if (dragFinished) return;
+        let changed = false;
+        if (splitter.kind === "col" || splitter.kind === "corner") {
+          const idx = splitter.colIndex;
+          if (idx >= 0 && idx + 1 < startCols.length) {
+            const pairSum = startCols[idx] + startCols[idx + 1];
+            const minPxFrac = MIN_PANE_WIDTH_PX / availW;
+            const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_COL_WEIGHT, minPxFrac));
+            const deltaFrac = (moveEv.clientX - startX) / availW;
+            const nextA = clampNumber(startCols[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
+            const nextB = pairSum - nextA;
+            state.colWeights[idx] = nextA;
+            state.colWeights[idx + 1] = nextB;
+            changed = true;
+          }
+        }
+        if (splitter.kind === "row" || splitter.kind === "corner") {
+          const idx = splitter.rowIndex;
+          if (idx >= 0 && idx + 1 < startRows.length) {
+            const pairSum = startRows[idx] + startRows[idx + 1];
+            const minPxFrac = MIN_PANE_HEIGHT_PX / availH;
+            const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_ROW_WEIGHT, minPxFrac));
+            const deltaFrac = (moveEv.clientY - startY) / availH;
+            const nextA = clampNumber(startRows[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
+            const nextB = pairSum - nextA;
+            state.rowWeights[idx] = nextA;
+            state.rowWeights[idx + 1] = nextB;
+            changed = true;
+          }
+        }
+        if (changed) {
+          applyGridTrackTemplates(ctx);
+          for (const sid of actions.displayedSessionIds()) {
+            const tab = state.tabs.get(sid);
+            if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
+              actions.pinTabToBottom(tab);
+            }
+          }
+        }
+      };
+      const finishSplitterDrag = () => {
+        if (dragFinished) return;
+        dragFinished = true;
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", finishSplitterDrag);
+        window.removeEventListener("pointercancel", finishSplitterDrag);
+        window.removeEventListener("blur", finishSplitterDrag);
+        splitter.el.removeEventListener("lostpointercapture", finishSplitterDrag);
+        try {
+          if (splitter.el.hasPointerCapture?.(pointerId)) {
+            splitter.el.releasePointerCapture(pointerId);
+          }
+        } catch {
+        }
+        delete dom.stageEl.dataset.resizing;
+        delete splitter.el.dataset.dragging;
+        delete document.documentElement.dataset.termResizing;
+        actions.syncActiveWorkspaceFromState();
+        actions.persistLayout();
+        actions.renderLayoutMenuState();
+        actions.applyPostGeometryPinAndFit(true, false);
+      };
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", finishSplitterDrag);
+      window.addEventListener("pointercancel", finishSplitterDrag);
+      window.addEventListener("blur", finishSplitterDrag);
+      splitter.el.addEventListener("lostpointercapture", finishSplitterDrag);
+    });
+  }
+  function rebuildGridSplitters(ctx, cols, rows) {
+    const { dom, state } = ctx;
+    for (const oldSplitter of state.splitterNodes) {
+      oldSplitter.el.remove();
+    }
+    state.splitterNodes = [];
+    state.builtGridCols = cols;
+    state.builtGridRows = rows;
+    if (cols * rows <= 1) return;
+    const splitterFrag = document.createDocumentFragment();
+    for (let c = 0; c < cols - 1; c++) {
+      const el = document.createElement("div");
+      el.className = "term-splitter term-splitter-col";
+      el.setAttribute("role", "separator");
+      el.setAttribute("aria-orientation", "vertical");
+      el.setAttribute("aria-label", "拖动调整左右窗格宽度，双击重置比例");
+      el.title = "拖动调整宽度，双击重置比例";
+      el.dataset.splitterKind = "col";
+      el.dataset.splitterIndex = String(c);
+      el.style.gridColumn = String(c * 2 + 2);
+      el.style.gridRow = `1 / ${rows * 2}`;
+      const sNode = { kind: "col", colIndex: c, rowIndex: -1, el };
+      attachSplitterEvents(ctx, sNode);
+      state.splitterNodes.push(sNode);
+      splitterFrag.append(el);
+    }
+    for (let r = 0; r < rows - 1; r++) {
+      const el = document.createElement("div");
+      el.className = "term-splitter term-splitter-row";
+      el.setAttribute("role", "separator");
+      el.setAttribute("aria-orientation", "horizontal");
+      el.setAttribute("aria-label", "拖动调整上下窗格高度，双击重置比例");
+      el.title = "拖动调整高度，双击重置比例";
+      el.dataset.splitterKind = "row";
+      el.dataset.splitterIndex = String(r);
+      el.style.gridColumn = `1 / ${cols * 2}`;
+      el.style.gridRow = String(r * 2 + 2);
+      const sNode = { kind: "row", colIndex: -1, rowIndex: r, el };
+      attachSplitterEvents(ctx, sNode);
+      state.splitterNodes.push(sNode);
+      splitterFrag.append(el);
+    }
+    for (let r = 0; r < rows - 1; r++) {
+      for (let c = 0; c < cols - 1; c++) {
+        const el = document.createElement("div");
+        el.className = "term-splitter term-splitter-corner";
+        el.setAttribute("role", "separator");
+        el.setAttribute("aria-label", "拖动同时调整行列比例，双击重置比例");
+        el.title = "拖动调整行列比例，双击重置比例";
+        el.dataset.splitterKind = "corner";
+        el.dataset.splitterCol = String(c);
+        el.dataset.splitterRow = String(r);
+        el.style.gridColumn = String(c * 2 + 2);
+        el.style.gridRow = String(r * 2 + 2);
+        const sNode = { kind: "corner", colIndex: c, rowIndex: r, el };
+        attachSplitterEvents(ctx, sNode);
+        state.splitterNodes.push(sNode);
+        splitterFrag.append(el);
+      }
+    }
+    dom.stageEl.append(splitterFrag);
+  }
+
+  // terminal/slots.ts
+  function createSlotNode(ctx, index, col, row) {
+    const { state, actions } = ctx;
+    const slotEl = document.createElement("div");
+    slotEl.className = "term-slot";
+    slotEl.dataset.slotIndex = String(index);
+    slotEl.dataset.focused = "false";
+    slotEl.dataset.empty = "true";
+    const headEl = document.createElement("div");
+    headEl.className = "term-slot-head";
+    headEl.draggable = true;
+    const metaEl = document.createElement("div");
+    metaEl.className = "term-slot-meta";
+    const dotEl = document.createElement("span");
+    dotEl.className = "term-slot-dot";
+    dotEl.setAttribute("aria-hidden", "true");
+    const titleEl = document.createElement("span");
+    titleEl.className = "term-slot-title";
+    const statePillEl = document.createElement("span");
+    statePillEl.className = "term-state-pill term-slot-state";
+    statePillEl.hidden = true;
+    const proxyEl = document.createElement("button");
+    proxyEl.type = "button";
+    proxyEl.className = "term-slot-proxy";
+    proxyEl.setAttribute("aria-haspopup", "dialog");
+    proxyEl.setAttribute("aria-expanded", "false");
+    proxyEl.setAttribute("aria-controls", "term-proxy-popover");
+    proxyEl.hidden = true;
+    metaEl.append(dotEl, titleEl, statePillEl, proxyEl);
+    const actionsEl = document.createElement("div");
+    actionsEl.className = "term-slot-actions";
+    const collapseBtn = document.createElement("button");
+    collapseBtn.type = "button";
+    collapseBtn.className = "quiet-button term-slot-btn term-slot-btn-collapse";
+    collapseBtn.dataset.slotAction = "collapse";
+    collapseBtn.title = "折叠窗格";
+    collapseBtn.setAttribute("aria-label", "折叠窗格");
+    collapseBtn.innerHTML = SLOT_ICONS.collapse;
+    const zoomBtn = document.createElement("button");
+    zoomBtn.type = "button";
+    zoomBtn.className = "quiet-button term-slot-btn";
+    zoomBtn.dataset.slotAction = "zoom";
+    zoomBtn.setAttribute("aria-pressed", "false");
+    zoomBtn.title = "全屏此终端 (⌘⇧↩)";
+    zoomBtn.setAttribute("aria-label", "全屏此终端");
+    zoomBtn.innerHTML = SLOT_ICONS.expand;
+    const restartBtnSlot = document.createElement("button");
+    restartBtnSlot.type = "button";
+    restartBtnSlot.className = "quiet-button term-slot-btn";
+    restartBtnSlot.dataset.slotAction = "restart";
+    restartBtnSlot.title = "重启会话";
+    restartBtnSlot.setAttribute("aria-label", "重启会话");
+    restartBtnSlot.innerHTML = SLOT_ICONS.restart;
+    const clearBtnSlot = document.createElement("button");
+    clearBtnSlot.type = "button";
+    clearBtnSlot.className = "quiet-button term-slot-btn";
+    clearBtnSlot.dataset.slotAction = "clear";
+    clearBtnSlot.title = "清屏";
+    clearBtnSlot.setAttribute("aria-label", "清屏");
+    clearBtnSlot.innerHTML = SLOT_ICONS.clear;
+    const closeBtnSlot = document.createElement("button");
+    closeBtnSlot.type = "button";
+    closeBtnSlot.className = "quiet-button term-slot-btn term-slot-btn-close";
+    closeBtnSlot.dataset.slotAction = "close";
+    closeBtnSlot.title = "关闭会话 (⌘W)";
+    closeBtnSlot.setAttribute("aria-label", "关闭会话");
+    closeBtnSlot.innerHTML = SLOT_ICONS.close;
+    actionsEl.append(collapseBtn, zoomBtn, restartBtnSlot, clearBtnSlot, closeBtnSlot);
+    headEl.append(metaEl, actionsEl);
+    const railBtn = document.createElement("button");
+    railBtn.type = "button";
+    railBtn.className = "term-slot-rail";
+    railBtn.dataset.slotAction = "expand-rail";
+    railBtn.hidden = true;
+    const railChevronEl = document.createElement("span");
+    railChevronEl.className = "term-slot-rail-chevron";
+    railChevronEl.setAttribute("aria-hidden", "true");
+    railChevronEl.innerHTML = SLOT_ICONS.chevronRight;
+    const railDotEl = document.createElement("span");
+    railDotEl.className = "term-slot-rail-dot";
+    railDotEl.setAttribute("aria-hidden", "true");
+    const railTitleEl = document.createElement("span");
+    railTitleEl.className = "term-slot-rail-title";
+    railBtn.append(railChevronEl, railDotEl, railTitleEl);
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "term-slot-body";
+    const emptySlotEl = document.createElement("div");
+    emptySlotEl.className = "term-slot-empty";
+    const emptyHint = document.createElement("p");
+    emptyHint.className = "term-slot-empty-label";
+    emptyHint.textContent = "空闲窗格";
+    const emptyActions = document.createElement("div");
+    emptyActions.className = "term-slot-empty-actions";
+    const emptyNewBtn = document.createElement("button");
+    emptyNewBtn.type = "button";
+    emptyNewBtn.className = "quiet-button term-slot-empty-btn";
+    emptyNewBtn.dataset.slotEmptyAction = "new-shell";
+    emptyNewBtn.innerHTML = `${SLOT_ICONS.plus}<span>新建空白终端</span>`;
+    const emptyLauncherBtnSlot = document.createElement("button");
+    emptyLauncherBtnSlot.type = "button";
+    emptyLauncherBtnSlot.className = "quiet-button term-slot-empty-btn";
+    emptyLauncherBtnSlot.dataset.slotEmptyAction = "launcher";
+    emptyLauncherBtnSlot.innerHTML = `${SLOT_ICONS.play}<span>启动 AI 工具</span>`;
+    emptyActions.append(emptyLauncherBtnSlot, emptyNewBtn);
+    const emptyAttachWrapEl = document.createElement("div");
+    emptyAttachWrapEl.className = "term-slot-attach-list";
+    emptyAttachWrapEl.hidden = true;
+    emptySlotEl.append(emptyHint, emptyActions, emptyAttachWrapEl);
+    bodyEl.append(emptySlotEl);
+    slotEl.append(railBtn, headEl, bodyEl);
+    const node = {
+      index,
+      col,
+      row,
+      slotEl,
+      headEl,
+      metaEl,
+      dotEl,
+      titleEl,
+      statePillEl,
+      proxyEl,
+      collapseBtn,
+      zoomBtn,
+      restartBtn: restartBtnSlot,
+      clearBtn: clearBtnSlot,
+      closeBtn: closeBtnSlot,
+      railBtn,
+      railChevronEl,
+      railDotEl,
+      railTitleEl,
+      bodyEl,
+      emptyEl: emptySlotEl,
+      emptyNewBtn,
+      emptyLauncherBtn: emptyLauncherBtnSlot,
+      emptyAttachWrapEl,
+      mountedSessionId: null
+    };
+    slotEl.addEventListener("pointerdown", (ev) => {
+      if (!actions.isMultiPane() || state.collapsedSlots.has(node.index)) return;
+      const target = ev.target instanceof Element ? ev.target : null;
+      const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
+      const targetInXterm = Boolean(target?.closest(".xterm"));
+      const sid = state.slotSessionIds[node.index] ?? null;
+      if (!targetInXterm || node.index !== state.focusedSlotIndex || state.activeSessionId !== sid) {
+        actions.focusSlot(node.index, !isInteractive && !targetInXterm);
+      }
+      if (!isInteractive && sid) {
+        actions.acknowledgeSession(sid);
+      }
+    });
+    headEl.addEventListener("dblclick", (ev) => {
+      if (ev.target instanceof Element && ev.target.closest("button, a, input, select")) {
+        return;
+      }
+      ev.preventDefault();
+      actions.toggleZoomForSlot(node.index);
+    });
+    proxyEl.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const sid = state.slotSessionIds[node.index];
+      if (sid) actions.openProxyPopover(sid, proxyEl);
+    });
+    collapseBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      actions.collapseSlot(node.index);
+    });
+    railBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      actions.expandSlot(node.index, true);
+    });
+    zoomBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      actions.toggleZoomForSlot(node.index);
+    });
+    restartBtnSlot.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const sid = state.slotSessionIds[node.index];
+      if (sid) void actions.restartSession(sid, restartBtnSlot);
+    });
+    clearBtnSlot.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const sid = state.slotSessionIds[node.index];
+      if (!sid) return;
+      actions.focusSlot(node.index, true);
+      const tab = state.tabs.get(sid);
+      tab?.term?.clear();
+      actions.focusTerminalEntry(tab);
+    });
+    closeBtnSlot.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const sid = state.slotSessionIds[node.index];
+      if (sid) {
+        void actions.closeSession(sid);
+      } else {
+        actions.collapseEmptySlot(node.index);
+      }
+    });
+    emptyNewBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      actions.focusSlot(node.index, false);
+      void actions.createShellSession(node.index);
+    });
+    emptyLauncherBtnSlot.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      actions.focusSlot(node.index, false);
+      actions.openQuickLaunch(node.index, emptyLauncherBtnSlot);
+    });
+    headEl.addEventListener("dragstart", (ev) => {
+      if (ev.target instanceof Element && ev.target.closest("button, a, input, select")) {
+        ev.preventDefault();
+        return;
+      }
+      state.draggingSlotIndex = node.index;
+      slotEl.dataset.dragging = "true";
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        try {
+          ev.dataTransfer.setData(TERM_SLOT_DRAG_MIME, String(node.index));
+        } catch {
+        }
+      }
+    });
+    headEl.addEventListener("dragend", () => {
+      state.draggingSlotIndex = null;
+      for (const other of state.slotNodes) {
+        delete other.slotEl.dataset.dragging;
+        delete other.slotEl.dataset.dragOver;
+      }
+    });
+    slotEl.addEventListener("dragover", (ev) => {
+      const types = Array.from(ev.dataTransfer?.types || []);
+      const isSlotDrag = state.draggingSlotIndex !== null || types.includes(TERM_SLOT_DRAG_MIME);
+      if (!isSlotDrag || state.draggingSlotIndex === node.index) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+      slotEl.dataset.dragOver = "true";
+    });
+    slotEl.addEventListener("dragleave", (ev) => {
+      if (!slotEl.contains(ev.relatedTarget)) {
+        delete slotEl.dataset.dragOver;
+      }
+    });
+    slotEl.addEventListener("drop", (ev) => {
+      const dt = ev.dataTransfer;
+      const types = Array.from(dt?.types || []);
+      const hasSlotMime = types.includes(TERM_SLOT_DRAG_MIME);
+      if (state.draggingSlotIndex === null && !hasSlotMime) {
+        return;
+      }
+      ev.preventDefault();
+      let sourceIdx = state.draggingSlotIndex;
+      if (sourceIdx === null && dt) {
+        const raw = dt.getData(TERM_SLOT_DRAG_MIME).trim();
+        if (/^\d+$/.test(raw)) {
+          sourceIdx = Number.parseInt(raw, 10);
+        }
+      }
+      state.draggingSlotIndex = null;
+      for (const other of state.slotNodes) {
+        delete other.slotEl.dataset.dragging;
+        delete other.slotEl.dataset.dragOver;
+      }
+      if (sourceIdx !== null && sourceIdx !== node.index && sourceIdx >= 0 && sourceIdx < state.slotSessionIds.length) {
+        actions.swapSlots(sourceIdx, node.index);
+      }
+    });
+    return node;
+  }
+  function renderEmptySlotAttachOptions(ctx, node, unassigned) {
+    const { state, actions } = ctx;
+    if (unassigned.length === 0) {
+      node.emptyAttachWrapEl.hidden = true;
+      node.emptyAttachWrapEl.dataset.sig = "";
+      node.emptyAttachWrapEl.replaceChildren();
+      return;
+    }
+    const sig = unassigned.map((id) => {
+      const t = state.tabs.get(id);
+      return `${id}:${t?.session.tool_kind || ""}:${t?.session.cwd || ""}`;
+    }).join("|");
+    if (node.emptyAttachWrapEl.dataset.sig === sig && !node.emptyAttachWrapEl.hidden) {
+      return;
+    }
+    node.emptyAttachWrapEl.dataset.sig = sig;
+    node.emptyAttachWrapEl.hidden = false;
+    const frag = document.createDocumentFragment();
+    const attachLabel = document.createElement("span");
+    attachLabel.className = "term-slot-attach-label";
+    attachLabel.textContent = "移入已有会话";
+    frag.append(attachLabel);
+    const quickIds = unassigned.slice(0, 3);
+    for (const sid of quickIds) {
+      const t = state.tabs.get(sid);
+      if (!t) continue;
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "quiet-button term-slot-attach-pill";
+      pill.dataset.slotAttachSession = sid;
+      pill.title = `移入此窗格：${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
+      const toolSpan = document.createElement("span");
+      toolSpan.className = "term-slot-attach-tool";
+      toolSpan.textContent = toolBadgeText(t.session.tool_kind);
+      const dirSpan = document.createElement("span");
+      dirSpan.className = "term-slot-attach-dir";
+      dirSpan.textContent = pathBasename(t.session.cwd);
+      pill.append(toolSpan, dirSpan);
+      pill.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        actions.assignSessionToSlot(node.index, sid, true);
+      });
+      frag.append(pill);
+    }
+    if (unassigned.length > 3) {
+      const select = document.createElement("select");
+      select.className = "term-slot-attach-select";
+      select.setAttribute("aria-label", "移入已有会话到此窗格");
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = `移入其他会话 (${unassigned.length})`;
+      select.append(placeholder);
+      for (const sid of unassigned) {
+        const t = state.tabs.get(sid);
+        if (!t) continue;
+        const opt = document.createElement("option");
+        opt.value = sid;
+        opt.textContent = `${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
+        select.append(opt);
+      }
+      select.addEventListener("change", () => {
+        const picked = select.value;
+        select.value = "";
+        if (picked && state.tabs.has(picked)) {
+          actions.assignSessionToSlot(node.index, picked, true);
+        }
+      });
+      frag.append(select);
+    }
+    node.emptyAttachWrapEl.replaceChildren(frag);
+  }
+  function renderSlotHeaders(ctx) {
+    const { state, actions } = ctx;
+    if (!actions.isMultiPane()) return;
+    const unassigned = actions.unassignedSessionIds();
+    const def = actions.currentPresetDef();
+    for (const node of state.slotNodes) {
+      const sid = state.slotSessionIds[node.index] ?? null;
+      const tab = sid ? state.tabs.get(sid) : null;
+      const isFocused = node.index === state.focusedSlotIndex;
+      const isZoomed = state.zoomedSlotIndex === node.index;
+      const isCollapsed = state.zoomedSlotIndex === null && state.collapsedSlots.has(node.index);
+      const isVerticalRail = actions.isColumnCollapsed(node.col);
+      node.slotEl.dataset.focused = String(isFocused);
+      node.slotEl.dataset.empty = String(!tab);
+      node.slotEl.dataset.zoomedSlot = String(isZoomed);
+      node.slotEl.dataset.collapsed = String(isCollapsed);
+      if (isCollapsed) {
+        node.slotEl.dataset.collapseOrientation = isVerticalRail ? "vertical" : "horizontal";
+      } else {
+        delete node.slotEl.dataset.collapseOrientation;
+      }
+      node.railBtn.hidden = !isCollapsed;
+      const canCollapse = actions.canCollapseSlot(node.index);
+      node.collapseBtn.hidden = isZoomed || !canCollapse;
+      node.collapseBtn.disabled = !canCollapse;
+      node.zoomBtn.setAttribute("aria-pressed", String(isZoomed));
+      const zoomShortcutText = formatShortcutBinding(state.shortcutsConfig.bindings.toggle_zoom, state.isMac);
+      node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomShortcutText})` : `全屏此终端 (${zoomShortcutText})`;
+      node.zoomBtn.setAttribute("aria-label", isZoomed ? "还原分屏" : "全屏此终端");
+      const desiredZoomIcon = isZoomed ? SLOT_ICONS.restore : SLOT_ICONS.expand;
+      if (node.zoomBtn.dataset.iconState !== (isZoomed ? "restore" : "expand")) {
+        node.zoomBtn.dataset.iconState = isZoomed ? "restore" : "expand";
+        node.zoomBtn.innerHTML = desiredZoomIcon;
+      }
+      const desiredChevronKey = isVerticalRail ? node.col === def.cols - 1 ? "left" : "right" : node.row === def.rows - 1 ? "up" : "down";
+      if (node.railChevronEl.dataset.dir !== desiredChevronKey) {
+        node.railChevronEl.dataset.dir = desiredChevronKey;
+        node.railChevronEl.innerHTML = desiredChevronKey === "left" ? SLOT_ICONS.chevronLeft : desiredChevronKey === "right" ? SLOT_ICONS.chevronRight : desiredChevronKey === "up" ? SLOT_ICONS.chevronUp : SLOT_ICONS.chevronDown;
+      }
+      if (tab) {
+        const s = tab.session;
+        const agentState = effectiveAgentState(s);
+        const isExited = agentState === "exited";
+        const statusAttr = isExited ? "exited" : tab.unread ? "unread" : "running";
+        node.slotEl.dataset.status = statusAttr;
+        node.slotEl.dataset.agentState = agentState;
+        node.headEl.dataset.agentState = agentState;
+        node.dotEl.title = agentStateLabel(agentState);
+        const toolName = toolBadgeText(s.tool_kind);
+        const dirName = pathBasename(s.cwd);
+        const titleKey = `${toolName}\0${dirName}`;
+        if (node.titleEl.dataset.titleKey !== titleKey) {
+          node.titleEl.dataset.titleKey = titleKey;
+          const toolEl = document.createElement("span");
+          toolEl.className = "term-slot-tool";
+          toolEl.textContent = toolName;
+          if (dirName) {
+            const dirEl = document.createElement("span");
+            dirEl.className = "term-slot-dir";
+            dirEl.textContent = dirName;
+            node.titleEl.replaceChildren(toolEl, dirEl);
+          } else {
+            node.titleEl.replaceChildren(toolEl);
+          }
+        }
+        const pillText = agentStatePillText(agentState);
+        if (pillText) {
+          node.statePillEl.hidden = false;
+          node.statePillEl.dataset.agentState = agentState;
+          if (node.statePillEl.textContent !== pillText) {
+            node.statePillEl.textContent = pillText;
+          }
+          node.statePillEl.title = s.last_line ? `${agentStateLabel(agentState)}：${s.last_line}` : agentStateLabel(agentState);
+        } else {
+          node.statePillEl.hidden = true;
+          delete node.statePillEl.dataset.agentState;
+        }
+        const tooltipLines = [`${s.title || toolName} (${agentStateLabel(agentState)})`];
+        if (s.cwd) tooltipLines.push(s.cwd);
+        if (s.last_line) tooltipLines.push(s.last_line);
+        const tooltip = tooltipLines.join("\n");
+        if (node.metaEl.title !== tooltip) node.metaEl.title = tooltip;
+        const badge = formatProxyBadge(s, true);
+        node.proxyEl.hidden = false;
+        if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
+        node.proxyEl.dataset.mode = badge.mode;
+        if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
+        node.proxyEl.disabled = state.remoteMode;
+        node.restartBtn.hidden = false;
+        node.clearBtn.hidden = false;
+        node.closeBtn.hidden = false;
+        node.closeBtn.title = "关闭会话 (⌘W)";
+        node.closeBtn.setAttribute("aria-label", "关闭会话");
+        node.emptyEl.hidden = true;
+        const railLabel = dirName ? `${toolName} ${dirName}` : s.title || toolName;
+        if (node.railTitleEl.textContent !== railLabel) {
+          node.railTitleEl.textContent = railLabel;
+        }
+        node.railBtn.title = `展开 ${railLabel}（${agentStateLabel(agentState)}）`;
+        node.railBtn.setAttribute("aria-label", `展开窗格 ${railLabel}`);
+      } else {
+        node.slotEl.dataset.status = "empty";
+        delete node.slotEl.dataset.agentState;
+        delete node.headEl.dataset.agentState;
+        node.dotEl.title = "";
+        node.statePillEl.hidden = true;
+        delete node.statePillEl.dataset.agentState;
+        if (node.titleEl.dataset.titleKey !== "__empty__") {
+          node.titleEl.dataset.titleKey = "__empty__";
+          const emptyTitleEl = document.createElement("span");
+          emptyTitleEl.className = "term-slot-dir";
+          emptyTitleEl.textContent = `窗格 ${node.index + 1}`;
+          node.titleEl.replaceChildren(emptyTitleEl);
+        }
+        node.metaEl.title = `窗格 ${node.index + 1}`;
+        node.proxyEl.hidden = true;
+        node.restartBtn.hidden = true;
+        node.clearBtn.hidden = true;
+        node.closeBtn.hidden = false;
+        node.closeBtn.title = "关闭空闲窗格 (⌘W)";
+        node.closeBtn.setAttribute("aria-label", "关闭空闲窗格");
+        node.emptyEl.hidden = false;
+        node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell;
+        node.emptyLauncherBtn.disabled = state.remoteMode;
+        const emptyRailLabel = `窗格 ${node.index + 1}`;
+        if (node.railTitleEl.textContent !== emptyRailLabel) {
+          node.railTitleEl.textContent = emptyRailLabel;
+        }
+        node.railBtn.title = `展开 ${emptyRailLabel}`;
+        node.railBtn.setAttribute("aria-label", `展开${emptyRailLabel}`);
+        renderEmptySlotAttachOptions(ctx, node, unassigned);
+      }
+    }
+  }
+  function parkTabPane(ctx, tab) {
+    const { dom } = ctx;
+    if (tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== dom.parkingEl) {
+      const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
+      if (viewportEl) {
+        tab.savedScrollTop = viewportEl.scrollTop;
+      }
+    }
+    if (tab.paneEl.parentElement !== dom.parkingEl) {
+      dom.parkingEl.append(tab.paneEl);
+    }
+    tab.paneEl.hidden = true;
+  }
+  function mountTabPaneIntoSlot(tab, bodyEl) {
+    const wasHidden = tab.paneEl.hidden || tab.paneEl.parentElement !== bodyEl;
+    if (tab.paneEl.parentElement !== bodyEl) {
+      bodyEl.append(tab.paneEl);
+    }
+    tab.paneEl.hidden = false;
+    if (wasHidden && !tab.wasAtBottomBeforeGeometry && tab.savedScrollTop !== null && tab.pinBottomUntil <= performance.now()) {
+      const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
+      if (viewportEl) {
+        viewportEl.scrollTop = tab.savedScrollTop;
+      }
+    }
+  }
+  function collapseSlot(ctx, slotIdx) {
+    const { state, actions } = ctx;
+    if (!actions.canCollapseSlot(slotIdx)) return;
+    actions.captureDisplayedBottomState(false);
+    state.collapsedSlots.add(slotIdx);
+    if (state.focusedSlotIndex === slotIdx) {
+      const count = actions.slotCount();
+      let nextFocus = null;
+      for (let i = 0; i < count; i++) {
+        if (!state.collapsedSlots.has(i) && state.slotSessionIds[i] && state.tabs.has(state.slotSessionIds[i])) {
+          nextFocus = i;
+          break;
+        }
+      }
+      if (nextFocus === null) {
+        for (let i = 0; i < count; i++) {
+          if (!state.collapsedSlots.has(i)) {
+            nextFocus = i;
+            break;
+          }
+        }
+      }
+      if (nextFocus !== null) {
+        state.focusedSlotIndex = nextFocus;
+      }
+    }
+    actions.syncActiveFromFocusedSlot();
+    actions.syncActiveWorkspaceFromState();
+    actions.persistLayout();
+    actions.reconcileStageLayout();
+    actions.renderTabBar();
+    actions.renderInfoBar();
+    actions.emitBadgeUpdate();
+    if (state.isPageVisible) {
+      requestAnimationFrame(() => {
+        actions.applyPostGeometryPinAndFit(true, false);
+        if (state.activeSessionId) {
+          actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
+        }
+      });
+    }
+  }
+  function expandSlot(ctx, slotIdx, focusTerm = true) {
+    const { state, actions } = ctx;
+    if (!state.collapsedSlots.has(slotIdx)) return;
+    actions.captureDisplayedBottomState(false);
+    state.collapsedSlots.delete(slotIdx);
+    state.focusedSlotIndex = clampNumber(slotIdx, 0, Math.max(0, actions.slotCount() - 1));
+    actions.syncActiveFromFocusedSlot();
+    actions.syncActiveWorkspaceFromState();
+    actions.persistLayout();
+    actions.reconcileStageLayout();
+    actions.renderTabBar();
+    actions.renderInfoBar();
+    actions.scrollActiveTabIntoView();
+    actions.emitBadgeUpdate();
+    if (state.isPageVisible) {
+      requestAnimationFrame(() => {
+        actions.applyPostGeometryPinAndFit(true, false);
+        if (focusTerm && state.activeSessionId) {
+          actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
+        }
+      });
+    }
+  }
+  function focusSlot(ctx, slotIdx, focusTerm = true) {
+    const { state, actions } = ctx;
+    const count = actions.slotCount();
+    if (slotIdx < 0 || slotIdx >= count) return;
+    if (state.collapsedSlots.has(slotIdx)) {
+      expandSlot(ctx, slotIdx, focusTerm);
+      return;
+    }
+    state.focusedSlotIndex = slotIdx;
+    const sid = state.slotSessionIds[slotIdx] ?? null;
+    state.activeSessionId = sid && state.tabs.has(sid) ? sid : null;
+    if (state.activeSessionId) {
+      const tab = state.tabs.get(state.activeSessionId);
+      if (tab && state.isPageVisible && tab.unread) {
+        tab.unread = false;
+      }
+    }
+    actions.syncActiveWorkspaceFromState();
+    renderSlotHeaders(ctx);
+    actions.renderTabBar();
+    actions.renderInfoBar();
+    actions.scrollActiveTabIntoView();
+    actions.emitBadgeUpdate();
+    const focusedCwd = state.activeSessionId ? state.tabs.get(state.activeSessionId)?.session.cwd ?? null : null;
+    state.previewController?.onFocusedSessionChanged(state.activeSessionId, focusedCwd);
+    if (focusTerm && state.activeSessionId && state.isPageVisible) {
+      actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
+    }
+  }
+  function swapSlots(ctx, indexA, indexB) {
+    const { state, actions } = ctx;
+    if (indexA === indexB) return;
+    if (indexA < 0 || indexB < 0 || indexA >= state.slotSessionIds.length || indexB >= state.slotSessionIds.length) {
+      return;
+    }
+    const temp = state.slotSessionIds[indexA];
+    state.slotSessionIds[indexA] = state.slotSessionIds[indexB];
+    state.slotSessionIds[indexB] = temp;
+    if (state.focusedSlotIndex === indexA) state.focusedSlotIndex = indexB;
+    else if (state.focusedSlotIndex === indexB) state.focusedSlotIndex = indexA;
+    if (state.zoomedSlotIndex === indexA) state.zoomedSlotIndex = indexB;
+    else if (state.zoomedSlotIndex === indexB) state.zoomedSlotIndex = indexA;
+    const aCollapsed = state.collapsedSlots.has(indexA);
+    const bCollapsed = state.collapsedSlots.has(indexB);
+    if (aCollapsed !== bCollapsed) {
+      if (bCollapsed) state.collapsedSlots.add(indexA);
+      else state.collapsedSlots.delete(indexA);
+      if (aCollapsed) state.collapsedSlots.add(indexB);
+      else state.collapsedSlots.delete(indexB);
+    }
+    actions.syncActiveFromFocusedSlot();
+    actions.syncActiveWorkspaceFromState();
+    actions.persistLayout();
+    actions.commitLayoutAndRefresh(true, true);
+  }
+  function setZoomedSlot(ctx, slotIdx) {
+    const { state, actions } = ctx;
+    if (!actions.isMultiPane()) {
+      state.zoomedSlotIndex = null;
+      return;
+    }
+    actions.captureDisplayedBottomState(false);
+    if (slotIdx === null) {
+      state.zoomedSlotIndex = null;
+    } else {
+      state.collapsedSlots.clear();
+      const clamped = clampNumber(slotIdx, 0, Math.max(0, actions.slotCount() - 1));
+      state.zoomedSlotIndex = clamped;
+      state.focusedSlotIndex = clamped;
+    }
+    actions.syncActiveFromFocusedSlot();
+    actions.syncActiveWorkspaceFromState();
+    actions.persistLayout();
+    actions.commitLayoutAndRefresh(true, true);
+  }
+  function toggleZoomForSlot(ctx, slotIdx) {
+    const { state, actions } = ctx;
+    if (!actions.isMultiPane()) return;
+    if (state.zoomedSlotIndex === slotIdx) {
+      setZoomedSlot(ctx, null);
+    } else {
+      setZoomedSlot(ctx, slotIdx);
+    }
+  }
+
   // terminal/grid.ts
   function registerGrid(ctx) {
     const { dom, state, actions } = ctx;
-    function applyGridTrackTemplates() {
-      const def = actions.currentPresetDef();
-      if (def.cols * def.rows <= 1) {
-        dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
-        dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
-        return;
-      }
-      if (state.zoomedSlotIndex !== null) {
-        dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
-        dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
-        return;
-      }
-      const colTracks = [];
-      for (let c = 0; c < def.cols; c++) {
-        if (actions.isColumnCollapsed(c)) {
-          colTracks.push("34px");
-        } else {
-          const w = state.colWeights[c] ?? 1 / def.cols;
-          colTracks.push(`minmax(0, ${(w * 100).toFixed(4)}fr)`);
-        }
-        if (c < def.cols - 1) colTracks.push("1px");
-      }
-      const rowTracks = [];
-      for (let r = 0; r < def.rows; r++) {
-        if (actions.isRowCollapsed(r)) {
-          rowTracks.push("32px");
-        } else {
-          const h = state.rowWeights[r] ?? 1 / def.rows;
-          rowTracks.push(`minmax(0, ${(h * 100).toFixed(4)}fr)`);
-        }
-        if (r < def.rows - 1) rowTracks.push("1px");
-      }
-      dom.stageEl.style.gridTemplateColumns = colTracks.join(" ");
-      dom.stageEl.style.gridTemplateRows = rowTracks.join(" ");
-    }
-    function resetWeightsToEqual() {
-      actions.captureDisplayedBottomState(false);
-      const def = actions.currentPresetDef();
-      state.colWeights = equalWeights(def.cols);
-      state.rowWeights = equalWeights(def.rows);
-      actions.syncActiveWorkspaceFromState();
-      actions.persistLayout();
-      applyGridTrackTemplates();
-      actions.renderLayoutMenuState();
-      if (state.isPageVisible) {
-        requestAnimationFrame(() => actions.applyPostGeometryPinAndFit(true, false));
-      }
-    }
-    function attachSplitterEvents(splitter) {
-      splitter.el.addEventListener("dblclick", (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        resetWeightsToEqual();
-      });
-      splitter.el.addEventListener("pointerdown", (ev) => {
-        if (ev.button !== 0 || state.zoomedSlotIndex !== null) return;
-        if ((splitter.kind === "col" || splitter.kind === "corner") && (actions.isColumnCollapsed(splitter.colIndex) || actions.isColumnCollapsed(splitter.colIndex + 1))) {
-          return;
-        }
-        if ((splitter.kind === "row" || splitter.kind === "corner") && (actions.isRowCollapsed(splitter.rowIndex) || actions.isRowCollapsed(splitter.rowIndex + 1))) {
-          return;
-        }
-        ev.preventDefault();
-        ev.stopPropagation();
-        const def = actions.currentPresetDef();
-        const stageRect = dom.stageEl.getBoundingClientRect();
-        const availW = Math.max(1, stageRect.width - Math.max(0, def.cols - 1));
-        const availH = Math.max(1, stageRect.height - Math.max(0, def.rows - 1));
-        const startX = ev.clientX;
-        const startY = ev.clientY;
-        const startCols = [...state.colWeights];
-        const startRows = [...state.rowWeights];
-        const pointerId = ev.pointerId;
-        try {
-          splitter.el.setPointerCapture(pointerId);
-        } catch {
-        }
-        actions.captureDisplayedBottomState(false);
-        dom.stageEl.dataset.resizing = "true";
-        splitter.el.dataset.dragging = "true";
-        document.documentElement.dataset.termResizing = splitter.kind;
-        let dragFinished = false;
-        const onPointerMove = (moveEv) => {
-          if (dragFinished) return;
-          let changed = false;
-          if (splitter.kind === "col" || splitter.kind === "corner") {
-            const idx = splitter.colIndex;
-            if (idx >= 0 && idx + 1 < startCols.length) {
-              const pairSum = startCols[idx] + startCols[idx + 1];
-              const minPxFrac = MIN_PANE_WIDTH_PX / availW;
-              const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_COL_WEIGHT, minPxFrac));
-              const deltaFrac = (moveEv.clientX - startX) / availW;
-              const nextA = clampNumber(startCols[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
-              const nextB = pairSum - nextA;
-              state.colWeights[idx] = nextA;
-              state.colWeights[idx + 1] = nextB;
-              changed = true;
-            }
-          }
-          if (splitter.kind === "row" || splitter.kind === "corner") {
-            const idx = splitter.rowIndex;
-            if (idx >= 0 && idx + 1 < startRows.length) {
-              const pairSum = startRows[idx] + startRows[idx + 1];
-              const minPxFrac = MIN_PANE_HEIGHT_PX / availH;
-              const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_ROW_WEIGHT, minPxFrac));
-              const deltaFrac = (moveEv.clientY - startY) / availH;
-              const nextA = clampNumber(startRows[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
-              const nextB = pairSum - nextA;
-              state.rowWeights[idx] = nextA;
-              state.rowWeights[idx + 1] = nextB;
-              changed = true;
-            }
-          }
-          if (changed) {
-            applyGridTrackTemplates();
-            for (const sid of actions.displayedSessionIds()) {
-              const tab = state.tabs.get(sid);
-              if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
-                actions.pinTabToBottom(tab);
-              }
-            }
-          }
-        };
-        const finishSplitterDrag = () => {
-          if (dragFinished) return;
-          dragFinished = true;
-          window.removeEventListener("pointermove", onPointerMove);
-          window.removeEventListener("pointerup", finishSplitterDrag);
-          window.removeEventListener("pointercancel", finishSplitterDrag);
-          window.removeEventListener("blur", finishSplitterDrag);
-          splitter.el.removeEventListener("lostpointercapture", finishSplitterDrag);
-          try {
-            if (splitter.el.hasPointerCapture?.(pointerId)) {
-              splitter.el.releasePointerCapture(pointerId);
-            }
-          } catch {
-          }
-          delete dom.stageEl.dataset.resizing;
-          delete splitter.el.dataset.dragging;
-          delete document.documentElement.dataset.termResizing;
-          actions.syncActiveWorkspaceFromState();
-          actions.persistLayout();
-          actions.renderLayoutMenuState();
-          actions.applyPostGeometryPinAndFit(true, false);
-        };
-        window.addEventListener("pointermove", onPointerMove);
-        window.addEventListener("pointerup", finishSplitterDrag);
-        window.addEventListener("pointercancel", finishSplitterDrag);
-        window.addEventListener("blur", finishSplitterDrag);
-        splitter.el.addEventListener("lostpointercapture", finishSplitterDrag);
-      });
-    }
-    function createSlotNode(index, col, row) {
-      const slotEl = document.createElement("div");
-      slotEl.className = "term-slot";
-      slotEl.dataset.slotIndex = String(index);
-      slotEl.dataset.focused = "false";
-      slotEl.dataset.empty = "true";
-      const headEl = document.createElement("div");
-      headEl.className = "term-slot-head";
-      headEl.draggable = true;
-      const metaEl = document.createElement("div");
-      metaEl.className = "term-slot-meta";
-      const dotEl = document.createElement("span");
-      dotEl.className = "term-slot-dot";
-      dotEl.setAttribute("aria-hidden", "true");
-      const titleEl = document.createElement("span");
-      titleEl.className = "term-slot-title";
-      const statePillEl = document.createElement("span");
-      statePillEl.className = "term-state-pill term-slot-state";
-      statePillEl.hidden = true;
-      const proxyEl = document.createElement("button");
-      proxyEl.type = "button";
-      proxyEl.className = "term-slot-proxy";
-      proxyEl.setAttribute("aria-haspopup", "dialog");
-      proxyEl.setAttribute("aria-expanded", "false");
-      proxyEl.setAttribute("aria-controls", "term-proxy-popover");
-      proxyEl.hidden = true;
-      metaEl.append(dotEl, titleEl, statePillEl, proxyEl);
-      const actionsEl = document.createElement("div");
-      actionsEl.className = "term-slot-actions";
-      const collapseBtn = document.createElement("button");
-      collapseBtn.type = "button";
-      collapseBtn.className = "quiet-button term-slot-btn term-slot-btn-collapse";
-      collapseBtn.dataset.slotAction = "collapse";
-      collapseBtn.title = "折叠窗格";
-      collapseBtn.setAttribute("aria-label", "折叠窗格");
-      collapseBtn.innerHTML = SLOT_ICONS.collapse;
-      const zoomBtn = document.createElement("button");
-      zoomBtn.type = "button";
-      zoomBtn.className = "quiet-button term-slot-btn";
-      zoomBtn.dataset.slotAction = "zoom";
-      zoomBtn.setAttribute("aria-pressed", "false");
-      zoomBtn.title = "全屏此终端 (⌘⇧↩)";
-      zoomBtn.setAttribute("aria-label", "全屏此终端");
-      zoomBtn.innerHTML = SLOT_ICONS.expand;
-      const restartBtnSlot = document.createElement("button");
-      restartBtnSlot.type = "button";
-      restartBtnSlot.className = "quiet-button term-slot-btn";
-      restartBtnSlot.dataset.slotAction = "restart";
-      restartBtnSlot.title = "重启会话";
-      restartBtnSlot.setAttribute("aria-label", "重启会话");
-      restartBtnSlot.innerHTML = SLOT_ICONS.restart;
-      const clearBtnSlot = document.createElement("button");
-      clearBtnSlot.type = "button";
-      clearBtnSlot.className = "quiet-button term-slot-btn";
-      clearBtnSlot.dataset.slotAction = "clear";
-      clearBtnSlot.title = "清屏";
-      clearBtnSlot.setAttribute("aria-label", "清屏");
-      clearBtnSlot.innerHTML = SLOT_ICONS.clear;
-      const closeBtnSlot = document.createElement("button");
-      closeBtnSlot.type = "button";
-      closeBtnSlot.className = "quiet-button term-slot-btn term-slot-btn-close";
-      closeBtnSlot.dataset.slotAction = "close";
-      closeBtnSlot.title = "关闭会话 (⌘W)";
-      closeBtnSlot.setAttribute("aria-label", "关闭会话");
-      closeBtnSlot.innerHTML = SLOT_ICONS.close;
-      actionsEl.append(collapseBtn, zoomBtn, restartBtnSlot, clearBtnSlot, closeBtnSlot);
-      headEl.append(metaEl, actionsEl);
-      const railBtn = document.createElement("button");
-      railBtn.type = "button";
-      railBtn.className = "term-slot-rail";
-      railBtn.dataset.slotAction = "expand-rail";
-      railBtn.hidden = true;
-      const railChevronEl = document.createElement("span");
-      railChevronEl.className = "term-slot-rail-chevron";
-      railChevronEl.setAttribute("aria-hidden", "true");
-      railChevronEl.innerHTML = SLOT_ICONS.chevronRight;
-      const railDotEl = document.createElement("span");
-      railDotEl.className = "term-slot-rail-dot";
-      railDotEl.setAttribute("aria-hidden", "true");
-      const railTitleEl = document.createElement("span");
-      railTitleEl.className = "term-slot-rail-title";
-      railBtn.append(railChevronEl, railDotEl, railTitleEl);
-      const bodyEl = document.createElement("div");
-      bodyEl.className = "term-slot-body";
-      const emptySlotEl = document.createElement("div");
-      emptySlotEl.className = "term-slot-empty";
-      const emptyHint = document.createElement("p");
-      emptyHint.className = "term-slot-empty-label";
-      emptyHint.textContent = "空闲窗格";
-      const emptyActions = document.createElement("div");
-      emptyActions.className = "term-slot-empty-actions";
-      const emptyNewBtn = document.createElement("button");
-      emptyNewBtn.type = "button";
-      emptyNewBtn.className = "quiet-button term-slot-empty-btn";
-      emptyNewBtn.dataset.slotEmptyAction = "new-shell";
-      emptyNewBtn.innerHTML = `${SLOT_ICONS.plus}<span>新建空白终端</span>`;
-      const emptyLauncherBtnSlot = document.createElement("button");
-      emptyLauncherBtnSlot.type = "button";
-      emptyLauncherBtnSlot.className = "quiet-button term-slot-empty-btn";
-      emptyLauncherBtnSlot.dataset.slotEmptyAction = "launcher";
-      emptyLauncherBtnSlot.innerHTML = `${SLOT_ICONS.play}<span>启动 AI 工具</span>`;
-      emptyActions.append(emptyLauncherBtnSlot, emptyNewBtn);
-      const emptyAttachWrapEl = document.createElement("div");
-      emptyAttachWrapEl.className = "term-slot-attach-list";
-      emptyAttachWrapEl.hidden = true;
-      emptySlotEl.append(emptyHint, emptyActions, emptyAttachWrapEl);
-      bodyEl.append(emptySlotEl);
-      slotEl.append(railBtn, headEl, bodyEl);
-      const node = {
-        index,
-        col,
-        row,
-        slotEl,
-        headEl,
-        metaEl,
-        dotEl,
-        titleEl,
-        statePillEl,
-        proxyEl,
-        collapseBtn,
-        zoomBtn,
-        restartBtn: restartBtnSlot,
-        clearBtn: clearBtnSlot,
-        closeBtn: closeBtnSlot,
-        railBtn,
-        railChevronEl,
-        railDotEl,
-        railTitleEl,
-        bodyEl,
-        emptyEl: emptySlotEl,
-        emptyNewBtn,
-        emptyLauncherBtn: emptyLauncherBtnSlot,
-        emptyAttachWrapEl,
-        mountedSessionId: null
-      };
-      slotEl.addEventListener("pointerdown", (ev) => {
-        if (!actions.isMultiPane() || state.collapsedSlots.has(node.index)) return;
-        const target = ev.target instanceof Element ? ev.target : null;
-        const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
-        const targetInXterm = Boolean(target?.closest(".xterm"));
-        const sid = state.slotSessionIds[node.index] ?? null;
-        if (!targetInXterm || node.index !== state.focusedSlotIndex || state.activeSessionId !== sid) {
-          focusSlot(node.index, !isInteractive && !targetInXterm);
-        }
-        if (!isInteractive && sid) {
-          actions.acknowledgeSession(sid);
-        }
-      });
-      headEl.addEventListener("dblclick", (ev) => {
-        if (ev.target instanceof Element && ev.target.closest("button, a, input, select")) {
-          return;
-        }
-        ev.preventDefault();
-        toggleZoomForSlot(node.index);
-      });
-      proxyEl.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const sid = state.slotSessionIds[node.index];
-        if (sid) actions.openProxyPopover(sid, proxyEl);
-      });
-      collapseBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        collapseSlot(node.index);
-      });
-      railBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        expandSlot(node.index, true);
-      });
-      zoomBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        toggleZoomForSlot(node.index);
-      });
-      restartBtnSlot.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const sid = state.slotSessionIds[node.index];
-        if (sid) void actions.restartSession(sid, restartBtnSlot);
-      });
-      clearBtnSlot.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const sid = state.slotSessionIds[node.index];
-        if (!sid) return;
-        focusSlot(node.index, true);
-        const tab = state.tabs.get(sid);
-        tab?.term?.clear();
-        actions.focusTerminalEntry(tab);
-      });
-      closeBtnSlot.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const sid = state.slotSessionIds[node.index];
-        if (sid) {
-          void actions.closeSession(sid);
-        } else {
-          collapseEmptySlot(node.index);
-        }
-      });
-      emptyNewBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        focusSlot(node.index, false);
-        void actions.createShellSession(node.index);
-      });
-      emptyLauncherBtnSlot.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        focusSlot(node.index, false);
-        actions.openQuickLaunch(node.index, emptyLauncherBtnSlot);
-      });
-      headEl.addEventListener("dragstart", (ev) => {
-        if (ev.target instanceof Element && ev.target.closest("button, a, input, select")) {
-          ev.preventDefault();
-          return;
-        }
-        state.draggingSlotIndex = node.index;
-        slotEl.dataset.dragging = "true";
-        if (ev.dataTransfer) {
-          ev.dataTransfer.effectAllowed = "move";
-          try {
-            ev.dataTransfer.setData(TERM_SLOT_DRAG_MIME, String(node.index));
-          } catch {
-          }
-        }
-      });
-      headEl.addEventListener("dragend", () => {
-        state.draggingSlotIndex = null;
-        for (const other of state.slotNodes) {
-          delete other.slotEl.dataset.dragging;
-          delete other.slotEl.dataset.dragOver;
-        }
-      });
-      slotEl.addEventListener("dragover", (ev) => {
-        const types = Array.from(ev.dataTransfer?.types || []);
-        const isSlotDrag = state.draggingSlotIndex !== null || types.includes(TERM_SLOT_DRAG_MIME);
-        if (!isSlotDrag || state.draggingSlotIndex === node.index) return;
-        ev.preventDefault();
-        if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
-        slotEl.dataset.dragOver = "true";
-      });
-      slotEl.addEventListener("dragleave", (ev) => {
-        if (!slotEl.contains(ev.relatedTarget)) {
-          delete slotEl.dataset.dragOver;
-        }
-      });
-      slotEl.addEventListener("drop", (ev) => {
-        const dt = ev.dataTransfer;
-        const types = Array.from(dt?.types || []);
-        const hasSlotMime = types.includes(TERM_SLOT_DRAG_MIME);
-        if (state.draggingSlotIndex === null && !hasSlotMime) {
-          return;
-        }
-        ev.preventDefault();
-        let sourceIdx = state.draggingSlotIndex;
-        if (sourceIdx === null && dt) {
-          const raw = dt.getData(TERM_SLOT_DRAG_MIME).trim();
-          if (/^\d+$/.test(raw)) {
-            sourceIdx = Number.parseInt(raw, 10);
-          }
-        }
-        state.draggingSlotIndex = null;
-        for (const other of state.slotNodes) {
-          delete other.slotEl.dataset.dragging;
-          delete other.slotEl.dataset.dragOver;
-        }
-        if (sourceIdx !== null && sourceIdx !== node.index && sourceIdx >= 0 && sourceIdx < state.slotSessionIds.length) {
-          swapSlots(sourceIdx, node.index);
-        }
-      });
-      return node;
-    }
+    const boundApplyGridTrackTemplates = () => applyGridTrackTemplates(ctx);
+    const boundResetWeightsToEqual = () => resetWeightsToEqual(ctx);
+    const boundRenderSlotHeaders = () => renderSlotHeaders(ctx);
+    const boundCollapseSlot = (slotIdx) => collapseSlot(ctx, slotIdx);
+    const boundExpandSlot = (slotIdx, focusTerm = true) => expandSlot(ctx, slotIdx, focusTerm);
+    const boundFocusSlot = (slotIdx, focusTerm = true) => focusSlot(ctx, slotIdx, focusTerm);
+    const boundSwapSlots = (indexA, indexB) => swapSlots(ctx, indexA, indexB);
+    const boundSetZoomedSlot = (slotIdx) => setZoomedSlot(ctx, slotIdx);
+    const boundToggleZoomForSlot = (slotIdx) => toggleZoomForSlot(ctx, slotIdx);
     function ensureGridSkeleton() {
       const def = actions.currentPresetDef();
       const targetCount = def.cols * def.rows;
@@ -7158,7 +7742,7 @@
         const row = Math.floor(i / def.cols);
         let node = nextSlots[i] ?? unclaimed.shift() ?? null;
         if (!node) {
-          node = createSlotNode(i, col, row);
+          node = createSlotNode(ctx, i, col, row);
           newFrag.append(node.slotEl);
         } else {
           node.index = i;
@@ -7174,7 +7758,7 @@
             const sid = child.dataset.sessionId;
             const tab = sid ? state.tabs.get(sid) : null;
             if (tab) {
-              parkTabPane(tab);
+              parkTabPane(ctx, tab);
             } else {
               dom.parkingEl.append(child);
               child.hidden = true;
@@ -7189,294 +7773,7 @@
         dom.stageEl.append(newFrag);
       }
       if (dimsChanged) {
-        for (const oldSplitter of state.splitterNodes) {
-          oldSplitter.el.remove();
-        }
-        state.splitterNodes = [];
-        state.builtGridCols = def.cols;
-        state.builtGridRows = def.rows;
-        if (targetCount > 1) {
-          const splitterFrag = document.createDocumentFragment();
-          for (let c = 0; c < def.cols - 1; c++) {
-            const el = document.createElement("div");
-            el.className = "term-splitter term-splitter-col";
-            el.setAttribute("role", "separator");
-            el.setAttribute("aria-orientation", "vertical");
-            el.setAttribute("aria-label", "拖动调整左右窗格宽度，双击重置比例");
-            el.title = "拖动调整宽度，双击重置比例";
-            el.dataset.splitterKind = "col";
-            el.dataset.splitterIndex = String(c);
-            el.style.gridColumn = String(c * 2 + 2);
-            el.style.gridRow = `1 / ${def.rows * 2}`;
-            const sNode = { kind: "col", colIndex: c, rowIndex: -1, el };
-            attachSplitterEvents(sNode);
-            state.splitterNodes.push(sNode);
-            splitterFrag.append(el);
-          }
-          for (let r = 0; r < def.rows - 1; r++) {
-            const el = document.createElement("div");
-            el.className = "term-splitter term-splitter-row";
-            el.setAttribute("role", "separator");
-            el.setAttribute("aria-orientation", "horizontal");
-            el.setAttribute("aria-label", "拖动调整上下窗格高度，双击重置比例");
-            el.title = "拖动调整高度，双击重置比例";
-            el.dataset.splitterKind = "row";
-            el.dataset.splitterIndex = String(r);
-            el.style.gridColumn = `1 / ${def.cols * 2}`;
-            el.style.gridRow = String(r * 2 + 2);
-            const sNode = { kind: "row", colIndex: -1, rowIndex: r, el };
-            attachSplitterEvents(sNode);
-            state.splitterNodes.push(sNode);
-            splitterFrag.append(el);
-          }
-          for (let r = 0; r < def.rows - 1; r++) {
-            for (let c = 0; c < def.cols - 1; c++) {
-              const el = document.createElement("div");
-              el.className = "term-splitter term-splitter-corner";
-              el.setAttribute("role", "separator");
-              el.setAttribute("aria-label", "拖动同时调整行列比例，双击重置比例");
-              el.title = "拖动调整行列比例，双击重置比例";
-              el.dataset.splitterKind = "corner";
-              el.dataset.splitterCol = String(c);
-              el.dataset.splitterRow = String(r);
-              el.style.gridColumn = String(c * 2 + 2);
-              el.style.gridRow = String(r * 2 + 2);
-              const sNode = { kind: "corner", colIndex: c, rowIndex: r, el };
-              attachSplitterEvents(sNode);
-              state.splitterNodes.push(sNode);
-              splitterFrag.append(el);
-            }
-          }
-          dom.stageEl.append(splitterFrag);
-        }
-      }
-    }
-    function renderEmptySlotAttachOptions(node, unassigned) {
-      if (unassigned.length === 0) {
-        node.emptyAttachWrapEl.hidden = true;
-        node.emptyAttachWrapEl.dataset.sig = "";
-        node.emptyAttachWrapEl.replaceChildren();
-        return;
-      }
-      const sig = unassigned.map((id) => {
-        const t = state.tabs.get(id);
-        return `${id}:${t?.session.tool_kind || ""}:${t?.session.cwd || ""}`;
-      }).join("|");
-      if (node.emptyAttachWrapEl.dataset.sig === sig && !node.emptyAttachWrapEl.hidden) {
-        return;
-      }
-      node.emptyAttachWrapEl.dataset.sig = sig;
-      node.emptyAttachWrapEl.hidden = false;
-      const frag = document.createDocumentFragment();
-      const attachLabel = document.createElement("span");
-      attachLabel.className = "term-slot-attach-label";
-      attachLabel.textContent = "移入已有会话";
-      frag.append(attachLabel);
-      const quickIds = unassigned.slice(0, 3);
-      for (const sid of quickIds) {
-        const t = state.tabs.get(sid);
-        if (!t) continue;
-        const pill = document.createElement("button");
-        pill.type = "button";
-        pill.className = "quiet-button term-slot-attach-pill";
-        pill.dataset.slotAttachSession = sid;
-        pill.title = `移入此窗格：${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
-        const toolSpan = document.createElement("span");
-        toolSpan.className = "term-slot-attach-tool";
-        toolSpan.textContent = toolBadgeText(t.session.tool_kind);
-        const dirSpan = document.createElement("span");
-        dirSpan.className = "term-slot-attach-dir";
-        dirSpan.textContent = pathBasename(t.session.cwd);
-        pill.append(toolSpan, dirSpan);
-        pill.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          assignSessionToSlot(node.index, sid, true);
-        });
-        frag.append(pill);
-      }
-      if (unassigned.length > 3) {
-        const select = document.createElement("select");
-        select.className = "term-slot-attach-select";
-        select.setAttribute("aria-label", "移入已有会话到此窗格");
-        const placeholder = document.createElement("option");
-        placeholder.value = "";
-        placeholder.textContent = `移入其他会话 (${unassigned.length})`;
-        select.append(placeholder);
-        for (const sid of unassigned) {
-          const t = state.tabs.get(sid);
-          if (!t) continue;
-          const opt = document.createElement("option");
-          opt.value = sid;
-          opt.textContent = `${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
-          select.append(opt);
-        }
-        select.addEventListener("change", () => {
-          const picked = select.value;
-          select.value = "";
-          if (picked && state.tabs.has(picked)) {
-            assignSessionToSlot(node.index, picked, true);
-          }
-        });
-        frag.append(select);
-      }
-      node.emptyAttachWrapEl.replaceChildren(frag);
-    }
-    function renderSlotHeaders() {
-      if (!actions.isMultiPane()) return;
-      const unassigned = actions.unassignedSessionIds();
-      const def = actions.currentPresetDef();
-      for (const node of state.slotNodes) {
-        const sid = state.slotSessionIds[node.index] ?? null;
-        const tab = sid ? state.tabs.get(sid) : null;
-        const isFocused = node.index === state.focusedSlotIndex;
-        const isZoomed = state.zoomedSlotIndex === node.index;
-        const isCollapsed = state.zoomedSlotIndex === null && state.collapsedSlots.has(node.index);
-        const isVerticalRail = actions.isColumnCollapsed(node.col);
-        node.slotEl.dataset.focused = String(isFocused);
-        node.slotEl.dataset.empty = String(!tab);
-        node.slotEl.dataset.zoomedSlot = String(isZoomed);
-        node.slotEl.dataset.collapsed = String(isCollapsed);
-        if (isCollapsed) {
-          node.slotEl.dataset.collapseOrientation = isVerticalRail ? "vertical" : "horizontal";
-        } else {
-          delete node.slotEl.dataset.collapseOrientation;
-        }
-        node.railBtn.hidden = !isCollapsed;
-        const canCollapse = actions.canCollapseSlot(node.index);
-        node.collapseBtn.hidden = isZoomed || !canCollapse;
-        node.collapseBtn.disabled = !canCollapse;
-        node.zoomBtn.setAttribute("aria-pressed", String(isZoomed));
-        const zoomShortcutText = formatShortcutBinding(state.shortcutsConfig.bindings.toggle_zoom, state.isMac);
-        node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomShortcutText})` : `全屏此终端 (${zoomShortcutText})`;
-        node.zoomBtn.setAttribute("aria-label", isZoomed ? "还原分屏" : "全屏此终端");
-        const desiredZoomIcon = isZoomed ? SLOT_ICONS.restore : SLOT_ICONS.expand;
-        if (node.zoomBtn.dataset.iconState !== (isZoomed ? "restore" : "expand")) {
-          node.zoomBtn.dataset.iconState = isZoomed ? "restore" : "expand";
-          node.zoomBtn.innerHTML = desiredZoomIcon;
-        }
-        const desiredChevronKey = isVerticalRail ? node.col === def.cols - 1 ? "left" : "right" : node.row === def.rows - 1 ? "up" : "down";
-        if (node.railChevronEl.dataset.dir !== desiredChevronKey) {
-          node.railChevronEl.dataset.dir = desiredChevronKey;
-          node.railChevronEl.innerHTML = desiredChevronKey === "left" ? SLOT_ICONS.chevronLeft : desiredChevronKey === "right" ? SLOT_ICONS.chevronRight : desiredChevronKey === "up" ? SLOT_ICONS.chevronUp : SLOT_ICONS.chevronDown;
-        }
-        if (tab) {
-          const s = tab.session;
-          const agentState = effectiveAgentState(s);
-          const isExited = agentState === "exited";
-          const statusAttr = isExited ? "exited" : tab.unread ? "unread" : "running";
-          node.slotEl.dataset.status = statusAttr;
-          node.slotEl.dataset.agentState = agentState;
-          node.headEl.dataset.agentState = agentState;
-          node.dotEl.title = agentStateLabel(agentState);
-          const toolName = toolBadgeText(s.tool_kind);
-          const dirName = pathBasename(s.cwd);
-          const titleKey = `${toolName}\0${dirName}`;
-          if (node.titleEl.dataset.titleKey !== titleKey) {
-            node.titleEl.dataset.titleKey = titleKey;
-            const toolEl = document.createElement("span");
-            toolEl.className = "term-slot-tool";
-            toolEl.textContent = toolName;
-            if (dirName) {
-              const dirEl = document.createElement("span");
-              dirEl.className = "term-slot-dir";
-              dirEl.textContent = dirName;
-              node.titleEl.replaceChildren(toolEl, dirEl);
-            } else {
-              node.titleEl.replaceChildren(toolEl);
-            }
-          }
-          const pillText = agentStatePillText(agentState);
-          if (pillText) {
-            node.statePillEl.hidden = false;
-            node.statePillEl.dataset.agentState = agentState;
-            if (node.statePillEl.textContent !== pillText) {
-              node.statePillEl.textContent = pillText;
-            }
-            node.statePillEl.title = s.last_line ? `${agentStateLabel(agentState)}：${s.last_line}` : agentStateLabel(agentState);
-          } else {
-            node.statePillEl.hidden = true;
-            delete node.statePillEl.dataset.agentState;
-          }
-          const tooltipLines = [`${s.title || toolName} (${agentStateLabel(agentState)})`];
-          if (s.cwd) tooltipLines.push(s.cwd);
-          if (s.last_line) tooltipLines.push(s.last_line);
-          const tooltip = tooltipLines.join("\n");
-          if (node.metaEl.title !== tooltip) node.metaEl.title = tooltip;
-          const badge = formatProxyBadge(s, true);
-          node.proxyEl.hidden = false;
-          if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
-          node.proxyEl.dataset.mode = badge.mode;
-          if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
-          node.proxyEl.disabled = state.remoteMode;
-          node.restartBtn.hidden = false;
-          node.clearBtn.hidden = false;
-          node.closeBtn.hidden = false;
-          node.closeBtn.title = "关闭会话 (⌘W)";
-          node.closeBtn.setAttribute("aria-label", "关闭会话");
-          node.emptyEl.hidden = true;
-          const railLabel = dirName ? `${toolName} ${dirName}` : s.title || toolName;
-          if (node.railTitleEl.textContent !== railLabel) {
-            node.railTitleEl.textContent = railLabel;
-          }
-          node.railBtn.title = `展开 ${railLabel}（${agentStateLabel(agentState)}）`;
-          node.railBtn.setAttribute("aria-label", `展开窗格 ${railLabel}`);
-        } else {
-          node.slotEl.dataset.status = "empty";
-          delete node.slotEl.dataset.agentState;
-          delete node.headEl.dataset.agentState;
-          node.dotEl.title = "";
-          node.statePillEl.hidden = true;
-          delete node.statePillEl.dataset.agentState;
-          if (node.titleEl.dataset.titleKey !== "__empty__") {
-            node.titleEl.dataset.titleKey = "__empty__";
-            const emptyTitleEl = document.createElement("span");
-            emptyTitleEl.className = "term-slot-dir";
-            emptyTitleEl.textContent = `窗格 ${node.index + 1}`;
-            node.titleEl.replaceChildren(emptyTitleEl);
-          }
-          node.metaEl.title = `窗格 ${node.index + 1}`;
-          node.proxyEl.hidden = true;
-          node.restartBtn.hidden = true;
-          node.clearBtn.hidden = true;
-          node.closeBtn.hidden = false;
-          node.closeBtn.title = "关闭空闲窗格 (⌘W)";
-          node.closeBtn.setAttribute("aria-label", "关闭空闲窗格");
-          node.emptyEl.hidden = false;
-          node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell;
-          node.emptyLauncherBtn.disabled = state.remoteMode;
-          const emptyRailLabel = `窗格 ${node.index + 1}`;
-          if (node.railTitleEl.textContent !== emptyRailLabel) {
-            node.railTitleEl.textContent = emptyRailLabel;
-          }
-          node.railBtn.title = `展开 ${emptyRailLabel}`;
-          node.railBtn.setAttribute("aria-label", `展开${emptyRailLabel}`);
-          renderEmptySlotAttachOptions(node, unassigned);
-        }
-      }
-    }
-    function parkTabPane(tab) {
-      if (tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== dom.parkingEl) {
-        const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
-        if (viewportEl) {
-          tab.savedScrollTop = viewportEl.scrollTop;
-        }
-      }
-      if (tab.paneEl.parentElement !== dom.parkingEl) {
-        dom.parkingEl.append(tab.paneEl);
-      }
-      tab.paneEl.hidden = true;
-    }
-    function mountTabPaneIntoSlot(tab, bodyEl) {
-      const wasHidden = tab.paneEl.hidden || tab.paneEl.parentElement !== bodyEl;
-      if (tab.paneEl.parentElement !== bodyEl) {
-        bodyEl.append(tab.paneEl);
-      }
-      tab.paneEl.hidden = false;
-      if (wasHidden && !tab.wasAtBottomBeforeGeometry && tab.savedScrollTop !== null && tab.pinBottomUntil <= performance.now()) {
-        const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
-        if (viewportEl) {
-          viewportEl.scrollTop = tab.savedScrollTop;
-        }
+        rebuildGridSplitters(ctx, def.cols, def.rows);
       }
     }
     function reconcileStageLayout() {
@@ -7490,13 +7787,13 @@
         dom.zoomRestoreBtn.hidden = !(hasSessions && multi && state.zoomedSlotIndex !== null);
       }
       ensureGridSkeleton();
-      applyGridTrackTemplates();
+      boundApplyGridTrackTemplates();
       if (!multi) {
         const singleNode = state.slotNodes[0];
         const singleId = state.slotSessionIds[0] && state.tabs.has(state.slotSessionIds[0]) ? state.slotSessionIds[0] : null;
         for (const [sid, tab] of state.tabs.entries()) {
           if (sid !== singleId) {
-            parkTabPane(tab);
+            parkTabPane(ctx, tab);
           }
         }
         if (singleNode) {
@@ -7539,7 +7836,7 @@
       }
       for (const [sid, tab] of state.tabs.entries()) {
         if (!assignedSet.has(sid)) {
-          parkTabPane(tab);
+          parkTabPane(ctx, tab);
         }
       }
       for (const node of state.slotNodes) {
@@ -7569,7 +7866,7 @@
       for (const sNode of state.splitterNodes) {
         sNode.el.hidden = state.zoomedSlotIndex !== null;
       }
-      renderSlotHeaders();
+      boundRenderSlotHeaders();
     }
     function syncActiveFromFocusedSlot() {
       const count = actions.slotCount();
@@ -7581,97 +7878,6 @@
       state.activeSessionId = focusedSid && state.tabs.has(focusedSid) ? focusedSid : null;
       const activeCwd = state.activeSessionId ? state.tabs.get(state.activeSessionId)?.session.cwd ?? null : null;
       state.previewController?.onFocusedSessionChanged(state.activeSessionId, activeCwd);
-    }
-    function collapseSlot(slotIdx) {
-      if (!actions.canCollapseSlot(slotIdx)) return;
-      actions.captureDisplayedBottomState(false);
-      state.collapsedSlots.add(slotIdx);
-      if (state.focusedSlotIndex === slotIdx) {
-        const count = actions.slotCount();
-        let nextFocus = null;
-        for (let i = 0; i < count; i++) {
-          if (!state.collapsedSlots.has(i) && state.slotSessionIds[i] && state.tabs.has(state.slotSessionIds[i])) {
-            nextFocus = i;
-            break;
-          }
-        }
-        if (nextFocus === null) {
-          for (let i = 0; i < count; i++) {
-            if (!state.collapsedSlots.has(i)) {
-              nextFocus = i;
-              break;
-            }
-          }
-        }
-        if (nextFocus !== null) {
-          state.focusedSlotIndex = nextFocus;
-        }
-      }
-      syncActiveFromFocusedSlot();
-      actions.syncActiveWorkspaceFromState();
-      actions.persistLayout();
-      reconcileStageLayout();
-      actions.renderTabBar();
-      actions.renderInfoBar();
-      actions.emitBadgeUpdate();
-      if (state.isPageVisible) {
-        requestAnimationFrame(() => {
-          actions.applyPostGeometryPinAndFit(true, false);
-          if (state.activeSessionId) {
-            actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
-          }
-        });
-      }
-    }
-    function expandSlot(slotIdx, focusTerm = true) {
-      if (!state.collapsedSlots.has(slotIdx)) return;
-      actions.captureDisplayedBottomState(false);
-      state.collapsedSlots.delete(slotIdx);
-      state.focusedSlotIndex = clampNumber(slotIdx, 0, Math.max(0, actions.slotCount() - 1));
-      syncActiveFromFocusedSlot();
-      actions.syncActiveWorkspaceFromState();
-      actions.persistLayout();
-      reconcileStageLayout();
-      actions.renderTabBar();
-      actions.renderInfoBar();
-      actions.scrollActiveTabIntoView();
-      actions.emitBadgeUpdate();
-      if (state.isPageVisible) {
-        requestAnimationFrame(() => {
-          actions.applyPostGeometryPinAndFit(true, false);
-          if (focusTerm && state.activeSessionId) {
-            actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
-          }
-        });
-      }
-    }
-    function focusSlot(slotIdx, focusTerm = true) {
-      const count = actions.slotCount();
-      if (slotIdx < 0 || slotIdx >= count) return;
-      if (state.collapsedSlots.has(slotIdx)) {
-        expandSlot(slotIdx, focusTerm);
-        return;
-      }
-      state.focusedSlotIndex = slotIdx;
-      const sid = state.slotSessionIds[slotIdx] ?? null;
-      state.activeSessionId = sid && state.tabs.has(sid) ? sid : null;
-      if (state.activeSessionId) {
-        const tab = state.tabs.get(state.activeSessionId);
-        if (tab && state.isPageVisible && tab.unread) {
-          tab.unread = false;
-        }
-      }
-      actions.syncActiveWorkspaceFromState();
-      renderSlotHeaders();
-      actions.renderTabBar();
-      actions.renderInfoBar();
-      actions.scrollActiveTabIntoView();
-      actions.emitBadgeUpdate();
-      const focusedCwd = state.activeSessionId ? state.tabs.get(state.activeSessionId)?.session.cwd ?? null : null;
-      state.previewController?.onFocusedSessionChanged(state.activeSessionId, focusedCwd);
-      if (focusTerm && state.activeSessionId && state.isPageVisible) {
-        actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
-      }
     }
     function assignSessionToSlot(slotIdx, sessionId, focusTerm = true) {
       if (!state.tabs.has(sessionId)) return;
@@ -7711,58 +7917,6 @@
       actions.syncActiveWorkspaceFromState();
       actions.persistLayout();
       commitLayoutAndRefresh(focusTerm, true);
-    }
-    function swapSlots(indexA, indexB) {
-      if (indexA === indexB) return;
-      if (indexA < 0 || indexB < 0 || indexA >= state.slotSessionIds.length || indexB >= state.slotSessionIds.length) {
-        return;
-      }
-      const temp = state.slotSessionIds[indexA];
-      state.slotSessionIds[indexA] = state.slotSessionIds[indexB];
-      state.slotSessionIds[indexB] = temp;
-      if (state.focusedSlotIndex === indexA) state.focusedSlotIndex = indexB;
-      else if (state.focusedSlotIndex === indexB) state.focusedSlotIndex = indexA;
-      if (state.zoomedSlotIndex === indexA) state.zoomedSlotIndex = indexB;
-      else if (state.zoomedSlotIndex === indexB) state.zoomedSlotIndex = indexA;
-      const aCollapsed = state.collapsedSlots.has(indexA);
-      const bCollapsed = state.collapsedSlots.has(indexB);
-      if (aCollapsed !== bCollapsed) {
-        if (bCollapsed) state.collapsedSlots.add(indexA);
-        else state.collapsedSlots.delete(indexA);
-        if (aCollapsed) state.collapsedSlots.add(indexB);
-        else state.collapsedSlots.delete(indexB);
-      }
-      syncActiveFromFocusedSlot();
-      actions.syncActiveWorkspaceFromState();
-      actions.persistLayout();
-      commitLayoutAndRefresh(true, true);
-    }
-    function setZoomedSlot(slotIdx) {
-      if (!actions.isMultiPane()) {
-        state.zoomedSlotIndex = null;
-        return;
-      }
-      actions.captureDisplayedBottomState(false);
-      if (slotIdx === null) {
-        state.zoomedSlotIndex = null;
-      } else {
-        state.collapsedSlots.clear();
-        const clamped = clampNumber(slotIdx, 0, Math.max(0, actions.slotCount() - 1));
-        state.zoomedSlotIndex = clamped;
-        state.focusedSlotIndex = clamped;
-      }
-      syncActiveFromFocusedSlot();
-      actions.syncActiveWorkspaceFromState();
-      actions.persistLayout();
-      commitLayoutAndRefresh(true, true);
-    }
-    function toggleZoomForSlot(slotIdx) {
-      if (!actions.isMultiPane()) return;
-      if (state.zoomedSlotIndex === slotIdx) {
-        setZoomedSlot(null);
-      } else {
-        setZoomedSlot(slotIdx);
-      }
     }
     function collapseSplitLayoutToFit(opts = {}) {
       if (!actions.isMultiPane()) return false;
@@ -7834,7 +7988,7 @@
         nearestIdx = state.slotSessionIds.findIndex((sid) => Boolean(sid && state.tabs.has(sid)));
       }
       if (nearestIdx >= 0) {
-        focusSlot(nearestIdx, true);
+        boundFocusSlot(nearestIdx, true);
         return true;
       }
       return false;
@@ -7934,7 +8088,7 @@
             if (tab?.unread) tab.unread = false;
           }
         }
-        renderSlotHeaders();
+        boundRenderSlotHeaders();
         actions.renderTabBar();
         actions.renderInfoBar();
         actions.scrollActiveTabIntoView();
@@ -8067,7 +8221,7 @@
         }
       }
       if (target !== null && target !== state.focusedSlotIndex) {
-        focusSlot(target, true);
+        boundFocusSlot(target, true);
         const sid = state.slotSessionIds[target];
         if (sid) actions.acknowledgeSession(sid);
       }
@@ -8077,7 +8231,7 @@
       if (state.quickLaunchOpen) actions.closeQuickLaunch(false);
       if (state.jumpPaletteOpen) actions.closeJumpPalette(false);
       if (state.zoomedSlotIndex !== null) {
-        setZoomedSlot(null);
+        boundSetZoomedSlot(null);
       }
       const nextPreset = direction === "right" ? state.layoutPreset === "1x1" ? "1x2" : state.layoutPreset === "2x1" ? "2x2" : state.layoutPreset === "2x2" ? "2x3" : null : state.layoutPreset === "1x1" ? "2x1" : state.layoutPreset === "1x2" ? "2x2" : state.layoutPreset === "2x3" ? "3x3" : null;
       if (nextPreset) {
@@ -8103,7 +8257,7 @@
           targetSlot = Math.min(prevCount, count - 1);
         }
         const hasSession = Boolean(state.slotSessionIds[targetSlot]);
-        focusSlot(targetSlot, hasSession);
+        boundFocusSlot(targetSlot, hasSession);
         if (!hasSession) {
           requestAnimationFrame(() => {
             const node = state.slotNodes[targetSlot];
@@ -8117,7 +8271,7 @@
       }
       const emptyIdx = state.slotSessionIds.findIndex((sid) => !sid);
       if (emptyIdx >= 0) {
-        focusSlot(emptyIdx, false);
+        boundFocusSlot(emptyIdx, false);
         requestAnimationFrame(() => {
           const node = state.slotNodes[emptyIdx];
           if (node && !state.slotSessionIds[emptyIdx] && !node.emptyLauncherBtn.disabled) {
@@ -8131,19 +8285,19 @@
     }
     actions.activateWorkspace = activateWorkspace;
     actions.reorderWorkspaces = reorderWorkspaces;
-    actions.applyGridTrackTemplates = applyGridTrackTemplates;
-    actions.resetWeightsToEqual = resetWeightsToEqual;
+    actions.applyGridTrackTemplates = boundApplyGridTrackTemplates;
+    actions.resetWeightsToEqual = boundResetWeightsToEqual;
     actions.ensureGridSkeleton = ensureGridSkeleton;
-    actions.renderSlotHeaders = renderSlotHeaders;
+    actions.renderSlotHeaders = boundRenderSlotHeaders;
     actions.reconcileStageLayout = reconcileStageLayout;
     actions.syncActiveFromFocusedSlot = syncActiveFromFocusedSlot;
-    actions.collapseSlot = collapseSlot;
-    actions.expandSlot = expandSlot;
-    actions.focusSlot = focusSlot;
+    actions.collapseSlot = boundCollapseSlot;
+    actions.expandSlot = boundExpandSlot;
+    actions.focusSlot = boundFocusSlot;
     actions.assignSessionToSlot = assignSessionToSlot;
-    actions.swapSlots = swapSlots;
-    actions.setZoomedSlot = setZoomedSlot;
-    actions.toggleZoomForSlot = toggleZoomForSlot;
+    actions.swapSlots = boundSwapSlots;
+    actions.setZoomedSlot = boundSetZoomedSlot;
+    actions.toggleZoomForSlot = boundToggleZoomForSlot;
     actions.collapseSplitLayoutToFit = collapseSplitLayoutToFit;
     actions.collapseEmptySlot = collapseEmptySlot;
     actions.switchLayoutPreset = switchLayoutPreset;

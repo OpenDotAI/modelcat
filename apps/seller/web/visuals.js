@@ -2,159 +2,132 @@
 
 "use strict";
 (() => {
-  // visuals.ts
-  (() => {
-    const glyphs = {
-      overview: '<rect x="3" y="3" width="7" height="10" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="3" y="17" width="7" height="4" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/>',
-      models: '<path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/>',
-      coins: '<ellipse cx="10" cy="7" rx="7" ry="3"/><path d="M3 7v4c0 1.7 3.1 3 7 3 1 0 2-.1 3-.3M3 11v4c0 1.7 3.1 3 7 3m7-11v3"/><ellipse cx="16" cy="13" rx="5" ry="2.5"/><path d="M11 13v4c0 1.4 2.2 2.5 5 2.5s5-1.1 5-2.5v-4"/>',
-      terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/>',
-      tools: '<path d="M14 7a4.5 4.5 0 0 0-5.8 5.8L3.6 17.4a2 2 0 1 0 3 3l4.6-4.6A4.5 4.5 0 0 0 17 10l-2 2-3-3 2-2Z"/><path d="M17 3v4m-2-2h4m2 10v4m-2-2h4"/>',
-      seller: '<path d="M4 11v9h16v-9M3 8l2-4h14l2 4v2a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0V8Z"/><path d="M10 20v-5h4v5"/>',
-      billing: '<path d="M4 20h16M7 16v-5m5 5V6m5 10V9"/>',
-      settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>',
-      network: '<circle cx="12" cy="6" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="m10.7 8.2-4.4 7.6m7-7.6 4.4 7.6M7.5 18h9"/>',
-      gateway: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18m-9-9c5 4 5 14 0 18-5-4-5-14 0-18Z"/>',
-      tunnel: '<path d="M12 3 20 6v5c0 5-4 8-8 10-4-2-8-5-8-10V6l8-3Z"/><rect x="8.5" y="11" width="7" height="5.5" rx="1.4"/><path d="M10 11V9.5a2 2 0 0 1 4 0V11"/>',
-      lock: '<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
-      mac: '<rect x="4" y="4" width="16" height="12" rx="2"/><path d="M2 17v1a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-1H2Z"/>',
-      chip: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 3v3m6-3v3m-6 12v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"/>',
-      docker: '<rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01m4-10h6m-6 10h6"/>',
-      play: '<path d="M8 5v14l11-7L8 5Z"/>',
-      power: '<path d="M12 3v8m4.9-5.3a8 8 0 1 1-9.8 0"/>',
-      plus: '<path d="M12 5v14M5 12h14"/>',
-      back: '<path d="m13 6-6 6 6 6m-6-6h13"/>',
-      cloud: '<path d="M7 18a4 4 0 1 1 .5-8 5 5 0 0 1 9.7 1.5A3.3 3.3 0 1 1 18 18Z"/>',
-      expand: '<path d="M14 4h6v6m0-6-7 7M4 14v6h6m-6 0 7-7"/>',
-      send: '<path d="m3 10 17-6-6 17-3-8-8-3Zm8 3 9-9"/>',
-      stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
-      pause: '<path d="M9 5v14m6-14v14"/>',
-      trash: '<path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>',
-      refresh: '<path d="M20 11a8 8 0 0 0-14-5L3 9m0-5v5h5m-4 4a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/>',
-      restart: '<path d="M5 9a8 8 0 1 1 1 8M5 4v5h5"/><path d="m11 9 5 3-5 3V9Z"/>',
-      search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
-      batch: '<rect x="3" y="4" width="13" height="5" rx="1.5"/><path d="M3 13h8m-8 5h5m5 2 3-.7 5-5-2.3-2.3-5 5L13 20Z"/>',
-      draft: '<path d="M6 3h9l4 4v14H5V4a1 1 0 0 1 1-1Z"/><path d="M14 3v5h5M8 12h8m-8 4h5"/>',
-      tag: '<path d="M3 4h8l10 10-7 7L3 10V4Z"/><circle cx="7.5" cy="7.5" r="1"/>',
-      info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v.1"/>',
-      eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
-      eyeOff: '<path d="m3 3 18 18M9 5.5a10 10 0 0 1 3-.5c6.4 0 10 7 10 7a21 21 0 0 1-3.2 4M6.1 6.5A22 22 0 0 0 2 12s3.6 7 10 7c1.6 0 3.2-.5 4.6-1.2M10 10a3 3 0 0 0 4 4"/>',
-      key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8m-3 3 3 3m-5-1 2 2"/>',
-      account: '<circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2"/>',
-      folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
-      image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-4.5-4.5L7 20"/>',
-      file: '<path d="M6 3h8l5 5v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v5h5"/>',
-      link: '<path d="m10 14 4-4m-6 6-1 1a3 3 0 0 1-4-4l4-4a3 3 0 0 1 4 0m5-1 1-1a3 3 0 0 1 4 4l-4 4a3 3 0 0 1-4 0"/>',
-      check: '<path d="m5 12 4 4L19 6"/>',
-      activity: '<path d="M2 12h5l3-7 4 14 3-7h5"/>',
-      sliders: '<path d="M5 4v16m7-16v16m7-16v16"/><path d="M2 9h6m1 6h6m1-7h6"/>',
-      chevron: '<path d="m9 6 6 6-6 6"/>',
-      bolt: '<path d="M14 2 4 14h7l-1 8 10-13h-7l1-7Z"/>',
-      clock: '<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>',
-      idle: '<circle cx="12" cy="12" r="3"/>',
-      arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
-      down: '<path d="M12 4v15m-6-6 6 6 6-6"/>',
-      up: '<path d="M12 20V5m6 6-6-6-6 6"/>',
-      shield: '<path d="M12 3 20 6v5c0 5-4 8-8 10-4-2-8-5-8-10V6l8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
-      sparkle: '<path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3Z"/>',
-      log: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h4"/>',
-      copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
-      edit: '<path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z"/>',
-      more: '<circle cx="5.5" cy="12" r="1.55" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.55" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.55" fill="currentColor" stroke="none"/>',
-      providerOpenai: '<g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(60 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(120 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(180 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(240 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(300 12 12)"/></g>',
-      providerAnthropic: '<path fill="currentColor" fill-rule="evenodd" stroke="none" d="M7.6 5h2.6l5.1 14h-2.7l-1.15-3.3h-5.1L5.2 19H2.5L7.6 5Zm1.3 3.3-1.8 5.2h3.6L8.9 8.3ZM13.7 5h2.6l5.1 14h-2.6L13.7 5Z"/>',
-      providerGoogle: '<path fill="currentColor" stroke="none" d="M12 2.4C12.45 7.65 16.35 11.55 21.6 12c-5.25.45-9.15 4.35-9.6 9.6-.45-5.25-4.35-9.15-9.6-9.6 5.25-.45 9.15-4.35 9.6-9.6Z"/>',
-      providerCat: '<path d="M5.5 11.2V5.2l4 2.7a7.8 7.8 0 0 1 5 0l4-2.7v6a6.5 6.5 0 1 1-13 0Z"/><circle cx="9.6" cy="12.2" r="0.9" fill="currentColor" stroke="none"/><circle cx="14.4" cy="12.2" r="0.9" fill="currentColor" stroke="none"/><path d="M10.5 15.1c.9.6 2.1.6 3 0"/>',
-      providerLocal: '<rect x="6" y="6" width="12" height="12" rx="2.2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.9"/><path d="M9.5 3v3m5-3v3m-5 12v3m5-3v3M3 9.5h3m-3 5h3m12-5h3m-3 5h3"/>',
-      providerCustom: '<path d="M7 18a4 4 0 1 1 .5-8 5 5 0 0 1 9.7 1.5A3.3 3.3 0 1 1 18 18Z"/>'
-    };
-    function icon(name) {
-      return '<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' + (glyphs[name] ?? "") + "</svg>";
-    }
-    function setIcon(element, name) {
-      if (!(element instanceof HTMLElement || element instanceof SVGElement)) return;
-      if (element.dataset.glyph === name && element.firstElementChild?.classList.contains("glyph")) return;
-      element.querySelector(":scope > .glyph")?.remove();
-      element.insertAdjacentHTML("afterbegin", icon(name));
-      element.dataset.glyph = name;
-    }
+  // visuals/icons.ts
+  var glyphs = {
+    overview: '<rect x="3" y="3" width="7" height="10" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="3" y="17" width="7" height="4" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/>',
+    models: '<path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/>',
+    coins: '<ellipse cx="10" cy="7" rx="7" ry="3"/><path d="M3 7v4c0 1.7 3.1 3 7 3 1 0 2-.1 3-.3M3 11v4c0 1.7 3.1 3 7 3m7-11v3"/><ellipse cx="16" cy="13" rx="5" ry="2.5"/><path d="M11 13v4c0 1.4 2.2 2.5 5 2.5s5-1.1 5-2.5v-4"/>',
+    terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/>',
+    tools: '<path d="M14 7a4.5 4.5 0 0 0-5.8 5.8L3.6 17.4a2 2 0 1 0 3 3l4.6-4.6A4.5 4.5 0 0 0 17 10l-2 2-3-3 2-2Z"/><path d="M17 3v4m-2-2h4m2 10v4m-2-2h4"/>',
+    seller: '<path d="M4 11v9h16v-9M3 8l2-4h14l2 4v2a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0V8Z"/><path d="M10 20v-5h4v5"/>',
+    billing: '<path d="M4 20h16M7 16v-5m5 5V6m5 10V9"/>',
+    settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>',
+    network: '<circle cx="12" cy="6" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="m10.7 8.2-4.4 7.6m7-7.6 4.4 7.6M7.5 18h9"/>',
+    gateway: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18m-9-9c5 4 5 14 0 18-5-4-5-14 0-18Z"/>',
+    tunnel: '<path d="M12 3 20 6v5c0 5-4 8-8 10-4-2-8-5-8-10V6l8-3Z"/><rect x="8.5" y="11" width="7" height="5.5" rx="1.4"/><path d="M10 11V9.5a2 2 0 0 1 4 0V11"/>',
+    lock: '<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+    mac: '<rect x="4" y="4" width="16" height="12" rx="2"/><path d="M2 17v1a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-1H2Z"/>',
+    chip: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 3v3m6-3v3m-6 12v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"/>',
+    docker: '<rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01m4-10h6m-6 10h6"/>',
+    play: '<path d="M8 5v14l11-7L8 5Z"/>',
+    power: '<path d="M12 3v8m4.9-5.3a8 8 0 1 1-9.8 0"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    back: '<path d="m13 6-6 6 6 6m-6-6h13"/>',
+    cloud: '<path d="M7 18a4 4 0 1 1 .5-8 5 5 0 0 1 9.7 1.5A3.3 3.3 0 1 1 18 18Z"/>',
+    expand: '<path d="M14 4h6v6m0-6-7 7M4 14v6h6m-6 0 7-7"/>',
+    send: '<path d="m3 10 17-6-6 17-3-8-8-3Zm8 3 9-9"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+    pause: '<path d="M9 5v14m6-14v14"/>',
+    trash: '<path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>',
+    refresh: '<path d="M20 11a8 8 0 0 0-14-5L3 9m0-5v5h5m-4 4a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/>',
+    restart: '<path d="M5 9a8 8 0 1 1 1 8M5 4v5h5"/><path d="m11 9 5 3-5 3V9Z"/>',
+    search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+    batch: '<rect x="3" y="4" width="13" height="5" rx="1.5"/><path d="M3 13h8m-8 5h5m5 2 3-.7 5-5-2.3-2.3-5 5L13 20Z"/>',
+    draft: '<path d="M6 3h9l4 4v14H5V4a1 1 0 0 1 1-1Z"/><path d="M14 3v5h5M8 12h8m-8 4h5"/>',
+    tag: '<path d="M3 4h8l10 10-7 7L3 10V4Z"/><circle cx="7.5" cy="7.5" r="1"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v.1"/>',
+    eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="m3 3 18 18M9 5.5a10 10 0 0 1 3-.5c6.4 0 10 7 10 7a21 21 0 0 1-3.2 4M6.1 6.5A22 22 0 0 0 2 12s3.6 7 10 7c1.6 0 3.2-.5 4.6-1.2M10 10a3 3 0 0 0 4 4"/>',
+    key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8m-3 3 3 3m-5-1 2 2"/>',
+    account: '<circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2"/>',
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
+    image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-4.5-4.5L7 20"/>',
+    file: '<path d="M6 3h8l5 5v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M14 3v5h5"/>',
+    link: '<path d="m10 14 4-4m-6 6-1 1a3 3 0 0 1-4-4l4-4a3 3 0 0 1 4 0m5-1 1-1a3 3 0 0 1 4 4l-4 4a3 3 0 0 1-4 0"/>',
+    check: '<path d="m5 12 4 4L19 6"/>',
+    activity: '<path d="M2 12h5l3-7 4 14 3-7h5"/>',
+    sliders: '<path d="M5 4v16m7-16v16m7-16v16"/><path d="M2 9h6m1 6h6m1-7h6"/>',
+    chevron: '<path d="m9 6 6 6-6 6"/>',
+    bolt: '<path d="M14 2 4 14h7l-1 8 10-13h-7l1-7Z"/>',
+    clock: '<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>',
+    idle: '<circle cx="12" cy="12" r="3"/>',
+    arrow: '<path d="M4 12h15m-6-6 6 6-6 6"/>',
+    down: '<path d="M12 4v15m-6-6 6 6 6-6"/>',
+    up: '<path d="M12 20V5m6 6-6-6-6 6"/>',
+    shield: '<path d="M12 3 20 6v5c0 5-4 8-8 10-4-2-8-5-8-10V6l8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
+    sparkle: '<path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3Z"/>',
+    log: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h4"/>',
+    copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+    edit: '<path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z"/>',
+    more: '<circle cx="5.5" cy="12" r="1.55" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.55" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.55" fill="currentColor" stroke="none"/>',
+    providerOpenai: '<g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(60 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(120 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(180 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(240 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(300 12 12)"/></g>',
+    providerAnthropic: '<path fill="currentColor" fill-rule="evenodd" stroke="none" d="M7.6 5h2.6l5.1 14h-2.7l-1.15-3.3h-5.1L5.2 19H2.5L7.6 5Zm1.3 3.3-1.8 5.2h3.6L8.9 8.3ZM13.7 5h2.6l5.1 14h-2.6L13.7 5Z"/>',
+    providerGoogle: '<path fill="currentColor" stroke="none" d="M12 2.4C12.45 7.65 16.35 11.55 21.6 12c-5.25.45-9.15 4.35-9.6 9.6-.45-5.25-4.35-9.15-9.6-9.6 5.25-.45 9.15-4.35 9.6-9.6Z"/>',
+    providerCat: '<path d="M5.5 11.2V5.2l4 2.7a7.8 7.8 0 0 1 5 0l4-2.7v6a6.5 6.5 0 1 1-13 0Z"/><circle cx="9.6" cy="12.2" r="0.9" fill="currentColor" stroke="none"/><circle cx="14.4" cy="12.2" r="0.9" fill="currentColor" stroke="none"/><path d="M10.5 15.1c.9.6 2.1.6 3 0"/>',
+    providerLocal: '<rect x="6" y="6" width="12" height="12" rx="2.2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.9"/><path d="M9.5 3v3m5-3v3m-5 12v3m5-3v3M3 9.5h3m-3 5h3m12-5h3m-3 5h3"/>',
+    providerCustom: '<path d="M7 18a4 4 0 1 1 .5-8 5 5 0 0 1 9.7 1.5A3.3 3.3 0 1 1 18 18Z"/>'
+  };
+  function icon(name) {
+    return '<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' + (glyphs[name] ?? "") + "</svg>";
+  }
+  function setIcon(element, name) {
+    if (!(element instanceof HTMLElement || element instanceof SVGElement)) return;
+    if (element.dataset.glyph === name && element.firstElementChild?.classList.contains("glyph")) return;
+    element.querySelector(":scope > .glyph")?.remove();
+    element.insertAdjacentHTML("afterbegin", icon(name));
+    element.dataset.glyph = name;
+  }
+  function hydrateIcons() {
     for (const element of document.querySelectorAll("[data-icon]")) {
       if (element.dataset.icon) setIcon(element, element.dataset.icon);
     }
-    const topology = document.querySelector("[data-topology]");
-    const workspaceDiagram = topology?.dataset.topology === "workspace";
-    let syncTopologyVisibilityImpl = null;
-    function syncTopologyVisibility() {
-      if (syncTopologyVisibilityImpl) {
-        syncTopologyVisibilityImpl();
-        return;
-      }
-      if (!topology) return;
-      const hostHidden = document.documentElement.dataset.windowHidden === "true";
-      if (document.hidden || hostHidden || topology.closest("[hidden]")) {
-        topology.dataset.visible = "false";
-      }
-    }
-    const diagramWidth = workspaceDiagram ? 600 : 450;
-    const diagramHeight = workspaceDiagram ? 196 : 248;
-    const workspaceNodes = {
-      agent: [134, 48],
-      gateway: [134, 148],
-      remoteBadge: [199.5, 130],
-      egress: [400.5, 66],
-      cloud: [466, 48],
-      localModel: [466, 148]
-    };
-    const workspacePorts = {
-      agent: [
-        [134, 48],
-        [265, 84]
-      ],
-      gateway: [
-        [134, 148],
-        [265, 112]
-      ],
-      cloud: [
-        [466, 48],
-        [335, 84]
-      ],
-      localModel: [
-        [466, 148],
-        [335, 112]
-      ]
-    };
-    function topologyNode(name, symbol, label, action) {
-      const tag = action ? "button" : "div";
-      const attributes = action ? ` type="button" title="${action}" aria-label="${label}，${action}"` : "";
-      const coords = workspaceNodes[name];
-      if (workspaceDiagram && coords) {
-        const side = name === "cloud" || name === "localModel" ? "right" : "left";
-        const position = ` style="--node-x:${(coords[0] / diagramWidth * 100).toFixed(4)}%;--node-y:${(coords[1] / diagramHeight * 100).toFixed(4)}%"`;
-        return `<${tag} class="topology-node topology-pill" data-node="${name}" data-side="${side}"${position}${attributes}>
-                <span class="topology-pill-icon" aria-hidden="true">${icon(symbol)}</span><span class="topology-pill-label">${label}</span></${tag}>`;
-      }
-      return `<${tag} class="topology-node" data-node="${name}"${attributes}>
-            <span class="topology-tile">${icon(symbol)}</span><span>${label}</span></${tag}>`;
-    }
-    function topologyWireBadge(name, badgeKind, symbol, label, action) {
-      const coords = workspaceNodes[name];
-      const position = workspaceDiagram && coords ? ` style="--node-x:${(coords[0] / diagramWidth * 100).toFixed(4)}%;--node-y:${(coords[1] / diagramHeight * 100).toFixed(4)}%"` : "";
-      return `<button type="button" class="topology-node topology-wire-badge" data-node="${name}" data-badge="${badgeKind}"${position} title="${action}" aria-label="${label}，${action}">
-            <span class="topology-wire-badge-icon" aria-hidden="true">${icon(symbol)}</span><span class="topology-wire-badge-label">${label}</span></button>`;
-    }
-    const routes = workspaceDiagram ? {
-      agent: "M134 48C199.5 48 199.5 84 265 84",
-      gateway: "M134 148C199.5 148 199.5 112 265 112",
-      cloud: "M335 84C400.5 84 400.5 48 466 48",
-      localModel: "M335 112C400.5 112 400.5 148 466 148"
-    } : {
-      cloud: "M70 66H104C140 66 117 104 155 104H225",
-      localModel: "M70 182H104C140 182 117 144 155 144H225",
-      agent: "M225 104H295C333 104 310 66 346 66H380",
-      bridge: "M225 144H295C333 144 310 182 346 182H380"
-    };
-    function buildWorkspaceWireDefs() {
-      return `
+  }
+  var STATE_SYMBOLS = {
+    online: "check",
+    pending: "clock",
+    paused: "pause",
+    offline: "stop",
+    idle: "idle"
+  };
+  function stateBadge(element, state, label) {
+    if (!element) return void 0;
+    const symbol = STATE_SYMBOLS[state];
+    element.dataset.state = state;
+    if (element.lastElementChild?.textContent === label && element.dataset.glyph === symbol) return element;
+    element.replaceChildren(Object.assign(document.createElement("span"), { textContent: label }));
+    if (symbol) setIcon(element, symbol);
+    return element;
+  }
+
+  // visuals/topology.ts
+  var WORKSPACE_NODES = {
+    agent: [134, 48],
+    gateway: [134, 148],
+    remoteBadge: [199.5, 130],
+    egress: [400.5, 66],
+    cloud: [466, 48],
+    localModel: [466, 148]
+  };
+  var WORKSPACE_PORTS = {
+    agent: [
+      [134, 48],
+      [265, 84]
+    ],
+    gateway: [
+      [134, 148],
+      [265, 112]
+    ],
+    cloud: [
+      [466, 48],
+      [335, 84]
+    ],
+    localModel: [
+      [466, 148],
+      [335, 112]
+    ]
+  };
+  function buildWorkspaceWireDefs() {
+    return `
             <defs>
                 <linearGradient id="mc-wire-online-in" x1="134" y1="0" x2="265" y2="0" gradientUnits="userSpaceOnUse">
                     <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.56"/>
@@ -177,81 +150,81 @@
                     <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.56"/>
                 </linearGradient>
             </defs>`;
+  }
+  function renderDockingStage(container, opts = {}) {
+    if (!container || container.dataset.dockingBuilt === "1") return;
+    const logoSrc = typeof opts.logoSrc === "string" ? opts.logoSrc : "modelcat.svg";
+    const initialStep = typeof opts.initialStep === "string" ? opts.initialStep : "启动本地服务";
+    container.dataset.dockingBuilt = "1";
+    const cx = 480;
+    const cy = 302;
+    const rays = [];
+    for (let i = 0; i < 28; i++) {
+      const jitter = i * 37 % 11 - 5.5;
+      const deg = (i * (360 / 28) + jitter + 360) % 360;
+      const angle = deg * Math.PI / 180;
+      const inTelemetryCone = deg > 60 && deg < 120;
+      const rOut = 365 + i * 53 % 135;
+      const rIn = inTelemetryCone ? 168 + i * 23 % 26 : 104 + i * 29 % 40;
+      const x1 = (cx + rOut * Math.cos(angle)).toFixed(1);
+      const y1 = (cy + rOut * Math.sin(angle)).toFixed(1);
+      const x2 = (cx + rIn * Math.cos(angle)).toFixed(1);
+      const y2 = (cy + rIn * Math.sin(angle)).toFixed(1);
+      const tier = i % 3 === 0 ? "near" : i % 3 === 1 ? "mid" : "far";
+      const dur = (2.15 + i * 19 % 11 * 0.11).toFixed(2);
+      const delay = (-(i * 0.37 % 2.8)).toFixed(2);
+      rays.push(
+        `<line class="warp-ray warp-ray--${tier}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" pathLength="100" style="--ray-dur:${dur}s;--ray-delay:${delay}s"/>`
+      );
     }
-    function renderDockingStage(container, opts = {}) {
-      if (!container || container.dataset.dockingBuilt === "1") return;
-      const logoSrc = typeof opts.logoSrc === "string" ? opts.logoSrc : "modelcat.svg";
-      const initialStep = typeof opts.initialStep === "string" ? opts.initialStep : "启动本地服务";
-      container.dataset.dockingBuilt = "1";
-      const cx = 480;
-      const cy = 302;
-      const rays = [];
-      for (let i = 0; i < 28; i++) {
-        const jitter = i * 37 % 11 - 5.5;
-        const deg = (i * (360 / 28) + jitter + 360) % 360;
-        const angle = deg * Math.PI / 180;
-        const inTelemetryCone = deg > 60 && deg < 120;
-        const rOut = 365 + i * 53 % 135;
-        const rIn = inTelemetryCone ? 168 + i * 23 % 26 : 104 + i * 29 % 40;
-        const x1 = (cx + rOut * Math.cos(angle)).toFixed(1);
-        const y1 = (cy + rOut * Math.sin(angle)).toFixed(1);
-        const x2 = (cx + rIn * Math.cos(angle)).toFixed(1);
-        const y2 = (cy + rIn * Math.sin(angle)).toFixed(1);
-        const tier = i % 3 === 0 ? "near" : i % 3 === 1 ? "mid" : "far";
-        const dur = (2.15 + i * 19 % 11 * 0.11).toFixed(2);
-        const delay = (-(i * 0.37 % 2.8)).toFixed(2);
-        rays.push(
-          `<line class="warp-ray warp-ray--${tier}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" pathLength="100" style="--ray-dur:${dur}s;--ray-delay:${delay}s"/>`
-        );
-      }
-      const microStars = [
-        [118, 92, 1.05],
-        [216, 148, 0.85],
-        [336, 76, 1.15],
-        [642, 84, 1],
-        [758, 126, 0.9],
-        [848, 188, 1.1],
-        [812, 342, 0.85],
-        [872, 476, 1],
-        [734, 514, 1.15],
-        [612, 558, 0.85],
-        [352, 548, 1.05],
-        [224, 496, 0.9],
-        [112, 444, 1.1],
-        [154, 316, 0.8],
-        [86, 212, 0.95],
-        [696, 232, 0.85]
-      ].map(([x, y, r]) => `<circle class="warp-star" cx="${x}" cy="${y}" r="${r}"/>`).join("");
-      const dialOuterTicks = [];
-      for (let deg = 0; deg < 360; deg += 10) {
-        const rad = deg * Math.PI / 180;
-        const isCardinal = deg % 90 === 0;
-        const isMajor = deg % 30 === 0;
-        const r1 = 110;
-        const r2 = isCardinal ? 103.2 : isMajor ? 105.6 : 107.6;
-        const x1 = (140 + r1 * Math.cos(rad)).toFixed(2);
-        const y1 = (140 + r1 * Math.sin(rad)).toFixed(2);
-        const x2 = (140 + r2 * Math.cos(rad)).toFixed(2);
-        const y2 = (140 + r2 * Math.sin(rad)).toFixed(2);
-        const cls = isCardinal ? "dial-tick dial-tick--cardinal" : isMajor ? "dial-tick dial-tick--major" : "dial-tick";
-        dialOuterTicks.push(`<line class="${cls}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`);
-      }
-      const dialInnerNotches = [0, 90, 180, 270].map((deg) => {
-        const rad = deg * Math.PI / 180;
-        const x1 = (140 + 82 * Math.cos(rad)).toFixed(2);
-        const y1 = (140 + 82 * Math.sin(rad)).toFixed(2);
-        const x2 = (140 + 76.5 * Math.cos(rad)).toFixed(2);
-        const y2 = (140 + 76.5 * Math.sin(rad)).toFixed(2);
-        return `<line class="dial-tick dial-tick--cardinal" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
-      }).join("");
-      const dialInnerBeads = [45, 135, 225, 315].map((deg) => {
-        const rad = deg * Math.PI / 180;
-        const x = (140 + 82 * Math.cos(rad)).toFixed(2);
-        const y = (140 + 82 * Math.sin(rad)).toFixed(2);
-        return `<circle class="dial-bead" cx="${x}" cy="${y}" r="1.45"/>`;
-      }).join("");
-      const gradId = "docking-horizon-arc-" + Math.random().toString(36).slice(2, 7);
-      container.innerHTML = `
+    const microStars = [
+      [118, 92, 1.05],
+      [216, 148, 0.85],
+      [336, 76, 1.15],
+      [642, 84, 1],
+      [758, 126, 0.9],
+      [848, 188, 1.1],
+      [812, 342, 0.85],
+      [872, 476, 1],
+      [734, 514, 1.15],
+      [612, 558, 0.85],
+      [352, 548, 1.05],
+      [224, 496, 0.9],
+      [112, 444, 1.1],
+      [154, 316, 0.8],
+      [86, 212, 0.95],
+      [696, 232, 0.85]
+    ].map(([x, y, r]) => `<circle class="warp-star" cx="${x}" cy="${y}" r="${r}"/>`).join("");
+    const dialOuterTicks = [];
+    for (let deg = 0; deg < 360; deg += 10) {
+      const rad = deg * Math.PI / 180;
+      const isCardinal = deg % 90 === 0;
+      const isMajor = deg % 30 === 0;
+      const r1 = 110;
+      const r2 = isCardinal ? 103.2 : isMajor ? 105.6 : 107.6;
+      const x1 = (140 + r1 * Math.cos(rad)).toFixed(2);
+      const y1 = (140 + r1 * Math.sin(rad)).toFixed(2);
+      const x2 = (140 + r2 * Math.cos(rad)).toFixed(2);
+      const y2 = (140 + r2 * Math.sin(rad)).toFixed(2);
+      const cls = isCardinal ? "dial-tick dial-tick--cardinal" : isMajor ? "dial-tick dial-tick--major" : "dial-tick";
+      dialOuterTicks.push(`<line class="${cls}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`);
+    }
+    const dialInnerNotches = [0, 90, 180, 270].map((deg) => {
+      const rad = deg * Math.PI / 180;
+      const x1 = (140 + 82 * Math.cos(rad)).toFixed(2);
+      const y1 = (140 + 82 * Math.sin(rad)).toFixed(2);
+      const x2 = (140 + 76.5 * Math.cos(rad)).toFixed(2);
+      const y2 = (140 + 76.5 * Math.sin(rad)).toFixed(2);
+      return `<line class="dial-tick dial-tick--cardinal" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
+    }).join("");
+    const dialInnerBeads = [45, 135, 225, 315].map((deg) => {
+      const rad = deg * Math.PI / 180;
+      const x = (140 + 82 * Math.cos(rad)).toFixed(2);
+      const y = (140 + 82 * Math.sin(rad)).toFixed(2);
+      return `<circle class="dial-bead" cx="${x}" cy="${y}" r="1.45"/>`;
+    }).join("");
+    const gradId = "docking-horizon-arc-" + Math.random().toString(36).slice(2, 7);
+    container.innerHTML = `
             <svg class="docking-warp" viewBox="0 0 960 640" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
                 <g class="docking-warp-field">
                     ${rays.join("")}
@@ -306,7 +279,83 @@
                     <p class="docking-status-text" data-docking-text>${initialStep}</p>
                 </div>
             </div>`;
+  }
+  function setDockingStep(container, stepIndex, label) {
+    if (!container) return;
+    const clamped = Math.max(0, Math.min(2, Number(stepIndex) || 0));
+    container.dataset.dockingStep = String(clamped);
+    for (const dot of container.querySelectorAll("[data-docking-step]")) {
+      const idx = Number(dot.dataset.dockingStep);
+      dot.dataset.state = idx < clamped ? "done" : idx === clamped ? "active" : "pending";
     }
+    const textEl = container.querySelector("[data-docking-text]");
+    if (textEl && label && textEl.textContent !== label) {
+      textEl.textContent = label;
+      if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        textEl.animate(
+          [
+            { opacity: 0.35, transform: "translateY(3px)" },
+            { opacity: 1, transform: "none" }
+          ],
+          { duration: 180, easing: "cubic-bezier(.22, 1, .36, 1)" }
+        );
+      }
+    }
+  }
+  function flowState(id, state, label) {
+    const target = document.getElementById(id);
+    if (!target) return;
+    target.textContent = label ?? "";
+    const item = target.closest("li");
+    if (item) item.dataset.state = state ?? "";
+  }
+  function createTopologyController() {
+    const topology = document.querySelector("[data-topology]");
+    const workspaceDiagram = topology?.dataset.topology === "workspace";
+    let syncTopologyVisibilityImpl = null;
+    function syncTopologyVisibility() {
+      if (syncTopologyVisibilityImpl) {
+        syncTopologyVisibilityImpl();
+        return;
+      }
+      if (!topology) return;
+      const hostHidden = document.documentElement.dataset.windowHidden === "true";
+      if (document.hidden || hostHidden || topology.closest("[hidden]")) {
+        topology.dataset.visible = "false";
+      }
+    }
+    const diagramWidth = workspaceDiagram ? 600 : 450;
+    const diagramHeight = workspaceDiagram ? 196 : 248;
+    function topologyNode(name, symbol, label, action) {
+      const tag = action ? "button" : "div";
+      const attributes = action ? ` type="button" title="${action}" aria-label="${label}，${action}"` : "";
+      const coords = WORKSPACE_NODES[name];
+      if (workspaceDiagram && coords) {
+        const side = name === "cloud" || name === "localModel" ? "right" : "left";
+        const position = ` style="--node-x:${(coords[0] / diagramWidth * 100).toFixed(4)}%;--node-y:${(coords[1] / diagramHeight * 100).toFixed(4)}%"`;
+        return `<${tag} class="topology-node topology-pill" data-node="${name}" data-side="${side}"${position}${attributes}>
+                <span class="topology-pill-icon" aria-hidden="true">${icon(symbol)}</span><span class="topology-pill-label">${label}</span></${tag}>`;
+      }
+      return `<${tag} class="topology-node" data-node="${name}"${attributes}>
+            <span class="topology-tile">${icon(symbol)}</span><span>${label}</span></${tag}>`;
+    }
+    function topologyWireBadge(name, badgeKind, symbol, label, action) {
+      const coords = WORKSPACE_NODES[name];
+      const position = workspaceDiagram && coords ? ` style="--node-x:${(coords[0] / diagramWidth * 100).toFixed(4)}%;--node-y:${(coords[1] / diagramHeight * 100).toFixed(4)}%"` : "";
+      return `<button type="button" class="topology-node topology-wire-badge" data-node="${name}" data-badge="${badgeKind}"${position} title="${action}" aria-label="${label}，${action}">
+            <span class="topology-wire-badge-icon" aria-hidden="true">${icon(symbol)}</span><span class="topology-wire-badge-label">${label}</span></button>`;
+    }
+    const routes = workspaceDiagram ? {
+      agent: "M134 48C199.5 48 199.5 84 265 84",
+      gateway: "M134 148C199.5 148 199.5 112 265 112",
+      cloud: "M335 84C400.5 84 400.5 48 466 48",
+      localModel: "M335 112C400.5 112 400.5 148 466 148"
+    } : {
+      cloud: "M70 66H104C140 66 117 104 155 104H225",
+      localModel: "M70 182H104C140 182 117 144 155 144H225",
+      agent: "M225 104H295C333 104 310 66 346 66H380",
+      bridge: "M225 144H295C333 144 310 182 346 182H380"
+    };
     if (topology) {
       const logoAttr = topology.dataset.logo ?? "";
       topology.innerHTML = `
@@ -315,7 +364,7 @@
                        <ellipse class="orbit orbit-outer" cx="225" cy="124" rx="112" ry="101"/>
                        <path class="topology-guides" d="M103 124H347M225 14V234"/>`}
                 ${Object.entries(routes).map(([name, coordinates]) => {
-        const ports = workspaceDiagram ? workspacePorts[name] : void 0;
+        const ports = workspaceDiagram ? WORKSPACE_PORTS[name] : void 0;
         const portDots = ports ? `<circle class="route-port route-port--end" cx="${ports[0][0]}" cy="${ports[0][1]}" r="2.2"/>
                         <circle class="route-port route-port--hub" cx="${ports[1][0]}" cy="${ports[1][1]}" r="2.2"/>` : "";
         return `
@@ -452,13 +501,15 @@
         if (wire && wire.dataset.state !== state) wire.dataset.state = state;
       }
     }
-    function flowState(id, state, label) {
-      const target = document.getElementById(id);
-      if (!target) return;
-      target.textContent = label ?? "";
-      const item = target.closest("li");
-      if (item) item.dataset.state = state ?? "";
-    }
+    return {
+      topologyState,
+      syncTopologyVisibility,
+      flowState
+    };
+  }
+
+  // visuals/charts.ts
+  function createChartsController() {
     const number = new Intl.NumberFormat("zh-CN");
     const size = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
     function bytes(value) {
@@ -916,30 +967,27 @@
       if (upIn) upIn.textContent = bytes(totals.upstreamIn);
       if (upOut) upOut.textContent = bytes(totals.upstreamOut);
     }
-    const STATE_SYMBOLS = {
-      online: "check",
-      pending: "clock",
-      paused: "pause",
-      offline: "stop",
-      idle: "idle"
+    return {
+      gatewayTraffic,
+      renderCharts
     };
-    function stateBadge(element, state, label) {
-      if (!element) return void 0;
-      const symbol = STATE_SYMBOLS[state];
-      element.dataset.state = state;
-      if (element.lastElementChild?.textContent === label && element.dataset.glyph === symbol) return element;
-      element.replaceChildren(Object.assign(document.createElement("span"), { textContent: label }));
-      if (symbol) setIcon(element, symbol);
-      return element;
-    }
-    function setPanelOpen(button, open) {
-      if (!(button instanceof HTMLElement)) return;
-      const panelId = button.getAttribute("aria-controls");
-      const panel = panelId ? document.getElementById(panelId) : null;
-      if (panel) panel.hidden = !open;
-      button.setAttribute("aria-expanded", String(open));
-      button.textContent = (open ? button.dataset.panelClose : button.dataset.panelLabel) ?? "";
-    }
+  }
+
+  // visuals/index.ts
+  function setPanelOpen(button, open) {
+    if (!(button instanceof HTMLElement)) return;
+    const panelId = button.getAttribute("aria-controls");
+    const panel = panelId ? document.getElementById(panelId) : null;
+    if (panel) panel.hidden = !open;
+    button.setAttribute("aria-expanded", String(open));
+    button.textContent = (open ? button.dataset.panelClose : button.dataset.panelLabel) ?? "";
+  }
+  function closeAllTooltips(except = null) {
+    document.querySelectorAll('[data-tooltip][data-tip-open="true"]').forEach((el) => {
+      if (el !== except) delete el.dataset.tipOpen;
+    });
+  }
+  function attachGlobalVisualEvents() {
     document.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
@@ -962,11 +1010,6 @@
       const close = target.closest("[data-close-dialog]");
       if (close) close.closest("dialog")?.close();
     });
-    function closeAllTooltips(except = null) {
-      document.querySelectorAll('[data-tooltip][data-tip-open="true"]').forEach((el) => {
-        if (el !== except) delete el.dataset.tipOpen;
-      });
-    }
     document.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : null;
       const tipTrigger = target?.closest("[data-tooltip]") ?? null;
@@ -1002,40 +1045,27 @@
         }
       }
     });
-    function setDockingStep(container, stepIndex, label) {
-      if (!container) return;
-      const clamped = Math.max(0, Math.min(2, Number(stepIndex) || 0));
-      container.dataset.dockingStep = String(clamped);
-      for (const dot of container.querySelectorAll("[data-docking-step]")) {
-        const idx = Number(dot.dataset.dockingStep);
-        dot.dataset.state = idx < clamped ? "done" : idx === clamped ? "active" : "pending";
-      }
-      const textEl = container.querySelector("[data-docking-text]");
-      if (textEl && label && textEl.textContent !== label) {
-        textEl.textContent = label;
-        if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-          textEl.animate(
-            [
-              { opacity: 0.35, transform: "translateY(3px)" },
-              { opacity: 1, transform: "none" }
-            ],
-            { duration: 180, easing: "cubic-bezier(.22, 1, .36, 1)" }
-          );
-        }
-      }
-    }
+  }
+  function initVisuals() {
+    hydrateIcons();
+    const topology = createTopologyController();
+    const charts = createChartsController();
+    attachGlobalVisualEvents();
     const visualsApi = {
       setPanelOpen,
       setIcon,
       stateBadge,
-      topologyState,
-      syncTopologyVisibility,
-      renderCharts,
-      flowState,
-      gatewayTraffic,
+      topologyState: topology.topologyState,
+      syncTopologyVisibility: topology.syncTopologyVisibility,
+      renderCharts: charts.renderCharts,
+      flowState: topology.flowState,
+      gatewayTraffic: charts.gatewayTraffic,
       renderDockingStage,
       setDockingStep
     };
     window.modelcatVisuals = visualsApi;
-  })();
+  }
+
+  // visuals.ts
+  initVisuals();
 })();
