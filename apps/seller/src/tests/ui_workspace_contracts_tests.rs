@@ -263,7 +263,18 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     let index_html = include_str!("../../web/index.html");
     let request_history_js = include_str!("../../web/request-history.js");
     let workspace_css = include_str!("../../web/workspace.css");
-    let embedded_terminal_rs = include_str!("../embedded_terminal.rs");
+    let embedded_terminal_rs = concat!(
+        include_str!("../embedded_terminal/mod.rs"),
+        include_str!("../embedded_terminal/types.rs"),
+        include_str!("../embedded_terminal/mode_state.rs"),
+        include_str!("../embedded_terminal/scrollback.rs"),
+        include_str!("../embedded_terminal/state_detect.rs"),
+        include_str!("../embedded_terminal/ansi.rs"),
+        include_str!("../embedded_terminal/session.rs"),
+        include_str!("../embedded_terminal/manager.rs"),
+        include_str!("../embedded_terminal/pty_command.rs"),
+        include_str!("../embedded_terminal/proxy.rs"),
+    );
     let control_rs = concat!(
         include_str!("../control/mod.rs"),
         include_str!("../control/accounts_api.rs"),

@@ -1,0 +1,59 @@
+//! Built-in multi-tab interactive PTY terminal manager (`portable-pty`).
+//!
+//! Spawns isolated interactive shells and managed ModelCat CLI sessions
+//! (`codex`, `claude`, `agy`) backed by real pseudo-terminals, maintaining a
+//! 512 KiB ring-buffer scrollback per session so switching views or reconnecting
+//! WebSockets immediately replays full terminal history.
+//!
+//! Security & hygiene invariants:
+//! - Strictly local loopback access; WebSocket upgrades verify loopback /
+//!   Tauri `Origin`, loopback `Host` (no reverse-proxy forwarding), and either
+//!   `Authorization: Bearer <control_token>` or a short-lived single-use ticket
+//!   bound to the target session ID.
+//! - Managed CLI executables MUST resolve to an absolute executable file in
+//!   trusted `PATH` directories (never relative to `cwd`, preventing untrusted
+//!   project repositories from shadowing `codex`/`claude`/`agy`).
+//! - Reuses `agy_launcher` launch-plan builders verbatim so CLI env/argv never
+//!   drifts from external terminal launches.
+//! - Never logs API keys or secret env values.
+//! - Explicit proxy fail-closed: requesting `proxy_enabled = true` without an
+//!   active local proxy URL is rejected with a clear error (never silently
+//!   spawns without proxy).
+//! - Always sets `NO_PROXY=127.0.0.1,localhost,::1` when proxy is enabled so
+//!   local ModelCat gateway calls never loop back through the proxy.
+//! - Terminates child process groups (`SIGHUP` -> `SIGTERM` -> `SIGKILL`)
+//!   independently of the writer lock and reaps every child cleanly on
+//!   `delete_session`, `shutdown_all`, and `Drop`.
+
+
+mod ansi;
+mod manager;
+mod mode_state;
+mod proxy;
+mod pty_command;
+mod scrollback;
+mod session;
+mod state_detect;
+mod types;
+
+#[cfg(test)]
+mod tests_agent_state;
+#[cfg(test)]
+mod tests_core;
+
+pub use ansi::strip_ansi_to_plain_text;
+pub use manager::{clamp_cols, clamp_rows, EmbeddedTerminalManager};
+#[cfg(test)]
+use mode_state::TerminalModeState;
+pub use proxy::{build_proxy_status, is_allowed_terminal_ws_origin, is_loopback_request_headers};
+pub use pty_command::{resolve_pty_command, CliToolStatus};
+pub(crate) use pty_command::detect_cli_tools;
+#[cfg(test)]
+use pty_command::resolve_pty_command_with_path;
+pub use session::{TerminalSession, TerminalSubscription};
+pub use state_detect::{is_active_working_line, is_blocked_prompt, sanitize_preview_line};
+pub use types::{
+    CreateTerminalSpec, LaunchTargetOverride, ResolvedPtyCommand, TerminalError, TerminalEvent,
+    TerminalProxyStatus, TerminalSessionSummary, TerminalStatus, TerminalToolKind, DEFAULT_COLS,
+    DEFAULT_ROWS, MAX_TERMINAL_SESSIONS, SCROLLBACK_CAPACITY_BYTES,
+};
