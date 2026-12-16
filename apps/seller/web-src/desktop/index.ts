@@ -22,6 +22,7 @@ import { initRemoteAccess, resetRemoteAccessCache } from './remote-access';
 import { initShortcuts } from './shortcuts';
 import { initSshHosts, refreshSshHosts } from './ssh-hosts';
 import { desktopState } from './state';
+import { initVmTools } from './tools';
 import {
     initUpdater,
     isHostPassiveUpdateChecked,
@@ -54,6 +55,7 @@ export function initDesktop(): void {
     initWorkspaceConfig();
     initUpdater();
     initSshHosts();
+    initVmTools();
 
     const tauriApi = window.__TAURI__;
     if (tauriApi?.core?.invoke) {

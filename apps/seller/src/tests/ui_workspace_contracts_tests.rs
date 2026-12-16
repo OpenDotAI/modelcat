@@ -15,6 +15,7 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
     );
 
     let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
     let navigation_js = include_str!("../../web/navigation.js");
     let vm_html = include_str!("../../web/vm.html");
     let desktop_js = include_str!("../../web/desktop.js");
@@ -48,6 +49,7 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
     ];
     let assets = [
         ("index.html", index_html),
+        ("workspace.js", workspace_js),
         ("navigation.js", navigation_js),
         ("vm.html", vm_html),
         ("desktop.js", desktop_js),
@@ -77,7 +79,9 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         "可用余额",
     ] {
         assert!(
-            index_html.contains(required) || navigation_js.contains(required),
+            index_html.contains(required)
+                || workspace_js.contains(required)
+                || navigation_js.contains(required),
             "personal client WebUI missing required capability text {required:?}"
         );
     }
@@ -261,6 +265,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     let vm_html = include_str!("../../web/vm.html");
     let desktop_js = include_str!("../../web/desktop.js");
     let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
     let request_history_js = include_str!("../../web/request-history.js");
     let workspace_css = include_str!("../../web/workspace.css");
     let embedded_terminal_rs = concat!(
@@ -460,11 +465,14 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "启动器 (#local) must not contain 客户端接入与模型调试"
     );
     assert!(
-        index_html.contains("window.modelcatOpenTrial = (trigger = null) => {\n    window.modelcatConnections.openTrial(trigger);"),
+        workspace_js.contains("window.modelcatOpenTrial = (trigger = null) => {")
+            && (workspace_js.contains("window.modelcatConnections?.openTrial(trigger);")
+                || workspace_js.contains("window.modelcatConnections.openTrial(trigger);")),
         "window.modelcatOpenTrial must open #model-trial-drawer directly without #local-test"
     );
     assert!(
-        index_html.contains("if (currentPage === 'models') maskLocalKey();"),
+        workspace_js.contains("if (currentPage === \"models\") maskLocalKey();")
+            || workspace_js.contains("if (currentPage === 'models') maskLocalKey();"),
         "leaving models tab must re-mask local gateway key"
     );
 
@@ -497,7 +505,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "workspace.css must style #host-egress-offline banner and #host-egress-start-btn"
     );
     assert!(
-        index_html.contains("!document.hidden && !workspaceHidden"),
+        workspace_js.contains("!document.hidden && !workspaceHidden"),
         "refreshActivity must pause polling while desktop guest iframe is hidden"
     );
     assert!(
@@ -512,6 +520,7 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     let vm_html = include_str!("../../web/vm.html");
     let desktop_js = include_str!("../../web/desktop.js");
     let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
     let terminal_js = include_str!("../../web/terminal.js");
     let workspace_css = include_str!("../../web/workspace.css");
 
@@ -519,7 +528,10 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     assert!(vm_html.contains("id=\"host-egress-title\">固定出口</h2>"));
     assert!(vm_html.contains("多台设备共用同一 IP，减少因地址变化触发的验证。"));
     assert!(index_html.contains("id=\"cat-egress-title\">固定出口</h2>"));
-    assert!(index_html.contains("多台设备共用同一 IP，减少因地址变化触发的验证。"));
+    assert!(
+        index_html.contains("多台设备共用同一 IP，减少因地址变化触发的验证。")
+            || workspace_js.contains("多台设备共用同一 IP，减少因地址变化触发的验证。")
+    );
     assert!(vm_html.contains("class=\"egress-kv-list\""));
     assert!(vm_html.contains("egress-action-btn"));
     assert!(!vm_html.contains("id=\"host-egress-proxy-note\""));
@@ -552,7 +564,7 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     assert!(request_history_js.contains("云端计费（按量计费）"));
 
     // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on top-level sidebar pages (including terminal)
-    assert!(index_html.contains("document.body.dataset.activePage = tab;"));
+    assert!(workspace_js.contains("document.body.dataset.activePage = tab;"));
     assert!(workspace_css.contains("body[data-active-page=\"terminal\"] > .workspace-main"));
     assert!(
         desktop_js.contains("SUBVIEW_RETURN_PAGES")
@@ -572,6 +584,7 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
     let vm_html = include_str!("../../web/vm.html");
     let desktop_js = include_str!("../../web/desktop.js");
     let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
     let launcher_js = include_str!("../../web/launcher.js");
 
     // 1. Software update card uses structured div#update-notes, native 立即更新 CTA, and zero innerHTML.
@@ -630,7 +643,7 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
         !idx_egress_head.contains("cat-egress-seat-check-btn"),
         "index.html egress header actions must only show 管理 ↗"
     );
-    assert!(index_html.contains("maybeAutoProbeCatEgress"));
+    assert!(workspace_js.contains("maybeAutoProbeCatEgress"));
 
     // 3. Launcher persists per-tool model selection & hydrates from /api/launcher/terminals + /api/launcher/preferences.
     assert!(launcher_js.contains("/api/launcher/preferences"));
@@ -654,13 +667,17 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
     assert!(desktop_js.contains("renderEgressMetaItems"));
     assert!(vm_html.contains("host-egress-traffic-row"));
     assert!(vm_html.contains("egress-kv-row--traffic"));
-    assert!(index_html.contains("probeCatRelayProfile(explicitGateway = '', { silent = false, fresh = false, preserveOnError = false } = {})"));
-    assert!(index_html.contains("isCatEgressPrewarmFresh"));
-    assert!(index_html.contains("backgroundPrewarm: true"));
-    assert!(index_html.contains("catEgressCheckFingerprint"));
-    assert!(index_html.contains("CAT_EGRESS_POLL_INTERVAL_MS = 30_000"));
-    assert!(index_html.contains("renderCatEgressTraffic"));
-    assert!(index_html.contains("renderCatEgressMetaItems"));
+    assert!(workspace_js.contains("function probeCatRelayProfile("));
+    assert!(workspace_js.contains("isCatEgressPrewarmFresh"));
+    assert!(workspace_js.contains("backgroundPrewarm: true"));
+    assert!(workspace_js.contains("catEgressCheckFingerprint"));
+    assert!(
+        workspace_js.contains("CAT_EGRESS_POLL_INTERVAL_MS = 30_000")
+            || workspace_js.contains("CAT_EGRESS_POLL_INTERVAL_MS = 3e4")
+            || workspace_js.contains("CAT_EGRESS_POLL_INTERVAL_MS = 30000")
+    );
+    assert!(workspace_js.contains("renderCatEgressTraffic"));
+    assert!(workspace_js.contains("renderCatEgressMetaItems"));
     assert!(index_html.contains("cat-egress-traffic-row"));
     assert!(index_html.contains("egress-kv-row--traffic"));
 
@@ -882,7 +899,7 @@ fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
     let desktop_js = include_str!("../../web/desktop.js");
     let connections_js = include_str!("../../web/connections.js");
     let terminal_js = include_str!("../../web/terminal.js");
-    let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
     let workspace_css = include_str!("../../web/workspace.css");
 
     // 1. Native desktop window emits desktop-window-visibility on focus, minimize/resize, hide, quit, and show
@@ -903,23 +920,26 @@ fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
         "desktop.js must listen for desktop-window-visibility, guard polls with isHostVisible(), and forward visibility to guest"
     );
 
-    // 3. Guest index.html handles visibility message and eliminates raw aggressive setInterval polling
+    // 3. Guest workspace.js handles visibility message and eliminates raw aggressive setInterval polling
     assert!(
-        index_html.contains("message?.type === 'visibility'")
-            && index_html.contains("syncWorkspaceHiddenState"),
-        "index.html must handle parent visibility messages and sync topology/timers immediately"
+        (workspace_js.contains("message?.type === \"visibility\"")
+            || workspace_js.contains("message?.type === 'visibility'"))
+            && workspace_js.contains("syncWorkspaceHiddenState"),
+        "workspace.js must handle parent visibility messages and sync topology/timers immediately"
     );
     assert!(
-        !index_html.contains("setInterval(refreshActivity, 500)")
-            && !index_html.contains("setInterval(refreshTraffic, 2000)")
-            && !index_html.contains("setInterval(() => { if (token && config) refresh().catch(() => {}); }, 10000)"),
-        "index.html must not use raw unconditional 500ms/2000ms/10000ms setInterval polling"
+        !workspace_js.contains("setInterval(refreshActivity, 500)")
+            && !workspace_js.contains("setInterval(refreshTraffic, 2000)")
+            && !workspace_js.contains("setInterval(() => { if (token && config) refresh().catch(() => {}); }, 10000)"),
+        "workspace.js must not use raw unconditional 500ms/2000ms/10000ms setInterval polling"
     );
     assert!(
-        index_html.contains("return busy ? 750 : 4000;")
-            && index_html.contains("return (activeRequests ?? 0) > 0 ? 2000 : 5000;")
-            && index_html.contains("!document.hidden && !workspaceHidden && token && config"),
-        "index.html must back off activity/traffic/status polling when idle and pause when hidden"
+        (workspace_js.contains("return busy ? 750 : 4000;")
+            || workspace_js.contains("return busy ? 750 : 4e3;"))
+            && (workspace_js.contains("return (activeRequests ?? 0) > 0 ? 2000 : 5000;")
+                || workspace_js.contains("return (activeRequests ?? 0) > 0 ? 2e3 : 5e3;"))
+            && workspace_js.contains("!document.hidden && !workspaceHidden && token && config"),
+        "workspace.js must back off activity/traffic/status polling when idle and pause when hidden"
     );
 
     // 4. CSS gates heavy stroke-dashoffset SVG repaints away from idle, keeps GPU-composited breath/orbit when visible, and stops all animations when hidden

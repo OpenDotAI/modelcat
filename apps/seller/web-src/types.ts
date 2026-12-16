@@ -58,7 +58,7 @@ export interface ModelcatVisuals {
   setPanelOpen(button: Element | null, open: boolean): void;
   setIcon(target: Element | null, name: string): void;
   stateBadge(element: HTMLElement | null, state: string, text: string): void;
-  topologyState(snapshot: NodeSnapshot | null | undefined, options?: Record<string, unknown>): void;
+  topologyState(snapshot: Record<string, unknown> | NodeSnapshot | null | undefined, options?: Record<string, unknown>): void;
   syncTopologyVisibility?(): void;
   renderCharts(snapshot: NodeSnapshot | null | undefined): void;
   flowState(id: string, state?: string, label?: string): void;
@@ -209,6 +209,9 @@ export interface NodeSnapshot {
 }
 
 export interface HistoryCallbacks {
+  getCatSummary?: () => CatAccountSummary | null | undefined;
+  getCatGatewayBase?: () => string | null | undefined;
+  openWalletSettings?: () => void;
   openCatWallet?: () => void;
   openCatSettings?: () => void;
   openModels?: () => void;
@@ -226,8 +229,8 @@ export interface ModelcatHistory {
 }
 
 export interface ConnectionsCallbacks {
-  openCatRelaySettings?: () => void;
-  onCatRelayConfigChanged?: () => void;
+  openCatRelaySettings?: (section?: string) => void;
+  onCatRelayConfigChanged?: (detail?: { kind?: string } | null) => void;
 }
 
 export interface ModelcatConnections {
@@ -565,7 +568,7 @@ declare global {
     __TAURI__?: TauriApi;
     MODELCAT_BASE_PATH?: string;
     modelcatApiUrl?: (path: string) => string;
-    modelcatApplyTheme?: (theme: string, mode: string) => void;
+    modelcatApplyTheme?: (theme?: string | null, mode?: string | null) => void;
     modelcatChooseProjectDir?: (initialDir?: string) => Promise<string | null>;
     modelcatConnections?: ModelcatConnections;
     modelcatDrawer?: (

@@ -105,6 +105,15 @@ pub(super) fn public_routes() -> Router<Arc<App>> {
             }),
         )
         .route(
+            "/workspace.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../web/workspace.js"),
+                )
+            }),
+        )
+        .route(
             "/vendor/xterm/xterm.js",
             get(|| async {
                 (

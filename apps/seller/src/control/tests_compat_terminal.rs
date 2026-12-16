@@ -19,9 +19,10 @@ fn embedded_terminal_routes_enforce_auth_origin_proxy_fail_closed_and_live_ws() 
                 std::fs::create_dir_all(&project_dir).unwrap();
                 let r = router(Arc::clone(&app));
 
-                // 1) Vendored xterm.js assets + terminal.js served offline with 200 OK.
+                // 1) Vendored xterm.js assets + terminal.js + workspace.js served offline with 200 OK.
                 for asset in [
                     "/terminal.js",
+                    "/workspace.js",
                     "/vendor/xterm/xterm.js",
                     "/vendor/xterm/xterm.css",
                     "/vendor/xterm/addon-fit.js",

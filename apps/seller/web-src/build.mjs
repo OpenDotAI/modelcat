@@ -18,6 +18,7 @@ const ENTRYPOINTS = [
   'terminal',
   'visuals',
   'vm-monitor',
+  'workspace',
 ];
 
 const STYLE_PARTIALS = [

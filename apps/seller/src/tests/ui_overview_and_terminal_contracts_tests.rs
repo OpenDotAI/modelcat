@@ -1,6 +1,7 @@
 #[test]
 fn overview_topology_is_simplified_and_free_of_middle_dots() {
     let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
     let visuals_js = include_str!("../../web/visuals.js");
     let workspace_css = include_str!("../../web/workspace.css");
 
@@ -57,10 +58,12 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
         "workspace.css must style the clean macOS 2->1->2 topology with consistent inline wire badges and uniform pills without heavy skeuomorphic dock/lip/grid chrome"
     );
     assert!(
-        index_html.contains("node.dataset.node === 'gateway' || node.dataset.node === 'remoteBadge'")
-            && index_html.contains("node.dataset.node === 'egress'")
-            && index_html.contains("openEgressPage();"),
-        "index.html must route clicks on gateway pill, remoteBadge, and egress wire badge to remote access and fixed egress pages"
+        (workspace_js.contains("node.dataset.node === \"gateway\" || node.dataset.node === \"remoteBadge\"")
+            || workspace_js.contains("node.dataset.node === 'gateway' || node.dataset.node === 'remoteBadge'"))
+            && (workspace_js.contains("node.dataset.node === \"egress\"")
+                || workspace_js.contains("node.dataset.node === 'egress'"))
+            && workspace_js.contains("openEgressPage();"),
+        "workspace.js must route clicks on gateway pill, remoteBadge, and egress wire badge to remote access and fixed egress pages"
     );
 
     // 1b. Connections edit drawer & diagnostics UX polish
@@ -104,19 +107,21 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
         "overview HTML must use clean spacing/punctuation instead of middle dots"
     );
 
-    let strip_start = index_html
+    let strip_start = workspace_js
         .find("function renderOverviewStatusStrip(s, nodeRunning)")
-        .expect("renderOverviewStatusStrip must exist");
-    let strip_end = index_html
+        .expect("renderOverviewStatusStrip must exist in workspace.js");
+    let strip_end = workspace_js
         .find("function renderWorkspaceRuntime()")
-        .expect("renderWorkspaceRuntime must follow renderOverviewStatusStrip");
-    let strip_js = &index_html[strip_start..strip_end];
+        .expect("renderWorkspaceRuntime must follow renderOverviewStatusStrip in workspace.js");
+    let strip_js = &workspace_js[strip_start..strip_end];
     assert!(
         !strip_js.contains('·'),
         "renderOverviewStatusStrip must not emit decorative · middle dots"
     );
     assert!(
-        !index_html.contains("'远程访问 · '"),
+        !index_html.contains("'远程访问 · '")
+            && !workspace_js.contains("'远程访问 · '")
+            && !workspace_js.contains("\"远程访问 · \""),
         "overview header badge must not contain decorative · middle dots"
     );
 }
@@ -124,6 +129,7 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
 #[test]
 fn overview_plan_a_consolidates_into_two_cards_with_four_column_strip() {
     let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
     let workspace_css = include_str!("../../web/workspace.css");
 
     let overview_start = index_html
@@ -163,13 +169,13 @@ fn overview_plan_a_consolidates_into_two_cards_with_four_column_strip() {
     );
 
     // 4. Col 1 shows N 个来源 / 已启用 M 个 (never model count); Col 4 shows integer 0 when idle and — only when null
-    let strip_start = index_html
+    let strip_start = workspace_js
         .find("function renderOverviewStatusStrip(s, nodeRunning)")
-        .expect("renderOverviewStatusStrip must exist");
-    let strip_end = index_html
+        .expect("renderOverviewStatusStrip must exist in workspace.js");
+    let strip_end = workspace_js
         .find("function renderWorkspaceRuntime()")
-        .expect("renderWorkspaceRuntime must follow renderOverviewStatusStrip");
-    let strip_js = &index_html[strip_start..strip_end];
+        .expect("renderWorkspaceRuntime must follow renderOverviewStatusStrip in workspace.js");
+    let strip_js = &workspace_js[strip_start..strip_end];
     assert!(
         strip_js.contains("`${conns.length} 个来源`")
             && strip_js.contains("`已启用 ${enabledConns.length} 个`")
@@ -309,6 +315,7 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
 #[test]
 fn model_sources_ia_and_local_client_connect_drawer_contract() {
     let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
     let vm_html = include_str!("../../web/vm.html");
     let navigation_js = include_str!("../../web/navigation.js");
     let desktop_js = include_str!("../../web/desktop.js");
@@ -329,6 +336,7 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
     for (asset_name, content) in [
         ("vm.html", vm_html),
         ("index.html", index_html),
+        ("workspace.js", workspace_js),
         ("navigation.js", navigation_js),
         ("desktop.js", desktop_js),
         ("launcher.js", launcher_js),
@@ -367,18 +375,18 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
     assert!(
         desktop_js.contains("解绑将关闭远程访问")
             && desktop_js.contains("已连接")
-            && index_html.contains("已映射 ${bridgeConnCount} 个来源")
-            && index_html.contains("尚未映射来源"),
-        "desktop.js and index.html must use 解绑, 已连接, 已映射 N 个来源, and 尚未映射来源"
+            && workspace_js.contains("已映射 ${bridgeConnCount} 个来源")
+            && workspace_js.contains("尚未映射来源"),
+        "desktop.js and workspace.js must use 解绑, 已连接, 已映射 N 个来源, and 尚未映射来源"
     );
     assert!(
         index_html.contains("aria-label=\"模型来源\"")
             && !index_html.contains("aria-label=\"连接配置\"")
-            && index_html.contains("`${conns.length} 个来源`")
-            && index_html.contains("`已启用 ${enabledConns.length} 个`")
-            && index_html.contains("已全部停用")
-            && index_html.contains("尚未添加"),
-        "index.html must use 模型来源 aria-label and consistent Overview KPI metric formula"
+            && workspace_js.contains("`${conns.length} 个来源`")
+            && workspace_js.contains("`已启用 ${enabledConns.length} 个`")
+            && workspace_js.contains("已全部停用")
+            && workspace_js.contains("尚未添加"),
+        "index.html and workspace.js must use 模型来源 aria-label and consistent Overview KPI metric formula"
     );
 
     // 2. Plan A: permanent bottom card removed; top 接入客户端 + #local-client-connect-drawer added; API Key tab preserved
@@ -455,6 +463,7 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
 
     for (asset_name, content) in [
         ("index.html", index_html),
+        ("workspace.js", workspace_js),
         ("vm.html", vm_html),
         ("oauth-callback.html", oauth_callback_html),
         ("navigation.js", navigation_js),
@@ -528,6 +537,7 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
 #[test]
 fn launcher_searchable_model_picker_filters_utility_models_and_deduplicates_groups() {
     let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
     let launcher_js = include_str!("../../web/launcher.js");
     let connections_js = include_str!("../../web/connections.js");
     let workspace_css = include_str!("../../web/workspace.css");
@@ -541,14 +551,14 @@ fn launcher_searchable_model_picker_filters_utility_models_and_deduplicates_grou
             && index_html.contains("id=\"launcher-model-panel\"")
             && index_html.contains("id=\"launcher-model-search\"")
             && index_html.contains("id=\"launcher-model-results\"")
-            && index_html.contains("window.modelcatLauncher?.onHide?.()"),
-        "index.html must mount the searchable #launcher-model-picker alongside hidden #launcher-model and call onHide()"
+            && workspace_js.contains("window.modelcatLauncher?.onHide?.()"),
+        "index.html and workspace.js must mount the searchable #launcher-model-picker alongside hidden #launcher-model and call onHide()"
     );
 
     // 2. Non-chat & IDE-internal utility models are filtered in both Launcher and Trial/Client-Connect pickers
     assert!(
-        index_html.contains("window.modelcatNonChatFilters = s.non_chat_filters ?? null;"),
-        "index.html must propagate CAT SSOT non_chat_filters onto window.modelcatNonChatFilters before syncing pickers"
+        workspace_js.contains("window.modelcatNonChatFilters = s.non_chat_filters ?? null;"),
+        "workspace.js must propagate CAT SSOT non_chat_filters onto window.modelcatNonChatFilters before syncing pickers"
     );
     for (name, js) in [("launcher.js", launcher_js), ("connections.js", connections_js)] {
         assert!(
@@ -652,7 +662,7 @@ fn desktop_smart_cmd_w_close_shortcut_invariants() {
     let desktop_rs = include_str!("../desktop.rs");
     let desktop_js = include_str!("../../web/desktop.js");
     let terminal_js = include_str!("../../web/terminal.js");
-    let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
 
     // 1. Native desktop menu replaces default CloseWindow with desktop-close and exposes hide_main_window
     for expected in [
@@ -683,12 +693,12 @@ fn desktop_smart_cmd_w_close_shortcut_invariants() {
         );
     }
 
-    // 3. Guest index.html forwards shortcut-close-terminal to modelcatTerminal.closeFocusedSession
+    // 3. Guest workspace.js forwards shortcut-close-terminal to modelcatTerminal.closeFocusedSession
     assert!(
-        index_html.contains("shortcut-close-terminal")
-            && index_html.contains("shortcut-close-terminal-result")
-            && index_html.contains("closeFocusedSession"),
-        "index.html must bridge shortcut-close-terminal to modelcatTerminal.closeFocusedSession"
+        workspace_js.contains("shortcut-close-terminal")
+            && workspace_js.contains("shortcut-close-terminal-result")
+            && workspace_js.contains("closeFocusedSession"),
+        "workspace.js must bridge shortcut-close-terminal to modelcatTerminal.closeFocusedSession"
     );
 
     // 4. Terminal exposes closeFocusedSession with dedup guard and zero middle dots
@@ -987,7 +997,7 @@ fn terminal_agent_semantic_states_rollup_toast_and_jump_palette_invariants() {
 #[test]
 fn terminal_sticky_selection_right_edge_fit_and_custom_shortcuts_invariants() {
     let vm_html = include_str!("../../web/vm.html");
-    let index_html = include_str!("../../web/index.html");
+    let workspace_js = include_str!("../../web/workspace.js");
     let desktop_js = include_str!("../../web/desktop.js");
     let terminal_js = include_str!("../../web/terminal.js");
     let workspace_css = include_str!("../../web/workspace.css");
@@ -1015,8 +1025,8 @@ fn terminal_sticky_selection_right_edge_fit_and_custom_shortcuts_invariants() {
         "shortcut-action",
     ] {
         assert!(
-            index_html.contains(marker),
-            "index.html must handle host message {marker:?}"
+            workspace_js.contains(marker),
+            "workspace.js must handle host message {marker:?}"
         );
         assert!(
             desktop_js.contains(marker),
