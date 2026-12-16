@@ -96,6 +96,8 @@ export interface GuestMessage {
     section?: string;
     action?: string;
     handled?: boolean;
+    stage?: number;
+    reason?: string;
     [key: string]: unknown;
 }
 

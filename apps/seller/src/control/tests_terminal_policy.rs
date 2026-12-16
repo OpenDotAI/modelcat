@@ -761,3 +761,278 @@ fn local_router_accepts_multi_image_payload_above_8mib() {
         });
     });
 }
+
+#[test]
+fn terminal_ime_trace_endpoint_enforces_auth_boundary_cap_and_zero_pii() {
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("terminal-ime-trace", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = App::open_for_mode(false).await.unwrap();
+            let token = app.token.clone();
+            let r = router(app.clone());
+
+            // 1) Unauthenticated GET / POST / DELETE -> 401
+            for (method, body) in [
+                ("GET", String::new()),
+                ("POST", json!({ "reason": "manual", "entries": [] }).to_string()),
+                ("DELETE", String::new()),
+            ] {
+                let resp = r
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(method)
+                            .uri("/api/terminal/ime-trace")
+                            .header("host", "127.0.0.1:19701")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} must require Bearer auth");
+            }
+
+            // 2) Non-loopback Host header -> 403 Forbidden
+            let non_loopback = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "example.com:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(non_loopback.status(), StatusCode::FORBIDDEN);
+
+            // 3) Reject unknown fields (`deny_unknown_fields` prevents raw text smuggling)
+            let unknown_field = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "reason": "manual",
+                                "raw_text": "secret password",
+                                "entries": []
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                unknown_field.status() == StatusCode::UNPROCESSABLE_ENTITY
+                    || unknown_field.status() == StatusCode::BAD_REQUEST,
+                "unknown field must be rejected, got {}",
+                unknown_field.status()
+            );
+
+            let unknown_entry_field = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "reason": "manual",
+                                "entries": [{
+                                    "t": 100,
+                                    "ev": "keydown",
+                                    "kc": 65,
+                                    "data": "secret"
+                                }]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                unknown_entry_field.status() == StatusCode::UNPROCESSABLE_ENTITY
+                    || unknown_entry_field.status() == StatusCode::BAD_REQUEST,
+                "unknown entry field must be rejected, got {}",
+                unknown_entry_field.status()
+            );
+
+            // 4) POST >200 entries with printable ASCII keyCodes & unallowlisted strings:
+            //    verifies 200-entry cap, kc normalization (65 -> 1, structural preserved), and strict allowlist.
+            let mut entries = Vec::new();
+            for i in 0..230u64 {
+                let kc = match i {
+                    225 => 13,
+                    226 => 16,
+                    227 => 20,
+                    228 => 32,
+                    229 => 229,
+                    _ => 65, // printable ASCII 'A' -> MUST be normalized to 1
+                };
+                entries.push(json!({
+                    "t": i,
+                    "ev": if i == 220 { "injected-user-text" } else { "keydown" },
+                    "kc": kc,
+                    "kind": if i == 221 { "secret-word" } else { "print" },
+                    "it": if i == 222 { "secret-input" } else { "insertText" },
+                    "len": 1,
+                    "taLen": 0,
+                    "flags": 3,
+                    "action": if i == 223 { "leaked-action" } else { "dead-key" }
+                }));
+            }
+            let post_resp = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "reason": "dead-keydown-streak-s1",
+                                "snapshot": {
+                                    "hasFocus": true,
+                                    "activeIsTa": true,
+                                    "taLen": 0,
+                                    "isTextareaComposing": false,
+                                    "isXtermComposing": false,
+                                    "isXtermSending": false,
+                                    "hasVisiblePreedit": false,
+                                    "deadStreak": 2,
+                                    "recoveryAttempts": 1,
+                                    "lastRecoveryStage": 9
+                                },
+                                "entries": entries
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(post_resp.status(), StatusCode::OK);
+
+            // 5) GET returns Cache-Control: no-store, exactly 200 sanitized entries, clamped stage
+            let get_resp = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(get_resp.status(), StatusCode::OK);
+            assert_eq!(
+                get_resp
+                    .headers()
+                    .get("cache-control")
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            let body_bytes = axum::body::to_bytes(get_resp.into_body(), 128_000)
+                .await
+                .unwrap();
+            let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
+            for forbidden in ["injected-user-text", "secret-word", "secret-input", "leaked-action"] {
+                assert!(!body_str.contains(forbidden), "allowlist leaked {forbidden}");
+            }
+            let val: Value = serde_json::from_str(&body_str).unwrap();
+            assert_eq!(val["ok"], true);
+            assert!(val["updated_at_ms"].as_u64().is_some());
+            assert_eq!(val["snapshot"]["lastRecoveryStage"], 2);
+            let stored = val["entries"].as_array().unwrap();
+            assert_eq!(stored.len(), 200);
+            // First retained entry is t=30 (230 - 200), kc 65 normalized to 1
+            assert_eq!(stored[0]["t"], 30);
+            assert_eq!(stored[0]["kc"], 1);
+            // Last 5 entries preserve structural keyCodes 13, 16, 20, 32, 229
+            assert_eq!(stored[195]["kc"], 13);
+            assert_eq!(stored[196]["kc"], 16);
+            assert_eq!(stored[197]["kc"], 20);
+            assert_eq!(stored[198]["kc"], 32);
+            assert_eq!(stored[199]["kc"], 229);
+
+            // 6) Oversized >64 KiB body -> 413 Payload Too Large
+            let oversized = format!(
+                r#"{{"reason":"manual","entries":[{{"t":1,"ev":"{}"}}]}}"#,
+                "a".repeat(70 * 1024)
+            );
+            let big_resp = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(oversized))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+            // 7) DELETE clears store cleanly
+            let del_resp = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(del_resp.status(), StatusCode::OK);
+
+            let after_del = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let after_val: Value = serde_json::from_slice(
+                &axum::body::to_bytes(after_del.into_body(), 16_384)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(after_val["updated_at_ms"].is_null());
+            assert!(after_val["snapshot"].is_null());
+            assert_eq!(after_val["entries"].as_array().unwrap().len(), 0);
+        });
+    });
+}

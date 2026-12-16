@@ -151,6 +151,13 @@ pub fn router(app: Arc<AppState>) -> Router {
             post(terminal_clipboard::terminal_clipboard_image)
                 .layer(axum::extract::DefaultBodyLimit::max(24 << 20)),
         )
+        .route(
+            "/api/terminal/ime-trace",
+            get(terminal_api::terminal_ime_trace_get)
+                .post(terminal_api::terminal_ime_trace_post)
+                .delete(terminal_api::terminal_ime_trace_delete)
+                .layer(axum::extract::DefaultBodyLimit::max(64 << 10)),
+        )
         .route("/api/inference/test", post(conns::trial))
         .route("/api/config", get(status::config).post(status::save_config))
         .route("/api/warmup/run", post(status::run_warmup))

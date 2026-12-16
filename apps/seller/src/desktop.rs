@@ -241,6 +241,51 @@ fn handle_stop_workspace(app: &tauri::AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
+extern "C" {
+    fn modelcat_reset_ime_context(cycle_responder: bool);
+}
+
+static LAST_IME_RESET_AT: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+const IME_RESET_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[tauri::command]
+async fn host_reset_ime_context(
+    window: tauri::WebviewWindow,
+    cycle_responder: bool,
+) -> std::result::Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口重置输入法上下文".into());
+    }
+    {
+        let mut last = LAST_IME_RESET_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if last.is_some_and(|prev| now.duration_since(prev) < IME_RESET_MIN_INTERVAL) {
+            return Ok(());
+        }
+        *last = Some(now);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        window
+            .run_on_main_thread(move || {
+                unsafe { modelcat_reset_ime_context(cycle_responder) };
+                let _ = tx.send(());
+            })
+            .map_err(|e| format!("无法在主线程重置输入法上下文：{e}"))?;
+        let _ = rx.await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cycle_responder;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn install_quit_shortcut(app: &tauri::AppHandle) {
     static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
     extern "C" fn quit() {
@@ -1238,6 +1283,7 @@ pub fn run() -> Result<()> {
             host_update_check,
             host_update_apply,
             host_open_external_url,
+            host_reset_ime_context,
             choose_project_directory,
             vm::vm_default_directory,
             vm::vm_workspace_directory,

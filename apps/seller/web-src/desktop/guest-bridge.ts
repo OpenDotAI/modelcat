@@ -462,6 +462,19 @@ export function initGuestBridge(): void {
             if (usesGuest(getCurrentPage()) && getCurrentPage() === 'terminal' && !desktopState.sshMenuOpen && !document.querySelector('dialog[open]')) {
                 focusGuestFrame();
             }
+        } else if (desktopState.guestReady && message?.type === 'reset-ime-context') {
+            if (usesGuest(getCurrentPage()) && getCurrentPage() === 'terminal' && !desktopState.sshMenuOpen && !document.querySelector('dialog[open]')) {
+                const cycleResponder = message.stage === 2;
+                void invoke('host_reset_ime_context', { cycleResponder })
+                    .catch(() => {})
+                    .finally(() => {
+                        focusGuestFrame(() => {
+                            if (desktopState.guestReady && getCurrentPage() === 'terminal' && !desktopState.sshMenuOpen && !document.querySelector('dialog[open]')) {
+                                sendToGuest({ type: 'focus', page: 'terminal' });
+                            }
+                        });
+                    });
+            }
         } else if (desktopState.guestReady && message?.type === 'arrival-visible') {
             desktopState.workspaceArrival?.cleanup();
         } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'page-ready' && message.page === getCurrentPage()) {

@@ -146,3 +146,47 @@ bool modelcat_quit_authorization(int pid) {
         return [app terminate];
     }
 }
+
+void modelcat_reset_ime_context(bool cycle_responder) {
+    if (![NSThread isMainThread]) {
+        return;
+    }
+    @autoreleasepool {
+        NSWindow *win = NSApp.keyWindow ?: NSApp.mainWindow;
+        NSResponder *fr = win ? win.firstResponder : nil;
+        NSTextInputContext *ctx = [NSTextInputContext currentInputContext];
+        if (!ctx && [fr isKindOfClass:[NSView class]]) {
+            ctx = [(NSView *)fr inputContext];
+        }
+        if (ctx) {
+            [ctx discardMarkedText];
+            [ctx deactivate];
+            [ctx activate];
+        }
+        if (cycle_responder && win && fr) {
+            __weak NSWindow *weakWin = win;
+            __weak NSResponder *weakFr = fr;
+            [win makeFirstResponder:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    NSWindow *strongWin = weakWin;
+                    NSResponder *strongFr = weakFr;
+                    if (!strongWin || !strongFr || !strongWin.isVisible) {
+                        return;
+                    }
+                    if ([strongFr isKindOfClass:[NSView class]] && [(NSView *)strongFr window] != strongWin) {
+                        return;
+                    }
+                    [strongWin makeFirstResponder:strongFr];
+                    NSTextInputContext *reCtx = [NSTextInputContext currentInputContext];
+                    if (!reCtx && [strongFr isKindOfClass:[NSView class]]) {
+                        reCtx = [(NSView *)strongFr inputContext];
+                    }
+                    if (reCtx) {
+                        [reCtx activate];
+                    }
+                }
+            });
+        }
+    }
+}

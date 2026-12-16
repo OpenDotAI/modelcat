@@ -3993,6 +3993,528 @@
     };
   }
 
+  // terminal/ime.ts
+  var POST_CE_ECHO_WINDOW_MS = 40;
+  var POST_CE_CONFIRM_VETO_MS = 25;
+  var POST_CE_TRIM_MS = 20;
+  var POST_CE_DEAD_KEY_GRACE_MS = 40;
+  var XTERM_KEY_DEDUP_MS = 20;
+  var XTERM_KEY_RECORD_MS = 25;
+  var DEAD_KEY_CHECK_MS = 45;
+  var RECOVERY_COOLDOWN_MS = 1500;
+  var STAGE2_ESCALATION_WINDOW_MS = 6e3;
+  var TRACE_UPLOAD_DEBOUNCE_MS = 500;
+  var MAX_TRACE_ENTRIES = 200;
+  var PRINTABLE_CODE_RE = /^(?:Key[A-Z]|Digit[0-9]|Space|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Backquote|Comma|Period|Slash|IntlBackslash)$/;
+  var BARE_MOD_KEYS = /* @__PURE__ */ new Set(["Shift", "Control", "Alt", "Meta"]);
+  var BARE_MOD_CODES = /* @__PURE__ */ new Set([16, 17, 18, 91, 93]);
+  var STRUCTURAL_KEY_CODES = /* @__PURE__ */ new Set([0, 13, 16, 20, 32, 229]);
+  var traceRing = [];
+  var traceInstalled = false;
+  var registeredFlushHandler = null;
+  function dumpImeTrace() {
+    return traceRing.slice();
+  }
+  function registerImeTraceFlushHandler(handler) {
+    registeredFlushHandler = handler;
+    ensureTraceGlobal();
+  }
+  function sanitizeKeyCode(kc) {
+    const code = typeof kc === "number" && Number.isFinite(kc) ? Math.trunc(kc) : 0;
+    return STRUCTURAL_KEY_CODES.has(code) ? code : 1;
+  }
+  function ensureTraceGlobal() {
+    if (traceInstalled || typeof window === "undefined") return;
+    traceInstalled = true;
+    window.__modelcatImeTrace = {
+      dump: () => traceRing.slice(),
+      clear: () => {
+        traceRing.length = 0;
+      },
+      flush: (reason) => registeredFlushHandler?.(reason || "manual")
+    };
+  }
+  function getCore(term) {
+    return term._core ?? null;
+  }
+  function getCompositionHelper(term) {
+    return getCore(term)?._compositionHelper ?? null;
+  }
+  function isBareModifierEvent(ev) {
+    return BARE_MOD_KEYS.has(ev.key) || BARE_MOD_CODES.has(ev.keyCode);
+  }
+  function isShiftKeyEvent(ev) {
+    return ev.key === "Shift" || ev.keyCode === 16 || ev.code === "ShiftLeft" || ev.code === "ShiftRight";
+  }
+  function isCapsLockEvent(ev) {
+    return ev.keyCode === 20 || ev.key === "CapsLock" || ev.code === "CapsLock";
+  }
+  function isUnmodifiedSpace(ev) {
+    return (ev.key === " " || ev.code === "Space" || ev.keyCode === 32) && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey;
+  }
+  function isUnmodifiedEnter(ev) {
+    return (ev.key === "Enter" || ev.code === "Enter" || ev.code === "NumpadEnter" || ev.keyCode === 13) && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey;
+  }
+  function isPrintableKeyEvent(ev) {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || isBareModifierEvent(ev) || isCapsLockEvent(ev)) return false;
+    if (ev.key === "Dead") return false;
+    if (ev.key && ev.key.length === 1 && ev.key !== "Process" && ev.key !== "Unidentified") return true;
+    return Boolean(ev.code && PRINTABLE_CODE_RE.test(ev.code));
+  }
+  function classifyKeyKind(ev) {
+    if (isUnmodifiedSpace(ev)) return "space";
+    if (isUnmodifiedEnter(ev)) return "enter";
+    if (isCapsLockEvent(ev)) return "caps";
+    if (isBareModifierEvent(ev)) return "mod";
+    if (ev.keyCode === 229) return "ime229";
+    if (isPrintableKeyEvent(ev)) return "print";
+    return ev.ctrlKey || ev.metaKey || ev.altKey ? "shortcut" : "other";
+  }
+  function attachTerminalImeController(opts) {
+    const {
+      term,
+      paneInnerEl,
+      isDisposed,
+      sendInput,
+      requestGuestFrameFocus,
+      requestNativeImeReset,
+      uploadImeTrace
+    } = opts;
+    const ta = term.textarea ?? paneInnerEl.querySelector("textarea.xterm-helper-textarea");
+    const abortController = new AbortController();
+    const { signal } = abortController;
+    ensureTraceGlobal();
+    let dataSeq = 0;
+    let emittedSeq = 0;
+    let inputSeq = 0;
+    let compSeq = 0;
+    let isTextareaComposing = false;
+    let compositionJustEndedInTask = false;
+    let suppressNextConfirmKeyAfterCe = false;
+    let lastCommittedText = "";
+    let taValueBeforeComposition = "";
+    let lastPreeditText = "";
+    let lastCompositionEventAt = 0;
+    let lastCompositionEndAt = 0;
+    let lastShiftKeyAt = 0;
+    let lastPostCeVetoKeydownAt = 0;
+    let lastKeydownAt = 0;
+    let lastKeydownKeyCode = 0;
+    let lastDirectEmitAt = 0;
+    let lastXtermKeyEmission = null;
+    let deadKeydownStreak = 0;
+    let lastRecoveryAt = -RECOVERY_COOLDOWN_MS;
+    let lastRecoveryStage = 0;
+    let recoveryAttempts = 0;
+    let ceTaskResetTimer = 0;
+    let confirmKeyTimer = 0;
+    let postCeTrimTimer = 0;
+    let asyncRefocusTimer = 0;
+    let traceUploadTimer = 0;
+    let pendingUploadReason = "auto";
+    const pendingTimers = /* @__PURE__ */ new Set();
+    const isXtermComposing = () => {
+      const helper = getCompositionHelper(term);
+      return Boolean(helper?._isComposing || helper?.isComposing);
+    };
+    const isXtermSendingComposition = () => Boolean(getCompositionHelper(term)?._isSendingComposition);
+    function hasVisiblePreedit() {
+      const helperView = getCompositionHelper(term)?._compositionView;
+      const view = helperView?.classList.contains("active") ? helperView : paneInnerEl.querySelector(".composition-view.active");
+      return Boolean(view && (view.textContent ?? "").trim().length > 0);
+    }
+    function getSnapshot() {
+      return {
+        hasFocus: document.hasFocus(),
+        activeIsTa: Boolean(ta && document.activeElement === ta),
+        taLen: ta ? ta.value.length : 0,
+        isTextareaComposing,
+        isXtermComposing: isXtermComposing(),
+        isXtermSending: isXtermSendingComposition(),
+        hasVisiblePreedit: hasVisiblePreedit(),
+        deadStreak: deadKeydownStreak,
+        recoveryAttempts,
+        lastRecoveryStage
+      };
+    }
+    function flushTrace(reason = "manual") {
+      if (!uploadImeTrace) return;
+      window.clearTimeout(traceUploadTimer);
+      traceUploadTimer = 0;
+      uploadImeTrace({
+        reason,
+        snapshot: getSnapshot(),
+        entries: traceRing.slice()
+      });
+    }
+    function scheduleTraceUpload(reason) {
+      if (!uploadImeTrace || isDisposed()) return;
+      pendingUploadReason = reason;
+      window.clearTimeout(traceUploadTimer);
+      traceUploadTimer = window.setTimeout(() => {
+        traceUploadTimer = 0;
+        if (isDisposed()) return;
+        uploadImeTrace({
+          reason: pendingUploadReason,
+          snapshot: getSnapshot(),
+          entries: traceRing.slice()
+        });
+      }, TRACE_UPLOAD_DEBOUNCE_MS);
+    }
+    function trace(action, evName, info) {
+      const core = getCore(term);
+      const flags = (info?.evComposing ? 1 : 0) | (isTextareaComposing ? 2 : 0) | (isXtermComposing() ? 4 : 0) | (isXtermSendingComposition() ? 8 : 0) | (compositionJustEndedInTask ? 16 : 0) | (suppressNextConfirmKeyAfterCe ? 32 : 0) | (core?._keyDownSeen ? 64 : 0) | (core?._keyPressHandled ? 128 : 0);
+      traceRing.push({
+        t: Math.round(performance.now()),
+        ev: evName,
+        kc: sanitizeKeyCode(info?.kc),
+        kind: info?.kind ?? "",
+        it: info?.it ?? "",
+        len: info?.len ?? 0,
+        taLen: ta ? ta.value.length : 0,
+        flags,
+        action
+      });
+      if (traceRing.length > MAX_TRACE_ENTRIES) traceRing.splice(0, traceRing.length - MAX_TRACE_ENTRIES);
+    }
+    function emitToPty(chunk) {
+      emittedSeq += 1;
+      deadKeydownStreak = 0;
+      lastRecoveryStage = 0;
+      sendInput(chunk);
+    }
+    function clearConfirmKeySuppression() {
+      suppressNextConfirmKeyAfterCe = false;
+      window.clearTimeout(confirmKeyTimer);
+      confirmKeyTimer = 0;
+    }
+    function clearTextareaAndHelperPosition() {
+      if (ta && ta.isConnected) ta.value = "";
+      const helper = getCompositionHelper(term);
+      if (helper) {
+        helper._dataAlreadySent = "";
+        if (helper._compositionPosition) {
+          helper._compositionPosition.start = 0;
+          helper._compositionPosition.end = 0;
+        }
+      }
+    }
+    function resetXtermCompositionHelper() {
+      lastPreeditText = "";
+      const helper = getCompositionHelper(term);
+      if (helper) {
+        helper._isComposing = false;
+        helper._isSendingComposition = false;
+        helper._dataAlreadySent = "";
+        if (helper._compositionPosition && ta) {
+          const len = ta.value.length;
+          helper._compositionPosition.start = len;
+          helper._compositionPosition.end = len;
+        }
+        if (helper._compositionView) {
+          helper._compositionView.classList.remove("active");
+          helper._compositionView.textContent = "";
+        }
+      }
+      const strayView = paneInnerEl.querySelector(".composition-view.active");
+      if (strayView) {
+        strayView.classList.remove("active");
+        strayView.textContent = "";
+      }
+    }
+    function schedulePostCeTrim() {
+      if (!ta) return;
+      window.clearTimeout(postCeTrimTimer);
+      postCeTrimTimer = window.setTimeout(() => {
+        postCeTrimTimer = 0;
+        if (isDisposed() || !ta.isConnected || term.options?.screenReaderMode) return;
+        if (isTextareaComposing || isXtermComposing() || isXtermSendingComposition()) return;
+        if (ta.value.length > 0) {
+          clearTextareaAndHelperPosition();
+          trace("trim-ta", "timer");
+        }
+      }, POST_CE_TRIM_MS);
+    }
+    function triggerEscalatingRecovery(checkNow) {
+      const stage = lastRecoveryStage >= 1 && checkNow - lastRecoveryAt <= STAGE2_ESCALATION_WINDOW_MS ? 2 : 1;
+      const reason = stage === 2 ? "dead-keydown-streak-s2" : "dead-keydown-streak-s1";
+      deadKeydownStreak = 0;
+      lastRecoveryAt = checkNow;
+      lastRecoveryStage = stage;
+      recoveryAttempts += 1;
+      isTextareaComposing = false;
+      resetXtermCompositionHelper();
+      clearTextareaAndHelperPosition();
+      trace(stage === 2 ? "recover-s2" : "recover-s1", "timer");
+      scheduleTraceUpload(reason);
+      if (ta) {
+        ta.blur();
+      }
+      requestNativeImeReset(stage, reason);
+      requestGuestFrameFocus();
+      window.clearTimeout(asyncRefocusTimer);
+      asyncRefocusTimer = window.setTimeout(() => {
+        asyncRefocusTimer = 0;
+        if (!isDisposed() && ta && ta.isConnected && !document.querySelector("dialog[open]")) {
+          if (document.activeElement !== ta) {
+            ta.focus({ preventScroll: true });
+          }
+        }
+      }, 30);
+    }
+    const onDataDisposable = term.onData((data) => {
+      const chunk = String(data || "");
+      if (!chunk) return;
+      dataSeq += 1;
+      const now = performance.now();
+      if (!isXtermSendingComposition() && !compositionJustEndedInTask && lastKeydownKeyCode !== 229 && now - lastKeydownAt <= XTERM_KEY_RECORD_MS) {
+        lastXtermKeyEmission = { text: chunk, at: now, consumed: false };
+      }
+      emitToPty(chunk);
+    });
+    paneInnerEl.addEventListener("input", (ev) => {
+      if (!ta || ev.target !== ta) return;
+      inputSeq += 1;
+      const inputEv = ev;
+      const isInsertText = inputEv.inputType === "insertText";
+      const isAltCommittedInsert = (inputEv.inputType === "insertFromComposition" || inputEv.inputType === "insertReplacementText") && !inputEv.isComposing;
+      if (!isInsertText && !isAltCommittedInsert) return;
+      const text = typeof inputEv.data === "string" ? inputEv.data : "";
+      if (!text) return;
+      const now = performance.now();
+      if (isXtermSendingComposition() || compositionJustEndedInTask || now - lastCompositionEndAt <= POST_CE_ECHO_WINDOW_MS && Boolean(lastCommittedText) && text === lastCommittedText) {
+        ev.stopImmediatePropagation();
+        trace("dedup-drop", "input", { it: inputEv.inputType, len: text.length, evComposing: inputEv.isComposing });
+        return;
+      }
+      if (!inputEv.isComposing && (isTextareaComposing || isXtermComposing()) && !isXtermSendingComposition() && (now - lastCompositionEventAt > 60 || lastShiftKeyAt > lastCompositionEventAt)) {
+        isTextareaComposing = false;
+        resetXtermCompositionHelper();
+        trace("heal-leaked", "input", { it: inputEv.inputType, len: text.length, evComposing: false });
+        scheduleTraceUpload("heal-leaked");
+      }
+      if (inputEv.isComposing || isTextareaComposing || isXtermComposing()) return;
+      const core = getCore(term);
+      const keyPressHandledThisTurn = Boolean(core?._keyPressHandled) && now - lastKeydownAt <= XTERM_KEY_DEDUP_MS && lastKeydownKeyCode !== 229 && (!lastXtermKeyEmission || lastXtermKeyEmission.text === text);
+      const matchedXtermEmission = lastKeydownKeyCode !== 229 && lastXtermKeyEmission !== null && !lastXtermKeyEmission.consumed && lastXtermKeyEmission.at >= lastKeydownAt && lastXtermKeyEmission.text === text && now - lastXtermKeyEmission.at <= XTERM_KEY_DEDUP_MS;
+      if (keyPressHandledThisTurn || matchedXtermEmission) {
+        if (lastXtermKeyEmission && lastXtermKeyEmission.text === text) lastXtermKeyEmission.consumed = true;
+        if (core) core._keyPressHandled = false;
+        ev.stopImmediatePropagation();
+        clearTextareaAndHelperPosition();
+        trace("dedup-drop", "input", { it: inputEv.inputType, len: text.length });
+        return;
+      }
+      ev.stopImmediatePropagation();
+      clearConfirmKeySuppression();
+      lastDirectEmitAt = now;
+      emitToPty(text);
+      clearTextareaAndHelperPosition();
+      trace(isAltCommittedInsert ? "direct-emit-alt" : "direct-emit", "input", { it: inputEv.inputType, len: text.length });
+    }, { capture: true, signal });
+    paneInnerEl.addEventListener("keydown", (ev) => {
+      if (!ta || ev.target !== ta) return;
+      const now = performance.now();
+      lastKeydownAt = now;
+      lastKeydownKeyCode = ev.keyCode;
+      lastXtermKeyEmission = null;
+      if (isShiftKeyEvent(ev)) {
+        lastShiftKeyAt = now;
+        if (!ev.repeat) {
+          trace("shift", "keydown", { kc: 16, kind: "mod", evComposing: ev.isComposing });
+        }
+      }
+      const core = getCore(term);
+      if (core) {
+        core._keyPressHandled = false;
+        if (isBareModifierEvent(ev) || isCapsLockEvent(ev)) core._keyDownSeen = false;
+      }
+      if (!isUnmodifiedSpace(ev) && !isUnmodifiedEnter(ev) && !isBareModifierEvent(ev) && !isCapsLockEvent(ev)) {
+        clearConfirmKeySuppression();
+      }
+      if (!isTextareaComposing && !isXtermComposing() && !isXtermSendingComposition() && !compositionJustEndedInTask && ta.value.length > 0 && !term.options?.screenReaderMode) {
+        clearTextareaAndHelperPosition();
+      }
+      const isNonMod229 = ev.keyCode === 229 && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !isBareModifierEvent(ev) && !isCapsLockEvent(ev);
+      const inPostCeGrace = now - lastCompositionEndAt <= POST_CE_DEAD_KEY_GRACE_MS && lastShiftKeyAt <= lastCompositionEndAt;
+      if (ev.repeat || !isPrintableKeyEvent(ev) && !isNonMod229 || document.activeElement !== ta || isXtermSendingComposition() || compositionJustEndedInTask || inPostCeGrace || now - lastDirectEmitAt <= 25) {
+        return;
+      }
+      const emittedBefore = emittedSeq;
+      const compBefore = compSeq;
+      const valBefore = ta.value;
+      const kdKeyCode = ev.keyCode;
+      const kdKind = classifyKeyKind(ev);
+      const kdComposing = ev.isComposing;
+      const id = window.setTimeout(() => {
+        pendingTimers.delete(id);
+        if (isDisposed()) return;
+        if (emittedSeq !== emittedBefore || compSeq !== compBefore || ta.value !== valBefore) return;
+        if (isXtermSendingComposition() || compositionJustEndedInTask) return;
+        if (document.activeElement !== ta) return;
+        deadKeydownStreak += 1;
+        trace("dead-key", "timer", { kc: kdKeyCode, kind: kdKind, evComposing: kdComposing });
+        scheduleTraceUpload("dead-key");
+        const checkNow = performance.now();
+        if (deadKeydownStreak >= 2 && checkNow - lastRecoveryAt >= RECOVERY_COOLDOWN_MS) {
+          triggerEscalatingRecovery(checkNow);
+        }
+      }, DEAD_KEY_CHECK_MS);
+      pendingTimers.add(id);
+    }, { capture: true, signal });
+    paneInnerEl.addEventListener("keyup", (ev) => {
+      if (!ta || ev.target !== ta) return;
+      if (isShiftKeyEvent(ev)) {
+        lastShiftKeyAt = performance.now();
+      }
+      const core = getCore(term);
+      if (core) core._keyPressHandled = false;
+    }, { capture: true, signal });
+    window.addEventListener("blur", () => {
+      deadKeydownStreak = 0;
+      const core = getCore(term);
+      if (core) {
+        core._keyDownSeen = false;
+        core._keyPressHandled = false;
+      }
+    }, { signal });
+    if (ta) {
+      ta.addEventListener("compositionstart", () => {
+        compSeq += 1;
+        isTextareaComposing = true;
+        compositionJustEndedInTask = false;
+        suppressNextConfirmKeyAfterCe = false;
+        lastCommittedText = "";
+        lastPreeditText = "";
+        taValueBeforeComposition = ta.value;
+        lastCompositionEventAt = performance.now();
+        window.clearTimeout(ceTaskResetTimer);
+        window.clearTimeout(confirmKeyTimer);
+        window.clearTimeout(postCeTrimTimer);
+        ceTaskResetTimer = confirmKeyTimer = postCeTrimTimer = 0;
+        trace("compstart", "compstart");
+      }, { signal });
+      ta.addEventListener("compositionupdate", (ev) => {
+        compSeq += 1;
+        const nextPreedit = typeof ev.data === "string" ? ev.data : ta.value;
+        if (nextPreedit !== lastPreeditText) {
+          deadKeydownStreak = 0;
+        }
+        lastPreeditText = nextPreedit;
+        isTextareaComposing = true;
+        lastCompositionEventAt = performance.now();
+        window.clearTimeout(postCeTrimTimer);
+        postCeTrimTimer = 0;
+      }, { signal });
+      ta.addEventListener("compositionend", (ev) => {
+        const now = performance.now();
+        compSeq += 1;
+        isTextareaComposing = false;
+        compositionJustEndedInTask = true;
+        lastPreeditText = "";
+        lastCompositionEventAt = now;
+        lastCompositionEndAt = now;
+        lastCommittedText = typeof ev.data === "string" && ev.data.length > 0 ? ev.data : ta.value.startsWith(taValueBeforeComposition) ? ta.value.slice(taValueBeforeComposition.length) : ta.value;
+        const hasCommittedText = lastCommittedText.length > 0;
+        suppressNextConfirmKeyAfterCe = hasCommittedText;
+        window.clearTimeout(ceTaskResetTimer);
+        ceTaskResetTimer = window.setTimeout(() => {
+          ceTaskResetTimer = 0;
+          compositionJustEndedInTask = false;
+          if (!isDisposed() && ta.isConnected && !term.options?.screenReaderMode && !isTextareaComposing && !isXtermComposing() && !isXtermSendingComposition() && ta.value.length > 0) {
+            clearTextareaAndHelperPosition();
+            trace("trim-ta", "timer");
+          }
+        }, 0);
+        window.clearTimeout(confirmKeyTimer);
+        confirmKeyTimer = 0;
+        if (hasCommittedText) {
+          confirmKeyTimer = window.setTimeout(() => {
+            confirmKeyTimer = 0;
+            suppressNextConfirmKeyAfterCe = false;
+          }, POST_CE_CONFIRM_VETO_MS);
+        }
+        schedulePostCeTrim();
+        trace("compend", "compend", { len: lastCommittedText.length });
+      }, { signal });
+      ta.addEventListener("blur", () => {
+        deadKeydownStreak = 0;
+        lastPreeditText = "";
+        const core = getCore(term);
+        if (core) {
+          core._keyDownSeen = false;
+          core._keyPressHandled = false;
+        }
+        if ((isTextareaComposing || isXtermComposing()) && !isXtermSendingComposition()) {
+          isTextareaComposing = false;
+          resetXtermCompositionHelper();
+        }
+        schedulePostCeTrim();
+      }, { signal });
+    }
+    function handleCustomKeyEvent(ev) {
+      const now = performance.now();
+      const core = getCore(term);
+      if (ev.type === "keydown" && (isBareModifierEvent(ev) || isCapsLockEvent(ev)) && core) {
+        core._keyDownSeen = false;
+      }
+      if (ev.type === "keydown" && isCapsLockEvent(ev) && (isTextareaComposing || isXtermComposing() || isXtermSendingComposition())) {
+        trace("capslock-veto", ev.type, { kc: ev.keyCode, kind: "caps", evComposing: ev.isComposing });
+        return false;
+      }
+      if (isUnmodifiedSpace(ev) || isUnmodifiedEnter(ev)) {
+        const inPostCeWindow = compositionJustEndedInTask && lastCommittedText.length > 0 || isXtermSendingComposition() || suppressNextConfirmKeyAfterCe && now - lastCompositionEndAt <= POST_CE_CONFIRM_VETO_MS || ev.type === "keypress" && now - lastPostCeVetoKeydownAt <= 15;
+        if (inPostCeWindow) {
+          if (ev.type === "keydown") {
+            clearConfirmKeySuppression();
+            lastPostCeVetoKeydownAt = now;
+          }
+          ev.preventDefault();
+          ev.stopPropagation();
+          trace("post-ce-veto", ev.type, { kc: ev.keyCode, kind: classifyKeyKind(ev), evComposing: ev.isComposing });
+          return false;
+        }
+        if ((isTextareaComposing || isXtermComposing()) && (hasVisiblePreedit() || now - lastCompositionEventAt <= 300)) {
+          trace("mid-comp-veto", ev.type, { kc: ev.keyCode, kind: classifyKeyKind(ev), evComposing: ev.isComposing });
+          return false;
+        }
+      }
+      if (ev.type === "keydown" && !isBareModifierEvent(ev) && !isCapsLockEvent(ev) && !compositionJustEndedInTask && !isXtermSendingComposition() && !ev.isComposing && (isTextareaComposing || isXtermComposing())) {
+        const shiftedAfterComp = lastShiftKeyAt > lastCompositionEventAt;
+        const staleNon229 = ev.keyCode !== 229 && (!hasVisiblePreedit() || now - lastCompositionEventAt > 300 || shiftedAfterComp);
+        const stale229 = ev.keyCode === 229 && (!hasVisiblePreedit() && now - lastCompositionEventAt > 200 || isPrintableKeyEvent(ev) && (now - lastCompositionEventAt > 600 || shiftedAfterComp));
+        if (staleNon229 || stale229) {
+          isTextareaComposing = false;
+          resetXtermCompositionHelper();
+          clearTextareaAndHelperPosition();
+          trace("heal-leaked", ev.type, { kc: ev.keyCode, kind: classifyKeyKind(ev), evComposing: false });
+          scheduleTraceUpload("heal-leaked");
+        }
+      }
+      return true;
+    }
+    return {
+      handleCustomKeyEvent,
+      getSnapshot,
+      flushTrace,
+      dispose() {
+        abortController.abort();
+        window.clearTimeout(ceTaskResetTimer);
+        window.clearTimeout(confirmKeyTimer);
+        window.clearTimeout(postCeTrimTimer);
+        window.clearTimeout(asyncRefocusTimer);
+        window.clearTimeout(traceUploadTimer);
+        ceTaskResetTimer = confirmKeyTimer = postCeTrimTimer = asyncRefocusTimer = traceUploadTimer = 0;
+        for (const id of pendingTimers) window.clearTimeout(id);
+        pendingTimers.clear();
+        try {
+          onDataDisposable.dispose();
+        } catch {
+        }
+      }
+    };
+  }
+
   // terminal/types.ts
   var LAYOUT_PRESETS = [
     { id: "1x1", label: "单屏", cols: 1, rows: 1, dimText: "1×1" },
@@ -5233,404 +5755,6 @@
     actions.closeProxyPopover = closeProxyPopover;
   }
 
-  // terminal/ime.ts
-  var POST_CE_ECHO_WINDOW_MS = 40;
-  var POST_CE_CONFIRM_VETO_MS = 25;
-  var POST_CE_TRIM_MS = 20;
-  var XTERM_KEY_DEDUP_MS = 20;
-  var XTERM_KEY_RECORD_MS = 25;
-  var DEAD_KEY_CHECK_MS = 40;
-  var ASYNC_RECOVERY_COOLDOWN_MS = 2e3;
-  var MAX_TRACE_ENTRIES = 200;
-  var PRINTABLE_CODE_RE = /^(?:Key[A-Z]|Digit[0-9]|Space|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Backquote|Comma|Period|Slash|IntlBackslash)$/;
-  var BARE_MOD_KEYS = /* @__PURE__ */ new Set(["Shift", "Control", "Alt", "Meta"]);
-  var BARE_MOD_CODES = /* @__PURE__ */ new Set([16, 17, 18, 91, 93]);
-  var traceRing = [];
-  var traceInstalled = false;
-  function ensureTraceGlobal() {
-    if (traceInstalled || typeof window === "undefined") return;
-    traceInstalled = true;
-    window.__modelcatImeTrace = {
-      dump: () => traceRing.slice(),
-      clear: () => {
-        traceRing.length = 0;
-      }
-    };
-  }
-  function getCore(term) {
-    return term._core ?? null;
-  }
-  function getCompositionHelper(term) {
-    return getCore(term)?._compositionHelper ?? null;
-  }
-  function isBareModifierEvent(ev) {
-    return BARE_MOD_KEYS.has(ev.key) || BARE_MOD_CODES.has(ev.keyCode);
-  }
-  function isCapsLockEvent(ev) {
-    return ev.keyCode === 20 || ev.key === "CapsLock" || ev.code === "CapsLock";
-  }
-  function isUnmodifiedSpace(ev) {
-    return (ev.key === " " || ev.code === "Space" || ev.keyCode === 32) && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey;
-  }
-  function isUnmodifiedEnter(ev) {
-    return (ev.key === "Enter" || ev.code === "Enter" || ev.code === "NumpadEnter" || ev.keyCode === 13) && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey;
-  }
-  function isPrintableKeyEvent(ev) {
-    if (ev.metaKey || ev.ctrlKey || ev.altKey || isBareModifierEvent(ev) || isCapsLockEvent(ev)) return false;
-    if (ev.key === "Dead") return false;
-    if (ev.key && ev.key.length === 1 && ev.key !== "Process" && ev.key !== "Unidentified") return true;
-    return Boolean(ev.code && PRINTABLE_CODE_RE.test(ev.code));
-  }
-  function classifyKeyKind(ev) {
-    if (isUnmodifiedSpace(ev)) return "space";
-    if (isUnmodifiedEnter(ev)) return "enter";
-    if (isCapsLockEvent(ev)) return "caps";
-    if (isBareModifierEvent(ev)) return "mod";
-    if (ev.keyCode === 229) return "ime229";
-    if (isPrintableKeyEvent(ev)) return "print";
-    return ev.ctrlKey || ev.metaKey || ev.altKey ? "shortcut" : "other";
-  }
-  function attachTerminalImeController(opts) {
-    const { term, paneInnerEl, isDisposed, sendInput } = opts;
-    const ta = term.textarea ?? paneInnerEl.querySelector("textarea.xterm-helper-textarea");
-    const abortController = new AbortController();
-    const { signal } = abortController;
-    ensureTraceGlobal();
-    let dataSeq = 0;
-    let inputSeq = 0;
-    let compSeq = 0;
-    let isTextareaComposing = false;
-    let compositionJustEndedInTask = false;
-    let suppressNextConfirmKeyAfterCe = false;
-    let lastCommittedText = "";
-    let taValueBeforeComposition = "";
-    let lastCompositionEventAt = 0;
-    let lastCompositionEndAt = 0;
-    let lastPostCeVetoKeydownAt = 0;
-    let lastKeydownAt = 0;
-    let lastKeydownKeyCode = 0;
-    let lastDirectEmitAt = 0;
-    let lastXtermKeyEmission = null;
-    let deadKeydownStreak = 0;
-    let lastAsyncRecoveryAt = 0;
-    let ceTaskResetTimer = 0;
-    let confirmKeyTimer = 0;
-    let postCeTrimTimer = 0;
-    let asyncRefocusRaf = 0;
-    const pendingTimers = /* @__PURE__ */ new Set();
-    const isXtermComposing = () => {
-      const helper = getCompositionHelper(term);
-      return Boolean(helper?._isComposing || helper?.isComposing);
-    };
-    const isXtermSendingComposition = () => Boolean(getCompositionHelper(term)?._isSendingComposition);
-    function hasVisiblePreedit() {
-      const helperView = getCompositionHelper(term)?._compositionView;
-      const view = helperView?.classList.contains("active") ? helperView : paneInnerEl.querySelector(".composition-view.active");
-      return Boolean(view && (view.textContent ?? "").trim().length > 0);
-    }
-    function trace(action, evName, info) {
-      const core = getCore(term);
-      const flags = (info?.evComposing ? 1 : 0) | (isTextareaComposing ? 2 : 0) | (isXtermComposing() ? 4 : 0) | (isXtermSendingComposition() ? 8 : 0) | (compositionJustEndedInTask ? 16 : 0) | (suppressNextConfirmKeyAfterCe ? 32 : 0) | (core?._keyDownSeen ? 64 : 0) | (core?._keyPressHandled ? 128 : 0);
-      traceRing.push({
-        t: Math.round(performance.now()),
-        ev: evName,
-        kc: info?.kc ?? 0,
-        kind: info?.kind ?? "",
-        it: info?.it ?? "",
-        len: info?.len ?? 0,
-        taLen: ta ? ta.value.length : 0,
-        flags,
-        action
-      });
-      if (traceRing.length > MAX_TRACE_ENTRIES) traceRing.splice(0, traceRing.length - MAX_TRACE_ENTRIES);
-    }
-    function clearConfirmKeySuppression() {
-      suppressNextConfirmKeyAfterCe = false;
-      window.clearTimeout(confirmKeyTimer);
-      confirmKeyTimer = 0;
-    }
-    function clearTextareaAndHelperPosition() {
-      if (ta && ta.isConnected) ta.value = "";
-      const helper = getCompositionHelper(term);
-      if (helper) {
-        helper._dataAlreadySent = "";
-        if (helper._compositionPosition) {
-          helper._compositionPosition.start = 0;
-          helper._compositionPosition.end = 0;
-        }
-      }
-    }
-    function resetXtermCompositionHelper() {
-      const helper = getCompositionHelper(term);
-      if (helper) {
-        helper._isComposing = false;
-        helper._isSendingComposition = false;
-        helper._dataAlreadySent = "";
-        if (helper._compositionPosition && ta) {
-          const len = ta.value.length;
-          helper._compositionPosition.start = len;
-          helper._compositionPosition.end = len;
-        }
-        if (helper._compositionView) {
-          helper._compositionView.classList.remove("active");
-          helper._compositionView.textContent = "";
-        }
-      }
-      const strayView = paneInnerEl.querySelector(".composition-view.active");
-      if (strayView) {
-        strayView.classList.remove("active");
-        strayView.textContent = "";
-      }
-    }
-    function schedulePostCeTrim() {
-      if (!ta) return;
-      window.clearTimeout(postCeTrimTimer);
-      postCeTrimTimer = window.setTimeout(() => {
-        postCeTrimTimer = 0;
-        if (isDisposed() || !ta.isConnected || term.options?.screenReaderMode) return;
-        if (isTextareaComposing || isXtermComposing() || isXtermSendingComposition()) return;
-        if (ta.value.length > 0) {
-          clearTextareaAndHelperPosition();
-          trace("trim-ta", "timer");
-        }
-      }, POST_CE_TRIM_MS);
-    }
-    const onDataDisposable = term.onData((data) => {
-      const chunk = String(data || "");
-      if (!chunk) return;
-      dataSeq += 1;
-      deadKeydownStreak = 0;
-      const now = performance.now();
-      if (!isXtermSendingComposition() && !compositionJustEndedInTask && lastKeydownKeyCode !== 229 && now - lastKeydownAt <= XTERM_KEY_RECORD_MS) {
-        lastXtermKeyEmission = { text: chunk, at: now, consumed: false };
-      }
-      sendInput(chunk);
-    });
-    paneInnerEl.addEventListener("input", (ev) => {
-      if (!ta || ev.target !== ta) return;
-      inputSeq += 1;
-      deadKeydownStreak = 0;
-      const inputEv = ev;
-      if (inputEv.inputType !== "insertText") return;
-      const text = typeof inputEv.data === "string" ? inputEv.data : "";
-      if (!text) return;
-      const now = performance.now();
-      if (isXtermSendingComposition() || compositionJustEndedInTask || now - lastCompositionEndAt <= POST_CE_ECHO_WINDOW_MS && Boolean(lastCommittedText) && text === lastCommittedText) {
-        ev.stopImmediatePropagation();
-        trace("dedup-drop", "input", { it: inputEv.inputType, len: text.length, evComposing: inputEv.isComposing });
-        return;
-      }
-      if (!inputEv.isComposing && (isTextareaComposing || isXtermComposing()) && !isXtermSendingComposition() && now - lastCompositionEventAt > 60) {
-        isTextareaComposing = false;
-        resetXtermCompositionHelper();
-        trace("heal-leaked", "input", { it: inputEv.inputType, len: text.length, evComposing: false });
-      }
-      if (inputEv.isComposing || isTextareaComposing || isXtermComposing()) return;
-      const core = getCore(term);
-      const keyPressHandledThisTurn = Boolean(core?._keyPressHandled) && now - lastKeydownAt <= XTERM_KEY_DEDUP_MS && lastKeydownKeyCode !== 229 && (!lastXtermKeyEmission || lastXtermKeyEmission.text === text);
-      const matchedXtermEmission = lastKeydownKeyCode !== 229 && lastXtermKeyEmission !== null && !lastXtermKeyEmission.consumed && lastXtermKeyEmission.at >= lastKeydownAt && lastXtermKeyEmission.text === text && now - lastXtermKeyEmission.at <= XTERM_KEY_DEDUP_MS;
-      if (keyPressHandledThisTurn || matchedXtermEmission) {
-        if (lastXtermKeyEmission && lastXtermKeyEmission.text === text) lastXtermKeyEmission.consumed = true;
-        if (core) core._keyPressHandled = false;
-        ev.stopImmediatePropagation();
-        clearTextareaAndHelperPosition();
-        trace("dedup-drop", "input", { it: inputEv.inputType, len: text.length });
-        return;
-      }
-      ev.stopImmediatePropagation();
-      clearConfirmKeySuppression();
-      lastDirectEmitAt = now;
-      sendInput(text);
-      clearTextareaAndHelperPosition();
-      trace("direct-emit", "input", { it: inputEv.inputType, len: text.length });
-    }, { capture: true, signal });
-    paneInnerEl.addEventListener("keydown", (ev) => {
-      if (!ta || ev.target !== ta) return;
-      const now = performance.now();
-      lastKeydownAt = now;
-      lastKeydownKeyCode = ev.keyCode;
-      lastXtermKeyEmission = null;
-      const core = getCore(term);
-      if (core) {
-        core._keyPressHandled = false;
-        if (isBareModifierEvent(ev) || isCapsLockEvent(ev)) core._keyDownSeen = false;
-      }
-      if (!isUnmodifiedSpace(ev) && !isUnmodifiedEnter(ev) && !isBareModifierEvent(ev) && !isCapsLockEvent(ev)) {
-        clearConfirmKeySuppression();
-      }
-      if (!isTextareaComposing && !isXtermComposing() && !isXtermSendingComposition() && !compositionJustEndedInTask && ta.value.length > 0 && !term.options?.screenReaderMode) {
-        clearTextareaAndHelperPosition();
-      }
-      if (ev.repeat || ev.isComposing || !isPrintableKeyEvent(ev) || document.activeElement !== ta || isTextareaComposing || isXtermComposing() || isXtermSendingComposition() || compositionJustEndedInTask || now - lastCompositionEndAt <= 150 || now - lastDirectEmitAt <= 25) {
-        return;
-      }
-      const seqBefore = dataSeq;
-      const inputBefore = inputSeq;
-      const compBefore = compSeq;
-      const valBefore = ta.value;
-      const id = window.setTimeout(() => {
-        pendingTimers.delete(id);
-        if (isDisposed() || dataSeq !== seqBefore || inputSeq !== inputBefore || compSeq !== compBefore || ta.value !== valBefore) return;
-        if (isTextareaComposing || isXtermComposing() || isXtermSendingComposition() || compositionJustEndedInTask) return;
-        deadKeydownStreak += 1;
-        const checkNow = performance.now();
-        if (deadKeydownStreak >= 2 && checkNow - lastAsyncRecoveryAt >= ASYNC_RECOVERY_COOLDOWN_MS && document.activeElement === ta) {
-          deadKeydownStreak = 0;
-          lastAsyncRecoveryAt = checkNow;
-          isTextareaComposing = false;
-          resetXtermCompositionHelper();
-          trace("async-refocus", "timer");
-          ta.blur();
-          window.cancelAnimationFrame(asyncRefocusRaf);
-          asyncRefocusRaf = window.requestAnimationFrame(() => {
-            asyncRefocusRaf = 0;
-            if (!isDisposed() && ta.isConnected && !document.querySelector("dialog[open]")) {
-              ta.focus({ preventScroll: true });
-            }
-          });
-        }
-      }, DEAD_KEY_CHECK_MS);
-      pendingTimers.add(id);
-    }, { capture: true, signal });
-    paneInnerEl.addEventListener("keyup", (ev) => {
-      if (!ta || ev.target !== ta) return;
-      const core = getCore(term);
-      if (core) core._keyPressHandled = false;
-    }, { capture: true, signal });
-    window.addEventListener("blur", () => {
-      deadKeydownStreak = 0;
-      const core = getCore(term);
-      if (core) {
-        core._keyDownSeen = false;
-        core._keyPressHandled = false;
-      }
-    }, { signal });
-    if (ta) {
-      ta.addEventListener("compositionstart", () => {
-        compSeq += 1;
-        deadKeydownStreak = 0;
-        isTextareaComposing = true;
-        compositionJustEndedInTask = false;
-        suppressNextConfirmKeyAfterCe = false;
-        lastCommittedText = "";
-        taValueBeforeComposition = ta.value;
-        lastCompositionEventAt = performance.now();
-        window.clearTimeout(ceTaskResetTimer);
-        window.clearTimeout(confirmKeyTimer);
-        window.clearTimeout(postCeTrimTimer);
-        ceTaskResetTimer = confirmKeyTimer = postCeTrimTimer = 0;
-      }, { signal });
-      ta.addEventListener("compositionupdate", () => {
-        compSeq += 1;
-        deadKeydownStreak = 0;
-        isTextareaComposing = true;
-        lastCompositionEventAt = performance.now();
-        window.clearTimeout(postCeTrimTimer);
-        postCeTrimTimer = 0;
-      }, { signal });
-      ta.addEventListener("compositionend", (ev) => {
-        const now = performance.now();
-        compSeq += 1;
-        deadKeydownStreak = 0;
-        isTextareaComposing = false;
-        compositionJustEndedInTask = true;
-        lastCompositionEventAt = now;
-        lastCompositionEndAt = now;
-        lastCommittedText = typeof ev.data === "string" && ev.data.length > 0 ? ev.data : ta.value.startsWith(taValueBeforeComposition) ? ta.value.slice(taValueBeforeComposition.length) : ta.value;
-        const hasCommittedText = lastCommittedText.length > 0;
-        suppressNextConfirmKeyAfterCe = hasCommittedText;
-        window.clearTimeout(ceTaskResetTimer);
-        ceTaskResetTimer = window.setTimeout(() => {
-          ceTaskResetTimer = 0;
-          compositionJustEndedInTask = false;
-          if (!isDisposed() && ta.isConnected && !term.options?.screenReaderMode && !isTextareaComposing && !isXtermComposing() && !isXtermSendingComposition() && ta.value.length > 0) {
-            clearTextareaAndHelperPosition();
-            trace("trim-ta", "timer");
-          }
-        }, 0);
-        window.clearTimeout(confirmKeyTimer);
-        confirmKeyTimer = 0;
-        if (hasCommittedText) {
-          confirmKeyTimer = window.setTimeout(() => {
-            confirmKeyTimer = 0;
-            suppressNextConfirmKeyAfterCe = false;
-          }, POST_CE_CONFIRM_VETO_MS);
-        }
-        schedulePostCeTrim();
-        trace("compend", "compend", { len: lastCommittedText.length });
-      }, { signal });
-      ta.addEventListener("blur", () => {
-        deadKeydownStreak = 0;
-        const core = getCore(term);
-        if (core) {
-          core._keyDownSeen = false;
-          core._keyPressHandled = false;
-        }
-        if ((isTextareaComposing || isXtermComposing()) && !isXtermSendingComposition()) {
-          isTextareaComposing = false;
-          resetXtermCompositionHelper();
-        }
-        schedulePostCeTrim();
-      }, { signal });
-    }
-    function handleCustomKeyEvent(ev) {
-      const now = performance.now();
-      const core = getCore(term);
-      if (ev.type === "keydown" && (isBareModifierEvent(ev) || isCapsLockEvent(ev)) && core) {
-        core._keyDownSeen = false;
-      }
-      if (ev.type === "keydown" && isCapsLockEvent(ev) && (isTextareaComposing || isXtermComposing() || isXtermSendingComposition())) {
-        trace("capslock-veto", ev.type, { kc: ev.keyCode, kind: "caps", evComposing: ev.isComposing });
-        return false;
-      }
-      if (isUnmodifiedSpace(ev) || isUnmodifiedEnter(ev)) {
-        const inPostCeWindow = compositionJustEndedInTask && lastCommittedText.length > 0 || isXtermSendingComposition() || suppressNextConfirmKeyAfterCe && now - lastCompositionEndAt <= POST_CE_CONFIRM_VETO_MS || ev.type === "keypress" && now - lastPostCeVetoKeydownAt <= 15;
-        if (inPostCeWindow) {
-          if (ev.type === "keydown") {
-            clearConfirmKeySuppression();
-            lastPostCeVetoKeydownAt = now;
-          }
-          ev.preventDefault();
-          ev.stopPropagation();
-          trace("post-ce-veto", ev.type, { kc: ev.keyCode, kind: classifyKeyKind(ev), evComposing: ev.isComposing });
-          return false;
-        }
-        if ((isTextareaComposing || isXtermComposing()) && (hasVisiblePreedit() || now - lastCompositionEventAt <= 300)) {
-          trace("mid-comp-veto", ev.type, { kc: ev.keyCode, kind: classifyKeyKind(ev), evComposing: ev.isComposing });
-          return false;
-        }
-      }
-      if (ev.type === "keydown" && !isBareModifierEvent(ev) && !isCapsLockEvent(ev) && !compositionJustEndedInTask && !isXtermSendingComposition() && !ev.isComposing && (isTextareaComposing || isXtermComposing())) {
-        const staleNon229 = ev.keyCode !== 229 && (!hasVisiblePreedit() || now - lastCompositionEventAt > 300);
-        const stale229 = ev.keyCode === 229 && !hasVisiblePreedit() && now - lastCompositionEventAt > 200;
-        if (staleNon229 || stale229) {
-          isTextareaComposing = false;
-          resetXtermCompositionHelper();
-          trace("heal-leaked", ev.type, { kc: ev.keyCode === 229 ? 229 : 0, kind: classifyKeyKind(ev), evComposing: false });
-        }
-      }
-      return true;
-    }
-    return {
-      handleCustomKeyEvent,
-      dispose() {
-        abortController.abort();
-        window.clearTimeout(ceTaskResetTimer);
-        window.clearTimeout(confirmKeyTimer);
-        window.clearTimeout(postCeTrimTimer);
-        ceTaskResetTimer = confirmKeyTimer = postCeTrimTimer = 0;
-        window.cancelAnimationFrame(asyncRefocusRaf);
-        asyncRefocusRaf = 0;
-        for (const id of pendingTimers) window.clearTimeout(id);
-        pendingTimers.clear();
-        try {
-          onDataDisposable.dispose();
-        } catch {
-        }
-      }
-    };
-  }
-
   // terminal/links.ts
   var TERMINAL_WEB_LINK_RE = /(https?|HTTPS?):\/\/[^\s"'!*(){}|\\^<>`]*[^\s"':,.!?{}|\\^~[\]`()<>]/g;
   function openTerminalExternalUrl(uri) {
@@ -6328,6 +6452,14 @@
         const tabSignal = tabListenersAbort.signal;
         entry.cleanupListeners = () => tabListenersAbort.abort();
         term.attachCustomKeyEventHandler?.((ev) => {
+          if (ev.type === "keydown" && ev.metaKey && ev.altKey && ev.shiftKey && !ev.ctrlKey && ev.code === "KeyI") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              void actions.flushImeTrace("shortcut", true);
+            }
+            return false;
+          }
           if (ev.type === "keydown" || ev.type === "keypress") {
             if (entry.imeController && !entry.imeController.handleCustomKeyEvent(ev)) {
               return false;
@@ -6512,7 +6644,16 @@
           term,
           paneInnerEl,
           isDisposed: () => entry.disposed,
-          sendInput: (chunk) => sendTerminalInputChunk(entry, chunk)
+          sendInput: (chunk) => sendTerminalInputChunk(entry, chunk),
+          requestGuestFrameFocus: () => actions.requestGuestFrameFocus(),
+          requestNativeImeReset: (stage, reason) => {
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ type: "reset-ime-context", stage, reason }, "*");
+            }
+          },
+          uploadImeTrace: (payload) => {
+            void actions.uploadImeTrace(payload);
+          }
         });
       }
       state.tabs.set(session.id, entry);
@@ -10799,6 +10940,40 @@
         window.parent.postMessage({ type: "focus-guest" }, "*");
       }
     }
+    async function uploadImeTrace(payload) {
+      if (!state.api || state.remoteMode) return false;
+      try {
+        await state.api("/api/terminal/ime-trace", payload);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    async function flushImeTrace(reason = "manual", showBanner = true) {
+      const targetId = actions.getFocusedSessionIdForPreview?.() ?? state.activeSessionId;
+      const tab = targetId ? state.tabs.get(targetId) : null;
+      const snapshot = tab?.imeController?.getSnapshot() ?? {
+        hasFocus: document.hasFocus(),
+        activeIsTa: false,
+        taLen: 0,
+        isTextareaComposing: false,
+        isXtermComposing: false,
+        isXtermSending: false,
+        hasVisiblePreedit: false,
+        deadStreak: 0,
+        recoveryAttempts: 0,
+        lastRecoveryStage: 0
+      };
+      const ok = await uploadImeTrace({
+        reason,
+        snapshot,
+        entries: dumpImeTrace()
+      });
+      if (showBanner && ok) {
+        setBanner("已保存 IME 诊断快照（不含输入内容）");
+      }
+      return ok;
+    }
     function focusTerminalEntry(tab) {
       if (!tab || tab.disposed || !state.isPageVisible) return;
       requestGuestFrameFocus();
@@ -10984,7 +11159,10 @@
     actions.setBanner = setBanner;
     actions.emitBadgeUpdate = emitBadgeUpdate;
     actions.requestGuestFrameFocus = requestGuestFrameFocus;
+    actions.uploadImeTrace = uploadImeTrace;
+    actions.flushImeTrace = flushImeTrace;
     actions.focusTerminalEntry = focusTerminalEntry;
+    registerImeTraceFlushHandler((reason) => flushImeTrace(reason || "manual", true));
     actions.syncShortcutTooltips = syncShortcutTooltips;
     actions.finishStuckTerminalSelection = finishStuckTerminalSelection;
     actions.applyTerminalFontSize = applyTerminalFontSize;
@@ -11012,6 +11190,14 @@
       }
     });
     document.addEventListener("keydown", (ev) => {
+      if (state.isPageVisible && !ev.defaultPrevented && ev.metaKey && ev.altKey && ev.shiftKey && !ev.ctrlKey && ev.code === "KeyI") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.repeat) {
+          void flushImeTrace("shortcut", true);
+        }
+        return;
+      }
       if (ev.isComposing || ev.keyCode === 229) return;
       const lowerKey = ev.key.toLowerCase();
       if (state.jumpPaletteOpen && !ev.defaultPrevented && !ev.metaKey && !ev.altKey) {

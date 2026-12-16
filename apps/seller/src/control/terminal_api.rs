@@ -702,3 +702,80 @@ pub(super) async fn terminal_sessions_ack(
     )
         .into_response()
 }
+
+pub(super) async fn terminal_ime_trace_post(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+    Json(payload): Json<crate::state::ImeTracePayload>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
+        return resp;
+    }
+    let (updated_at_ms, count) = {
+        let mut store = app.ime_trace.lock().unwrap_or_else(|e| e.into_inner());
+        store.record(payload);
+        (store.updated_at_ms, store.entries.len())
+    };
+    (
+        StatusCode::OK,
+        [("cache-control", "no-store")],
+        Json(json!({
+            "ok": true,
+            "updated_at_ms": updated_at_ms,
+            "count": count,
+        })),
+    )
+        .into_response()
+}
+
+pub(super) async fn terminal_ime_trace_get(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
+        return resp;
+    }
+    let (updated_at_ms, reason, snapshot, entries) = {
+        let store = app.ime_trace.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            store.updated_at_ms,
+            store.reason.clone(),
+            store.snapshot.clone(),
+            store.entries.iter().cloned().collect::<Vec<_>>(),
+        )
+    };
+    (
+        StatusCode::OK,
+        [("cache-control", "no-store")],
+        Json(json!({
+            "ok": true,
+            "updated_at_ms": updated_at_ms,
+            "reason": reason,
+            "snapshot": snapshot,
+            "entries": entries,
+        })),
+    )
+        .into_response()
+}
+
+pub(super) async fn terminal_ime_trace_delete(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
+        return resp;
+    }
+    app.ime_trace
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    (
+        StatusCode::OK,
+        [("cache-control", "no-store")],
+        Json(json!({ "ok": true })),
+    )
+        .into_response()
+}
