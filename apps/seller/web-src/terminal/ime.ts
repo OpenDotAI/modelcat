@@ -190,9 +190,7 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
     const { signal } = abortController;
     ensureTraceGlobal();
 
-    let dataSeq = 0;
     let emittedSeq = 0;
-    let inputSeq = 0;
     let compSeq = 0;
     let isTextareaComposing = false;
     let compositionJustEndedInTask = false;
@@ -401,7 +399,6 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
     const onDataDisposable: XtermDisposable = term.onData(data => {
         const chunk = String(data || '');
         if (!chunk) return;
-        dataSeq += 1;
         const now = performance.now();
         if (!isXtermSendingComposition() && !compositionJustEndedInTask && lastKeydownKeyCode !== 229 && now - lastKeydownAt <= XTERM_KEY_RECORD_MS) {
             lastXtermKeyEmission = { text: chunk, at: now, consumed: false };
@@ -412,7 +409,6 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
     // Pillar A: Single-owner synchronous capture committed-input handler on paneInnerEl (runs before xterm._inputEvent).
     paneInnerEl.addEventListener('input', (ev: Event) => {
         if (!ta || ev.target !== ta) return;
-        inputSeq += 1;
         // Do NOT reset deadKeydownStreak here before knowing whether bytes were actually emitted!
         const inputEv = ev as InputEvent;
         const isInsertText = inputEv.inputType === 'insertText';
@@ -523,16 +519,27 @@ export function attachTerminalImeController(opts: TerminalImeControllerOptions):
         // PTY bytes, zero composition events, and zero textarea mutations.
         // Do NOT unconditionally bail on ev.isComposing / isTextareaComposing / isXtermComposing():
         // during legitimate Chinese typing, compSeq or ta.value or emittedSeq always advances within 45ms.
+        // However, exclude Dead keys, non-printable navigation keys (Arrow*/Tab/PageUp/PageDown), and
+        // non-letter keys (=, -, ,, ., digits, brackets, Space, Enter) while a visible preedit is active
+        // so Chinese Pinyin candidate paging/selection never triggers false-positive dead-key recovery.
         const isNonMod229 =
             ev.keyCode === 229
+            && ev.key !== 'Dead'
             && !ev.metaKey && !ev.ctrlKey && !ev.altKey
-            && !isBareModifierEvent(ev) && !isCapsLockEvent(ev);
+            && !isBareModifierEvent(ev) && !isCapsLockEvent(ev)
+            && (Boolean(ev.code && PRINTABLE_CODE_RE.test(ev.code)) || isUnmodifiedEnter(ev));
+        const isActiveCandidatePagingKey =
+            ev.isComposing
+            && (isTextareaComposing || isXtermComposing())
+            && hasVisiblePreedit()
+            && !/^Key[A-Z]$/.test(ev.code || '');
         const inPostCeGrace =
             now - lastCompositionEndAt <= POST_CE_DEAD_KEY_GRACE_MS
             && lastShiftKeyAt <= lastCompositionEndAt;
         if (
             ev.repeat
             || (!isPrintableKeyEvent(ev) && !isNonMod229)
+            || isActiveCandidatePagingKey
             || document.activeElement !== ta
             || isXtermSendingComposition()
             || compositionJustEndedInTask

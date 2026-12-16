@@ -329,6 +329,23 @@ fn starts_with_word(s: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
 }
 
+fn contains_word(haystack: &str, word: &str) -> bool {
+    for (idx, _) in haystack.match_indices(word) {
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack[idx + word.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// Case-insensitive matcher for active agent/subagent progress lines in `agy` / `claude` / `codex`
 /// TUIs (e.g. `Generating · 8m27s`, `Running command...`, `esc to cancel`, `1 subagent running`,
 /// Braille spinners) while avoiding false positives on normal completed prose such as
@@ -381,8 +398,10 @@ pub fn is_active_working_line(line: &str) -> bool {
             "exited",
             "cancelled",
             "canceled",
+            "took",
+            "ran",
         ];
-        if !SUBAGENT_DONE_WORDS.iter().any(|w| body.contains(w))
+        if !SUBAGENT_DONE_WORDS.iter().any(|w| contains_word(body, w))
             && (body.contains("subagent running")
                 || body.contains("subagents running")
                 || body.contains("subagent active")
@@ -399,7 +418,8 @@ pub fn is_active_working_line(line: &str) -> bool {
     }
 
     // Active progress headers (must start with a present-participle progress verb AND carry a
-    // live-progress cue such as `...`, `…`, `·`, `•`, or an elapsed timer).
+    // live-progress cue such as `...`, `…`, `·`, `•`, or an elapsed timer, while rejecting
+    // completed summary words like `passed` / `done` / `failed`).
     const ACTIVE_VERBS: &[&str] = &[
         "generating",
         "running command",
@@ -417,12 +437,23 @@ pub fn is_active_working_line(line: &str) -> bool {
         "reading",
         "editing",
     ];
+    const ACTIVE_DONE_WORDS: &[&str] = &[
+        "passed",
+        "done",
+        "completed",
+        "finished",
+        "failed",
+        "ok",
+        "succeeded",
+    ];
     let has_progress_cue = body.contains("...")
         || body.contains('…')
         || body.contains('·')
         || body.contains('•')
         || has_elapsed_timer(body);
-    has_progress_cue && ACTIVE_VERBS.iter().any(|verb| starts_with_word(body, verb))
+    has_progress_cue
+        && !ACTIVE_DONE_WORDS.iter().any(|w| contains_word(body, w))
+        && ACTIVE_VERBS.iter().any(|verb| starts_with_word(body, verb))
 }
 
 /// Detect TUI footer / input-chrome lines that frequently render below an active working

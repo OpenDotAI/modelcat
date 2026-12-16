@@ -147,10 +147,10 @@ impl ImeTraceStore {
             .as_millis() as u64;
         self.updated_at_ms = Some(now_ms);
         self.reason = sanitize_ime_reason(&payload.reason);
-        if let Some(mut snap) = payload.snapshot {
-            snap.last_recovery_stage = snap.last_recovery_stage.min(2);
-            self.snapshot = Some(snap);
-        }
+        self.snapshot = payload.snapshot.map(|mut s| {
+            s.last_recovery_stage = s.last_recovery_stage.min(2);
+            s
+        });
         self.entries.clear();
         let start = payload.entries.len().saturating_sub(IME_TRACE_MAX_ENTRIES);
         for entry in payload.entries.into_iter().skip(start) {

@@ -974,6 +974,52 @@ fn terminal_ime_trace_endpoint_enforces_auth_boundary_cap_and_zero_pii() {
             assert_eq!(stored[198]["kc"], 32);
             assert_eq!(stored[199]["kc"], 229);
 
+            // 5b) Subsequent POST omitting `snapshot` clears any stale stored snapshot
+            let clear_snap_post = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "reason": "manual",
+                                "entries": []
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(clear_snap_post.status(), StatusCode::OK);
+            let after_omit_snap = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let omit_snap_val: Value = serde_json::from_slice(
+                &axum::body::to_bytes(after_omit_snap.into_body(), 16_384)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                omit_snap_val["snapshot"].is_null(),
+                "omitting snapshot on POST must clear stale snapshot, got: {omit_snap_val}"
+            );
+
             // 6) Oversized >64 KiB body -> 413 Payload Too Large
             let oversized = format!(
                 r#"{{"reason":"manual","entries":[{{"t":1,"ev":"{}"}}]}}"#,

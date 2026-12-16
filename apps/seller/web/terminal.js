@@ -4209,9 +4209,7 @@
     const abortController = new AbortController();
     const { signal } = abortController;
     ensureTraceGlobal();
-    let dataSeq = 0;
     let emittedSeq = 0;
-    let inputSeq = 0;
     let compSeq = 0;
     let isTextareaComposing = false;
     let compositionJustEndedInTask = false;
@@ -4390,7 +4388,6 @@
     const onDataDisposable = term.onData((data) => {
       const chunk = String(data || "");
       if (!chunk) return;
-      dataSeq += 1;
       const now = performance.now();
       if (!isXtermSendingComposition() && !compositionJustEndedInTask && lastKeydownKeyCode !== 229 && now - lastKeydownAt <= XTERM_KEY_RECORD_MS) {
         lastXtermKeyEmission = { text: chunk, at: now, consumed: false };
@@ -4399,7 +4396,6 @@
     });
     paneInnerEl.addEventListener("input", (ev) => {
       if (!ta || ev.target !== ta) return;
-      inputSeq += 1;
       const inputEv = ev;
       const isInsertText = inputEv.inputType === "insertText";
       const isAltCommittedInsert = (inputEv.inputType === "insertFromComposition" || inputEv.inputType === "insertReplacementText") && !inputEv.isComposing;
@@ -4460,9 +4456,10 @@
       if (!isTextareaComposing && !isXtermComposing() && !isXtermSendingComposition() && !compositionJustEndedInTask && ta.value.length > 0 && !term.options?.screenReaderMode) {
         clearTextareaAndHelperPosition();
       }
-      const isNonMod229 = ev.keyCode === 229 && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !isBareModifierEvent(ev) && !isCapsLockEvent(ev);
+      const isNonMod229 = ev.keyCode === 229 && ev.key !== "Dead" && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !isBareModifierEvent(ev) && !isCapsLockEvent(ev) && (Boolean(ev.code && PRINTABLE_CODE_RE.test(ev.code)) || isUnmodifiedEnter(ev));
+      const isActiveCandidatePagingKey = ev.isComposing && (isTextareaComposing || isXtermComposing()) && hasVisiblePreedit() && !/^Key[A-Z]$/.test(ev.code || "");
       const inPostCeGrace = now - lastCompositionEndAt <= POST_CE_DEAD_KEY_GRACE_MS && lastShiftKeyAt <= lastCompositionEndAt;
-      if (ev.repeat || !isPrintableKeyEvent(ev) && !isNonMod229 || document.activeElement !== ta || isXtermSendingComposition() || compositionJustEndedInTask || inPostCeGrace || now - lastDirectEmitAt <= 25) {
+      if (ev.repeat || !isPrintableKeyEvent(ev) && !isNonMod229 || isActiveCandidatePagingKey || document.activeElement !== ta || isXtermSendingComposition() || compositionJustEndedInTask || inPostCeGrace || now - lastDirectEmitAt <= 25) {
         return;
       }
       const emittedBefore = emittedSeq;
