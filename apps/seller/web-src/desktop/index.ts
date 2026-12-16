@@ -1,0 +1,98 @@
+import { initAppearance, updateAppearance } from './appearance';
+import { initCatAccount, resetCatAccountCache } from './cat-account';
+import { initCatSidebarPill } from './cat-sidebar-pill';
+import { initCatRelay, resetCatRelayCache } from './cat-relay';
+import { initDocking } from './docking';
+import { initEgress, resetEgressCache } from './egress';
+import {
+    applyHostVisibilityChange,
+    initGuestBridge,
+    skipWorkspaceArrival,
+    visibilityState,
+} from './guest-bridge';
+import { initHostTarget } from './host-target';
+import {
+    initLifecycle,
+    restore,
+    showStartupStage,
+    showWorkspaceStopping,
+} from './lifecycle';
+import { handleRetiredHostHash, initNavigation } from './navigation';
+import { initRemoteAccess, resetRemoteAccessCache } from './remote-access';
+import { initShortcuts } from './shortcuts';
+import { initSshHosts, refreshSshHosts } from './ssh-hosts';
+import { desktopState } from './state';
+import { initVmTools } from './tools';
+import {
+    initUpdater,
+    isHostPassiveUpdateChecked,
+    loadHostUpdateStatus,
+    markHostPassiveUpdateChecked,
+} from './updater';
+import { initWorkspaceConfig, resetWorkspaceConfigCache } from './workspace-config';
+
+export function resetHostNodeCaches(): void {
+    resetCatRelayCache();
+    resetEgressCache();
+    resetCatAccountCache();
+    resetRemoteAccessCache();
+    resetWorkspaceConfigCache();
+}
+
+export function initDesktop(): void {
+    initDocking();
+    initNavigation();
+    initHostTarget();
+    initShortcuts();
+    initGuestBridge();
+    initAppearance();
+    initLifecycle();
+    initCatRelay();
+    initEgress();
+    initCatAccount();
+    initCatSidebarPill();
+    initRemoteAccess();
+    initWorkspaceConfig();
+    initUpdater();
+    initSshHosts();
+    initVmTools();
+
+    const tauriApi = window.__TAURI__;
+    if (tauriApi?.core?.invoke) {
+        void updateAppearance();
+        void refreshSshHosts();
+        const tauriEvent = tauriApi.event;
+        const listeners = tauriEvent
+            ? Promise.all([
+                  tauriEvent.listen('tauri://blur', skipWorkspaceArrival),
+                  tauriEvent.listen<boolean | { visible?: boolean; focused?: boolean }>(
+                      'desktop-window-visibility',
+                      event => {
+                          const payload = event.payload;
+                          if (typeof payload === 'boolean') {
+                              visibilityState.hostWindowVisible = payload;
+                              visibilityState.hostWindowFocused = payload;
+                          } else if (payload && typeof payload === 'object') {
+                              visibilityState.hostWindowVisible = payload.visible !== false;
+                              visibilityState.hostWindowFocused = visibilityState.hostWindowVisible && payload.focused !== false;
+                          } else {
+                              visibilityState.hostWindowVisible = true;
+                              visibilityState.hostWindowFocused = true;
+                          }
+                          applyHostVisibilityChange();
+                      }
+                  ),
+                  tauriEvent.listen('workspace-stopping', showWorkspaceStopping),
+                  tauriEvent.listen<string>('workspace-start-progress', event => {
+                      if (desktopState.starting && !desktopState.handingOff) showStartupStage(event.payload);
+                  }),
+              ])
+            : Promise.resolve([]);
+        listeners.catch(() => {}).then(restore).then(handleRetiredHostHash);
+        setTimeout(() => {
+            if (isHostPassiveUpdateChecked() || !navigator.onLine) return;
+            markHostPassiveUpdateChecked();
+            void loadHostUpdateStatus(false);
+        }, 3000);
+    }
+}

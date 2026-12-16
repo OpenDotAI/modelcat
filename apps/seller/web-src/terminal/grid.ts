@@ -1,523 +1,45 @@
-import { formatShortcutBinding, type PaneFocusDirection } from '../shortcuts';
+import type { PaneFocusDirection } from '../shortcuts';
 import {
     LAYOUT_PRESET_MAP,
-    MIN_COL_WEIGHT,
-    MIN_PANE_HEIGHT_PX,
-    MIN_PANE_WIDTH_PX,
-    MIN_ROW_WEIGHT,
-    SLOT_ICONS,
-    TERM_SLOT_DRAG_MIME,
     type LayoutPresetId,
     type SlotNode,
-    type SplitterNode,
-    type TabEntry,
     type TerminalContext,
 } from './types';
 import {
-    agentStateLabel,
-    agentStatePillText,
     clampNumber,
-    effectiveAgentState,
     equalWeights,
-    formatProxyBadge,
-    pathBasename,
     smallestPresetForSessionCount,
-    toolBadgeText,
 } from './utils';
+import {
+    applyGridTrackTemplates,
+    rebuildGridSplitters,
+    resetWeightsToEqual,
+} from './splitters';
+import {
+    collapseSlot,
+    createSlotNode,
+    expandSlot,
+    focusSlot,
+    mountTabPaneIntoSlot,
+    parkTabPane,
+    renderSlotHeaders,
+    setZoomedSlot,
+    swapSlots,
+    toggleZoomForSlot,
+} from './slots';
 
 export function registerGrid(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
 
-    function applyGridTrackTemplates(): void {
-        const def = actions.currentPresetDef();
-        if (def.cols * def.rows <= 1) {
-            dom.stageEl.style.gridTemplateColumns = 'minmax(0, 1fr)';
-            dom.stageEl.style.gridTemplateRows = 'minmax(0, 1fr)';
-            return;
-        }
-        if (state.zoomedSlotIndex !== null) {
-            dom.stageEl.style.gridTemplateColumns = 'minmax(0, 1fr)';
-            dom.stageEl.style.gridTemplateRows = 'minmax(0, 1fr)';
-            return;
-        }
-        const colTracks: string[] = [];
-        for (let c = 0; c < def.cols; c++) {
-            if (actions.isColumnCollapsed(c)) {
-                colTracks.push('34px');
-            } else {
-                const w = state.colWeights[c] ?? (1 / def.cols);
-                colTracks.push(`minmax(0, ${(w * 100).toFixed(4)}fr)`);
-            }
-            if (c < def.cols - 1) colTracks.push('1px');
-        }
-        const rowTracks: string[] = [];
-        for (let r = 0; r < def.rows; r++) {
-            if (actions.isRowCollapsed(r)) {
-                rowTracks.push('32px');
-            } else {
-                const h = state.rowWeights[r] ?? (1 / def.rows);
-                rowTracks.push(`minmax(0, ${(h * 100).toFixed(4)}fr)`);
-            }
-            if (r < def.rows - 1) rowTracks.push('1px');
-        }
-        dom.stageEl.style.gridTemplateColumns = colTracks.join(' ');
-        dom.stageEl.style.gridTemplateRows = rowTracks.join(' ');
-    }
-
-    function resetWeightsToEqual(): void {
-        actions.captureDisplayedBottomState(false);
-        const def = actions.currentPresetDef();
-        state.colWeights = equalWeights(def.cols);
-        state.rowWeights = equalWeights(def.rows);
-        actions.syncActiveWorkspaceFromState();
-        actions.persistLayout();
-        applyGridTrackTemplates();
-        actions.renderLayoutMenuState();
-        if (state.isPageVisible) {
-            requestAnimationFrame(() => actions.applyPostGeometryPinAndFit(true, false));
-        }
-    }
-
-    function attachSplitterEvents(splitter: SplitterNode): void {
-        splitter.el.addEventListener('dblclick', ev => {
-            ev.preventDefault();
-            ev.stopPropagation();
-            resetWeightsToEqual();
-        });
-
-        splitter.el.addEventListener('pointerdown', ev => {
-            if (ev.button !== 0 || state.zoomedSlotIndex !== null) return;
-            if (
-                (splitter.kind === 'col' || splitter.kind === 'corner')
-                && (actions.isColumnCollapsed(splitter.colIndex) || actions.isColumnCollapsed(splitter.colIndex + 1))
-            ) {
-                return;
-            }
-            if (
-                (splitter.kind === 'row' || splitter.kind === 'corner')
-                && (actions.isRowCollapsed(splitter.rowIndex) || actions.isRowCollapsed(splitter.rowIndex + 1))
-            ) {
-                return;
-            }
-            ev.preventDefault();
-            ev.stopPropagation();
-
-            const def = actions.currentPresetDef();
-            const stageRect = dom.stageEl.getBoundingClientRect();
-            const availW = Math.max(1, stageRect.width - Math.max(0, def.cols - 1));
-            const availH = Math.max(1, stageRect.height - Math.max(0, def.rows - 1));
-            const startX = ev.clientX;
-            const startY = ev.clientY;
-            const startCols = [...state.colWeights];
-            const startRows = [...state.rowWeights];
-            const pointerId = ev.pointerId;
-
-            try {
-                splitter.el.setPointerCapture(pointerId);
-            } catch {
-                // Synthetic tests may dispatch pointerdown without active pointer capture
-            }
-
-            actions.captureDisplayedBottomState(false);
-            dom.stageEl.dataset.resizing = 'true';
-            splitter.el.dataset.dragging = 'true';
-            document.documentElement.dataset.termResizing = splitter.kind;
-
-            let dragFinished = false;
-
-            const onPointerMove = (moveEv: PointerEvent): void => {
-                if (dragFinished) return;
-                let changed = false;
-                if (splitter.kind === 'col' || splitter.kind === 'corner') {
-                    const idx = splitter.colIndex;
-                    if (idx >= 0 && idx + 1 < startCols.length) {
-                        const pairSum = startCols[idx] + startCols[idx + 1];
-                        const minPxFrac = MIN_PANE_WIDTH_PX / availW;
-                        const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_COL_WEIGHT, minPxFrac));
-                        const deltaFrac = (moveEv.clientX - startX) / availW;
-                        const nextA = clampNumber(startCols[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
-                        const nextB = pairSum - nextA;
-                        state.colWeights[idx] = nextA;
-                        state.colWeights[idx + 1] = nextB;
-                        changed = true;
-                    }
-                }
-                if (splitter.kind === 'row' || splitter.kind === 'corner') {
-                    const idx = splitter.rowIndex;
-                    if (idx >= 0 && idx + 1 < startRows.length) {
-                        const pairSum = startRows[idx] + startRows[idx + 1];
-                        const minPxFrac = MIN_PANE_HEIGHT_PX / availH;
-                        const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_ROW_WEIGHT, minPxFrac));
-                        const deltaFrac = (moveEv.clientY - startY) / availH;
-                        const nextA = clampNumber(startRows[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
-                        const nextB = pairSum - nextA;
-                        state.rowWeights[idx] = nextA;
-                        state.rowWeights[idx + 1] = nextB;
-                        changed = true;
-                    }
-                }
-                if (changed) {
-                    applyGridTrackTemplates();
-                    for (const sid of actions.displayedSessionIds()) {
-                        const tab = state.tabs.get(sid);
-                        if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
-                            actions.pinTabToBottom(tab);
-                        }
-                    }
-                }
-            };
-
-            const finishSplitterDrag = (): void => {
-                if (dragFinished) return;
-                dragFinished = true;
-                window.removeEventListener('pointermove', onPointerMove);
-                window.removeEventListener('pointerup', finishSplitterDrag);
-                window.removeEventListener('pointercancel', finishSplitterDrag);
-                window.removeEventListener('blur', finishSplitterDrag);
-                splitter.el.removeEventListener('lostpointercapture', finishSplitterDrag);
-                try {
-                    if (splitter.el.hasPointerCapture?.(pointerId)) {
-                        splitter.el.releasePointerCapture(pointerId);
-                    }
-                } catch {
-                    // Ignore release failure
-                }
-                delete dom.stageEl.dataset.resizing;
-                delete splitter.el.dataset.dragging;
-                delete document.documentElement.dataset.termResizing;
-                actions.syncActiveWorkspaceFromState();
-                actions.persistLayout();
-                actions.renderLayoutMenuState();
-                actions.applyPostGeometryPinAndFit(true, false);
-            };
-
-            window.addEventListener('pointermove', onPointerMove);
-            window.addEventListener('pointerup', finishSplitterDrag);
-            window.addEventListener('pointercancel', finishSplitterDrag);
-            window.addEventListener('blur', finishSplitterDrag);
-            splitter.el.addEventListener('lostpointercapture', finishSplitterDrag);
-        });
-    }
-
-    function createSlotNode(index: number, col: number, row: number): SlotNode {
-        const slotEl = document.createElement('div');
-        slotEl.className = 'term-slot';
-        slotEl.dataset.slotIndex = String(index);
-        slotEl.dataset.focused = 'false';
-        slotEl.dataset.empty = 'true';
-
-        const headEl = document.createElement('div');
-        headEl.className = 'term-slot-head';
-        headEl.draggable = true;
-
-        const metaEl = document.createElement('div');
-        metaEl.className = 'term-slot-meta';
-
-        const dotEl = document.createElement('span');
-        dotEl.className = 'term-slot-dot';
-        dotEl.setAttribute('aria-hidden', 'true');
-
-        const titleEl = document.createElement('span');
-        titleEl.className = 'term-slot-title';
-
-        const statePillEl = document.createElement('span');
-        statePillEl.className = 'term-state-pill term-slot-state';
-        statePillEl.hidden = true;
-
-        const proxyEl = document.createElement('button');
-        proxyEl.type = 'button';
-        proxyEl.className = 'term-slot-proxy';
-        proxyEl.setAttribute('aria-haspopup', 'dialog');
-        proxyEl.setAttribute('aria-expanded', 'false');
-        proxyEl.setAttribute('aria-controls', 'term-proxy-popover');
-        proxyEl.hidden = true;
-
-        metaEl.append(dotEl, titleEl, statePillEl, proxyEl);
-
-        const actionsEl = document.createElement('div');
-        actionsEl.className = 'term-slot-actions';
-
-        const collapseBtn = document.createElement('button');
-        collapseBtn.type = 'button';
-        collapseBtn.className = 'quiet-button term-slot-btn term-slot-btn-collapse';
-        collapseBtn.dataset.slotAction = 'collapse';
-        collapseBtn.title = '折叠窗格';
-        collapseBtn.setAttribute('aria-label', '折叠窗格');
-        collapseBtn.innerHTML = SLOT_ICONS.collapse;
-
-        const zoomBtn = document.createElement('button');
-        zoomBtn.type = 'button';
-        zoomBtn.className = 'quiet-button term-slot-btn';
-        zoomBtn.dataset.slotAction = 'zoom';
-        zoomBtn.setAttribute('aria-pressed', 'false');
-        zoomBtn.title = '全屏此终端 (⌘⇧↩)';
-        zoomBtn.setAttribute('aria-label', '全屏此终端');
-        zoomBtn.innerHTML = SLOT_ICONS.expand;
-
-        const restartBtnSlot = document.createElement('button');
-        restartBtnSlot.type = 'button';
-        restartBtnSlot.className = 'quiet-button term-slot-btn';
-        restartBtnSlot.dataset.slotAction = 'restart';
-        restartBtnSlot.title = '重启会话';
-        restartBtnSlot.setAttribute('aria-label', '重启会话');
-        restartBtnSlot.innerHTML = SLOT_ICONS.restart;
-
-        const clearBtnSlot = document.createElement('button');
-        clearBtnSlot.type = 'button';
-        clearBtnSlot.className = 'quiet-button term-slot-btn';
-        clearBtnSlot.dataset.slotAction = 'clear';
-        clearBtnSlot.title = '清屏';
-        clearBtnSlot.setAttribute('aria-label', '清屏');
-        clearBtnSlot.innerHTML = SLOT_ICONS.clear;
-
-        const closeBtnSlot = document.createElement('button');
-        closeBtnSlot.type = 'button';
-        closeBtnSlot.className = 'quiet-button term-slot-btn term-slot-btn-close';
-        closeBtnSlot.dataset.slotAction = 'close';
-        closeBtnSlot.title = '关闭会话 (⌘W)';
-        closeBtnSlot.setAttribute('aria-label', '关闭会话');
-        closeBtnSlot.innerHTML = SLOT_ICONS.close;
-
-        actionsEl.append(collapseBtn, zoomBtn, restartBtnSlot, clearBtnSlot, closeBtnSlot);
-        headEl.append(metaEl, actionsEl);
-
-        const railBtn = document.createElement('button');
-        railBtn.type = 'button';
-        railBtn.className = 'term-slot-rail';
-        railBtn.dataset.slotAction = 'expand-rail';
-        railBtn.hidden = true;
-
-        const railChevronEl = document.createElement('span');
-        railChevronEl.className = 'term-slot-rail-chevron';
-        railChevronEl.setAttribute('aria-hidden', 'true');
-        railChevronEl.innerHTML = SLOT_ICONS.chevronRight;
-
-        const railDotEl = document.createElement('span');
-        railDotEl.className = 'term-slot-rail-dot';
-        railDotEl.setAttribute('aria-hidden', 'true');
-
-        const railTitleEl = document.createElement('span');
-        railTitleEl.className = 'term-slot-rail-title';
-
-        railBtn.append(railChevronEl, railDotEl, railTitleEl);
-
-        const bodyEl = document.createElement('div');
-        bodyEl.className = 'term-slot-body';
-
-        const emptySlotEl = document.createElement('div');
-        emptySlotEl.className = 'term-slot-empty';
-
-        const emptyHint = document.createElement('p');
-        emptyHint.className = 'term-slot-empty-label';
-        emptyHint.textContent = '空闲窗格';
-
-        const emptyActions = document.createElement('div');
-        emptyActions.className = 'term-slot-empty-actions';
-
-        const emptyNewBtn = document.createElement('button');
-        emptyNewBtn.type = 'button';
-        emptyNewBtn.className = 'quiet-button term-slot-empty-btn';
-        emptyNewBtn.dataset.slotEmptyAction = 'new-shell';
-        emptyNewBtn.innerHTML = `${SLOT_ICONS.plus}<span>新建空白终端</span>`;
-
-        const emptyLauncherBtnSlot = document.createElement('button');
-        emptyLauncherBtnSlot.type = 'button';
-        emptyLauncherBtnSlot.className = 'quiet-button term-slot-empty-btn';
-        emptyLauncherBtnSlot.dataset.slotEmptyAction = 'launcher';
-        emptyLauncherBtnSlot.innerHTML = `${SLOT_ICONS.play}<span>启动 AI 工具</span>`;
-
-        emptyActions.append(emptyLauncherBtnSlot, emptyNewBtn);
-
-        const emptyAttachWrapEl = document.createElement('div');
-        emptyAttachWrapEl.className = 'term-slot-attach-list';
-        emptyAttachWrapEl.hidden = true;
-
-        emptySlotEl.append(emptyHint, emptyActions, emptyAttachWrapEl);
-        bodyEl.append(emptySlotEl);
-
-        slotEl.append(railBtn, headEl, bodyEl);
-
-        const node: SlotNode = {
-            index,
-            col,
-            row,
-            slotEl,
-            headEl,
-            metaEl,
-            dotEl,
-            titleEl,
-            statePillEl,
-            proxyEl,
-            collapseBtn,
-            zoomBtn,
-            restartBtn: restartBtnSlot,
-            clearBtn: clearBtnSlot,
-            closeBtn: closeBtnSlot,
-            railBtn,
-            railChevronEl,
-            railDotEl,
-            railTitleEl,
-            bodyEl,
-            emptyEl: emptySlotEl,
-            emptyNewBtn,
-            emptyLauncherBtn: emptyLauncherBtnSlot,
-            emptyAttachWrapEl,
-            mountedSessionId: null,
-        };
-
-        // Focus handling (always read live node.index so incremental slot promotion stays consistent)
-        slotEl.addEventListener('pointerdown', ev => {
-            if (!actions.isMultiPane() || state.collapsedSlots.has(node.index)) return;
-            const target = ev.target instanceof Element ? ev.target : null;
-            const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
-            const targetInXterm = Boolean(target?.closest('.xterm'));
-            const sid = state.slotSessionIds[node.index] ?? null;
-            if (!targetInXterm || node.index !== state.focusedSlotIndex || state.activeSessionId !== sid) {
-                focusSlot(node.index, !isInteractive && !targetInXterm);
-            }
-            if (!isInteractive && sid) {
-                actions.acknowledgeSession(sid);
-            }
-        });
-
-        // Double-click slot header toggles zoom
-        headEl.addEventListener('dblclick', ev => {
-            if (ev.target instanceof Element && ev.target.closest('button, a, input, select')) {
-                return;
-            }
-            ev.preventDefault();
-            toggleZoomForSlot(node.index);
-        });
-
-        // Slot header actions
-        proxyEl.addEventListener('click', ev => {
-            ev.stopPropagation();
-            const sid = state.slotSessionIds[node.index];
-            if (sid) actions.openProxyPopover(sid, proxyEl);
-        });
-
-        collapseBtn.addEventListener('click', ev => {
-            ev.stopPropagation();
-            collapseSlot(node.index);
-        });
-
-        railBtn.addEventListener('click', ev => {
-            ev.stopPropagation();
-            expandSlot(node.index, true);
-        });
-
-        zoomBtn.addEventListener('click', ev => {
-            ev.stopPropagation();
-            toggleZoomForSlot(node.index);
-        });
-
-        restartBtnSlot.addEventListener('click', ev => {
-            ev.stopPropagation();
-            const sid = state.slotSessionIds[node.index];
-            if (sid) void actions.restartSession(sid, restartBtnSlot);
-        });
-
-        clearBtnSlot.addEventListener('click', ev => {
-            ev.stopPropagation();
-            const sid = state.slotSessionIds[node.index];
-            if (!sid) return;
-            focusSlot(node.index, true);
-            const tab = state.tabs.get(sid);
-            tab?.term?.clear();
-            actions.focusTerminalEntry(tab);
-        });
-
-        closeBtnSlot.addEventListener('click', ev => {
-            ev.stopPropagation();
-            const sid = state.slotSessionIds[node.index];
-            if (sid) {
-                void actions.closeSession(sid);
-            } else {
-                collapseEmptySlot(node.index);
-            }
-        });
-
-        // Empty slot actions
-        emptyNewBtn.addEventListener('click', ev => {
-            ev.stopPropagation();
-            focusSlot(node.index, false);
-            void actions.createShellSession(node.index);
-        });
-
-        emptyLauncherBtnSlot.addEventListener('click', ev => {
-            ev.stopPropagation();
-            focusSlot(node.index, false);
-            actions.openQuickLaunch(node.index, emptyLauncherBtnSlot);
-        });
-
-        // Drag-and-drop swap between slots
-        headEl.addEventListener('dragstart', ev => {
-            if (ev.target instanceof Element && ev.target.closest('button, a, input, select')) {
-                ev.preventDefault();
-                return;
-            }
-            state.draggingSlotIndex = node.index;
-            slotEl.dataset.dragging = 'true';
-            if (ev.dataTransfer) {
-                ev.dataTransfer.effectAllowed = 'move';
-                try {
-                    ev.dataTransfer.setData(TERM_SLOT_DRAG_MIME, String(node.index));
-                } catch {
-                    // Ignore restricted dataTransfer
-                }
-            }
-        });
-
-        headEl.addEventListener('dragend', () => {
-            state.draggingSlotIndex = null;
-            for (const other of state.slotNodes) {
-                delete other.slotEl.dataset.dragging;
-                delete other.slotEl.dataset.dragOver;
-            }
-        });
-
-        slotEl.addEventListener('dragover', ev => {
-            const types = Array.from(ev.dataTransfer?.types || []);
-            const isSlotDrag = state.draggingSlotIndex !== null || types.includes(TERM_SLOT_DRAG_MIME);
-            if (!isSlotDrag || state.draggingSlotIndex === node.index) return;
-            ev.preventDefault();
-            if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-            slotEl.dataset.dragOver = 'true';
-        });
-
-        slotEl.addEventListener('dragleave', ev => {
-            if (!slotEl.contains(ev.relatedTarget as Node | null)) {
-                delete slotEl.dataset.dragOver;
-            }
-        });
-
-        slotEl.addEventListener('drop', ev => {
-            const dt = ev.dataTransfer;
-            const types = Array.from(dt?.types || []);
-            const hasSlotMime = types.includes(TERM_SLOT_DRAG_MIME);
-            if (state.draggingSlotIndex === null && !hasSlotMime) {
-                return;
-            }
-            ev.preventDefault();
-            let sourceIdx = state.draggingSlotIndex;
-            if (sourceIdx === null && dt) {
-                const raw = dt.getData(TERM_SLOT_DRAG_MIME).trim();
-                if (/^\d+$/.test(raw)) {
-                    sourceIdx = Number.parseInt(raw, 10);
-                }
-            }
-            state.draggingSlotIndex = null;
-            for (const other of state.slotNodes) {
-                delete other.slotEl.dataset.dragging;
-                delete other.slotEl.dataset.dragOver;
-            }
-            if (sourceIdx !== null && sourceIdx !== node.index && sourceIdx >= 0 && sourceIdx < state.slotSessionIds.length) {
-                swapSlots(sourceIdx, node.index);
-            }
-        });
-
-        return node;
-    }
+    const boundApplyGridTrackTemplates = (): void => applyGridTrackTemplates(ctx);
+    const boundResetWeightsToEqual = (): void => resetWeightsToEqual(ctx);
+    const boundRenderSlotHeaders = (): void => renderSlotHeaders(ctx);
+    const boundCollapseSlot = (slotIdx: number): void => collapseSlot(ctx, slotIdx);
+    const boundExpandSlot = (slotIdx: number, focusTerm = true): void => expandSlot(ctx, slotIdx, focusTerm);
+    const boundFocusSlot = (slotIdx: number, focusTerm = true): void => focusSlot(ctx, slotIdx, focusTerm);
+    const boundSwapSlots = (indexA: number, indexB: number): void => swapSlots(ctx, indexA, indexB);
+    const boundSetZoomedSlot = (slotIdx: number | null): void => setZoomedSlot(ctx, slotIdx);
+    const boundToggleZoomForSlot = (slotIdx: number): void => toggleZoomForSlot(ctx, slotIdx);
 
     function ensureGridSkeleton(): void {
         const def = actions.currentPresetDef();
@@ -553,7 +75,7 @@ export function registerGrid(ctx: TerminalContext): void {
             const row = Math.floor(i / def.cols);
             let node = nextSlots[i] ?? unclaimed.shift() ?? null;
             if (!node) {
-                node = createSlotNode(i, col, row);
+                node = createSlotNode(ctx, i, col, row);
                 newFrag.append(node.slotEl);
             } else {
                 node.index = i;
@@ -571,7 +93,7 @@ export function registerGrid(ctx: TerminalContext): void {
                     const sid = child.dataset.sessionId;
                     const tab = sid ? state.tabs.get(sid) : null;
                     if (tab) {
-                        parkTabPane(tab);
+                        parkTabPane(ctx, tab);
                     } else {
                         dom.parkingEl.append(child);
                         child.hidden = true;
@@ -588,334 +110,7 @@ export function registerGrid(ctx: TerminalContext): void {
         }
 
         if (dimsChanged) {
-            for (const oldSplitter of state.splitterNodes) {
-                oldSplitter.el.remove();
-            }
-            state.splitterNodes = [];
-            state.builtGridCols = def.cols;
-            state.builtGridRows = def.rows;
-
-            if (targetCount > 1) {
-                const splitterFrag = document.createDocumentFragment();
-                // Column splitters (vertical dividers)
-                for (let c = 0; c < def.cols - 1; c++) {
-                    const el = document.createElement('div');
-                    el.className = 'term-splitter term-splitter-col';
-                    el.setAttribute('role', 'separator');
-                    el.setAttribute('aria-orientation', 'vertical');
-                    el.setAttribute('aria-label', '拖动调整左右窗格宽度，双击重置比例');
-                    el.title = '拖动调整宽度，双击重置比例';
-                    el.dataset.splitterKind = 'col';
-                    el.dataset.splitterIndex = String(c);
-                    el.style.gridColumn = String(c * 2 + 2);
-                    el.style.gridRow = `1 / ${def.rows * 2}`;
-                    const sNode: SplitterNode = { kind: 'col', colIndex: c, rowIndex: -1, el };
-                    attachSplitterEvents(sNode);
-                    state.splitterNodes.push(sNode);
-                    splitterFrag.append(el);
-                }
-
-                // Row splitters (horizontal dividers)
-                for (let r = 0; r < def.rows - 1; r++) {
-                    const el = document.createElement('div');
-                    el.className = 'term-splitter term-splitter-row';
-                    el.setAttribute('role', 'separator');
-                    el.setAttribute('aria-orientation', 'horizontal');
-                    el.setAttribute('aria-label', '拖动调整上下窗格高度，双击重置比例');
-                    el.title = '拖动调整高度，双击重置比例';
-                    el.dataset.splitterKind = 'row';
-                    el.dataset.splitterIndex = String(r);
-                    el.style.gridColumn = `1 / ${def.cols * 2}`;
-                    el.style.gridRow = String(r * 2 + 2);
-                    const sNode: SplitterNode = { kind: 'row', colIndex: -1, rowIndex: r, el };
-                    attachSplitterEvents(sNode);
-                    state.splitterNodes.push(sNode);
-                    splitterFrag.append(el);
-                }
-
-                // Intersection corner splitters
-                for (let r = 0; r < def.rows - 1; r++) {
-                    for (let c = 0; c < def.cols - 1; c++) {
-                        const el = document.createElement('div');
-                        el.className = 'term-splitter term-splitter-corner';
-                        el.setAttribute('role', 'separator');
-                        el.setAttribute('aria-label', '拖动同时调整行列比例，双击重置比例');
-                        el.title = '拖动调整行列比例，双击重置比例';
-                        el.dataset.splitterKind = 'corner';
-                        el.dataset.splitterCol = String(c);
-                        el.dataset.splitterRow = String(r);
-                        el.style.gridColumn = String(c * 2 + 2);
-                        el.style.gridRow = String(r * 2 + 2);
-                        const sNode: SplitterNode = { kind: 'corner', colIndex: c, rowIndex: r, el };
-                        attachSplitterEvents(sNode);
-                        state.splitterNodes.push(sNode);
-                        splitterFrag.append(el);
-                    }
-                }
-
-                dom.stageEl.append(splitterFrag);
-            }
-        }
-    }
-
-    function renderEmptySlotAttachOptions(node: SlotNode, unassigned: readonly string[]): void {
-        if (unassigned.length === 0) {
-            node.emptyAttachWrapEl.hidden = true;
-            node.emptyAttachWrapEl.dataset.sig = '';
-            node.emptyAttachWrapEl.replaceChildren();
-            return;
-        }
-        const sig = unassigned
-            .map(id => {
-                const t = state.tabs.get(id);
-                return `${id}:${t?.session.tool_kind || ''}:${t?.session.cwd || ''}`;
-            })
-            .join('|');
-        if (node.emptyAttachWrapEl.dataset.sig === sig && !node.emptyAttachWrapEl.hidden) {
-            return;
-        }
-        node.emptyAttachWrapEl.dataset.sig = sig;
-        node.emptyAttachWrapEl.hidden = false;
-
-        const frag = document.createDocumentFragment();
-        const attachLabel = document.createElement('span');
-        attachLabel.className = 'term-slot-attach-label';
-        attachLabel.textContent = '移入已有会话';
-        frag.append(attachLabel);
-        const quickIds = unassigned.slice(0, 3);
-        for (const sid of quickIds) {
-            const t = state.tabs.get(sid);
-            if (!t) continue;
-            const pill = document.createElement('button');
-            pill.type = 'button';
-            pill.className = 'quiet-button term-slot-attach-pill';
-            pill.dataset.slotAttachSession = sid;
-            pill.title = `移入此窗格：${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
-            const toolSpan = document.createElement('span');
-            toolSpan.className = 'term-slot-attach-tool';
-            toolSpan.textContent = toolBadgeText(t.session.tool_kind);
-            const dirSpan = document.createElement('span');
-            dirSpan.className = 'term-slot-attach-dir';
-            dirSpan.textContent = pathBasename(t.session.cwd);
-            pill.append(toolSpan, dirSpan);
-            pill.addEventListener('click', ev => {
-                ev.stopPropagation();
-                assignSessionToSlot(node.index, sid, true);
-            });
-            frag.append(pill);
-        }
-
-        if (unassigned.length > 3) {
-            const select = document.createElement('select');
-            select.className = 'term-slot-attach-select';
-            select.setAttribute('aria-label', '移入已有会话到此窗格');
-            const placeholder = document.createElement('option');
-            placeholder.value = '';
-            placeholder.textContent = `移入其他会话 (${unassigned.length})`;
-            select.append(placeholder);
-            for (const sid of unassigned) {
-                const t = state.tabs.get(sid);
-                if (!t) continue;
-                const opt = document.createElement('option');
-                opt.value = sid;
-                opt.textContent = `${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
-                select.append(opt);
-            }
-            select.addEventListener('change', () => {
-                const picked = select.value;
-                select.value = '';
-                if (picked && state.tabs.has(picked)) {
-                    assignSessionToSlot(node.index, picked, true);
-                }
-            });
-            frag.append(select);
-        }
-
-        node.emptyAttachWrapEl.replaceChildren(frag);
-    }
-
-    function renderSlotHeaders(): void {
-        if (!actions.isMultiPane()) return;
-        const unassigned = actions.unassignedSessionIds();
-        const def = actions.currentPresetDef();
-
-        for (const node of state.slotNodes) {
-            const sid = state.slotSessionIds[node.index] ?? null;
-            const tab = sid ? state.tabs.get(sid) : null;
-            const isFocused = node.index === state.focusedSlotIndex;
-            const isZoomed = state.zoomedSlotIndex === node.index;
-            const isCollapsed = state.zoomedSlotIndex === null && state.collapsedSlots.has(node.index);
-            const isVerticalRail = actions.isColumnCollapsed(node.col);
-            node.slotEl.dataset.focused = String(isFocused);
-            node.slotEl.dataset.empty = String(!tab);
-            node.slotEl.dataset.zoomedSlot = String(isZoomed);
-            node.slotEl.dataset.collapsed = String(isCollapsed);
-            if (isCollapsed) {
-                node.slotEl.dataset.collapseOrientation = isVerticalRail ? 'vertical' : 'horizontal';
-            } else {
-                delete node.slotEl.dataset.collapseOrientation;
-            }
-            node.railBtn.hidden = !isCollapsed;
-
-            const canCollapse = actions.canCollapseSlot(node.index);
-            node.collapseBtn.hidden = isZoomed || !canCollapse;
-            node.collapseBtn.disabled = !canCollapse;
-
-            node.zoomBtn.setAttribute('aria-pressed', String(isZoomed));
-            const zoomShortcutText = formatShortcutBinding(state.shortcutsConfig.bindings.toggle_zoom, state.isMac);
-            node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomShortcutText})` : `全屏此终端 (${zoomShortcutText})`;
-            node.zoomBtn.setAttribute('aria-label', isZoomed ? '还原分屏' : '全屏此终端');
-            const desiredZoomIcon = isZoomed ? SLOT_ICONS.restore : SLOT_ICONS.expand;
-            if (node.zoomBtn.dataset.iconState !== (isZoomed ? 'restore' : 'expand')) {
-                node.zoomBtn.dataset.iconState = isZoomed ? 'restore' : 'expand';
-                node.zoomBtn.innerHTML = desiredZoomIcon;
-            }
-
-            const desiredChevronKey = isVerticalRail
-                ? (node.col === def.cols - 1 ? 'left' : 'right')
-                : (node.row === def.rows - 1 ? 'up' : 'down');
-            if (node.railChevronEl.dataset.dir !== desiredChevronKey) {
-                node.railChevronEl.dataset.dir = desiredChevronKey;
-                node.railChevronEl.innerHTML =
-                    desiredChevronKey === 'left'
-                        ? SLOT_ICONS.chevronLeft
-                        : desiredChevronKey === 'right'
-                            ? SLOT_ICONS.chevronRight
-                            : desiredChevronKey === 'up'
-                                ? SLOT_ICONS.chevronUp
-                                : SLOT_ICONS.chevronDown;
-            }
-
-            if (tab) {
-                const s = tab.session;
-                const agentState = effectiveAgentState(s);
-                const isExited = agentState === 'exited';
-                const statusAttr = isExited ? 'exited' : (tab.unread ? 'unread' : 'running');
-                node.slotEl.dataset.status = statusAttr;
-                node.slotEl.dataset.agentState = agentState;
-                node.headEl.dataset.agentState = agentState;
-                node.dotEl.title = agentStateLabel(agentState);
-
-                const toolName = toolBadgeText(s.tool_kind);
-                const dirName = pathBasename(s.cwd);
-                const titleKey = `${toolName}\u0000${dirName}`;
-                if (node.titleEl.dataset.titleKey !== titleKey) {
-                    node.titleEl.dataset.titleKey = titleKey;
-                    const toolEl = document.createElement('span');
-                    toolEl.className = 'term-slot-tool';
-                    toolEl.textContent = toolName;
-                    if (dirName) {
-                        const dirEl = document.createElement('span');
-                        dirEl.className = 'term-slot-dir';
-                        dirEl.textContent = dirName;
-                        node.titleEl.replaceChildren(toolEl, dirEl);
-                    } else {
-                        node.titleEl.replaceChildren(toolEl);
-                    }
-                }
-
-                const pillText = agentStatePillText(agentState);
-                if (pillText) {
-                    node.statePillEl.hidden = false;
-                    node.statePillEl.dataset.agentState = agentState;
-                    if (node.statePillEl.textContent !== pillText) {
-                        node.statePillEl.textContent = pillText;
-                    }
-                    node.statePillEl.title = s.last_line
-                        ? `${agentStateLabel(agentState)}：${s.last_line}`
-                        : agentStateLabel(agentState);
-                } else {
-                    node.statePillEl.hidden = true;
-                    delete node.statePillEl.dataset.agentState;
-                }
-
-                const tooltipLines = [`${s.title || toolName} (${agentStateLabel(agentState)})`];
-                if (s.cwd) tooltipLines.push(s.cwd);
-                if (s.last_line) tooltipLines.push(s.last_line);
-                const tooltip = tooltipLines.join('\n');
-                if (node.metaEl.title !== tooltip) node.metaEl.title = tooltip;
-
-                const badge = formatProxyBadge(s, true);
-                node.proxyEl.hidden = false;
-                if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
-                node.proxyEl.dataset.mode = badge.mode;
-                if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
-                node.proxyEl.disabled = state.remoteMode;
-
-                node.restartBtn.hidden = false;
-                node.clearBtn.hidden = false;
-                node.closeBtn.hidden = false;
-                node.closeBtn.title = '关闭会话 (⌘W)';
-                node.closeBtn.setAttribute('aria-label', '关闭会话');
-                node.emptyEl.hidden = true;
-
-                const railLabel = dirName ? `${toolName} ${dirName}` : (s.title || toolName);
-                if (node.railTitleEl.textContent !== railLabel) {
-                    node.railTitleEl.textContent = railLabel;
-                }
-                node.railBtn.title = `展开 ${railLabel}（${agentStateLabel(agentState)}）`;
-                node.railBtn.setAttribute('aria-label', `展开窗格 ${railLabel}`);
-            } else {
-                node.slotEl.dataset.status = 'empty';
-                delete node.slotEl.dataset.agentState;
-                delete node.headEl.dataset.agentState;
-                node.dotEl.title = '';
-                node.statePillEl.hidden = true;
-                delete node.statePillEl.dataset.agentState;
-                if (node.titleEl.dataset.titleKey !== '__empty__') {
-                    node.titleEl.dataset.titleKey = '__empty__';
-                    const emptyTitleEl = document.createElement('span');
-                    emptyTitleEl.className = 'term-slot-dir';
-                    emptyTitleEl.textContent = `窗格 ${node.index + 1}`;
-                    node.titleEl.replaceChildren(emptyTitleEl);
-                }
-                node.metaEl.title = `窗格 ${node.index + 1}`;
-                node.proxyEl.hidden = true;
-                node.restartBtn.hidden = true;
-                node.clearBtn.hidden = true;
-                node.closeBtn.hidden = false;
-                node.closeBtn.title = '关闭空闲窗格 (⌘W)';
-                node.closeBtn.setAttribute('aria-label', '关闭空闲窗格');
-                node.emptyEl.hidden = false;
-                node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell;
-                node.emptyLauncherBtn.disabled = state.remoteMode;
-
-                const emptyRailLabel = `窗格 ${node.index + 1}`;
-                if (node.railTitleEl.textContent !== emptyRailLabel) {
-                    node.railTitleEl.textContent = emptyRailLabel;
-                }
-                node.railBtn.title = `展开 ${emptyRailLabel}`;
-                node.railBtn.setAttribute('aria-label', `展开${emptyRailLabel}`);
-
-                renderEmptySlotAttachOptions(node, unassigned);
-            }
-        }
-    }
-
-    function parkTabPane(tab: TabEntry): void {
-        if (tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== dom.parkingEl) {
-            const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
-            if (viewportEl) {
-                tab.savedScrollTop = viewportEl.scrollTop;
-            }
-        }
-        if (tab.paneEl.parentElement !== dom.parkingEl) {
-            dom.parkingEl.append(tab.paneEl);
-        }
-        tab.paneEl.hidden = true;
-    }
-
-    function mountTabPaneIntoSlot(tab: TabEntry, bodyEl: HTMLElement): void {
-        const wasHidden = tab.paneEl.hidden || tab.paneEl.parentElement !== bodyEl;
-        if (tab.paneEl.parentElement !== bodyEl) {
-            bodyEl.append(tab.paneEl);
-        }
-        tab.paneEl.hidden = false;
-        if (wasHidden && !tab.wasAtBottomBeforeGeometry && tab.savedScrollTop !== null && tab.pinBottomUntil <= performance.now()) {
-            const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
-            if (viewportEl) {
-                viewportEl.scrollTop = tab.savedScrollTop;
-            }
+            rebuildGridSplitters(ctx, def.cols, def.rows);
         }
     }
 
@@ -932,7 +127,7 @@ export function registerGrid(ctx: TerminalContext): void {
         }
 
         ensureGridSkeleton();
-        applyGridTrackTemplates();
+        boundApplyGridTrackTemplates();
 
         if (!multi) {
             const singleNode = state.slotNodes[0];
@@ -940,7 +135,7 @@ export function registerGrid(ctx: TerminalContext): void {
 
             for (const [sid, tab] of state.tabs.entries()) {
                 if (sid !== singleId) {
-                    parkTabPane(tab);
+                    parkTabPane(ctx, tab);
                 }
             }
 
@@ -988,7 +183,7 @@ export function registerGrid(ctx: TerminalContext): void {
         // Park any panes that are no longer assigned to any slot
         for (const [sid, tab] of state.tabs.entries()) {
             if (!assignedSet.has(sid)) {
-                parkTabPane(tab);
+                parkTabPane(ctx, tab);
             }
         }
 
@@ -1023,7 +218,7 @@ export function registerGrid(ctx: TerminalContext): void {
             sNode.el.hidden = state.zoomedSlotIndex !== null;
         }
 
-        renderSlotHeaders();
+        boundRenderSlotHeaders();
     }
 
     function syncActiveFromFocusedSlot(): void {
@@ -1036,103 +231,6 @@ export function registerGrid(ctx: TerminalContext): void {
         state.activeSessionId = focusedSid && state.tabs.has(focusedSid) ? focusedSid : null;
         const activeCwd = state.activeSessionId ? (state.tabs.get(state.activeSessionId)?.session.cwd ?? null) : null;
         state.previewController?.onFocusedSessionChanged(state.activeSessionId, activeCwd);
-    }
-
-    function collapseSlot(slotIdx: number): void {
-        if (!actions.canCollapseSlot(slotIdx)) return;
-        actions.captureDisplayedBottomState(false);
-        state.collapsedSlots.add(slotIdx);
-        if (state.focusedSlotIndex === slotIdx) {
-            const count = actions.slotCount();
-            let nextFocus: number | null = null;
-            for (let i = 0; i < count; i++) {
-                if (!state.collapsedSlots.has(i) && state.slotSessionIds[i] && state.tabs.has(state.slotSessionIds[i]!)) {
-                    nextFocus = i;
-                    break;
-                }
-            }
-            if (nextFocus === null) {
-                for (let i = 0; i < count; i++) {
-                    if (!state.collapsedSlots.has(i)) {
-                        nextFocus = i;
-                        break;
-                    }
-                }
-            }
-            if (nextFocus !== null) {
-                state.focusedSlotIndex = nextFocus;
-            }
-        }
-        syncActiveFromFocusedSlot();
-        actions.syncActiveWorkspaceFromState();
-        actions.persistLayout();
-        reconcileStageLayout();
-        actions.renderTabBar();
-        actions.renderInfoBar();
-        actions.emitBadgeUpdate();
-        if (state.isPageVisible) {
-            requestAnimationFrame(() => {
-                actions.applyPostGeometryPinAndFit(true, false);
-                if (state.activeSessionId) {
-                    actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
-                }
-            });
-        }
-    }
-
-    function expandSlot(slotIdx: number, focusTerm = true): void {
-        if (!state.collapsedSlots.has(slotIdx)) return;
-        actions.captureDisplayedBottomState(false);
-        state.collapsedSlots.delete(slotIdx);
-        state.focusedSlotIndex = clampNumber(slotIdx, 0, Math.max(0, actions.slotCount() - 1));
-        syncActiveFromFocusedSlot();
-        actions.syncActiveWorkspaceFromState();
-        actions.persistLayout();
-        reconcileStageLayout();
-        actions.renderTabBar();
-        actions.renderInfoBar();
-        actions.scrollActiveTabIntoView();
-        actions.emitBadgeUpdate();
-        if (state.isPageVisible) {
-            requestAnimationFrame(() => {
-                actions.applyPostGeometryPinAndFit(true, false);
-                if (focusTerm && state.activeSessionId) {
-                    actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
-                }
-            });
-        }
-    }
-
-    function focusSlot(slotIdx: number, focusTerm = true): void {
-        const count = actions.slotCount();
-        if (slotIdx < 0 || slotIdx >= count) return;
-        if (state.collapsedSlots.has(slotIdx)) {
-            expandSlot(slotIdx, focusTerm);
-            return;
-        }
-        state.focusedSlotIndex = slotIdx;
-        const sid = state.slotSessionIds[slotIdx] ?? null;
-        state.activeSessionId = sid && state.tabs.has(sid) ? sid : null;
-
-        if (state.activeSessionId) {
-            const tab = state.tabs.get(state.activeSessionId);
-            if (tab && state.isPageVisible && tab.unread) {
-                tab.unread = false;
-            }
-        }
-
-        actions.syncActiveWorkspaceFromState();
-        renderSlotHeaders();
-        actions.renderTabBar();
-        actions.renderInfoBar();
-        actions.scrollActiveTabIntoView();
-        actions.emitBadgeUpdate();
-        const focusedCwd = state.activeSessionId ? (state.tabs.get(state.activeSessionId)?.session.cwd ?? null) : null;
-        state.previewController?.onFocusedSessionChanged(state.activeSessionId, focusedCwd);
-
-        if (focusTerm && state.activeSessionId && state.isPageVisible) {
-            actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
-        }
     }
 
     function assignSessionToSlot(slotIdx: number, sessionId: string, focusTerm = true): void {
@@ -1178,65 +276,6 @@ export function registerGrid(ctx: TerminalContext): void {
         actions.syncActiveWorkspaceFromState();
         actions.persistLayout();
         commitLayoutAndRefresh(focusTerm, true);
-    }
-
-    function swapSlots(indexA: number, indexB: number): void {
-        if (indexA === indexB) return;
-        if (indexA < 0 || indexB < 0 || indexA >= state.slotSessionIds.length || indexB >= state.slotSessionIds.length) {
-            return;
-        }
-        const temp = state.slotSessionIds[indexA];
-        state.slotSessionIds[indexA] = state.slotSessionIds[indexB];
-        state.slotSessionIds[indexB] = temp;
-
-        if (state.focusedSlotIndex === indexA) state.focusedSlotIndex = indexB;
-        else if (state.focusedSlotIndex === indexB) state.focusedSlotIndex = indexA;
-
-        if (state.zoomedSlotIndex === indexA) state.zoomedSlotIndex = indexB;
-        else if (state.zoomedSlotIndex === indexB) state.zoomedSlotIndex = indexA;
-
-        const aCollapsed = state.collapsedSlots.has(indexA);
-        const bCollapsed = state.collapsedSlots.has(indexB);
-        if (aCollapsed !== bCollapsed) {
-            if (bCollapsed) state.collapsedSlots.add(indexA);
-            else state.collapsedSlots.delete(indexA);
-            if (aCollapsed) state.collapsedSlots.add(indexB);
-            else state.collapsedSlots.delete(indexB);
-        }
-
-        syncActiveFromFocusedSlot();
-        actions.syncActiveWorkspaceFromState();
-        actions.persistLayout();
-        commitLayoutAndRefresh(true, true);
-    }
-
-    function setZoomedSlot(slotIdx: number | null): void {
-        if (!actions.isMultiPane()) {
-            state.zoomedSlotIndex = null;
-            return;
-        }
-        actions.captureDisplayedBottomState(false);
-        if (slotIdx === null) {
-            state.zoomedSlotIndex = null;
-        } else {
-            state.collapsedSlots.clear();
-            const clamped = clampNumber(slotIdx, 0, Math.max(0, actions.slotCount() - 1));
-            state.zoomedSlotIndex = clamped;
-            state.focusedSlotIndex = clamped;
-        }
-        syncActiveFromFocusedSlot();
-        actions.syncActiveWorkspaceFromState();
-        actions.persistLayout();
-        commitLayoutAndRefresh(true, true);
-    }
-
-    function toggleZoomForSlot(slotIdx: number): void {
-        if (!actions.isMultiPane()) return;
-        if (state.zoomedSlotIndex === slotIdx) {
-            setZoomedSlot(null);
-        } else {
-            setZoomedSlot(slotIdx);
-        }
     }
 
     function collapseSplitLayoutToFit(opts: {
@@ -1321,7 +360,7 @@ export function registerGrid(ctx: TerminalContext): void {
             nearestIdx = state.slotSessionIds.findIndex(sid => Boolean(sid && state.tabs.has(sid)));
         }
         if (nearestIdx >= 0) {
-            focusSlot(nearestIdx, true);
+            boundFocusSlot(nearestIdx, true);
             return true;
         }
         return false;
@@ -1442,7 +481,7 @@ export function registerGrid(ctx: TerminalContext): void {
                     if (tab?.unread) tab.unread = false;
                 }
             }
-            renderSlotHeaders();
+            boundRenderSlotHeaders();
             actions.renderTabBar();
             actions.renderInfoBar();
             actions.scrollActiveTabIntoView();
@@ -1591,7 +630,7 @@ export function registerGrid(ctx: TerminalContext): void {
         }
 
         if (target !== null && target !== state.focusedSlotIndex) {
-            focusSlot(target, true);
+            boundFocusSlot(target, true);
             const sid = state.slotSessionIds[target];
             if (sid) actions.acknowledgeSession(sid);
         }
@@ -1602,7 +641,7 @@ export function registerGrid(ctx: TerminalContext): void {
         if (state.quickLaunchOpen) actions.closeQuickLaunch(false);
         if (state.jumpPaletteOpen) actions.closeJumpPalette(false);
         if (state.zoomedSlotIndex !== null) {
-            setZoomedSlot(null);
+            boundSetZoomedSlot(null);
         }
 
         const nextPreset: LayoutPresetId | null =
@@ -1645,7 +684,7 @@ export function registerGrid(ctx: TerminalContext): void {
                 targetSlot = Math.min(prevCount, count - 1);
             }
             const hasSession = Boolean(state.slotSessionIds[targetSlot]);
-            focusSlot(targetSlot, hasSession);
+            boundFocusSlot(targetSlot, hasSession);
             if (!hasSession) {
                 // Option A inline chooser: focus the new empty pane's "启动 AI 工具" button so the user
                 // can immediately press Enter (Quick Launch), click 新建空白终端, attach a background
@@ -1669,7 +708,7 @@ export function registerGrid(ctx: TerminalContext): void {
 
         const emptyIdx = state.slotSessionIds.findIndex(sid => !sid);
         if (emptyIdx >= 0) {
-            focusSlot(emptyIdx, false);
+            boundFocusSlot(emptyIdx, false);
             requestAnimationFrame(() => {
                 const node = state.slotNodes[emptyIdx];
                 if (node && !state.slotSessionIds[emptyIdx] && !node.emptyLauncherBtn.disabled) {
@@ -1684,19 +723,19 @@ export function registerGrid(ctx: TerminalContext): void {
 
     actions.activateWorkspace = activateWorkspace;
     actions.reorderWorkspaces = reorderWorkspaces;
-    actions.applyGridTrackTemplates = applyGridTrackTemplates;
-    actions.resetWeightsToEqual = resetWeightsToEqual;
+    actions.applyGridTrackTemplates = boundApplyGridTrackTemplates;
+    actions.resetWeightsToEqual = boundResetWeightsToEqual;
     actions.ensureGridSkeleton = ensureGridSkeleton;
-    actions.renderSlotHeaders = renderSlotHeaders;
+    actions.renderSlotHeaders = boundRenderSlotHeaders;
     actions.reconcileStageLayout = reconcileStageLayout;
     actions.syncActiveFromFocusedSlot = syncActiveFromFocusedSlot;
-    actions.collapseSlot = collapseSlot;
-    actions.expandSlot = expandSlot;
-    actions.focusSlot = focusSlot;
+    actions.collapseSlot = boundCollapseSlot;
+    actions.expandSlot = boundExpandSlot;
+    actions.focusSlot = boundFocusSlot;
     actions.assignSessionToSlot = assignSessionToSlot;
-    actions.swapSlots = swapSlots;
-    actions.setZoomedSlot = setZoomedSlot;
-    actions.toggleZoomForSlot = toggleZoomForSlot;
+    actions.swapSlots = boundSwapSlots;
+    actions.setZoomedSlot = boundSetZoomedSlot;
+    actions.toggleZoomForSlot = boundToggleZoomForSlot;
     actions.collapseSplitLayoutToFit = collapseSplitLayoutToFit;
     actions.collapseEmptySlot = collapseEmptySlot;
     actions.switchLayoutPreset = switchLayoutPreset;

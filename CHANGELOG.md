@@ -1,5 +1,11 @@
 # ModelCat updates
 
+## 0.2.2-build.22 (2026-12-17)
+
+- **终端 Agent 状态识别精准化**：在子代理运行、命令执行及进度旋转期间（`Generating · ...`、`Running command...`、`subagent`、`esc to cancel` 及 Braille 旋转指示符等）稳定保持 `working` 状态，避免提前误报为「已完成」或「待确认」。
+- **macOS WKWebView 与微信输入法深度加固**：补齐 4 处 IME 恢复盲区并增加候选翻页保护；新增安全的 macOS 原生两阶段 `NSTextInputContext` 重置能力（`modelcat_reset_ime_context` / `host_reset_ime_context`）；新增零明文回环诊断端点 `/api/terminal/ime-trace`（支持 `⌘⌥⇧I` 一键抓取脱敏快照）。
+- **全仓模块化拆分与代码治理**：将剩余所有超过 1,200 行的前端 TypeScript、Rust 服务模块、CSS 及 `index.html`/`vm.html` 内联脚本拆分为高内聚目录包（`launcher/`、`connections/`、`desktop/`、`workspace/`、`styles/`、`control/`、`embedded_terminal/`、`tests/` 等），清理已确认死代码并开启 TypeScript `noUnusedLocals` 严格校验。
+
 ## 0.2.2-build.21 (2026-12-16)
 
 - **微信输入法与 macOS WKWebView 输入彻底重构**：重写单归属同步 IME 控制器（`ime.ts`），彻底消除中文上屏后紧跟标点误发 `\x7f` 退格、快速连击或取消组合后误吞空格/回车、跨键误去重以及微信输入法中英切换卡死与全角标点重复问题；同步隔离国际死键并确保诊断环形缓冲严格隐私安全（零明文、零 ASCII 键码）。

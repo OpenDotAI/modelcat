@@ -1,0 +1,1121 @@
+/* ============================================================================
+   Remote Access (3-State One-Click Enable + Usage Guide)
+   ============================================================================ */
+#remote {
+    display: grid;
+    gap: 14px;
+    align-content: start;
+}
+#remote[hidden] {
+    display: none;
+}
+.remote-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+.remote-status-pill[data-live="true"]::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: none;
+    background: currentColor;
+}
+.remote-state-block {
+    display: grid;
+    gap: 12px;
+}
+.remote-state-block[hidden] {
+    display: none;
+}
+.remote-state-desc {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--muted);
+}
+.remote-state-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.remote-quick-bind-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+}
+.remote-btn-spinner {
+    display: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 1.75px solid currentColor;
+    border-right-color: transparent;
+    flex: none;
+    animation: remote-spin .7s linear infinite;
+}
+.remote-quick-bind-btn.is-loading .remote-btn-spinner {
+    display: inline-block;
+}
+@keyframes remote-spin {
+    to { transform: rotate(360deg); }
+}
+.remote-active-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+}
+.remote-active-meta {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    min-width: 0;
+}
+.remote-meta-device {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+}
+.remote-meta-count {
+    font-size: 13px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+.remote-inline-link {
+    padding-inline: 0;
+    font-size: 12.5px;
+    color: var(--link);
+}
+.remote-inline-link:hover {
+    background: transparent;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.remote-active-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+}
+#host-remote-pause-btn,
+#host-node-binding-import,
+#host-node-binding-paste-btn {
+    background: var(--surface);
+    border-color: var(--border);
+}
+#host-remote-pause-btn:hover:not(:disabled),
+#host-node-binding-import:hover:not(:disabled),
+#host-node-binding-paste-btn:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--ink-tertiary);
+}
+.remote-manual-footer {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--divider);
+    display: grid;
+    gap: 10px;
+}
+.workspace-main #remote .remote-manual-toggle {
+    justify-self: start;
+    padding: 0;
+    height: auto;
+    min-height: 0;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink-tertiary);
+}
+.workspace-main #remote .remote-manual-toggle:hover:not(:disabled) {
+    color: var(--ink);
+    background: transparent;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.remote-manual-drawer {
+    display: grid;
+    gap: 10px;
+}
+.remote-manual-drawer[hidden] {
+    display: none;
+}
+.remote-manual-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.remote-usage-card[hidden] {
+    display: none;
+}
+.remote-usage-guide {
+    margin: 0;
+    padding-top: 12px;
+    border-top: 1px solid var(--divider);
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--muted);
+}
+.remote-usage-guide code {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--divider);
+    color: var(--ink);
+}
+.remote-usage-rows {
+    margin-top: 12px;
+    display: grid;
+    border-top: 1px solid var(--divider);
+}
+.remote-usage-kv {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+    min-height: 46px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--divider);
+}
+.remote-usage-kv:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+}
+.remote-usage-label {
+    font-size: 13px;
+    font-weight: 540;
+    color: var(--muted);
+    flex: none;
+}
+.remote-usage-value-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+.remote-usage-code {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--ink);
+    background: var(--surface-subtle);
+    border: 1px solid var(--divider);
+    border-radius: 5px;
+    padding: 3px 8px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+}
+.remote-usage-text {
+    font-size: 13px;
+    font-weight: 540;
+    color: var(--ink);
+    line-height: 1.4;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+}
+
+/* ==========================================================================
+   Sidebar SSH Host Switcher, Reconnect Bar & Add SSH Host Dialog
+   ========================================================================== */
+.sidebar-host-switcher-wrap {
+    position: relative;
+    flex: none;
+    margin: 10px 0 2px;
+}
+.sidebar-host-switcher {
+    width: 100%;
+    min-height: 32px;
+    padding: 4px 8px 4px 9px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    border-radius: 7px;
+    border: 1px solid var(--divider);
+    background: color-mix(in srgb, var(--surface) 78%, transparent);
+    color: var(--ink);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 540;
+    cursor: pointer;
+    text-align: start;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+.sidebar-host-switcher:hover:not(:disabled) {
+    background: var(--surface);
+    border-color: var(--border);
+}
+.sidebar-host-switcher[aria-expanded="true"] {
+    background: var(--surface);
+    border-color: var(--control-border);
+}
+.sidebar-host-switcher:focus {
+    outline: none;
+}
+.sidebar-host-switcher:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+}
+.sidebar-host-switcher:disabled {
+    opacity: .72;
+    cursor: progress;
+}
+.sidebar-host-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--ink-tertiary);
+}
+.sidebar-host-switcher[data-state="online"] .sidebar-host-dot {
+    background: var(--signal);
+}
+.sidebar-host-switcher[data-state="connecting"] .sidebar-host-dot {
+    background: var(--pending);
+}
+.sidebar-host-switcher[data-state="error"] .sidebar-host-dot {
+    background: var(--danger);
+}
+.sidebar-host-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.sidebar-host-badge {
+    flex: none;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: .03em;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 4px;
+    color: var(--brand);
+    background: color-mix(in srgb, var(--brand) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--brand) 26%, transparent);
+}
+.sidebar-host-badge[hidden] {
+    display: none;
+}
+.sidebar-host-chevron {
+    flex: none;
+    width: 12px;
+    height: 12px;
+    display: block;
+    color: var(--ink-tertiary);
+    transition: transform 140ms ease;
+}
+.sidebar-host-switcher[aria-expanded="true"] .sidebar-host-chevron {
+    transform: rotate(180deg);
+}
+
+.sidebar-host-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    z-index: 60;
+    min-width: 232px;
+    max-width: 280px;
+    padding: 5px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    box-shadow: var(--popover-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.sidebar-host-menu[hidden] {
+    display: none;
+}
+.ssh-host-menu-row {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+}
+.ssh-host-menu-item {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--ink);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+    transition: background-color 110ms ease;
+}
+.ssh-host-menu-item:hover:not(:disabled) {
+    background: var(--hover);
+}
+.ssh-host-menu-item[data-active="true"] {
+    background: color-mix(in srgb, var(--selected) 72%, transparent);
+}
+.ssh-host-menu-item:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+}
+.ssh-host-menu-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--ink-tertiary);
+}
+.ssh-host-menu-dot[data-tone="online"] {
+    background: var(--signal);
+}
+.ssh-host-menu-dot[data-tone="error"] {
+    background: var(--danger);
+}
+.ssh-host-menu-meta {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+.ssh-host-menu-name {
+    font-size: 13px;
+    font-weight: 540;
+    line-height: 1.25;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.ssh-host-menu-sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.2;
+    color: var(--ink-tertiary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.ssh-host-menu-check {
+    flex: none;
+    width: 14px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--signal);
+    text-align: center;
+}
+.ssh-host-menu-del {
+    flex: none;
+    min-width: 24px;
+    height: 24px;
+    padding: 0 5px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink-tertiary);
+    font: inherit;
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 110ms ease, color 110ms ease;
+}
+.ssh-host-menu-del:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--danger);
+}
+.ssh-host-menu-del.armed {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 11.5px;
+    font-weight: 560;
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 13%, transparent);
+    border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
+}
+.ssh-host-menu-del.armed:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 20%, transparent);
+    color: var(--danger);
+}
+.ssh-host-menu-divider {
+    height: 1px;
+    margin: 4px 4px;
+    background: var(--divider);
+}
+.ssh-host-menu-add {
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--link);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 540;
+    text-align: start;
+    cursor: pointer;
+    transition: background-color 110ms ease;
+}
+.ssh-host-menu-add:hover {
+    background: var(--hover);
+}
+.ssh-host-menu-add:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+}
+
+.ssh-reconnect-bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 18px;
+    border-bottom: 1px solid color-mix(in srgb, var(--danger) 26%, var(--divider));
+    background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+    color: var(--ink);
+    font-size: 13px;
+}
+.ssh-reconnect-bar[hidden] {
+    display: none;
+}
+.ssh-reconnect-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+.ssh-reconnect-dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--danger);
+}
+#ssh-reconnect-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 520;
+}
+.ssh-reconnect-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.ssh-reconnect-actions button {
+    min-height: 28px;
+    padding: 4px 11px;
+    font-size: 12.5px;
+}
+
+.ssh-host-dialog {
+    width: min(29rem, calc(100vw - 2rem));
+    padding: 18px 20px 20px;
+}
+.ssh-host-dialog > header {
+    align-items: flex-start;
+    padding-bottom: 12px;
+    margin-bottom: 14px;
+    border-bottom: 1px solid var(--divider);
+}
+.ssh-host-dialog > header .field-hint {
+    display: block;
+    margin-top: 3px;
+}
+.ssh-host-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.ssh-host-form .form-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin: 0;
+}
+.ssh-host-form .form-field label {
+    font-size: 12.5px;
+    font-weight: 540;
+    line-height: 1.35;
+    white-space: nowrap;
+    color: var(--ink);
+}
+.ssh-host-form .form-field input {
+    width: 100%;
+    margin: 0;
+}
+.ssh-host-dialog input[type="number"] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+}
+.ssh-host-dialog input[type="number"]::-webkit-outer-spin-button,
+.ssh-host-dialog input[type="number"]::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+.ssh-mono-input {
+    font-family: var(--mono, ui-monospace, "SF Mono", Menlo, monospace);
+    font-size: 13px;
+}
+.ssh-host-aliases-block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.ssh-host-aliases-block[hidden] {
+    display: none;
+}
+.ssh-host-aliases-label {
+    font-size: 12px;
+    color: var(--muted);
+}
+.ssh-host-alias-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.ssh-alias-chip {
+    min-height: 26px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--ink);
+    font-family: var(--mono, ui-monospace, "SF Mono", Menlo, monospace);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+.ssh-alias-chip:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--control-border);
+}
+.ssh-alias-chip[aria-pressed="true"] {
+    color: var(--brand);
+    border-color: color-mix(in srgb, var(--brand) 48%, var(--border));
+    background: color-mix(in srgb, var(--brand) 12%, var(--surface));
+}
+.ssh-host-advanced {
+    margin-top: 2px;
+    padding-top: 10px;
+}
+.ssh-host-advanced-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-top: 0;
+    padding: 12px 0 4px;
+}
+.ssh-host-port-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: end;
+    gap: 12px;
+}
+.ssh-host-error {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border));
+    background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+    color: var(--danger);
+    font-size: 12.5px;
+    line-height: 1.45;
+}
+.ssh-host-error[hidden] {
+    display: none;
+}
+.ssh-host-footer {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+    padding-top: 6px;
+}
+
+/* Remote SSH Directory Picker Modal */
+.remote-dir-picker {
+    width: min(32rem, calc(100vw - 2rem));
+    max-height: min(34rem, calc(100vh - 3rem));
+    padding: 18px 20px 18px;
+    overflow: hidden;
+}
+.remote-dir-picker[open] {
+    display: flex;
+    flex-direction: column;
+}
+.remote-dir-picker > header {
+    align-items: flex-start;
+    padding-bottom: 12px;
+    margin-bottom: 12px;
+    border-bottom: 1px solid var(--divider);
+    flex: none;
+}
+.remote-dir-picker > header .field-hint {
+    display: block;
+    margin-top: 3px;
+}
+.remote-dir-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 0;
+    flex: 1 1 auto;
+}
+.remote-dir-nav {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+.remote-dir-picker .remote-dir-up-btn {
+    flex: none;
+    min-height: 30px;
+    padding: 0 11px;
+    font-size: 12.5px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+}
+.remote-dir-picker .remote-dir-up-btn:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--control-border);
+}
+.remote-dir-path {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--ink);
+    font-family: var(--mono, ui-monospace, "SF Mono", Menlo, monospace);
+    font-size: 12px;
+    line-height: 1.45;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    user-select: text;
+}
+.remote-dir-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.remote-dir-shortcuts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+}
+.remote-dir-chip {
+    min-height: 28px;
+    padding: 2px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 520;
+    cursor: pointer;
+    transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+.remote-dir-chip:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--control-border);
+}
+.remote-dir-chip[aria-pressed="true"] {
+    color: var(--brand);
+    border-color: color-mix(in srgb, var(--brand) 48%, var(--border));
+    background: color-mix(in srgb, var(--brand) 12%, var(--surface));
+}
+.remote-dir-filter {
+    flex: 1 1 10rem;
+    min-width: 0;
+    min-height: 30px;
+    padding: 3px 10px;
+    font-size: 12.5px;
+    margin: 0;
+}
+.remote-dir-error {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border));
+    background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+    color: var(--danger);
+    font-size: 12.5px;
+    line-height: 1.45;
+}
+.remote-dir-error[hidden] {
+    display: none;
+}
+.remote-dir-list {
+    flex: 1 1 auto;
+    min-height: 11rem;
+    max-height: 17.5rem;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--field);
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.remote-dir-item {
+    width: 100%;
+    min-height: 34px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    text-align: left;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 100ms ease;
+}
+.remote-dir-item:hover {
+    background: var(--hover);
+}
+.remote-dir-item:active {
+    background: var(--selected);
+}
+.remote-dir-item:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+}
+.remote-dir-item-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+.remote-dir-item-icon {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    color: var(--ink-tertiary);
+}
+.remote-dir-item:hover .remote-dir-item-icon {
+    color: var(--ink);
+}
+.remote-dir-item-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.remote-dir-item-chevron {
+    flex: none;
+    color: var(--ink-tertiary);
+    font-size: 14px;
+    line-height: 1;
+}
+.remote-dir-empty {
+    margin: auto;
+    padding: 28px 16px;
+    color: var(--muted);
+    font-size: 12.5px;
+    text-align: center;
+}
+.remote-dir-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 12px;
+    margin-top: 12px;
+    border-top: 1px solid var(--divider);
+    flex: none;
+}
+.remote-dir-count {
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+.remote-dir-footer-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+/* --- Settings: Keyboard Shortcuts --- */
+.host-shortcut-segments {
+    grid-template-columns: repeat(2, minmax(0, auto));
+    background: var(--surface-subtle);
+    flex: none;
+}
+.host-shortcut-segments > button {
+    font-size: 12.5px;
+    white-space: nowrap;
+}
+.shortcut-inline-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0 2px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--ink);
+    font-family: "SF Mono", "JetBrains Mono", Menlo, monospace;
+    font-size: 11.5px;
+    font-weight: 560;
+    line-height: 1.3;
+    vertical-align: baseline;
+}
+.shortcut-list-toolbar {
+    margin-bottom: 6px;
+}
+.shortcut-list-intro {
+    margin: 0 0 12px;
+    font-size: 12px;
+    color: var(--ink-tertiary);
+    line-height: 1.5;
+}
+.shortcut-feedback {
+    margin: 0 0 10px;
+    padding: 8px 11px;
+    border-radius: 7px;
+    border: 1px solid var(--divider);
+    background: var(--surface-subtle);
+    color: var(--muted);
+    font-size: 12.5px;
+    line-height: 1.45;
+}
+.shortcut-feedback[hidden] {
+    display: none;
+}
+.shortcut-feedback[data-tone="error"] {
+    border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+    background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+    color: var(--danger);
+}
+.shortcut-conflict-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px 12px;
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--warn, #d97706) 42%, var(--border));
+    background: color-mix(in srgb, var(--warn, #d97706) 10%, var(--surface));
+}
+.shortcut-conflict-banner[hidden] {
+    display: none;
+}
+.shortcut-conflict-text {
+    flex: 1 1 16rem;
+    font-size: 12.5px;
+    color: var(--ink);
+    line-height: 1.45;
+}
+.shortcut-conflict-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+}
+.shortcut-list {
+    display: grid;
+    border-top: 1px solid var(--divider);
+}
+.shortcut-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    padding: 11px 4px;
+    border-bottom: 1px solid var(--divider);
+    transition: background-color 120ms ease;
+}
+.shortcut-row:last-child {
+    border-bottom: 0;
+    padding-bottom: 2px;
+}
+.shortcut-row[data-recording="true"] {
+    margin: 0 -8px;
+    padding: 11px 12px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--focus) 7%, var(--surface));
+}
+.shortcut-row-meta {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 15rem;
+}
+.shortcut-row-label {
+    font-size: 13.5px;
+    font-weight: 560;
+    color: var(--ink);
+    line-height: 1.35;
+}
+.shortcut-row-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--ink-tertiary);
+    line-height: 1.42;
+}
+.shortcut-row-controls {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    flex: none;
+}
+.workspace-main #settings .settings-section button.shortcut-reset-btn {
+    height: 26px;
+    min-height: 26px;
+    padding: 0 8px;
+    font-size: 12px;
+    color: var(--muted);
+}
+.workspace-main #settings .settings-section button.shortcut-reset-btn:hover {
+    color: var(--ink);
+}
+.workspace-main #settings .settings-section button.shortcut-keycap-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    height: 30px;
+    min-height: 30px;
+    min-width: 78px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--ink);
+    cursor: pointer;
+    transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+.workspace-main #settings .settings-section button.shortcut-keycap-btn:hover {
+    border-color: var(--control-border, var(--border));
+    background: var(--hover);
+}
+.workspace-main #settings .settings-section button.shortcut-keycap-btn[data-recording="true"] {
+    min-width: 124px;
+    border-color: var(--focus);
+    background: color-mix(in srgb, var(--focus) 12%, var(--surface));
+    color: var(--link);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 20%, transparent);
+}
+.shortcut-recording-label {
+    font-size: 12px;
+    font-weight: 560;
+    white-space: nowrap;
+}
+.shortcut-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 5px;
+    border-radius: 4px;
+    border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
+    background: var(--surface);
+    color: var(--ink);
+    font-family: "SF Mono", "JetBrains Mono", Menlo, monospace;
+    font-size: 11.5px;
+    font-weight: 560;
+    line-height: 1;
+    box-shadow: 0 1px 0 color-mix(in srgb, var(--border) 75%, transparent);
+    user-select: none;
+}
+.shortcut-builtin-divider {
+    margin: 14px 0 12px;
+}
+.shortcut-builtin-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-bottom: 8px;
+}
+.shortcut-builtin-header .field-hint {
+    margin: 0;
+    font-size: 12px;
+    color: var(--ink-tertiary);
+}
+.shortcut-builtin-tag {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 999px;
+    border: 1px solid var(--divider);
+    background: var(--surface-subtle);
+    color: var(--ink-tertiary);
+    font-size: 11px;
+    font-weight: 520;
+    white-space: nowrap;
+}
+.shortcut-keycap-static {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-width: 78px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid var(--divider);
+    background: var(--surface-subtle);
+    opacity: .88;
+}
+.shortcut-row-builtin .shortcut-kbd {
+    color: var(--muted);
+}
+
+:root[data-window-blurred="true"] .topology .topology-core::after,
+:root[data-window-blurred="true"] .topology .route-trail,
+:root[data-window-blurred="true"] .topology .route-light,
+:root[data-window-blurred="true"] .docking-overlay * {
+    animation-play-state: paused !important;
+}
+
+:root[data-window-hidden="true"] *,
+:root[data-window-hidden="true"] *::before,
+:root[data-window-hidden="true"] *::after {
+    animation: none !important;
+    will-change: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+    }
+}

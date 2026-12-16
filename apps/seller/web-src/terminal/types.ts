@@ -9,7 +9,7 @@ import type {
     XtermTerminal,
 } from '../types';
 import type { PaneFocusDirection, ShortcutActionId, ShortcutsConfig } from '../shortcuts';
-import type { TerminalImeController } from './ime';
+import type { ImeTracePayload, TerminalImeController } from './ime';
 import type { TerminalPreviewController } from './preview/index';
 
 export type SellerTerminalApiClient = ApiCallFn;
@@ -179,12 +179,6 @@ export interface WorkspaceTab {
     focusedSlotIndex: number;
     zoomedSlotIndex: number | null;
     collapsedSlots: number[];
-    colWeights: number[];
-    rowWeights: number[];
-}
-
-export interface PersistedLayoutState {
-    preset: LayoutPresetId;
     colWeights: number[];
     rowWeights: number[];
 }
@@ -467,6 +461,8 @@ export interface TerminalActions {
     setBanner: (message: string, tone?: string, meta?: BannerMeta | null) => void;
     emitBadgeUpdate: () => void;
     requestGuestFrameFocus: () => void;
+    uploadImeTrace: (payload: ImeTracePayload) => Promise<boolean>;
+    flushImeTrace: (reason?: string, showBanner?: boolean) => Promise<boolean>;
     focusTerminalEntry: (tab: TabEntry | null | undefined) => void;
     syncShortcutTooltips: () => void;
     finishStuckTerminalSelection: () => void;

@@ -611,7 +611,14 @@ mod tests {
                     gateway_public_key: B64.encode(key.verifying_key().to_bytes()), currency: "USD".into(),
                     owner_user_id: None, node_name: None,
                 });
-                let quote = crate::gateway::submit_quote(app.binding.read().await.as_ref().unwrap(), &config.offers[0]).await.unwrap();
+                let quote = crate::gateway::submit_quote_with_bid(
+                    app.binding.read().await.as_ref().unwrap(),
+                    &config.offers[0],
+                    config.offers[0].use_platform_bid,
+                    None,
+                )
+                .await
+                .unwrap();
                 assert_eq!(quote["status"], "pending");
                 let signed_job = |id: &str| {
                     let expires = crate::state::now() + 60;

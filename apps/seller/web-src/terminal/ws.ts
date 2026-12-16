@@ -529,6 +529,21 @@ export function registerWsController(ctx: TerminalContext): void {
 
             // Smooth Shift+Enter, Cmd+C / Cmd+V / Cmd+W / Cmd+1..9, and customizable shortcuts while preserving IME & Ctrl+key codes.
             term.attachCustomKeyEventHandler?.(ev => {
+                if (
+                    ev.type === 'keydown'
+                    && ev.metaKey
+                    && ev.altKey
+                    && ev.shiftKey
+                    && !ev.ctrlKey
+                    && ev.code === 'KeyI'
+                ) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    if (!ev.repeat) {
+                        void actions.flushImeTrace('shortcut', true);
+                    }
+                    return false;
+                }
                 if (ev.type === 'keydown' || ev.type === 'keypress') {
                     if (entry.imeController && !entry.imeController.handleCustomKeyEvent(ev)) {
                         return false;
@@ -758,6 +773,15 @@ export function registerWsController(ctx: TerminalContext): void {
                 paneInnerEl,
                 isDisposed: () => entry.disposed,
                 sendInput: chunk => sendTerminalInputChunk(entry, chunk),
+                requestGuestFrameFocus: () => actions.requestGuestFrameFocus(),
+                requestNativeImeReset: (stage, reason) => {
+                    if (window.parent && window.parent !== window) {
+                        window.parent.postMessage({ type: 'reset-ime-context', stage, reason }, '*');
+                    }
+                },
+                uploadImeTrace: payload => {
+                    void actions.uploadImeTrace(payload);
+                },
             });
         }
 

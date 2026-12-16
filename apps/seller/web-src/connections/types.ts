@@ -3,6 +3,7 @@
 import type {
   ConnectionItem,
   ConnectionModel,
+  DrawerController,
   ModelChoice,
   RequestRecord,
 } from '../types';
@@ -242,12 +243,6 @@ export interface TierBadgeInfo {
   tone: TierBadgeTone;
 }
 
-export interface ConnectionScopeInfo {
-  label: string;
-  scope: string;
-  title: string;
-}
-
 export interface ProxyChipInfo {
   text: string;
   strict: boolean;
@@ -416,4 +411,503 @@ export interface ConnectionSavePayload {
   cat_key_mode?: CatKeyMode;
   network_policy?: NetworkPolicy;
   enabled?: boolean;
+}
+
+export type CheckSource = 'quota' | 'check';
+
+export interface DetectedModelEntry {
+  displayName: string;
+  rawId: string;
+  rawName: string;
+  rawModel: string;
+}
+
+export interface TrialPickerItem {
+  id: string;
+  rawName: string;
+  source: string;
+  badgeText: string;
+  badgeTone?: 'free' | 'paid';
+}
+
+export interface ConnectionsDom {
+  // Toolbar, list & source filters
+  openClientConnectBtn: HTMLButtonElement | null;
+  addConnectionBtn: HTMLButtonElement | null;
+  typePicker: HTMLDivElement | null;
+  pickerLevel1: HTMLDivElement | null;
+  pickerOauth: HTMLDivElement | null;
+  pickerApiKey: HTMLDivElement | null;
+  backToPickerBtn: HTMLButtonElement | null;
+  wizard: HTMLDialogElement;
+  wizardTitle: HTMLHeadingElement;
+  form: HTMLFormElement;
+  list: HTMLDivElement;
+  sources: HTMLElement;
+  feedback: HTMLParagraphElement;
+  formError: HTMLParagraphElement;
+  labelInput: HTMLInputElement;
+  baseInput: HTMLInputElement;
+  protocolSelect: HTMLSelectElement;
+  keyInput: HTMLInputElement;
+  codexMethodRadios: RadioNodeList;
+
+  // Drawer form & detected models
+  authSelect: HTMLSelectElement;
+  officialApiProviderGroup: HTMLDivElement | null;
+  officialApiProviderSegmented: HTMLDivElement | null;
+  officialApiProviderHint: HTMLElement | null;
+  agyAuthGroup: HTMLDivElement;
+  agyAuthSegmented: HTMLDivElement;
+  catKeyModeGroup: HTMLDivElement | null;
+  catKeyModeSegmented: HTMLDivElement | null;
+  catKeyModeHint: HTMLElement | null;
+  submitConnection: HTMLButtonElement;
+  reauthorize: HTMLButtonElement;
+  keyToggle: HTMLButtonElement | null;
+  waitNotice: HTMLDivElement;
+  stopWaiting: HTMLButtonElement;
+  detectedModelsBox: HTMLDivElement;
+  detectedCount: HTMLSpanElement;
+  detectedModelsSearchWrap: HTMLDivElement;
+  detectedModelsSearch: HTMLInputElement;
+  detectedList: HTMLUListElement;
+
+  // Network policy & CAT relay
+  networkPolicyBox: HTMLDivElement;
+  policyCompactBar: HTMLDivElement | null;
+  policyCompactSummary: HTMLSpanElement | null;
+  policyCompactToggle: HTMLButtonElement | null;
+  policyCardBody: HTMLDivElement | null;
+  policyCollapseBtn: HTMLButtonElement | null;
+  egressSegmented: HTMLDivElement;
+  egressModeDesc: HTMLParagraphElement;
+  egressModeSelect: HTMLSelectElement;
+  catRelayFields: HTMLDivElement;
+  drawerCatStatusBar: HTMLDivElement;
+  drawerCatStatusText: HTMLSpanElement;
+  drawerCatStatusBadge: HTMLSpanElement | null;
+  drawerCatQuickToggle: HTMLButtonElement;
+  drawerCatRefreshBtn: HTMLButtonElement;
+  drawerCatOpenSettingsBtn: HTMLButtonElement;
+  drawerCatQuickConfig: HTMLDivElement;
+  drawerCatQuickGateway: HTMLInputElement;
+  drawerCatQuickKey: HTMLInputElement;
+  drawerCatQuickKeyToggle: HTMLButtonElement | null;
+  drawerCatQuickSave: HTMLButtonElement;
+  drawerCatQuickFeedback: HTMLSpanElement;
+  catRegionSelect: HTMLSelectElement;
+  catRegionHint: HTMLElement | null;
+  proxyUrlField: HTMLDivElement;
+  proxyUrlInput: HTMLInputElement;
+  strictLockRow: HTMLLabelElement;
+  strictLockInput: HTMLInputElement;
+  ipProbeInput: HTMLInputElement;
+  policyAdvancedDetails: HTMLDetailsElement;
+  enabledRow: HTMLLabelElement;
+  enabledInput: HTMLInputElement;
+
+  // OAuth sections
+  agySection: HTMLDivElement;
+  agyMetaBox: HTMLDListElement;
+  agySecretHint: HTMLDivElement;
+  agyPendingBox: HTMLDivElement;
+  agyFlowHint: HTMLParagraphElement;
+  agyOpenBrowser: HTMLButtonElement;
+  agyCopyUrl: HTMLButtonElement;
+  agyManualToggle: HTMLButtonElement | null;
+  agyCancelAuth: HTMLButtonElement | null;
+  agyCallbackInput: HTMLInputElement;
+  agyCallbackToggle: HTMLButtonElement | null;
+  agySubmitCallback: HTMLButtonElement;
+  agySwitchGemini: HTMLButtonElement;
+  agyWindowHint: HTMLParagraphElement | null;
+  codexPendingBox: HTMLDivElement;
+  codexManualToggle: HTMLButtonElement | null;
+  codexCancelAuth: HTMLButtonElement | null;
+  codexCopyCode: HTMLButtonElement | null;
+  codexCallbackInput: HTMLInputElement | null;
+  codexCallbackToggle: HTMLButtonElement | null;
+  codexSubmitCallback: HTMLButtonElement | null;
+  codexPendingHint: HTMLParagraphElement | null;
+  openBrowser: HTMLButtonElement;
+  claudeSection: HTMLDivElement | null;
+  claudeMetaBox: HTMLDListElement | null;
+  claudePendingBox: HTMLDivElement | null;
+  claudeWaitStatus: HTMLParagraphElement | null;
+  claudeFlowHint: HTMLParagraphElement | null;
+  claudeCopyUrl: HTMLButtonElement | null;
+  claudeOpenBrowser: HTMLButtonElement | null;
+  claudeCodeInput: HTMLInputElement | null;
+  claudeCodeToggle: HTMLButtonElement | null;
+  claudeCancelAuth: HTMLButtonElement | null;
+  claudeCompleteAuth: HTMLButtonElement | null;
+
+  // Trial drawer & picker
+  trialDrawer: HTMLDialogElement;
+  trial: HTMLFormElement;
+  send: HTMLButtonElement;
+  stopTrialBtn: HTMLButtonElement | null;
+  workbench: HTMLElement;
+  promptField: HTMLTextAreaElement;
+  editor: HTMLDialogElement;
+  exchange: HTMLElement;
+  reader: HTMLElement;
+  metrics: HTMLDivElement;
+  currentFacts: HTMLDListElement;
+  detailsToggle: HTMLButtonElement;
+  detailsPopover: HTMLElement;
+  currentDetails: HTMLDivElement;
+  trialPickerWrap: HTMLDivElement;
+  trialModelBar: HTMLElement;
+  trialPickerTrigger: HTMLButtonElement;
+  trialPickerName: HTMLSpanElement;
+  trialPickerSource: HTMLSpanElement;
+  trialPickerPanel: HTMLDivElement;
+  trialPickerSearch: HTMLInputElement;
+  trialPickerResults: HTMLDivElement;
+  trialDestinationTrigger: HTMLButtonElement;
+
+  // Local client connect drawer
+  clientConnectDrawer: HTMLDialogElement;
+  clientConnectCloseBtn: HTMLButtonElement;
+  clientConnectScopeBar: HTMLDivElement;
+  clientConnectScopeLabel: HTMLSpanElement;
+  clientConnectShowAllBtn: HTMLButtonElement;
+  clientConnectEmpty: HTMLDivElement;
+  clientConnectEmptyText: HTMLParagraphElement;
+  clientConnectResetScopeBtn: HTMLButtonElement;
+  clientConnectAddSourceBtn: HTMLButtonElement;
+  clientConnectContent: HTMLDivElement;
+  clientConnectPickerWrap: HTMLDivElement;
+  clientConnectModelTrigger: HTMLButtonElement;
+  clientConnectTriggerName: HTMLSpanElement;
+  clientConnectTriggerSource: HTMLSpanElement;
+  clientConnectPickerPanel: HTMLDivElement;
+  clientConnectPickerSearch: HTMLInputElement;
+  clientConnectPickerResults: HTMLDivElement;
+  clientConnectClientName: HTMLSpanElement;
+  clientConnectBaseUrl: HTMLElement;
+  clientConnectGatewayKey: HTMLElement;
+  clientConnectCopyUrlBtn: HTMLButtonElement;
+  clientConnectCopyModelBtn: HTMLButtonElement;
+  clientConnectToggleKeyBtn: HTMLButtonElement;
+  clientConnectCopyKeyBtn: HTMLButtonElement;
+}
+
+export interface ConnectionsState {
+  // Core & API
+  connections: ExtendedConnectionItem[];
+  oauthMarketAllowed: boolean;
+  remoteAccessActive: boolean | null;
+  source: SourceFilter;
+  editing: string;
+  drawerCategory: DrawerCategory;
+  pickerReturnGroup: PickerGroup;
+  latest: ExtendedRequestRecord[];
+  active: ExtendedRequestRecord[];
+  api: SellerApiClient | undefined;
+  refresh: (() => Promise<void> | void) | undefined;
+  signature: string;
+  wizardTrigger: HTMLElement | null | undefined;
+  openCatRelaySettingsCb: OpenCatRelaySettingsHandler | null;
+  onCatRelayConfigChangedCb: CatRelayConfigChangedHandler | null;
+
+  // Drawer controllers (wired in index.ts after capture cancel listeners)
+  connectionPanel: DrawerController;
+  trialPanel: DrawerController;
+  clientConnectPanel: DrawerController;
+
+  // List, cooldowns & test/check tracking
+  checking: Map<string, CheckSource>;
+  testingConnections: Set<string>;
+  testResults: Map<string, TestResultEntry>;
+  cooldownTimer: number;
+  pendingBridgeToggleIds: Set<string>;
+  pendingEnabledToggleIds: Set<string>;
+  feedbackTimer: number | undefined;
+  openModelList: string;
+  expandedModelQueries: Map<string, string>;
+  openMoreMenuId: string;
+
+  // CAT platform summaries & auto-refresh
+  catAccountSummaries: Map<string, CatSummaryCacheEntry>;
+  catLastRefreshAt: Map<string, number>;
+  catAutoRefreshing: Set<string>;
+  catSummarySeq: number;
+  hasSyncedConnections: boolean;
+  pendingAutoRefreshOnSync: boolean;
+
+  // Drawer form & CAT relay state
+  drawerOfficialProvider: OfficialApiProvider;
+  savingConnection: boolean;
+  drawerCatKeyMode: CatKeyMode;
+  waitSaveController: AbortController | null;
+  formSessionSeq: number;
+  detectedModelEntries: DetectedModelEntry[];
+  detectedSearchSuppressNextCancel: boolean;
+  detectedCopyTimers: WeakMap<HTMLButtonElement, number>;
+  catRelayConfig: CatRelayConfig | null;
+  catRelayRegions: CatRelayRegionsResponse | null;
+  catRelayLoading: boolean;
+  catRelayLoadSeq: number;
+  catRelayLoaded: boolean;
+  catRelayLoadedAt: number;
+  drawerSavedCatRegion: string;
+  drawerSavedCatGatewayUrl: string;
+  drawerSavedCatAccountSlot: string;
+  drawerSavedStrictLock: boolean | null;
+  drawerSavedEgressMode: string;
+  drawerUserPickedRegion: string;
+  editingHasLegacyCatKey: boolean;
+  drawerCatQuickOpen: boolean;
+  policyUserExpanded: boolean;
+  egressModeUserTouched: boolean;
+  catRelayPrefetched: boolean;
+  catRelayPrefetchPromise: Promise<void> | null;
+  catRelayUpgradeOnPrefetch: boolean;
+
+  // OAuth attempts
+  deviceAttempt: DeviceAttempt | null;
+  antigravityAttempt: AntigravityAttempt | null;
+  claudeAttempt: ClaudeAttempt | null;
+  codexCopyTimer: number;
+
+  // Local catalog & trial state
+  rawLocalModels: string[];
+  localModels: string[];
+  localAliases: Record<string, string>;
+  scopedRoutePrefixes: boolean;
+  trialSelectedModel: string;
+  nonChatFilterSignature: string;
+  testing: boolean;
+  trialController: AbortController | null;
+  trialSessionSeq: number;
+  trialTrace: string;
+  trialRequestId: string;
+  trialModel: string;
+  trialTrigger: HTMLElement | null | undefined;
+  debugTarget: DebugTarget | undefined;
+  followReply: boolean;
+  draggingReader: boolean;
+  lastReaderTop: number;
+  followFrame: number;
+  trialPickerActiveIndex: number;
+  trialPickerOpener: HTMLButtonElement | null;
+  trialPickerSuppressNextCancel: boolean;
+  trialDetailsSuppressNextCancel: boolean;
+
+  // Client connect drawer state
+  clientConnectScope: SourceFilter;
+  clientConnectSelectedModel: string;
+  clientConnectGuideModelId: string;
+  clientConnectTrigger: HTMLElement | null | undefined;
+  clientConnectPickerActiveIndex: number;
+  clientConnectPickerSuppressNextCancel: boolean;
+  clientConnectKeyRequest: AbortController | null;
+  clientConnectKeyRevealed: boolean;
+  clientConnectCopyTimers: WeakMap<HTMLButtonElement, number>;
+}
+
+export interface ConnectionsActions {
+  // Core (index.ts)
+  refreshAsync: () => Promise<void>;
+  isEmbeddedDesktop: () => boolean;
+  isInDesktop: () => boolean;
+  settingsPageName: () => string;
+  isWindowAwake: () => boolean;
+  waitWhileAwake: (delayMs: number, deadline: number, signal?: AbortSignal) => Promise<void>;
+  confirmChange: (message: string) => void;
+  run: (
+    control: HTMLButtonElement | HTMLInputElement,
+    output: HTMLElement | null,
+    work: () => Promise<void>
+  ) => Promise<void>;
+
+  // CAT platform summaries & auto-refresh (cat-platform.ts)
+  autoRefreshCatPlatformConnections: (opts?: {
+    force?: boolean;
+    silent?: boolean;
+  }) => Promise<boolean>;
+  resolveCatPortalBase: (rawBase?: string) => string;
+  populateCatSummaryPills: (
+    container: HTMLElement | null,
+    summary: CatAccountSummary | null | undefined
+  ) => void;
+  clearRenderedCatSummaryPills: (connectionId?: string) => void;
+  updateRenderedCatSummaryPills: (connectionId: string) => void;
+  ensureCatAccountSummary: (
+    connectionId: string,
+    force?: boolean
+  ) => Promise<CatAccountSummary | null>;
+  invalidateCatRelay: () => void;
+
+  // CAT relay & network policy (cat-relay.ts)
+  isCatRelayCacheFresh: () => boolean;
+  syncPolicyCompactState: () => void;
+  defaultEgressModeForOAuthAccount: () => EgressMode;
+  prefetchCatRelayReady: (upgradeAddForm?: boolean) => Promise<void>;
+  setDrawerCatQuickFeedback: (text: string, tone?: string) => void;
+  syncDrawerCatQuickKeyToggle: () => void;
+  showDrawerCatQuickKey: (visible: boolean) => void;
+  setPolicyDisabled: (disabled: boolean) => void;
+  renderDrawerCatStatusAndRegions: () => void;
+  loadDrawerCatRelay: (force?: boolean, silent?: boolean) => Promise<void>;
+  setEgressMode: (mode: string | undefined) => void;
+  updateNetworkPolicyFields: () => void;
+  validatePolicyBeforeSubmit: () => boolean;
+  populateNetworkPolicy: (
+    policy: NetworkPolicy | null | undefined,
+    defaultMode?: EgressMode,
+    defaultStrict?: boolean,
+    hasCatRelayKey?: boolean
+  ) => void;
+  readNetworkPolicy: () => NetworkPolicy;
+  setCatKeyMode: (mode: string | undefined) => void;
+
+  // Diagnostics & bridge DOM patching (diagnostics.ts)
+  formatDiagnosticsEgress: (
+    r: ConnectionTestResult,
+    connection?: ExtendedConnectionItem
+  ) => string;
+  renderDiagnosticsBox: (connection: ExtendedConnectionItem) => HTMLDivElement | null;
+  setBridgeToggleLabel: (bridgeBtn: HTMLButtonElement, label: string) => void;
+  syncBridgeToggleDom: (
+    bridgeBtn: HTMLButtonElement,
+    enabled: boolean,
+    eligible: boolean,
+    connection: ExtendedConnectionItem
+  ) => void;
+  tryPatchBridgeOnly: (
+    nextOauthMarket: boolean,
+    nextItems: ExtendedConnectionItem[]
+  ) => boolean;
+  rowSummary: (id: string | undefined) => HTMLButtonElement | null;
+
+  // Card builder (card.ts)
+  renderConnectionCard: (connection: ExtendedConnectionItem) => HTMLElement;
+
+  // List, filters, cooldowns & checks (list.ts)
+  stopCooldownTimer: () => void;
+  isConnectionsHostVisible: () => boolean;
+  tickCooldownBadges: () => void;
+  syncCooldownTimer: () => void;
+  showSource: (next: string, focus?: boolean) => void;
+  setModelList: (btn: HTMLButtonElement, open: boolean) => void;
+  closeAllMoreMenus: (restoreFocus?: boolean) => void;
+  openMoreMenu: (
+    connectionId: string,
+    row: HTMLElement,
+    btn: HTMLButtonElement,
+    menu: HTMLDivElement,
+    focusTarget?: 'none' | 'first' | 'last'
+  ) => void;
+  updateModelResults: () => void;
+  runConnectionCheck: (
+    target: ExtendedConnectionItem,
+    control: HTMLButtonElement,
+    checkSource?: CheckSource
+  ) => Promise<void>;
+  runConnectionTest: (
+    connection: ExtendedConnectionItem,
+    control: HTMLButtonElement
+  ) => Promise<void>;
+  updateToolbarAction: () => void;
+  updateFilterCounts: () => void;
+  filterConnectionsForSource: (items: ExtendedConnectionItem[]) => ExtendedConnectionItem[];
+  renderConnections: () => void;
+
+  // OAuth flows (oauth.ts)
+  renderAntigravityMeta: (connection: ExtendedConnectionItem | null | undefined) => void;
+  renderClaudeMeta: (connection: ExtendedConnectionItem | null | undefined) => void;
+  showAgyCallback: (visible: boolean) => void;
+  showCodexCallback: (visible: boolean) => void;
+  showClaudeCode: (visible: boolean) => void;
+  syncOAuthPendingVisibility: () => void;
+  cancelDevice: () => void;
+  cancelAntigravity: () => void;
+  cancelClaude: () => void;
+  cancelActiveOAuth: () => void;
+  authorizeClaude: (useSavedPolicy?: boolean) => Promise<void>;
+  authorizeAntigravity: () => Promise<void>;
+  authorizeDevice: () => Promise<void>;
+  showSavedScreen: (connection: ExtendedConnectionItem, isReauth: boolean) => void;
+
+  // Protocol & key form logic (protocol-form.ts)
+  applyOfficialProvider: (provider: string | undefined) => void;
+  setAgyAuth: (mode: string | undefined) => void;
+  updateProtocol: () => void;
+  syncKeyToggle: () => void;
+  showKey: (visible: boolean) => void;
+  focusDrawerField: (el: HTMLElement | null) => void;
+
+  // Drawer form, picker & save flow (drawer-form.ts)
+  renderDetectedModels: () => void;
+  resetDetectedModels: () => void;
+  populateDetectedModels: (
+    connection: ExtendedConnectionItem,
+    detectedModels: ExtendedConnectionModel[]
+  ) => void;
+  openTypePicker: (
+    trigger?: HTMLElement | null,
+    group?: 'root' | 'oauth' | 'api_key'
+  ) => void;
+  openAdd: (
+    category?: string,
+    trigger?: HTMLElement | null,
+    fromPicker?: boolean | string
+  ) => void;
+  openForm: (connection: ExtendedConnectionItem, trigger: HTMLElement | null) => void;
+  cancelWaitSave: () => void;
+  finishForm: (restoreFocus: boolean) => void;
+
+  // Trial model catalog & picker (trial-picker.ts)
+  closeTrialPicker: (restoreFocus?: boolean) => void;
+  fallbackClientIdForModel: (modelId: string, choice?: Partial<ModelChoice>) => string;
+  choiceForModel: (id: string) => ModelChoice | undefined;
+  hasSelectableTrialModels: () => boolean;
+  resolveTrialSelectedModel: () => string;
+  activeTrialModelId: () => string;
+  sizeTrialPickerPanel: () => void;
+  refreshTrialPicker: (preferSelected?: boolean) => void;
+  openTrialPicker: (opener: HTMLButtonElement) => void;
+  selectTrialModel: (id: string) => void;
+  syncTrialPickerTrigger: (
+    id: string,
+    choice: ModelChoice | Partial<ModelChoice> | undefined,
+    hasAnyModel: boolean
+  ) => void;
+  rebuildLocalModels: () => void;
+  syncLocalCatalog: (
+    models: string[],
+    aliases?: Record<string, string>,
+    opts?: { scopedRoutePrefixes?: boolean }
+  ) => void;
+
+  // Trial drawer & streaming (trial.ts)
+  followLatestReply: () => void;
+  scheduleFollow: () => void;
+  isTrialDetailsPopoverOpen: () => boolean;
+  positionTrialDetailsPopover: (force?: boolean) => void;
+  resetTrialDetails: () => void;
+  collapseComposer: () => void;
+  abortTrialStream: () => void;
+  resetTrialSession: () => void;
+  finishTrial: (restoreFocus: boolean) => void;
+  openModelTest: (id: string, trigger: HTMLElement | null) => void;
+  openTrial: (trigger?: HTMLElement | null, modelId?: string) => void;
+  updateTrialModel: (modelId?: string) => void;
+  updateTrialDetails: () => void;
+
+  // Local client connect drawer (client-connect.ts)
+  maskClientConnectKey: () => void;
+  closeClientConnectPicker: (restoreFocus?: boolean) => void;
+  renderClientConnectDrawer: () => void;
+  openClientConnect: (trigger?: HTMLElement | null) => void;
+}
+
+export interface ConnectionsContext {
+  dom: ConnectionsDom;
+  state: ConnectionsState;
+  actions: ConnectionsActions;
 }

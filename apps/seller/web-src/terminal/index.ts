@@ -21,6 +21,12 @@ import {
 } from '../shortcuts';
 import { createTerminalPreviewController } from './preview/index';
 import {
+    dumpImeTrace,
+    registerImeTraceFlushHandler,
+    type ImeTracePayload,
+    type ImeTraceSnapshot,
+} from './ime';
+import {
     type BannerMeta,
     type LayoutPresetId,
     type TabEntry,
@@ -396,6 +402,42 @@ export function initTerminal(): void {
         }
     }
 
+    async function uploadImeTrace(payload: ImeTracePayload): Promise<boolean> {
+        if (!state.api || state.remoteMode) return false;
+        try {
+            await state.api('/api/terminal/ime-trace', payload);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    async function flushImeTrace(reason = 'manual', showBanner = true): Promise<boolean> {
+        const targetId = actions.getFocusedSessionIdForPreview?.() ?? state.activeSessionId;
+        const tab = targetId ? state.tabs.get(targetId) : null;
+        const snapshot: ImeTraceSnapshot = tab?.imeController?.getSnapshot() ?? {
+            hasFocus: document.hasFocus(),
+            activeIsTa: false,
+            taLen: 0,
+            isTextareaComposing: false,
+            isXtermComposing: false,
+            isXtermSending: false,
+            hasVisiblePreedit: false,
+            deadStreak: 0,
+            recoveryAttempts: 0,
+            lastRecoveryStage: 0,
+        };
+        const ok = await uploadImeTrace({
+            reason,
+            snapshot,
+            entries: dumpImeTrace(),
+        });
+        if (showBanner && ok) {
+            setBanner('已保存 IME 诊断快照（不含输入内容）');
+        }
+        return ok;
+    }
+
     function focusTerminalEntry(tab: TabEntry | null | undefined): void {
         if (!tab || tab.disposed || !state.isPageVisible) return;
         requestGuestFrameFocus();
@@ -618,7 +660,10 @@ export function initTerminal(): void {
     actions.setBanner = setBanner;
     actions.emitBadgeUpdate = emitBadgeUpdate;
     actions.requestGuestFrameFocus = requestGuestFrameFocus;
+    actions.uploadImeTrace = uploadImeTrace;
+    actions.flushImeTrace = flushImeTrace;
     actions.focusTerminalEntry = focusTerminalEntry;
+    registerImeTraceFlushHandler(reason => flushImeTrace(reason || 'manual', true));
     actions.syncShortcutTooltips = syncShortcutTooltips;
     actions.finishStuckTerminalSelection = finishStuckTerminalSelection;
     actions.applyTerminalFontSize = applyTerminalFontSize;
@@ -652,6 +697,22 @@ export function initTerminal(): void {
     });
 
     document.addEventListener('keydown', ev => {
+        if (
+            state.isPageVisible
+            && !ev.defaultPrevented
+            && ev.metaKey
+            && ev.altKey
+            && ev.shiftKey
+            && !ev.ctrlKey
+            && ev.code === 'KeyI'
+        ) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+                void flushImeTrace('shortcut', true);
+            }
+            return;
+        }
         if (ev.isComposing || ev.keyCode === 229) return;
         const lowerKey = ev.key.toLowerCase();
 

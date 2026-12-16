@@ -96,6 +96,8 @@ export interface GuestMessage {
     section?: string;
     action?: string;
     handled?: boolean;
+    stage?: number;
+    reason?: string;
     [key: string]: unknown;
 }
 
@@ -380,4 +382,24 @@ export interface ActiveSshHostState {
     local_port: number;
     disconnected: boolean;
     error: string;
+}
+
+export interface SshSwitchError {
+    hostId: string;
+    hostName: string;
+    message: string;
+}
+
+export interface HostRemoteClientGuide {
+    clientName: string;
+    endpointLabel: string;
+    endpointUrl: string;
+}
+
+export interface CachedCatSummaryEntry {
+    targetKey: string;
+    gateway: string;
+    keyMask: string;
+    summary: HostCatAccountSummary;
+    syncedAt: number;
 }

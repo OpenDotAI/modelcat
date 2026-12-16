@@ -1,0 +1,349 @@
+use super::manager::ChildKillGuard;
+use super::probe::build_remote_probe_command;
+use super::*;
+use std::{
+    io::Read,
+    net::TcpListener,
+    process::{Command, Stdio},
+};
+
+#[test]
+fn validate_ssh_target_accepts_valid_and_rejects_injection() {
+    assert_eq!(validate_ssh_target("macmini").unwrap(), "macmini");
+    assert_eq!(
+        validate_ssh_target("creek@192.168.1.10").unwrap(),
+        "creek@192.168.1.10"
+    );
+    assert_eq!(
+        validate_ssh_target("user@host.example.com").unwrap(),
+        "user@host.example.com"
+    );
+    assert_eq!(
+        validate_ssh_target("  dev_1@10.0.0.8  ").unwrap(),
+        "dev_1@10.0.0.8"
+    );
+
+    assert!(validate_ssh_target("").is_err());
+    assert!(validate_ssh_target("   ").is_err());
+    assert!(validate_ssh_target("-oProxyCommand=id").is_err());
+    assert!(validate_ssh_target("-F/tmp/evil").is_err());
+    assert!(validate_ssh_target("host name").is_err());
+    assert!(validate_ssh_target("host\tname").is_err());
+    assert!(validate_ssh_target("host\nname").is_err());
+    assert!(validate_ssh_target("host\0name").is_err());
+    assert!(validate_ssh_target(&"a".repeat(256)).is_err());
+}
+
+#[test]
+fn parse_ssh_config_aliases_filters_wildcards_and_deduplicates() {
+    let sample = r#"
+# Global defaults
+Host *
+    ServerAliveInterval 30
+
+Host macmini mac-mini-2
+    HostName 192.168.1.10
+    User creek
+
+host seoul !seoul-bad prod-* test-?
+    HostName 203.0.113.5
+
+Host=macmini
+    Port 2222
+
+Host -badflag "gpu-box" # inline comment
+    HostName 10.0.0.9
+"#;
+    let aliases = parse_ssh_config_aliases_from_str(sample);
+    assert_eq!(aliases, vec!["macmini", "mac-mini-2", "seoul", "gpu-box"]);
+}
+
+#[test]
+fn ssh_host_store_persists_atomically_with_0600_and_redacts_token() {
+    let dir = std::env::temp_dir().join(format!("modelcat-ssh-store-{}", uuid::Uuid::new_v4()));
+    let path = dir.join(SSH_HOSTS_FILE);
+    let mgr = SshTunnelManager::new(path.clone());
+
+    let saved = mgr
+        .save_host(SshHostSaveInput {
+            id: None,
+            name: "Mac Mini".into(),
+            ssh_target: "macmini".into(),
+            ssh_port: Some(2222),
+            remote_port: Some(19701),
+            remote_token: Some("super-secret-remote-token".into()),
+            clear_token: false,
+        })
+        .unwrap();
+    assert_eq!(saved.hosts.len(), 1);
+    assert_eq!(saved.hosts[0].id, saved.id);
+    assert_eq!(saved.hosts[0].name, "Mac Mini");
+    assert_eq!(saved.hosts[0].ssh_target, "macmini");
+    assert_eq!(saved.hosts[0].ssh_port, Some(2222));
+    assert_eq!(saved.hosts[0].remote_port, Some(19701));
+    assert!(saved.hosts[0].has_saved_token);
+
+    // Serialized view returned to frontend must never leak raw remote_token.
+    let view_json = serde_json::to_string(&saved).unwrap();
+    assert!(!view_json.contains("super-secret-remote-token"));
+
+    // Debug representation of profile must redact token.
+    let raw_profile = mgr.store().get(&saved.id).unwrap();
+    let debug_str = format!("{raw_profile:?}");
+    assert!(!debug_str.contains("super-secret-remote-token"));
+    assert!(debug_str.contains("[REDACTED]"));
+
+    // Unix permissions must be 0o600.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "ssh_hosts.json must be 0o600, got {mode:o}");
+    }
+
+    // Update without supplying token preserves saved token.
+    let updated = mgr
+        .save_host(SshHostSaveInput {
+            id: Some(saved.id.clone()),
+            name: "Studio Mac Mini".into(),
+            ssh_target: "creek@192.168.1.10".into(),
+            ssh_port: None,
+            remote_port: None,
+            remote_token: None,
+            clear_token: false,
+        })
+        .unwrap();
+    assert_eq!(updated.hosts.len(), 1);
+    assert_eq!(updated.hosts[0].name, "Studio Mac Mini");
+    assert_eq!(updated.hosts[0].ssh_target, "creek@192.168.1.10");
+    assert!(updated.hosts[0].has_saved_token);
+    assert_eq!(
+        mgr.store().get(&saved.id).unwrap().remote_token.as_deref(),
+        Some("super-secret-remote-token")
+    );
+
+    // Clearing token explicitly removes it.
+    let cleared = mgr
+        .save_host(SshHostSaveInput {
+            id: Some(saved.id.clone()),
+            name: "Studio Mac Mini".into(),
+            ssh_target: "creek@192.168.1.10".into(),
+            ssh_port: None,
+            remote_port: None,
+            remote_token: None,
+            clear_token: true,
+        })
+        .unwrap();
+    assert!(!cleared.hosts[0].has_saved_token);
+
+    // Delete removes the host.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let after_del = rt.block_on(mgr.delete_host(&saved.id)).unwrap();
+    assert!(after_del.hosts.is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn build_ssh_forward_args_enforces_security_options_and_separator() {
+    let args = build_ssh_forward_args("macmini", None, 41234, 19701).unwrap();
+    assert!(args.contains(&"-N".to_string()));
+    assert!(args.contains(&"-T".to_string()));
+    assert!(args.contains(&"BatchMode=yes".to_string()));
+    assert!(args.contains(&"ExitOnForwardFailure=yes".to_string()));
+    assert!(args.contains(&"127.0.0.1:41234:127.0.0.1:19701".to_string()));
+    let sep_idx = args.iter().position(|a| a == "--").unwrap();
+    assert_eq!(args[sep_idx + 1], "macmini");
+    assert!(!args.contains(&"-p".to_string()));
+
+    let args_with_port =
+        build_ssh_forward_args("creek@192.168.1.10", Some(2222), 51000, 19700).unwrap();
+    let p_idx = args_with_port.iter().position(|a| a == "-p").unwrap();
+    assert_eq!(args_with_port[p_idx + 1], "2222");
+    let sep_idx2 = args_with_port.iter().position(|a| a == "--").unwrap();
+    assert_eq!(args_with_port[sep_idx2 + 1], "creek@192.168.1.10");
+
+    // Reject leading dash target & zero ports.
+    assert!(build_ssh_forward_args("-oProxyCommand=id", None, 41234, 19701).is_err());
+    assert!(build_ssh_forward_args("macmini", Some(0), 41234, 19701).is_err());
+    assert!(build_ssh_forward_args("macmini", None, 0, 19701).is_err());
+    assert!(build_ssh_forward_args("macmini", None, 41234, 0).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_probe_command_discovers_port_and_token_under_sh() {
+    use std::io::Write;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let expected_token = "probe-secret-token-xyz";
+    let server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req = [0u8; 2048];
+            let n = stream.read(&mut req).unwrap_or(0);
+            let text = String::from_utf8_lossy(&req[..n]);
+            let first_line = text.lines().next().unwrap_or("");
+            let (status, body) = if first_line.contains("GET /healthz ") {
+                ("200 OK", r#"{"ok":true,"name":"channel-node"}"#)
+            } else if first_line.contains("GET /api/status ") {
+                let authed = text.lines().any(|line| {
+                    line.eq_ignore_ascii_case(&format!("authorization: Bearer {expected_token}"))
+                });
+                if authed {
+                    ("200 OK", r#"{"ok":true}"#)
+                } else {
+                    ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                }
+            } else {
+                ("404 Not Found", r#"{"error":"not_found"}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            if first_line.contains("GET /api/status ")
+                && text.lines().any(|line| {
+                    line.eq_ignore_ascii_case(&format!("authorization: Bearer {expected_token}"))
+                })
+            {
+                break;
+            }
+        }
+    });
+
+    let base = std::env::temp_dir().join(format!("modelcat-probe-{}", uuid::Uuid::new_v4()));
+    let stale_dir = base.join("stale");
+    let active_dir = base.join("active");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::create_dir_all(&active_dir).unwrap();
+    // Put a stale token in CHANNEL_NODE_DATA (checked first) and the valid token in MODELCAT_DATA
+    // whose control.port matches the live port.
+    std::fs::write(stale_dir.join("control.port"), "19999\n").unwrap();
+    std::fs::write(stale_dir.join("control.token"), "stale-old-token-401\n").unwrap();
+    std::fs::write(active_dir.join("control.port"), format!("{port}\n")).unwrap();
+    std::fs::write(active_dir.join("control.token"), format!("{expected_token}\n")).unwrap();
+
+    let cmd_str = build_remote_probe_command(Some(port), true);
+    let output = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&cmd_str)
+        .env("HOME", &base)
+        .env("CHANNEL_NODE_DATA", &stale_dir)
+        .env("MODELCAT_DATA", &active_dir)
+        .output()
+        .unwrap();
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert!(
+        output.status.success(),
+        "probe script failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("MODELCAT_PORT={port}")),
+        "expected port {port} in stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("MODELCAT_TOKEN={expected_token}")),
+        "expected verified active token (skipping stale token) in stdout: {stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn child_kill_guard_kills_and_reaps_on_drop_and_disarms_on_take() {
+    let child = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id() as libc::pid_t;
+    {
+        let _guard = ChildKillGuard::new(child);
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "child should be alive before drop"
+        );
+    }
+    // After Drop, child must be killed and reaped (ESRCH).
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "ChildKillGuard must kill and reap child on drop"
+    );
+
+    // Disarming via take() must NOT kill the child when the guard drops.
+    let child2 = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep 2");
+    let pid2 = child2.id() as libc::pid_t;
+    let mut taken = {
+        let mut guard = ChildKillGuard::new(child2);
+        guard.take().expect("taken child")
+    };
+    assert_eq!(
+        unsafe { libc::kill(pid2, 0) },
+        0,
+        "disarmed guard must leave taken child alive"
+    );
+    let _ = taken.kill();
+    let _ = taken.wait();
+}
+
+#[test]
+fn deterministic_local_port_is_stable_and_in_range() {
+    let samples = [
+        "mac-mini-studio",
+        "00000000-0000-0000-0000-000000000001",
+        "a9c4b218-6d3e-4f10-81c9-2b9f3a11e704",
+        "gpu-box",
+        "",
+    ];
+    for id in samples {
+        let p1 = deterministic_local_port(id);
+        let p2 = deterministic_local_port(id);
+        assert_eq!(p1, p2, "port must be deterministic for profile {id:?}");
+        assert!(
+            (29100..=29999).contains(&p1),
+            "port {p1} out of expected 29100..=29999 range for {id:?}"
+        );
+    }
+    assert_ne!(
+        deterministic_local_port("host-alpha"),
+        deterministic_local_port("host-beta")
+    );
+}
+
+#[test]
+fn allocate_local_tunnel_port_prefers_deterministic_and_falls_back_when_occupied() {
+    let profile_id = "test-profile-stable-port-check";
+    let preferred = deterministic_local_port(profile_id);
+    // Occupy the preferred port to test fallback cleanly even if something else is on it.
+    if let Ok(blocker) = TcpListener::bind(("127.0.0.1", preferred)) {
+        let fallback = allocate_local_tunnel_port(profile_id).unwrap();
+        assert_ne!(fallback, preferred);
+        assert!(fallback > 0);
+        drop(blocker);
+
+        let reclaimed = allocate_local_tunnel_port(profile_id).unwrap();
+        assert_eq!(reclaimed, preferred);
+    } else {
+        let fallback = allocate_local_tunnel_port(profile_id).unwrap();
+        assert!(fallback > 0);
+    }
+}

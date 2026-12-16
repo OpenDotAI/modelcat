@@ -18,8 +18,6 @@ export type ShortcutActionId =
 
 export type PaneFocusDirection = 'left' | 'right' | 'up' | 'down';
 
-export type ShortcutDispatchAction = ShortcutActionId | 'switch_tab_n' | 'focus_pane_dir';
-
 export interface ShortcutBinding {
     /** Primary shortcut modifier: Command (⌘) on macOS, Ctrl on Windows/Linux. */
     mod: boolean;
