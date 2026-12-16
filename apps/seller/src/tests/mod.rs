@@ -1,0 +1,15 @@
+mod config_and_gateway_tests;
+mod cat_relay_and_egress_tests;
+mod market_offers_and_ws_tests;
+mod market_caps_and_earnings_tests;
+mod market_gates_tests;
+mod connections_and_pool_tests;
+mod cat_platform_discovery_tests;
+mod private_bridge_and_security_tests;
+mod binding_and_personal_mode_tests;
+mod cat_platform_summary_tests;
+mod cat_platform_bridge_and_status_tests;
+mod launcher_routing_tests;
+mod launcher_auto_and_prefs_tests;
+mod ui_workspace_contracts_tests;
+mod ui_overview_and_terminal_contracts_tests;
