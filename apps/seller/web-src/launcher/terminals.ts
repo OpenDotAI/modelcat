@@ -460,6 +460,7 @@ export function registerTerminals(ctx: LauncherContext): void {
                                 : CLI_TOOL_SPECS[toolId].bin,
                             installed: entry.installed,
                             path: typeof entry.path === 'string' ? entry.path : null,
+                            supports_no_daemon: Boolean(entry.supports_no_daemon),
                         };
                     }
                 }

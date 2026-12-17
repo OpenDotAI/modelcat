@@ -829,3 +829,114 @@ fn agy_model_slug_validation_and_formatting_reject_percent_smuggling_foreign_url
         );
     }
 }
+
+#[test]
+fn codex_no_daemon_flag_placement_backward_compat_and_dedup_rules() {
+    let root = TempDirGuard::new("codex-no-daemon");
+
+    // 1. codex_no_daemon = true adds `--no-daemon` immediately before `-c` and formats cleanly.
+    let on = build_codex_launch_plan_with_options(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-secret",
+        Some("gpt-5.4"),
+        &["--search".to_string()],
+        true,
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(on.argv[0], "codex");
+    assert_eq!(on.argv[1], CODEX_NO_DAEMON_ARG);
+    assert_eq!(on.argv[2], "-c");
+    assert_eq!(on.argv[3], "model_provider=\"modelcat\"");
+    assert_eq!(on.argv[4], "-c");
+    assert_eq!(on.argv[6], "-m");
+    assert_eq!(on.argv[7], "gpt-5.4");
+    assert_eq!(on.argv[8], CODEX_SKIP_PERMISSIONS_ARG);
+    assert_eq!(on.argv[9], "--search");
+    assert!(
+        on.shell_command.contains(
+            "codex --no-daemon -c 'model_provider=\"modelcat\"' -c 'model_providers.modelcat={ name=\"ModelCat\", base_url=\"http://127.0.0.1:19701/v1\", env_key=\"MODELCAT_API_KEY\", wire_api=\"responses\" }' -m 'gpt-5.4' --dangerously-bypass-approvals-and-sandbox '--search'"
+        ),
+        "unexpected formatted shell_command: {}",
+        on.shell_command
+    );
+    assert!(on.display_command.contains("codex --no-daemon -c "));
+    assert!(!on.display_command.contains("sk-secret"));
+
+    // 2. codex_no_daemon = false omits `--no-daemon` (older Codex compatibility).
+    let off = build_codex_launch_plan_with_options(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-secret",
+        Some("gpt-5.4"),
+        &[],
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(off.argv[0], "codex");
+    assert_eq!(off.argv[1], "-c");
+    assert!(!off.argv.iter().any(|a| a == CODEX_NO_DAEMON_ARG));
+    assert!(!off.shell_command.contains(CODEX_NO_DAEMON_ARG));
+    assert!(!off.display_command.contains(CODEX_NO_DAEMON_ARG));
+
+    // 3. extra_args already containing `--no-daemon` does NOT duplicate it.
+    let dedup = build_codex_launch_plan_with_options(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-secret",
+        Some("gpt-5.4"),
+        &[CODEX_NO_DAEMON_ARG.to_string()],
+        true,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        dedup
+            .argv
+            .iter()
+            .filter(|a| a.as_str() == CODEX_NO_DAEMON_ARG)
+            .count(),
+        1
+    );
+
+    // 4. extra_args containing `--remote` or `--remote=<addr>` suppresses `--no-daemon`.
+    for remote_args in [
+        vec!["--remote".to_string(), "ws://127.0.0.1:4500".to_string()],
+        vec!["--remote=ws://127.0.0.1:4500".to_string()],
+    ] {
+        let remote_plan = build_codex_launch_plan_with_options(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            Some("gpt-5.4"),
+            &remote_args,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(
+            !remote_plan.argv.iter().any(|a| a == CODEX_NO_DAEMON_ARG),
+            "must omit --no-daemon when extra_args={remote_args:?}"
+        );
+    }
+
+    // 5. `--remote` appearing only after `--` (positional prompt text) still allows `--no-daemon`.
+    let after_dd = build_codex_launch_plan_with_options(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-secret",
+        Some("gpt-5.4"),
+        &["--".to_string(), "--remote".to_string()],
+        true,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(after_dd.argv[1], CODEX_NO_DAEMON_ARG);
+}

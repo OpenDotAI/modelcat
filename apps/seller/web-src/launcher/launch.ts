@@ -40,9 +40,12 @@ export function registerLaunch(ctx: LauncherContext): void {
             const cmd = [
                 'MODELCAT_API_KEY=' + shellQuote(apiKey),
                 'codex',
+            ];
+            if (state.cliTools.codex?.supports_no_daemon) cmd.push('--no-daemon');
+            cmd.push(
                 '-c', shellQuote('model_provider="modelcat"'),
                 '-c', shellQuote(providerTable),
-            ];
+            );
             if (model) cmd.push('-m', shellQuote(model));
             if (state.skipPermissions) cmd.push('--dangerously-bypass-approvals-and-sandbox');
             parts.push(cmd.join(' '));

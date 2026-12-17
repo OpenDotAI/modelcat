@@ -14,7 +14,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use super::{
     AgyLaunchPlan, TerminalApp, AGY_SKIP_PERMISSIONS_ARG, CLAUDE_SKIP_PERMISSIONS_ARG,
-    CODEX_SKIP_PERMISSIONS_ARG,
+    CODEX_NO_DAEMON_ARG, CODEX_SKIP_PERMISSIONS_ARG,
 };
 
 pub(super) const STALE_EPHEMERAL_SCRIPT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -755,16 +755,32 @@ pub(super) fn format_exec_argv(argv: &[String]) -> String {
             out.push_str(&posix_shell_quote(arg));
         }
         out
-    } else if argv.len() >= 5 && argv[0] == "codex" && argv[1] == "-c" && argv[3] == "-c" {
-        let mut out = format!(
-            "codex -c {} -c {}",
-            posix_shell_quote(&argv[2]),
-            posix_shell_quote(&argv[4]),
-        );
-        let mut idx = 5;
-        if argv.len() >= 7 && argv[5] == "-m" {
-            out.push_str(&format!(" -m {}", posix_shell_quote(&argv[6])));
-            idx = 7;
+    } else if argv.first().map(String::as_str) == Some("codex") && {
+        let start =
+            1 + usize::from(argv.get(1).map(String::as_str) == Some(CODEX_NO_DAEMON_ARG));
+        argv.len() >= start + 4
+            && argv.get(start).map(String::as_str) == Some("-c")
+            && argv.get(start + 2).map(String::as_str) == Some("-c")
+    } {
+        let has_no_daemon = argv.get(1).map(String::as_str) == Some(CODEX_NO_DAEMON_ARG);
+        let start = if has_no_daemon { 2 } else { 1 };
+        let mut out = if has_no_daemon {
+            format!(
+                "codex {CODEX_NO_DAEMON_ARG} -c {} -c {}",
+                posix_shell_quote(&argv[start + 1]),
+                posix_shell_quote(&argv[start + 3]),
+            )
+        } else {
+            format!(
+                "codex -c {} -c {}",
+                posix_shell_quote(&argv[start + 1]),
+                posix_shell_quote(&argv[start + 3]),
+            )
+        };
+        let mut idx = start + 4;
+        if argv.len() >= idx + 2 && argv[idx] == "-m" {
+            out.push_str(&format!(" -m {}", posix_shell_quote(&argv[idx + 1])));
+            idx += 2;
         }
         if argv.get(idx).map(String::as_str) == Some(CODEX_SKIP_PERMISSIONS_ARG) {
             out.push(' ');

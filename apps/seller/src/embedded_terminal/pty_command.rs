@@ -104,6 +104,7 @@ pub(crate) fn resolve_pty_command_with_path(
     let (program, args) = match spec.tool_kind {
         TerminalToolKind::Shell => resolve_interactive_shell(),
         TerminalToolKind::Codex => {
+            let codex_no_daemon = detect_codex_supports_no_daemon_in_path(search_path);
             let plan = crate::agy_launcher::build_codex_launch_plan_with_options(
                 &spec.cwd,
                 effective_base_url,
@@ -112,6 +113,7 @@ pub(crate) fn resolve_pty_command_with_path(
                 &spec.extra_args,
                 auto_split_scope,
                 spec.skip_permissions,
+                codex_no_daemon,
             )
             .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
             for (k, v) in plan.env {
@@ -276,10 +278,24 @@ pub struct CliToolStatus {
     pub bin: String,
     pub installed: bool,
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_no_daemon: bool,
 }
 
-/// Fast, zero-subprocess pre-flight check for managed CLI binaries (`agy`, `codex`, `claude`)
-/// using the exact same augmented `PATH` and `resolve_binary_in_path` logic as `split_argv_strict`.
+/// Detect whether the installed `codex` binary in the augmented `PATH` supports `--no-daemon`.
+/// Cached per `(canonical_path, size, mtime)` in `agy_launcher::codex_supports_no_daemon`.
+pub(crate) fn detect_codex_supports_no_daemon() -> bool {
+    detect_codex_supports_no_daemon_in_path(&build_augmented_path())
+}
+
+pub(crate) fn detect_codex_supports_no_daemon_in_path(search_path: &str) -> bool {
+    resolve_binary_in_path("codex", search_path)
+        .is_some_and(|p| crate::agy_launcher::codex_supports_no_daemon(Path::new(&p)))
+}
+
+/// Pre-flight check for managed CLI binaries (`agy`, `codex`, `claude`) using the exact same
+/// augmented `PATH` and `resolve_binary_in_path` logic as `split_argv_strict` (plus cached
+/// `--no-daemon` capability detection for `codex`).
 pub(crate) fn detect_cli_tools() -> BTreeMap<&'static str, CliToolStatus> {
     detect_cli_tools_in_path(&build_augmented_path())
 }
@@ -289,12 +305,20 @@ pub(super) fn detect_cli_tools_in_path(search_path: &str) -> BTreeMap<&'static s
     let mut out = BTreeMap::new();
     for (tool_id, bin) in TOOLS {
         let resolved = resolve_binary_in_path(bin, search_path);
+        let supports_no_daemon = if tool_id == "codex" {
+            resolved
+                .as_deref()
+                .is_some_and(|p| crate::agy_launcher::codex_supports_no_daemon(Path::new(p)))
+        } else {
+            false
+        };
         out.insert(
             tool_id,
             CliToolStatus {
                 bin: bin.to_owned(),
                 installed: resolved.is_some(),
                 path: resolved,
+                supports_no_daemon,
             },
         );
     }

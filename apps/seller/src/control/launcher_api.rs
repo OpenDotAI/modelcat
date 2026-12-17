@@ -345,7 +345,9 @@ pub(super) async fn launcher_terminals(State(app): State<Arc<App>>) -> Response 
     };
     let (last_project_dir, recent_projects) = load_launcher_dir_prefs(&app).await;
     let prefs = load_launcher_preferences(&app).await;
-    let cli_tools = crate::embedded_terminal::detect_cli_tools();
+    let cli_tools = tokio::task::spawn_blocking(crate::embedded_terminal::detect_cli_tools)
+        .await
+        .unwrap_or_else(|_| crate::embedded_terminal::detect_cli_tools());
     Json(json!({
         "terminals": terminals,
         "preferred": preferred,
@@ -687,6 +689,10 @@ pub(super) async fn launcher_codex_preview(
         "responses",
         req.cross_pool_auto.unwrap_or(false),
     );
+    let codex_no_daemon =
+        tokio::task::spawn_blocking(crate::embedded_terminal::detect_codex_supports_no_daemon)
+            .await
+            .unwrap_or(false);
     match crate::agy_launcher::build_codex_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
@@ -695,6 +701,7 @@ pub(super) async fn launcher_codex_preview(
         &req.extra_args,
         target.auto_split_scope,
         req.skip_permissions,
+        codex_no_daemon,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -714,6 +721,10 @@ pub(super) async fn launcher_codex_launch(
         "responses",
         req.cross_pool_auto.unwrap_or(false),
     );
+    let codex_no_daemon =
+        tokio::task::spawn_blocking(crate::embedded_terminal::detect_codex_supports_no_daemon)
+            .await
+            .unwrap_or(false);
     let plan = match crate::agy_launcher::build_codex_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
@@ -722,6 +733,7 @@ pub(super) async fn launcher_codex_launch(
         &req.extra_args,
         target.auto_split_scope,
         req.skip_permissions,
+        codex_no_daemon,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),

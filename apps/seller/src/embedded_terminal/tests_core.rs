@@ -799,3 +799,53 @@ fn snapshot_with_modes_preserves_boot_modes_after_scrollback_eviction() {
     mgr.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn embedded_terminal_detects_codex_no_daemon_capability_and_gates_pty_args() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project_dir = temp_dir("codex-nd-proj");
+    let modern_bin_dir = temp_dir("codex-nd-modern");
+    let legacy_bin_dir = temp_dir("codex-nd-legacy");
+
+    let modern_codex = modern_bin_dir.join("codex");
+    std::fs::write(
+        &modern_codex,
+        "#!/bin/sh\nprintf 'Usage: codex [OPTIONS]\\n      --no-daemon\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&modern_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let legacy_codex = legacy_bin_dir.join("codex");
+    std::fs::write(
+        &legacy_codex,
+        "#!/bin/sh\nprintf 'Usage: codex [OPTIONS]\\n  -c, --config <KEY=VALUE>\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&legacy_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Modern codex: detected with supports_no_daemon=true and receives `--no-daemon` before `-c`.
+    let modern_path = modern_bin_dir.to_string_lossy().into_owned();
+    let modern_tools = detect_cli_tools_in_path(&modern_path);
+    assert!(modern_tools["codex"].installed);
+    assert!(modern_tools["codex"].supports_no_daemon);
+    let modern_spec = base_spec(&project_dir, TerminalToolKind::Codex);
+    let modern_cmd = resolve_pty_command_with_path(&modern_spec, &modern_path).unwrap();
+    assert_eq!(modern_cmd.args.first().map(String::as_str), Some("--no-daemon"));
+    assert_eq!(modern_cmd.args.get(1).map(String::as_str), Some("-c"));
+
+    // 2. Older codex: detected with supports_no_daemon=false and omits `--no-daemon`.
+    let legacy_path = legacy_bin_dir.to_string_lossy().into_owned();
+    let legacy_tools = detect_cli_tools_in_path(&legacy_path);
+    assert!(legacy_tools["codex"].installed);
+    assert!(!legacy_tools["codex"].supports_no_daemon);
+    let legacy_spec = base_spec(&project_dir, TerminalToolKind::Codex);
+    let legacy_cmd = resolve_pty_command_with_path(&legacy_spec, &legacy_path).unwrap();
+    assert_eq!(legacy_cmd.args.first().map(String::as_str), Some("-c"));
+    assert!(!legacy_cmd.args.iter().any(|a| a == "--no-daemon"));
+
+    let _ = std::fs::remove_dir_all(&project_dir);
+    let _ = std::fs::remove_dir_all(&modern_bin_dir);
+    let _ = std::fs::remove_dir_all(&legacy_bin_dir);
+}

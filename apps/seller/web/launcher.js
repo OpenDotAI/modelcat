@@ -1801,7 +1801,8 @@
               nextCliTools[toolId] = {
                 bin: typeof entry.bin === "string" && entry.bin.trim() ? entry.bin.trim() : CLI_TOOL_SPECS[toolId].bin,
                 installed: entry.installed,
-                path: typeof entry.path === "string" ? entry.path : null
+                path: typeof entry.path === "string" ? entry.path : null,
+                supports_no_daemon: Boolean(entry.supports_no_daemon)
               };
             }
           }
@@ -2591,12 +2592,15 @@
         const providerTable = 'model_providers.modelcat={ name="ModelCat", base_url="' + tomlEscapeBasic(baseUrl) + '", env_key="MODELCAT_API_KEY", wire_api="responses" }';
         const cmd = [
           "MODELCAT_API_KEY=" + shellQuote(apiKey),
-          "codex",
+          "codex"
+        ];
+        if (state.cliTools.codex?.supports_no_daemon) cmd.push("--no-daemon");
+        cmd.push(
           "-c",
           shellQuote('model_provider="modelcat"'),
           "-c",
           shellQuote(providerTable)
-        ];
+        );
         if (model) cmd.push("-m", shellQuote(model));
         if (state.skipPermissions) cmd.push("--dangerously-bypass-approvals-and-sandbox");
         parts.push(cmd.join(" "));

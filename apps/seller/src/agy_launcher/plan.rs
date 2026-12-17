@@ -8,8 +8,9 @@ use super::terminal::{
     format_plan_shell_command, normalize_base_url, toml_escape_basic, validate_no_control_chars,
 };
 use super::{
-    maybe_push_skip_permissions_arg, AgyLaunchPlan, EphemeralAgySettings, EphemeralClaudeSettings,
-    EphemeralCodexSettings, AGY_SKIP_PERMISSIONS_ARG, CLAUDE_SKIP_PERMISSIONS_ARG,
+    maybe_push_skip_permissions_arg, should_push_codex_no_daemon_arg, AgyLaunchPlan,
+    EphemeralAgySettings, EphemeralClaudeSettings, EphemeralCodexSettings,
+    AGY_SKIP_PERMISSIONS_ARG, CLAUDE_SKIP_PERMISSIONS_ARG, CODEX_NO_DAEMON_ARG,
     CODEX_SKIP_PERMISSIONS_ARG,
 };
 
@@ -493,6 +494,7 @@ pub fn build_codex_launch_plan(
         extra_args,
         true,
         false,
+        false,
     )
 }
 
@@ -514,6 +516,7 @@ pub fn build_codex_launch_plan_with_auto(
             extra_args,
             false,
             false,
+            false,
         );
     }
     build_codex_launch_plan_with_options(
@@ -523,6 +526,7 @@ pub fn build_codex_launch_plan_with_auto(
         model,
         extra_args,
         true,
+        false,
         false,
     )
 }
@@ -535,6 +539,7 @@ pub(crate) fn build_codex_launch_plan_with_options(
     extra_args: &[String],
     auto_split_scope: bool,
     skip_permissions: bool,
+    codex_no_daemon: bool,
 ) -> Result<AgyLaunchPlan> {
     let validated =
         validate_launch_inputs(project_dir, base_url, api_key, model, extra_args, false)?;
@@ -578,12 +583,17 @@ pub(crate) fn build_codex_launch_plan_with_options(
         toml_escape_basic(&codex_base_url),
     );
 
+    let push_no_daemon = should_push_codex_no_daemon_arg(extra_args, codex_no_daemon);
     let mut argv = Vec::with_capacity(
-        5 + usize::from(effective_model.is_some()) * 2
+        5 + usize::from(push_no_daemon)
+            + usize::from(effective_model.is_some()) * 2
             + usize::from(skip_permissions)
             + extra_args.len(),
     );
     argv.push("codex".to_string());
+    if push_no_daemon {
+        argv.push(CODEX_NO_DAEMON_ARG.to_string());
+    }
     argv.push("-c".to_string());
     argv.push("model_provider=\"modelcat\"".to_string());
     argv.push("-c".to_string());

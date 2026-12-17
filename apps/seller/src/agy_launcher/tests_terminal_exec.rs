@@ -525,6 +525,7 @@ fn skip_permissions_defaults_off_and_emits_exact_per_tool_flag_without_duplicati
         &[],
         true,
         false,
+        false,
     )
     .unwrap();
     assert!(!codex_off.argv.iter().any(|a| a == CODEX_SKIP_PERMISSIONS_ARG));
@@ -539,6 +540,7 @@ fn skip_permissions_defaults_off_and_emits_exact_per_tool_flag_without_duplicati
         &[],
         true,
         true,
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -556,6 +558,7 @@ fn skip_permissions_defaults_off_and_emits_exact_per_tool_flag_without_duplicati
         &[CODEX_SKIP_PERMISSIONS_ARG.to_string()],
         true,
         true,
+        false,
     )
     .unwrap();
     assert_eq!(

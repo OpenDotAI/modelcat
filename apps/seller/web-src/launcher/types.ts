@@ -117,6 +117,7 @@ export interface CliToolStatus {
     bin: string;
     installed: boolean;
     path?: string | null;
+    supports_no_daemon?: boolean;
 }
 
 export interface CliInstallSpec {

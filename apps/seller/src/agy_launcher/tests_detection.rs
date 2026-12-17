@@ -924,3 +924,67 @@ fn agy_custom_model_uri_wrapping_builtin_matrix_double_wrap_and_validation() {
     )
     .is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn codex_supports_no_daemon_probes_help_output_and_handles_older_or_failing_binaries() {
+    let root = TempDirGuard::new("codex-no-daemon-probe");
+    let make_script = |name: &str, body: &str, executable: bool| -> PathBuf {
+        let path = root.path().join(name);
+        fs::write(&path, body).unwrap();
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+
+    // Modern codex advertising `--no-daemon` in `--help`.
+    let modern = make_script(
+        "codex-modern",
+        "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then\n  printf 'Usage: codex [OPTIONS]\\n      --no-daemon\\n          Run without the shared background server\\n'\n  exit 0\nfi\nexit 1\n",
+        true,
+    );
+    assert!(codex_supports_no_daemon(&modern));
+    // Repeated call exercises the metadata-keyed cache.
+    assert!(codex_supports_no_daemon(&modern));
+
+    // Older codex without `--no-daemon`.
+    let older = make_script(
+        "codex-older",
+        "#!/bin/sh\nprintf 'Usage: codex [OPTIONS]\\n  -c, --config <KEY=VALUE>\\n'\n",
+        true,
+    );
+    assert!(!codex_supports_no_daemon(&older));
+
+    // Similar flag prefix `--no-daemonize` must NOT false-match `--no-daemon`.
+    let similar = make_script(
+        "codex-similar",
+        "#!/bin/sh\nprintf '      --no-daemonize   Stay in foreground\\n'\n",
+        true,
+    );
+    assert!(!codex_supports_no_daemon(&similar));
+
+    // Non-zero exit code fails safely to false even if stdout contains the text.
+    let failing = make_script(
+        "codex-fail",
+        "#!/bin/sh\nprintf '      --no-daemon\\n'\nexit 2\n",
+        true,
+    );
+    assert!(!codex_supports_no_daemon(&failing));
+
+    // Non-executable and missing paths fail safely to false.
+    let non_exec = make_script("codex-noexec", "#!/bin/sh\necho --no-daemon\n", false);
+    assert!(!codex_supports_no_daemon(&non_exec));
+    assert!(!codex_supports_no_daemon(&root.path().join("does-not-exist")));
+
+    // Hanging binary times out cleanly and returns None (not cached).
+    let slow = make_script("codex-slow", "#!/bin/sh\nsleep 5\n", true);
+    assert_eq!(
+        probe_codex_no_daemon_with_timeout(&slow, Duration::from_millis(80)),
+        None
+    );
+
+    // Pure token-boundary parser sanity checks.
+    assert!(help_output_supports_no_daemon("  -x, --no-daemon,  Run embedded"));
+    assert!(help_output_supports_no_daemon("      --no-daemon\n"));
+    assert!(!help_output_supports_no_daemon("      --no-daemonize\n"));
+}
