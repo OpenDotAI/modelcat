@@ -697,9 +697,25 @@
       hasDirect: directAll.length > 0 || claudeApi.exists
     };
   }
+  function isCodexNativeResponsesConn(conn) {
+    return conn.source_kind === "oauth_codex" || conn.protocol === "responses";
+  }
   function buildModelGroups(snapshot, tool) {
     const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
     const matchingDirect = connections.filter((conn) => conn.enabled !== false && isDirectToolConn(conn, tool));
+    const codexNativeResponsesModels = /* @__PURE__ */ new Set();
+    if (tool === "codex") {
+      for (const conn of matchingDirect) {
+        if (!isCodexNativeResponsesConn(conn)) continue;
+        for (const model of conn.models || []) {
+          const rawName = String(model.name || "").trim();
+          if (!rawName || isNonChatUtilityModel(rawName)) continue;
+          const cliModel = String(model.cli_model || model.id || "").trim();
+          if (!cliModel) continue;
+          codexNativeResponsesModels.add(rawName);
+        }
+      }
+    }
     const pooledMap = /* @__PURE__ */ new Map();
     const localAccountCountByModel = /* @__PURE__ */ new Map();
     const releaseDateByDirectName = /* @__PURE__ */ new Map();
@@ -712,6 +728,7 @@
       const healthStatus = conn.pool_health?.status || "healthy";
       const healthyConn = healthStatus === "healthy";
       const nonAuthFailedConn = healthStatus !== "auth_failed";
+      const codexNative = isCodexNativeResponsesConn(conn);
       for (const model of conn.models || []) {
         const rawName = (tool === "agy" ? String(model.name || "").replace(/^models\//, "") : String(model.name || "")).trim();
         if (!rawName || isNonChatUtilityModel(rawName)) continue;
@@ -728,31 +745,34 @@
         if (legacyId && legacyId !== cliModel) {
           legacyIdMap.set(legacyId, cliModel);
         }
-        const entry = pooledMap.get(rawName) || {
-          count: 0,
-          hasOAuth: false,
-          hasOfficialApi: false,
-          hasCustomApi: false,
-          hasHealthy: false,
-          hasNonAuthFailed: false,
-          singleLabel: conn.label || "",
-          singleModelId: cliModel,
-          singleRouteMeta: resolveModelOptionRoute("pin", cliModel, model)
-        };
-        entry.count += 1;
         localAccountCountByModel.set(rawName, (localAccountCountByModel.get(rawName) || 0) + 1);
-        if (oauth) entry.hasOAuth = true;
-        if (officialApi) entry.hasOfficialApi = true;
-        if (customApi) entry.hasCustomApi = true;
-        if (healthyConn) entry.hasHealthy = true;
-        if (nonAuthFailedConn) entry.hasNonAuthFailed = true;
         const pinRouteMeta = resolveModelOptionRoute("pin", cliModel, model);
-        if (entry.count === 1) {
-          entry.singleLabel = conn.label || "";
-          entry.singleModelId = cliModel;
-          entry.singleRouteMeta = pinRouteMeta;
+        const skipForCodexPool = tool === "codex" && codexNativeResponsesModels.has(rawName) && !codexNative;
+        if (!skipForCodexPool) {
+          const entry = pooledMap.get(rawName) || {
+            count: 0,
+            hasOAuth: false,
+            hasOfficialApi: false,
+            hasCustomApi: false,
+            hasHealthy: false,
+            hasNonAuthFailed: false,
+            singleLabel: conn.label || "",
+            singleModelId: cliModel,
+            singleRouteMeta: pinRouteMeta
+          };
+          entry.count += 1;
+          if (oauth) entry.hasOAuth = true;
+          if (officialApi) entry.hasOfficialApi = true;
+          if (customApi) entry.hasCustomApi = true;
+          if (healthyConn) entry.hasHealthy = true;
+          if (nonAuthFailedConn) entry.hasNonAuthFailed = true;
+          if (entry.count === 1) {
+            entry.singleLabel = conn.label || "";
+            entry.singleModelId = cliModel;
+            entry.singleRouteMeta = pinRouteMeta;
+          }
+          pooledMap.set(rawName, entry);
         }
-        pooledMap.set(rawName, entry);
         pinnedCandidates.push({
           rawName,
           value: cliModel,
@@ -1002,8 +1022,8 @@
     if (!val || !snapshot) return "";
     for (const conn of snapshot.connections || []) {
       if (!isCatConn(conn) || conn.enabled === false) continue;
-      for (const model of conn.models || []) {
-        if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model) || isCatSelfFree(model)) continue;
+      for (const model of filterCatModelsForTool(conn.models, tool)) {
+        if (!isCatModelUsable(model) || isCatSelfFree(model)) continue;
         const cliModel = String(model.cli_model || model.id || "").trim();
         const legacyId = String(model.id || "").trim();
         if (val !== cliModel && val !== legacyId) continue;

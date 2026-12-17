@@ -501,6 +501,8 @@ pub(super) async fn terminal_sessions_create(
         }
         if connections::is_model_id(raw) {
             Some(raw.to_owned())
+        } else if wire == "responses" {
+            connections::resolve_readable_alias_for_v1_path(raw, "/v1/responses")
         } else {
             connections::resolve_readable_alias(raw, Some(wire))
         }

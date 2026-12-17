@@ -1,10 +1,11 @@
 use super::responses_bridge::{
-    translate_chat_response_to_responses, translate_chat_sse_stream,
-    translate_responses_request_to_chat, UsageMetrics,
+    synthesize_responses_sse_from_chat_json, translate_chat_response_to_responses,
+    translate_chat_sse_stream, translate_responses_request_to_chat, UsageMetrics,
 };
 use super::*;
 use axum::body::to_bytes;
 use axum::http::Request;
+use std::collections::HashSet;
 use std::sync::Mutex;
 use tower::ServiceExt;
 
@@ -68,12 +69,12 @@ fn request_translation_handles_instructions_multiturn_tools_and_strips_responses
         "metadata": {"trace": "abc"}
     });
 
-    let (bytes, is_stream) =
-        translate_responses_request_to_chat(&serde_json::to_vec(&req).unwrap(), "upstream-glm")
-            .unwrap();
-    assert!(is_stream);
+    let tr = translate_responses_request_to_chat(&serde_json::to_vec(&req).unwrap(), "upstream-glm")
+        .unwrap();
+    assert!(tr.is_stream);
+    assert!(tr.custom_tool_names.is_empty());
 
-    let out: Value = serde_json::from_slice(&bytes).unwrap();
+    let out: Value = serde_json::from_slice(&tr.body).unwrap();
     assert_eq!(out["model"], "upstream-glm");
     assert_eq!(out["stream"], true);
     assert_eq!(out["stream_options"]["include_usage"], true);
@@ -148,9 +149,13 @@ fn non_streaming_chat_response_translates_text_reasoning_tool_calls_and_usage() 
         "usage": {"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165}
     });
 
-    let (bytes, usage) =
-        translate_chat_response_to_responses(&serde_json::to_vec(&chat).unwrap(), "glm-4.7")
-            .unwrap();
+    let empty_custom = HashSet::new();
+    let (bytes, usage) = translate_chat_response_to_responses(
+        &serde_json::to_vec(&chat).unwrap(),
+        "glm-4.7",
+        &empty_custom,
+    )
+    .unwrap();
     assert_eq!(usage, Some(UsageMetrics { input_tokens: 120, output_tokens: 45, total_tokens: 165 }));
 
     let resp: Value = serde_json::from_slice(&bytes).unwrap();
@@ -175,9 +180,12 @@ fn non_streaming_chat_response_translates_text_reasoning_tool_calls_and_usage() 
         "id": "chatcmpl-trunc",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "partial"}, "finish_reason": "length"}]
     });
-    let (trunc_bytes, _) =
-        translate_chat_response_to_responses(&serde_json::to_vec(&truncated).unwrap(), "glm-4.7")
-            .unwrap();
+    let (trunc_bytes, _) = translate_chat_response_to_responses(
+        &serde_json::to_vec(&truncated).unwrap(),
+        "glm-4.7",
+        &empty_custom,
+    )
+    .unwrap();
     let trunc_resp: Value = serde_json::from_slice(&trunc_bytes).unwrap();
     assert_eq!(trunc_resp["status"], "incomplete");
     assert_eq!(trunc_resp["incomplete_details"]["reason"], "max_output_tokens");
@@ -201,7 +209,11 @@ async fn streaming_sse_translation_handles_utf8_splits_reasoning_text_and_tool_c
         .chunks(7)
         .map(|slice| Ok(Bytes::copy_from_slice(slice)))
         .collect();
-    let body = translate_chat_sse_stream(futures_util::stream::iter(chunks), "glm-4.7".into());
+    let body = translate_chat_sse_stream(
+        futures_util::stream::iter(chunks),
+        "glm-4.7".into(),
+        HashSet::new(),
+    );
     let collected = to_bytes(body, 1 << 20).await.unwrap();
     let events = parse_sse_events(&collected);
 
@@ -457,6 +469,374 @@ fn local_router_bridges_chat_completions_prefers_native_responses_and_supports_c
 
                 chat_srv.abort();
                 resp_srv.abort();
+            });
+    });
+}
+
+#[test]
+fn request_translation_omits_tool_choice_when_tools_absent_or_empty() {
+    for req in [
+        json!({
+            "model": "glm-4.7",
+            "input": "Hello",
+            "tool_choice": "auto",
+            "parallel_tool_calls": true
+        }),
+        json!({
+            "model": "glm-4.7",
+            "input": "Hello",
+            "tools": [],
+            "tool_choice": "auto"
+        }),
+        json!({
+            "model": "glm-4.7",
+            "input": "Hello",
+            "tools": [{"type": "web_search"}],
+            "tool_choice": "required"
+        }),
+    ] {
+        let tr =
+            translate_responses_request_to_chat(&serde_json::to_vec(&req).unwrap(), "glm-4.7")
+                .unwrap();
+        let out: Value = serde_json::from_slice(&tr.body).unwrap();
+        assert!(out.get("tools").is_none(), "tools must be omitted: {out}");
+        assert!(out.get("tool_choice").is_none(), "tool_choice must be omitted when tools absent/empty: {out}");
+        assert!(out.get("parallel_tool_calls").is_none());
+    }
+}
+
+#[test]
+fn function_call_output_replaces_input_image_base64_with_placeholder() {
+    let req = json!({
+        "model": "glm-4.7",
+        "input": [
+            {
+                "type": "function_call_output",
+                "call_id": "call_img_1",
+                "output": [
+                    {"type": "input_text", "text": "Captured screenshot:"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,VERY_LONG_BASE64_PAYLOAD"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,ANOTHER_PAYLOAD"}}
+                ]
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_img_2",
+                "output": {"image_url": "data:image/png;base64,RAW_DATA_URI"}
+            }
+        ]
+    });
+    let tr = translate_responses_request_to_chat(&serde_json::to_vec(&req).unwrap(), "glm-4.7")
+        .unwrap();
+    let out: Value = serde_json::from_slice(&tr.body).unwrap();
+    let msgs = out["messages"].as_array().unwrap();
+    assert_eq!(msgs[0]["content"], "Captured screenshot:\n[image omitted]\n[image omitted]");
+    assert_eq!(msgs[1]["content"], "[image omitted]");
+    let wire_str = String::from_utf8(tr.body).unwrap();
+    assert!(!wire_str.contains("VERY_LONG_BASE64_PAYLOAD"));
+    assert!(!wire_str.contains("ANOTHER_PAYLOAD"));
+    assert!(!wire_str.contains("RAW_DATA_URI"));
+}
+
+#[tokio::test]
+async fn inline_http_200_error_emits_response_failed_for_sse_and_json() {
+    let empty_custom = HashSet::new();
+
+    // 1. Non-streaming JSON with inline {"error": ...}
+    let err_json = json!({
+        "id": "chatcmpl-err1",
+        "error": {"code": "rate_limit_exceeded", "message": "upstream overloaded"}
+    });
+    let (resp_bytes, _) = translate_chat_response_to_responses(
+        &serde_json::to_vec(&err_json).unwrap(),
+        "glm-4.7",
+        &empty_custom,
+    )
+    .unwrap();
+    let resp: Value = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(resp["status"], "failed");
+    assert_eq!(resp["error"]["code"], "rate_limit_exceeded");
+    assert_eq!(resp["error"]["message"], "upstream overloaded");
+
+    // 2. Synthesized SSE from JSON with inline {"error": ...}
+    let synth_sse = synthesize_responses_sse_from_chat_json(
+        &serde_json::to_vec(&err_json).unwrap(),
+        "glm-4.7",
+        &empty_custom,
+    )
+    .unwrap();
+    let synth_events = parse_sse_events(&synth_sse);
+    let synth_names: Vec<&str> = synth_events.iter().map(|(e, _)| e.as_str()).collect();
+    assert_eq!(synth_names, vec!["response.created", "response.in_progress", "response.failed"]);
+    assert_eq!(synth_events.last().unwrap().1["response"]["status"], "failed");
+    assert_eq!(synth_events.last().unwrap().1["response"]["error"]["message"], "upstream overloaded");
+
+    // 3. Streaming SSE chunk with inline {"error": ...} followed by [DONE]
+    let sse_wire = concat!(
+        "data: {\"id\":\"chatcmpl-err-s\",\"error\":{\"type\":\"server_error\",\"message\":\"context length exceeded\"}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let body = translate_chat_sse_stream(
+        futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(sse_wire))]),
+        "glm-4.7".into(),
+        empty_custom,
+    );
+    let events = parse_sse_events(&to_bytes(body, 1 << 20).await.unwrap());
+    let names: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
+    assert_eq!(names, vec!["response.created", "response.in_progress", "response.failed"]);
+    assert!(!names.contains(&"response.completed"));
+    assert_eq!(events.last().unwrap().1["response"]["status"], "failed");
+    assert_eq!(events.last().unwrap().1["response"]["error"]["code"], "server_error");
+    assert_eq!(events.last().unwrap().1["response"]["error"]["message"], "context length exceeded");
+}
+
+#[tokio::test]
+async fn custom_tool_apply_patch_round_trips_request_non_streaming_and_streaming() {
+    let raw_patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch";
+    let req = json!({
+        "model": "glm-4.7",
+        "input": [
+            {"type": "message", "role": "user", "content": "Patch lib.rs"},
+            {"type": "custom_tool_call", "call_id": "call_patch_1", "name": "apply_patch", "input": raw_patch},
+            {"type": "custom_tool_call_output", "call_id": "call_patch_1", "output": "Patched src/lib.rs"}
+        ],
+        "tools": [
+            {"type": "custom", "name": "apply_patch", "description": "Apply a freeform patch"}
+        ],
+        "tool_choice": {"type": "custom", "name": "apply_patch"},
+        "stream": true
+    });
+
+    let tr = translate_responses_request_to_chat(&serde_json::to_vec(&req).unwrap(), "glm-4.7")
+        .unwrap();
+    assert!(tr.custom_tool_names.contains("apply_patch"));
+
+    let out: Value = serde_json::from_slice(&tr.body).unwrap();
+    let tools = out["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["type"], "function");
+    assert_eq!(tools[0]["function"]["name"], "apply_patch");
+    assert_eq!(tools[0]["function"]["parameters"]["required"], json!(["input"]));
+    assert_eq!(tools[0]["function"]["parameters"]["additionalProperties"], false);
+    assert_eq!(out["tool_choice"], json!({"type": "function", "function": {"name": "apply_patch"}}));
+
+    // History custom_tool_call input must be wrapped as valid JSON object string
+    let hist_args = out["messages"][1]["tool_calls"][0]["function"]["arguments"].as_str().unwrap();
+    let parsed_hist: Value = serde_json::from_str(hist_args).expect("history arguments must be valid JSON");
+    assert_eq!(parsed_hist["input"], raw_patch);
+
+    // Non-streaming response unwraps back to custom_tool_call
+    let wrapped_args = json!({"input": raw_patch}).to_string();
+    let chat_resp = json!({
+        "id": "chatcmpl-patch-ns",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_patch_2",
+                    "type": "function",
+                    "function": {"name": "apply_patch", "arguments": wrapped_args}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let (resp_bytes, _) = translate_chat_response_to_responses(
+        &serde_json::to_vec(&chat_resp).unwrap(),
+        "glm-4.7",
+        &tr.custom_tool_names,
+    )
+    .unwrap();
+    let resp: Value = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(resp["output"][0]["type"], "custom_tool_call");
+    assert_eq!(resp["output"][0]["call_id"], "call_patch_2");
+    assert_eq!(resp["output"][0]["name"], "apply_patch");
+    assert_eq!(resp["output"][0]["input"], raw_patch);
+    assert!(resp["output"][0].get("arguments").is_none());
+
+    // Streaming SSE response unwraps into custom_tool_call_input.delta/.done + output_item.done
+    let chunk1 = json!({
+        "id": "chatcmpl-patch-s",
+        "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_patch_3", "type": "function", "function": {"name": "apply_patch", "arguments": &wrapped_args[..15]}}]}}]
+    });
+    let chunk2 = json!({
+        "id": "chatcmpl-patch-s",
+        "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": &wrapped_args[15..]}}]}}]
+    });
+    let chunk3 = json!({
+        "id": "chatcmpl-patch-s",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+    });
+    let sse_wire = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: {chunk3}\n\ndata: [DONE]\n\n");
+    let body = translate_chat_sse_stream(
+        futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(sse_wire))]),
+        "glm-4.7".into(),
+        tr.custom_tool_names.clone(),
+    );
+    let events = parse_sse_events(&to_bytes(body, 1 << 20).await.unwrap());
+    let names: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.custom_tool_call_input.delta",
+            "response.custom_tool_call_input.done",
+            "response.output_item.done",
+            "response.completed",
+        ]
+    );
+    assert_eq!(events[2].1["item"]["type"], "custom_tool_call");
+    assert_eq!(events[3].1["delta"], raw_patch);
+    assert_eq!(events[4].1["input"], raw_patch);
+    assert_eq!(events[5].1["item"]["type"], "custom_tool_call");
+    assert_eq!(events[5].1["item"]["input"], raw_patch);
+    assert_eq!(events[6].1["response"]["output"][0]["type"], "custom_tool_call");
+    assert_eq!(events[6].1["response"]["output"][0]["input"], raw_patch);
+}
+
+#[tokio::test]
+async fn zero_arg_tool_call_normalizes_empty_arguments_and_handles_sparse_index_and_split_name() {
+    let empty_custom = HashSet::new();
+
+    // Non-streaming empty & whitespace-only arguments -> "{}"
+    let chat = json!({
+        "id": "chatcmpl-zeroarg",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "call_empty", "type": "function", "function": {"name": "get_time", "arguments": ""}},
+                    {"id": "call_ws", "type": "function", "function": {"name": "get_cwd", "arguments": "   "}}
+                ]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    });
+    let (bytes, _) = translate_chat_response_to_responses(
+        &serde_json::to_vec(&chat).unwrap(),
+        "glm-4.7",
+        &empty_custom,
+    )
+    .unwrap();
+    let resp: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(resp["output"][0]["arguments"], "{}");
+    assert_eq!(resp["output"][1]["arguments"], "{}");
+
+    // Streaming: sparse index=1 with split name_delta + zero-arg empty arguments,
+    // followed by a second tool call with omitted index (must not collide with index 1!).
+    let sse_wire = concat!(
+        "data: {\"id\":\"chatcmpl-za-s\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_sparse\",\"type\":\"function\",\"function\":{\"name\":\"get_\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-za-s\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"time\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-za-s\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_noindex\",\"type\":\"function\",\"function\":{\"name\":\"ping\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"id\":\"chatcmpl-za-s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let body = translate_chat_sse_stream(
+        futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(sse_wire))]),
+        "glm-4.7".into(),
+        empty_custom,
+    );
+    let events = parse_sse_events(&to_bytes(body, 1 << 20).await.unwrap());
+    let final_output = events.last().unwrap().1["response"]["output"].as_array().unwrap();
+    assert_eq!(final_output.len(), 2);
+    assert_eq!(final_output[0]["call_id"], "call_sparse");
+    assert_eq!(final_output[0]["name"], "get_time");
+    assert_eq!(final_output[0]["arguments"], "{}");
+    assert_eq!(final_output[1]["call_id"], "call_noindex");
+    assert_eq!(final_output[1]["name"], "ping");
+    assert_eq!(final_output[1]["arguments"], "{}");
+}
+
+#[test]
+fn bridged_streaming_retries_without_stream_options_on_http_400() {
+    crate::testenv::with_temp_data_dir("responses-bridge-stream-options-fallback", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+                let seen_clone = Arc::clone(&seen_bodies);
+
+                let chat_app = Router::new().route(
+                    "/v1/chat/completions",
+                    post(move |Json(body): Json<Value>| {
+                        let seen_clone = Arc::clone(&seen_clone);
+                        async move {
+                            seen_clone.lock().unwrap().push(body.clone());
+                            if body.get("stream_options").is_some() {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(json!({"error": {"message": "Unknown parameter: 'stream_options'"}})),
+                                )
+                                    .into_response();
+                            }
+                            let sse = concat!(
+                                "data: {\"id\":\"chatcmpl-retry-ok\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"retried ok\"}}]}\n\n",
+                                "data: {\"id\":\"chatcmpl-retry-ok\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv = tokio::spawn(async move { axum::serve(listener, chat_app).await.unwrap() });
+
+                let app = App::open_for_mode(false).await.unwrap();
+                let chat_conn: Connection = serde_json::from_value(json!({
+                    "id": "conn-strict-chat", "label": "Strict Chat",
+                    "base": format!("http://{addr}/v1/"), "protocol": "chat_completions",
+                    "models": ["strict-model"], "key": "sk-strict", "enabled": true
+                })).unwrap();
+                let cat_conn: Connection = serde_json::from_value(json!({
+                    "id": "conn-cat-strict", "label": "CAT Strict",
+                    "base": format!("http://{addr}"), "protocol": "cat_platform",
+                    "cat_key_mode": "override", "key": "", "models": [], "enabled": true,
+                    "cat_models": [{
+                        "route_id": "self_free:my/cat-strict:chat_completions",
+                        "model": "cat-strict", "invoke_model": "my/cat-strict",
+                        "wire": "chat_completions", "source": "self_free", "online": true, "available": true
+                    }]
+                })).unwrap();
+                keychain::set(&cat_platform_key_ref("conn-cat-strict"), "sk-cat-strict").unwrap();
+                persist(&[chat_conn, cat_conn]).unwrap();
+
+                let router = crate::control::router(Arc::clone(&app));
+                // Verify all 3 bridged paths: pooled (/v1/responses), pinned (/r/pin/...), and CAT (/r/my/...)
+                for (path, model) in [
+                    ("/v1/responses", "strict-model"),
+                    ("/r/pin/strict-chat/v1/responses", "strict-model"),
+                    ("/r/my/v1/responses", "cat-strict"),
+                ] {
+                    seen_bodies.lock().unwrap().clear();
+                    let resp = router
+                        .clone()
+                        .oneshot(
+                            Request::post(path)
+                                .header("authorization", format!("Bearer {}", app.api_token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({"model": model, "input": "hi", "stream": true}).to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK, "path {path} must succeed after stream_options retry");
+                    let events = parse_sse_events(&to_bytes(resp.into_body(), 1 << 20).await.unwrap());
+                    assert_eq!(events.last().unwrap().1["type"], "response.completed");
+                    assert_eq!(events.last().unwrap().1["response"]["output"][0]["content"][0]["text"], "retried ok");
+                    let recorded = seen_bodies.lock().unwrap();
+                    assert_eq!(recorded.len(), 2, "path {path} must send exactly 2 requests");
+                    assert!(recorded[0].get("stream_options").is_some());
+                    assert!(recorded[1].get("stream_options").is_none());
+                }
+
+                srv.abort();
             });
     });
 }

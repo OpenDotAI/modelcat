@@ -301,7 +301,7 @@ pub(crate) async fn proxy_pooled(
     let bridged_req = if bridge_responses {
         let raw = serde_json::to_vec(&body).unwrap_or_default();
         match super::responses_bridge::translate_responses_request_to_chat(&raw, model) {
-            Ok(pair) => Some(pair),
+            Ok(tr) => Some(tr),
             Err(err) => return failure(StatusCode::BAD_REQUEST, format!("请求转换失败：{err}")),
         }
     } else {
@@ -369,8 +369,8 @@ pub(crate) async fn proxy_pooled(
         let claude_oauth = connection.is_claude_oauth();
         let mut req_body = body.clone();
         let buffer = !bridge_responses && oauth && req_body["stream"] != true;
-        let is_stream = if let Some((_, stream)) = &bridged_req {
-            *stream
+        let is_stream = if let Some(ref tr) = bridged_req {
+            tr.is_stream
         } else {
             !buffer && (oauth || req_body["stream"] == true)
         };
@@ -585,13 +585,16 @@ pub(crate) async fn proxy_pooled(
             }
         }
 
-        let payload_bytes = if let Some((ref bytes, _)) = bridged_req {
-            bytes.clone()
+        let payload_bytes = if let Some(ref tr) = bridged_req {
+            tr.body.clone()
         } else {
             req_body["model"] = json!(model);
             req_body.to_string().into_bytes()
         };
         let bytes_out = payload_bytes.len() as u64;
+        let stream_options_retry = (bridge_responses && is_stream)
+            .then(|| super::responses_bridge::strip_stream_options(&payload_bytes))
+            .flatten();
 
         let is_count_tokens = resource == "messages/count_tokens";
         let build_req = |http_client: &Client, req_endpoint: &Url, conn: &Connection, bytes: Vec<u8>| {
@@ -768,7 +771,7 @@ pub(crate) async fn proxy_pooled(
             other => other,
         };
 
-        let upstream = match send_result {
+        let mut upstream = match send_result {
             Ok(resp) => resp,
             Err(err) => {
                 let status = if err.is_timeout() {
@@ -794,6 +797,67 @@ pub(crate) async fn proxy_pooled(
                 continue;
             }
         };
+
+        if bridge_responses && is_stream && upstream.status() == StatusCode::BAD_REQUEST {
+            if let Some(stripped) = stream_options_retry {
+                let err_status = upstream.status();
+                let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+                let err_bytes = upstream.bytes().await.unwrap_or_default();
+                if super::responses_bridge::is_stream_options_error(&err_bytes) {
+                    upstream = match build_req(&http, &endpoint, &connection, stripped).send().await {
+                        Ok(resp) => resp,
+                        Err(err) => {
+                            let status = if err.is_timeout() {
+                                StatusCode::GATEWAY_TIMEOUT
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            };
+                            let msg = if err.is_timeout() {
+                                "等待模型服务响应超时"
+                            } else {
+                                "无法连接模型服务"
+                            };
+                            app.connection_pool.record_error(
+                                &mut lease,
+                                UpstreamErrorKind::ServerError,
+                                &err.to_string(),
+                                has_more,
+                                crate::state::now(),
+                            );
+                            pool_dirty = true;
+                            last_was_429 = false;
+                            last_err_response = Some(failure(status, msg));
+                            continue;
+                        }
+                    };
+                } else {
+                    app.connection_pool
+                        .record_success(&mut lease, Some(&session_key), crate::state::now());
+                    if pool_dirty {
+                        let app_p = Arc::clone(&app);
+                        tokio::spawn(async move {
+                            let _ = app_p.connection_pool.persist_state(&app_p.store).await;
+                        });
+                    }
+                    let record = LocalRecord {
+                        model: model.to_owned(),
+                        source_id: Some(connection.id),
+                        source_label: Some(connection.label),
+                        endpoint: Some(endpoint.authority().to_owned()),
+                        upstream_bytes_out: bytes_out,
+                        ..Default::default()
+                    };
+                    return trace_response(app.clone(), record, None, async move {
+                        let mut response = (err_status, err_bytes).into_response();
+                        if let Some(content_type) = content_type {
+                            response.headers_mut().insert(header::CONTENT_TYPE, content_type);
+                        }
+                        Ok(response)
+                    })
+                    .await;
+                }
+            }
+        }
 
         let status = upstream.status();
         if oauth
@@ -939,12 +1003,17 @@ pub(crate) async fn proxy_pooled(
         };
         let conn_id_for_sse = connection.id;
         let bridged_model = requested_model.clone();
+        let bridged_custom_tools = bridged_req
+            .as_ref()
+            .map(|tr| tr.custom_tool_names.clone())
+            .unwrap_or_default();
         return trace_response(app.clone(), record, None, async move {
             if bridge_responses {
                 return super::responses_bridge::bridge_chat_upstream_response(
                     upstream,
                     &bridged_model,
                     is_stream,
+                    bridged_custom_tools,
                 )
                 .await;
             }

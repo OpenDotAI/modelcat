@@ -7,7 +7,7 @@ use axum::{
 };
 use futures_util::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -22,24 +22,65 @@ pub(crate) struct UsageMetrics {
     pub total_tokens: i64,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct BridgeTranslation {
+    pub body: Vec<u8>,
+    pub is_stream: bool,
+    pub custom_tool_names: HashSet<String>,
+}
+
+pub(crate) fn strip_stream_options(body: &[u8]) -> Option<Vec<u8>> {
+    let mut val: Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object_mut()?;
+    obj.remove("stream_options")?;
+    serde_json::to_vec(&val).ok()
+}
+
+pub(crate) fn is_stream_options_error(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("stream_options")
+}
+
 fn fresh_id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4().simple())
+}
+
+fn is_image_content_part(map: &Map<String, Value>) -> bool {
+    if matches!(
+        map.get("type").and_then(Value::as_str),
+        Some("input_image" | "image_url")
+    ) {
+        return true;
+    }
+    if let Some(img) = map.get("image_url") {
+        let url = img.as_str().or_else(|| img.get("url").and_then(Value::as_str));
+        if url.is_some_and(|u| u.starts_with("data:")) {
+            return true;
+        }
+    }
+    false
 }
 
 fn value_to_string(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
+        Some(Value::Object(map)) if is_image_content_part(map) => "[image omitted]".to_owned(),
         Some(Value::Array(parts)) => parts
             .iter()
             .filter_map(|part| match part {
                 Value::String(s) => Some(s.clone()),
-                Value::Object(map) => map
-                    .get("text")
-                    .or_else(|| map.get("output_text"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| serde_json::to_string(part).ok()),
+                Value::Object(map) => {
+                    if is_image_content_part(map) {
+                        return Some("[image omitted]".to_owned());
+                    }
+                    map.get("text")
+                        .or_else(|| map.get("output_text"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| serde_json::to_string(part).ok())
+                }
                 other => serde_json::to_string(other).ok(),
             })
             .collect::<Vec<_>>()
@@ -48,12 +89,81 @@ fn value_to_string(value: Option<&Value>) -> String {
     }
 }
 
+fn raw_arguments_to_string(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
 fn arguments_to_string(value: Option<&Value>) -> String {
     match value {
         None | Some(Value::Null) => "{}".to_owned(),
+        Some(Value::String(s)) if s.trim().is_empty() => "{}".to_owned(),
         Some(Value::String(s)) => s.clone(),
         Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
     }
+}
+
+fn custom_tool_input_to_arguments(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => json!({"input": ""}).to_string(),
+        Some(Value::String(s)) => {
+            if serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object()) {
+                s.clone()
+            } else {
+                json!({"input": s}).to_string()
+            }
+        }
+        Some(v @ Value::Object(_)) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_owned()),
+        Some(other) => {
+            let s = serde_json::to_string(other).unwrap_or_default();
+            json!({"input": s}).to_string()
+        }
+    }
+}
+
+fn unwrap_custom_tool_input(raw_args: &str) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_args) {
+        if let Some(Value::String(input)) = map.get("input") {
+            return input.clone();
+        }
+    }
+    raw_args.to_owned()
+}
+
+fn extract_inline_error(val: &Value) -> Option<Value> {
+    let err = val.get("error").filter(|v| !v.is_null())?;
+    let (code, message) = match err {
+        Value::Object(map) => {
+            let code = map
+                .get("code")
+                .or_else(|| map.get("type"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "server_error".to_owned());
+            let message = map
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    serde_json::to_string(err).unwrap_or_else(|_| "Upstream error".to_owned())
+                });
+            (code, message)
+        }
+        Value::String(s) => ("server_error".to_owned(), s.clone()),
+        other => (
+            "server_error".to_owned(),
+            serde_json::to_string(other).unwrap_or_else(|_| "Upstream error".to_owned()),
+        ),
+    };
+    Some(json!({"code": code, "message": message}))
 }
 
 fn extract_reasoning_str(obj: &Value) -> &str {
@@ -128,32 +238,58 @@ fn push_assistant_tool_call(messages: &mut Vec<Value>, tool_call: Value) {
     messages.push(json!({"role": "assistant", "content": Value::Null, "tool_calls": [tool_call]}));
 }
 
-fn translate_tool(tool: &Value) -> Option<Value> {
+fn translate_tool(tool: &Value, custom_tool_names: &mut HashSet<String>) -> Option<Value> {
     let obj = tool.as_object()?;
-    if obj.get("type").and_then(Value::as_str)? != "function" {
-        return None;
-    }
-    if obj.get("function").is_some_and(Value::is_object) {
-        return Some(tool.clone());
-    }
-    let name = obj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
-    let mut func = Map::new();
-    func.insert("name".into(), Value::String(name.to_owned()));
-    for k in ["description", "parameters"] {
-        if let Some(v) = obj.get(k).filter(|v| !v.is_null()) {
-            func.insert(k.into(), v.clone());
+    match obj.get("type").and_then(Value::as_str)? {
+        "function" => {
+            if obj.get("function").is_some_and(Value::is_object) {
+                return Some(tool.clone());
+            }
+            let name = obj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+            let mut func = Map::new();
+            func.insert("name".into(), Value::String(name.to_owned()));
+            for k in ["description", "parameters"] {
+                if let Some(v) = obj.get(k).filter(|v| !v.is_null()) {
+                    func.insert(k.into(), v.clone());
+                }
+            }
+            if let Some(strict) = obj.get("strict").and_then(Value::as_bool) {
+                func.insert("strict".into(), Value::Bool(strict));
+            }
+            Some(json!({"type": "function", "function": Value::Object(func)}))
         }
+        "custom" => {
+            let name = obj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+            custom_tool_names.insert(name.to_owned());
+            let mut func = Map::new();
+            func.insert("name".into(), Value::String(name.to_owned()));
+            if let Some(desc) = obj.get("description").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                func.insert("description".into(), Value::String(desc.to_owned()));
+            }
+            func.insert(
+                "parameters".into(),
+                json!({
+                    "type": "object",
+                    "properties": { "input": { "type": "string" } },
+                    "required": ["input"],
+                    "additionalProperties": false
+                }),
+            );
+            Some(json!({"type": "function", "function": Value::Object(func)}))
+        }
+        _ => None,
     }
-    if let Some(strict) = obj.get("strict").and_then(Value::as_bool) {
-        func.insert("strict".into(), Value::Bool(strict));
-    }
-    Some(json!({"type": "function", "function": Value::Object(func)}))
 }
 
 fn translate_tool_choice(choice: &Value) -> Option<Value> {
     match choice {
         Value::String(s) if matches!(s.as_str(), "auto" | "none" | "required") => Some(Value::String(s.clone())),
-        Value::Object(obj) if obj.get("type").and_then(Value::as_str) == Some("function") => {
+        Value::Object(obj)
+            if matches!(
+                obj.get("type").and_then(Value::as_str),
+                Some("function" | "custom")
+            ) =>
+        {
             if obj.get("function").is_some_and(Value::is_object) {
                 return Some(choice.clone());
             }
@@ -166,9 +302,7 @@ fn translate_tool_choice(choice: &Value) -> Option<Value> {
 
 /// Translate an OpenAI Responses API (`/v1/responses`) JSON request into an OpenAI
 /// Chat Completions API (`/v1/chat/completions`) JSON request.
-///
-/// Returns `(translated_json_bytes, is_stream)`.
-pub(crate) fn translate_responses_request_to_chat(body: &[u8], upstream_model: &str) -> Result<(Vec<u8>, bool)> {
+pub(crate) fn translate_responses_request_to_chat(body: &[u8], upstream_model: &str) -> Result<BridgeTranslation> {
     let parsed: Value = serde_json::from_slice(body).context("请求体不是有效的 JSON")?;
     let req = parsed.as_object().ok_or_else(|| anyhow!("请求体必须是 JSON 对象"))?;
 
@@ -198,10 +332,14 @@ pub(crate) fn translate_responses_request_to_chat(body: &[u8], upstream_model: &
                             .map(str::to_owned)
                             .unwrap_or_else(|| fresh_id("call"));
                         let name = obj.get("name").and_then(Value::as_str).unwrap_or_default();
-                        let args_val = if kind == "custom_tool_call" { obj.get("input") } else { obj.get("arguments") };
+                        let args_str = if kind == "custom_tool_call" {
+                            custom_tool_input_to_arguments(obj.get("input"))
+                        } else {
+                            arguments_to_string(obj.get("arguments"))
+                        };
                         push_assistant_tool_call(
                             &mut messages,
-                            json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments_to_string(args_val)}}),
+                            json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": args_str}}),
                         );
                     }
                     Some("function_call_output" | "custom_tool_call_output") => {
@@ -233,22 +371,22 @@ pub(crate) fn translate_responses_request_to_chat(body: &[u8], upstream_model: &
         out.insert("stream_options".into(), json!({"include_usage": true}));
     }
 
-    let (mut has_tools, mut all_tools_stripped) = (false, false);
+    let mut has_tools = false;
+    let mut custom_tool_names = HashSet::new();
     if let Some(raw_tools) = req.get("tools").and_then(Value::as_array) {
-        let translated: Vec<Value> = raw_tools.iter().filter_map(translate_tool).collect();
+        let translated: Vec<Value> = raw_tools
+            .iter()
+            .filter_map(|t| translate_tool(t, &mut custom_tool_names))
+            .collect();
         if !translated.is_empty() {
             has_tools = true;
             out.insert("tools".into(), Value::Array(translated));
-        } else if !raw_tools.is_empty() {
-            all_tools_stripped = true;
-        }
-    }
-    if !all_tools_stripped {
-        if let Some(choice) = req.get("tool_choice").and_then(translate_tool_choice) {
-            out.insert("tool_choice".into(), choice);
         }
     }
     if has_tools {
+        if let Some(choice) = req.get("tool_choice").and_then(translate_tool_choice) {
+            out.insert("tool_choice".into(), choice);
+        }
         if let Some(ptc) = req.get("parallel_tool_calls").and_then(Value::as_bool) {
             out.insert("parallel_tool_calls".into(), Value::Bool(ptc));
         }
@@ -262,7 +400,11 @@ pub(crate) fn translate_responses_request_to_chat(body: &[u8], upstream_model: &
         }
     }
 
-    Ok((serde_json::to_vec(&Value::Object(out)).context("序列化转换后的请求失败")?, is_stream))
+    Ok(BridgeTranslation {
+        body: serde_json::to_vec(&Value::Object(out)).context("序列化转换后的请求失败")?,
+        is_stream,
+        custom_tool_names,
+    })
 }
 
 fn derive_response_id(chat_id: Option<&str>) -> String {
@@ -304,6 +446,7 @@ fn extract_assistant_text(content: Option<&Value>) -> String {
 pub(crate) fn translate_chat_response_to_responses(
     body: &[u8],
     requested_model: &str,
+    custom_tool_names: &HashSet<String>,
 ) -> Result<(Vec<u8>, Option<UsageMetrics>)> {
     let val: Value = serde_json::from_slice(body).context("上游响应不是有效的 JSON")?;
     if !val.is_object() {
@@ -317,6 +460,16 @@ pub(crate) fn translate_chat_response_to_responses(
     } else {
         val.get("model").and_then(Value::as_str).unwrap_or_default().to_owned()
     };
+    let usage_opt = extract_usage(&val);
+
+    if let Some(err) = extract_inline_error(&val) {
+        let response = json!({
+            "id": response_id, "object": "response", "created_at": created_at, "status": "failed",
+            "error": err, "incomplete_details": Value::Null, "model": model,
+            "output": [], "usage": usage_to_json(&usage_opt.clone().unwrap_or_default()),
+        });
+        return Ok((serde_json::to_vec(&response).context("序列化 Responses 响应失败")?, usage_opt));
+    }
 
     let choice = val.get("choices").and_then(Value::as_array).and_then(|arr| arr.first());
     let finish_reason = choice.and_then(|c| c.get("finish_reason")).and_then(Value::as_str).unwrap_or("");
@@ -341,13 +494,18 @@ pub(crate) fn translate_chat_response_to_responses(
                 let call_id = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| fresh_id("call"));
                 let func = tc.get("function");
                 let name = func.and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or_default();
-                let args = arguments_to_string(func.and_then(|f| f.get("arguments")));
-                output.push(json!({"id": fresh_id("fc"), "type": "function_call", "call_id": call_id, "name": name, "arguments": args, "status": "completed"}));
+                if custom_tool_names.contains(name) {
+                    let raw_args = raw_arguments_to_string(func.and_then(|f| f.get("arguments")));
+                    let input = unwrap_custom_tool_input(&raw_args);
+                    output.push(json!({"id": fresh_id("ctc"), "type": "custom_tool_call", "call_id": call_id, "name": name, "input": input, "status": "completed"}));
+                } else {
+                    let args = arguments_to_string(func.and_then(|f| f.get("arguments")));
+                    output.push(json!({"id": fresh_id("fc"), "type": "function_call", "call_id": call_id, "name": name, "arguments": args, "status": "completed"}));
+                }
             }
         }
     }
 
-    let usage_opt = extract_usage(&val);
     let response = json!({
         "id": response_id, "object": "response", "created_at": created_at, "status": status,
         "error": Value::Null, "incomplete_details": incomplete_details, "model": model,
@@ -376,6 +534,7 @@ struct SseBridgeState {
     response_id: String,
     created_at: i64,
     requested_model: String,
+    custom_tool_names: HashSet<String>,
     started: bool,
     finished: bool,
     seq: u64,
@@ -390,8 +549,14 @@ struct SseBridgeState {
 }
 
 impl SseBridgeState {
-    fn new(requested_model: String) -> Self {
-        Self { response_id: fresh_id("resp"), created_at: crate::state::now(), requested_model, ..Default::default() }
+    fn new(requested_model: String, custom_tool_names: HashSet<String>) -> Self {
+        Self {
+            response_id: fresh_id("resp"),
+            created_at: crate::state::now(),
+            requested_model,
+            custom_tool_names,
+            ..Default::default()
+        }
     }
 
     fn push_event(&mut self, out: &mut Vec<Bytes>, event_type: &str, mut payload: Value) {
@@ -404,10 +569,10 @@ impl SseBridgeState {
         out.push(Bytes::from(format!("event: {event_type}\ndata: {payload}\n\n")));
     }
 
-    fn response_shell(&self, status: &str, incomplete: Value, output: Vec<Value>, usage: Value) -> Value {
+    fn response_shell(&self, status: &str, error: Value, incomplete: Value, output: Vec<Value>, usage: Value) -> Value {
         json!({
             "id": self.response_id, "object": "response", "created_at": self.created_at,
-            "status": status, "error": Value::Null, "incomplete_details": incomplete,
+            "status": status, "error": error, "incomplete_details": incomplete,
             "model": self.requested_model, "output": output, "usage": usage,
         })
     }
@@ -417,9 +582,20 @@ impl SseBridgeState {
             return;
         }
         self.started = true;
-        let shell = self.response_shell("in_progress", Value::Null, Vec::new(), Value::Null);
+        let shell = self.response_shell("in_progress", Value::Null, Value::Null, Vec::new(), Value::Null);
         self.push_event(out, "response.created", json!({"response": shell.clone()}));
         self.push_event(out, "response.in_progress", json!({"response": shell}));
+    }
+
+    fn fail(&mut self, out: &mut Vec<Bytes>, error: Value) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.ensure_started(out);
+        let output: Vec<Value> = self.completed_output.drain(..).map(|(_, item)| item).collect();
+        let failed_resp = self.response_shell("failed", error, Value::Null, output, usage_to_json(&self.usage));
+        self.push_event(out, "response.failed", json!({"response": failed_resp}));
     }
 
     fn close_reasoning(&mut self, out: &mut Vec<Bytes>) {
@@ -495,7 +671,7 @@ impl SseBridgeState {
             Some(idx) => idx as usize,
             None => match (id_str, self.last_tool_index) {
                 (Some(new_id), Some(prev)) if self.tool_calls.get(&prev).is_some_and(|e| e.call_id == new_id) => prev,
-                (Some(_), _) => self.tool_calls.len(),
+                (Some(_), _) => self.tool_calls.keys().next_back().map_or(0, |k| k + 1),
                 (None, Some(prev)) => prev,
                 (None, None) => 0,
             },
@@ -515,31 +691,59 @@ impl SseBridgeState {
             });
         }
 
-        let emit_added = {
+        let is_custom = {
             let e = self.tool_calls.get_mut(&tc_index).expect("inserted");
             if let Some(cid) = id_str { if !e.added_emitted { e.call_id = cid.to_owned(); } }
-            if !name_delta.is_empty() && !e.added_emitted { e.name.push_str(name_delta); }
-            if !e.added_emitted && (!e.name.is_empty() || !arg_delta.is_empty()) {
-                e.added_emitted = true;
-                Some((e.output_index, e.item_id.clone(), e.call_id.clone(), e.name.clone()))
-            } else {
-                None
-            }
+            if !name_delta.is_empty() { e.name.push_str(name_delta); }
+            self.custom_tool_names.contains(&e.name)
         };
-        if let Some((output_index, item_id, call_id, name)) = emit_added {
-            self.push_event(out, "response.output_item.added", json!({"output_index": output_index, "item": {"id": item_id, "type": "function_call", "call_id": call_id, "name": name, "arguments": "", "status": "in_progress"}}));
-        }
-        if !arg_delta.is_empty() {
-            let (item_id, output_index) = {
+        if is_custom {
+            let emit_added = {
                 let e = self.tool_calls.get_mut(&tc_index).expect("inserted");
-                e.arguments.push_str(arg_delta);
-                (e.item_id.clone(), e.output_index)
+                if !e.added_emitted && !arg_delta.is_empty() {
+                    e.added_emitted = true;
+                    if e.item_id.starts_with("fc_") {
+                        e.item_id = fresh_id("ctc");
+                    }
+                    Some((e.output_index, e.item_id.clone(), e.call_id.clone(), e.name.clone()))
+                } else {
+                    None
+                }
             };
-            self.push_event(out, "response.function_call_arguments.delta", json!({"item_id": item_id, "output_index": output_index, "delta": arg_delta}));
+            if let Some((output_index, item_id, call_id, name)) = emit_added {
+                self.push_event(out, "response.output_item.added", json!({"output_index": output_index, "item": {"id": item_id, "type": "custom_tool_call", "call_id": call_id, "name": name, "input": "", "status": "in_progress"}}));
+            }
+            if !arg_delta.is_empty() {
+                self.tool_calls.get_mut(&tc_index).expect("inserted").arguments.push_str(arg_delta);
+            }
+        } else {
+            let emit_added = {
+                let e = self.tool_calls.get_mut(&tc_index).expect("inserted");
+                if !e.added_emitted && !arg_delta.is_empty() {
+                    e.added_emitted = true;
+                    Some((e.output_index, e.item_id.clone(), e.call_id.clone(), e.name.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((output_index, item_id, call_id, name)) = emit_added {
+                self.push_event(out, "response.output_item.added", json!({"output_index": output_index, "item": {"id": item_id, "type": "function_call", "call_id": call_id, "name": name, "arguments": "", "status": "in_progress"}}));
+            }
+            if !arg_delta.is_empty() {
+                let (item_id, output_index) = {
+                    let e = self.tool_calls.get_mut(&tc_index).expect("inserted");
+                    e.arguments.push_str(arg_delta);
+                    (e.item_id.clone(), e.output_index)
+                };
+                self.push_event(out, "response.function_call_arguments.delta", json!({"item_id": item_id, "output_index": output_index, "delta": arg_delta}));
+            }
         }
     }
 
     fn process_chat_chunk(&mut self, out: &mut Vec<Bytes>, chunk: &Value) {
+        if self.finished {
+            return;
+        }
         if !self.started {
             if let Some(id) = chunk.get("id").and_then(Value::as_str) { self.response_id = derive_response_id(Some(id)); }
             if let Some(created) = chunk.get("created").and_then(Value::as_i64) { self.created_at = created; }
@@ -549,6 +753,10 @@ impl SseBridgeState {
             self.ensure_started(out);
         }
         if let Some(usage) = extract_usage(chunk) { self.usage = usage; }
+        if let Some(err) = extract_inline_error(chunk) {
+            self.fail(out, err);
+            return;
+        }
         let Some(choice) = chunk.get("choices").and_then(Value::as_array).and_then(|arr| arr.first()) else { return };
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             self.finish_reason = Some(reason.to_owned());
@@ -572,14 +780,32 @@ impl SseBridgeState {
 
         let mut pending: Vec<OpenToolCall> = std::mem::take(&mut self.tool_calls).into_values().collect();
         pending.sort_by_key(|tc| tc.output_index);
-        for tc in pending {
-            if !tc.added_emitted {
-                self.push_event(out, "response.output_item.added", json!({"output_index": tc.output_index, "item": {"id": tc.item_id, "type": "function_call", "call_id": tc.call_id, "name": tc.name, "arguments": "", "status": "in_progress"}}));
+        for mut tc in pending {
+            if self.custom_tool_names.contains(&tc.name) {
+                if !tc.added_emitted {
+                    if tc.item_id.starts_with("fc_") {
+                        tc.item_id = fresh_id("ctc");
+                    }
+                    self.push_event(out, "response.output_item.added", json!({"output_index": tc.output_index, "item": {"id": tc.item_id, "type": "custom_tool_call", "call_id": tc.call_id, "name": tc.name, "input": "", "status": "in_progress"}}));
+                }
+                let input = unwrap_custom_tool_input(&tc.arguments);
+                if !input.is_empty() {
+                    self.push_event(out, "response.custom_tool_call_input.delta", json!({"item_id": tc.item_id, "output_index": tc.output_index, "delta": input}));
+                }
+                self.push_event(out, "response.custom_tool_call_input.done", json!({"item_id": tc.item_id, "output_index": tc.output_index, "input": input}));
+                let item = json!({"id": tc.item_id, "type": "custom_tool_call", "call_id": tc.call_id, "name": tc.name, "input": input, "status": "completed"});
+                self.push_event(out, "response.output_item.done", json!({"output_index": tc.output_index, "item": item.clone()}));
+                self.completed_output.push((tc.output_index, item));
+            } else {
+                if !tc.added_emitted {
+                    self.push_event(out, "response.output_item.added", json!({"output_index": tc.output_index, "item": {"id": tc.item_id, "type": "function_call", "call_id": tc.call_id, "name": tc.name, "arguments": "", "status": "in_progress"}}));
+                }
+                let args = if tc.arguments.trim().is_empty() { "{}".to_owned() } else { tc.arguments };
+                self.push_event(out, "response.function_call_arguments.done", json!({"item_id": tc.item_id, "output_index": tc.output_index, "name": tc.name, "arguments": args}));
+                let item = json!({"id": tc.item_id, "type": "function_call", "call_id": tc.call_id, "name": tc.name, "arguments": args, "status": "completed"});
+                self.push_event(out, "response.output_item.done", json!({"output_index": tc.output_index, "item": item.clone()}));
+                self.completed_output.push((tc.output_index, item));
             }
-            self.push_event(out, "response.function_call_arguments.done", json!({"item_id": tc.item_id, "output_index": tc.output_index, "name": tc.name, "arguments": tc.arguments}));
-            let item = json!({"id": tc.item_id, "type": "function_call", "call_id": tc.call_id, "name": tc.name, "arguments": tc.arguments, "status": "completed"});
-            self.push_event(out, "response.output_item.done", json!({"output_index": tc.output_index, "item": item.clone()}));
-            self.completed_output.push((tc.output_index, item));
         }
 
         self.completed_output.sort_by_key(|(idx, _)| *idx);
@@ -589,7 +815,7 @@ impl SseBridgeState {
         } else {
             ("completed", "response.completed", Value::Null)
         };
-        let final_resp = self.response_shell(status, incomplete, output, usage_to_json(&self.usage));
+        let final_resp = self.response_shell(status, Value::Null, incomplete, output, usage_to_json(&self.usage));
         self.push_event(out, event_type, json!({"response": final_resp}));
     }
 
@@ -614,15 +840,23 @@ fn trim_ascii_bytes(mut b: &[u8]) -> &[u8] {
 }
 
 /// Convert an upstream Chat Completions SSE byte stream into a canonical Responses API SSE `Body`.
-pub(crate) fn translate_chat_sse_stream<S, E>(upstream: S, requested_model: String) -> Body
+pub(crate) fn translate_chat_sse_stream<S, E>(
+    upstream: S,
+    requested_model: String,
+    custom_tool_names: HashSet<String>,
+) -> Body
 where
     S: Stream<Item = std::result::Result<Bytes, E>> + Send + Unpin + 'static,
     E: std::fmt::Display + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(32);
     tokio::spawn(async move {
-        let (mut upstream, mut state, mut raw_buf, mut frames) =
-            (upstream, SseBridgeState::new(requested_model), Vec::<u8>::new(), Vec::<Bytes>::new());
+        let (mut upstream, mut state, mut raw_buf, mut frames) = (
+            upstream,
+            SseBridgeState::new(requested_model, custom_tool_names),
+            Vec::<u8>::new(),
+            Vec::<Bytes>::new(),
+        );
 
         while let Some(item) = upstream.next().await {
             let Ok(chunk) = item else {
@@ -654,12 +888,23 @@ where
     Body::from_stream(ReceiverStream::new(rx))
 }
 
-fn synthesize_responses_sse_from_chat_json(body: &[u8], requested_model: &str) -> Result<Vec<u8>> {
+pub(crate) fn synthesize_responses_sse_from_chat_json(
+    body: &[u8],
+    requested_model: &str,
+    custom_tool_names: &HashSet<String>,
+) -> Result<Vec<u8>> {
     let val: Value = serde_json::from_slice(body).context("上游响应不是有效的 JSON")?;
-    let (mut state, mut frames) = (SseBridgeState::new(requested_model.to_owned()), Vec::new());
+    let (mut state, mut frames) = (
+        SseBridgeState::new(requested_model.to_owned(), custom_tool_names.clone()),
+        Vec::new(),
+    );
     if let Some(id) = val.get("id").and_then(Value::as_str) { state.response_id = derive_response_id(Some(id)); }
     if let Some(created) = val.get("created").and_then(Value::as_i64) { state.created_at = created; }
     if let Some(usage) = extract_usage(&val) { state.usage = usage; }
+    if let Some(err) = extract_inline_error(&val) {
+        state.fail(&mut frames, err);
+        return Ok(frames.into_iter().flat_map(|b| b.to_vec()).collect());
+    }
     state.ensure_started(&mut frames);
     if let Some(choice) = val.get("choices").and_then(Value::as_array).and_then(|arr| arr.first()) {
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) { state.finish_reason = Some(reason.to_owned()); }
@@ -673,7 +918,12 @@ fn synthesize_responses_sse_from_chat_json(body: &[u8], requested_model: &str) -
                         obj.entry("index").or_insert_with(|| json!(idx));
                         if let Some(func) = obj.get_mut("function").and_then(Value::as_object_mut) {
                             if func.get("arguments").is_some_and(|v| !v.is_string()) {
-                                let norm = arguments_to_string(func.get("arguments"));
+                                let name = func.get("name").and_then(Value::as_str).unwrap_or_default();
+                                let norm = if custom_tool_names.contains(name) {
+                                    raw_arguments_to_string(func.get("arguments"))
+                                } else {
+                                    arguments_to_string(func.get("arguments"))
+                                };
                                 func.insert("arguments".into(), Value::String(norm));
                             }
                         }
@@ -693,6 +943,7 @@ pub(crate) async fn bridge_chat_upstream_response(
     upstream: reqwest::Response,
     requested_model: &str,
     is_stream: bool,
+    custom_tool_names: HashSet<String>,
 ) -> std::result::Result<Response, Response> {
     let status = upstream.status();
     let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
@@ -708,25 +959,29 @@ pub(crate) async fn bridge_chat_upstream_response(
             .is_some_and(|s| s.to_ascii_lowercase().contains("application/json"));
         let mut resp = if is_json {
             let bytes = read_bounded_bytes(upstream).await?;
-            let sse = synthesize_responses_sse_from_chat_json(&bytes, requested_model)
+            let sse = synthesize_responses_sse_from_chat_json(&bytes, requested_model, &custom_tool_names)
                 .map_err(|err| failure(StatusCode::BAD_GATEWAY, format!("响应转换失败：{err}")))?;
             (status, sse).into_response()
         } else {
-            (status, translate_chat_sse_stream(upstream.bytes_stream(), requested_model.to_owned())).into_response()
+            (
+                status,
+                translate_chat_sse_stream(upstream.bytes_stream(), requested_model.to_owned(), custom_tool_names),
+            )
+                .into_response()
         };
         resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         return Ok(resp);
     }
     let bytes = read_bounded_bytes(upstream).await?;
-    let (translated, _) = translate_chat_response_to_responses(&bytes, requested_model)
+    let (translated, _) = translate_chat_response_to_responses(&bytes, requested_model, &custom_tool_names)
         .map_err(|err| failure(StatusCode::BAD_GATEWAY, format!("响应转换失败：{err}")))?;
     let mut resp = (status, translated).into_response();
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     Ok(resp)
 }
 
-async fn read_bounded_bytes(upstream: reqwest::Response) -> std::result::Result<Vec<u8>, Response> {
+pub(crate) async fn read_bounded_bytes(upstream: reqwest::Response) -> std::result::Result<Vec<u8>, Response> {
     let (mut bytes, mut stream) = (Vec::new(), upstream.bytes_stream());
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| failure(StatusCode::BAD_GATEWAY, "模型服务回复中断"))?;
