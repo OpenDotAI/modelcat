@@ -1,7 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -19,8 +23,9 @@ mod tests_terminal_exec;
 pub use plan::{
     apply_auto_route_scope_url, apply_cross_pool_auto_scope, build_claude_launch_plan,
     build_claude_launch_plan_with_auto, build_codex_launch_plan, build_codex_launch_plan_with_auto,
-    build_launch_plan, build_launch_plan_with_auto, is_pinned_claude_model,
-    split_launcher_route_scope,
+    build_launch_plan, build_launch_plan_with_auto, format_agy_cli_model_arg,
+    is_agy_builtin_gemini_model, is_pinned_claude_model, split_launcher_route_scope,
+    AGY_CUSTOM_MODEL_URI_PREFIX,
 };
 pub(crate) use plan::{
     build_claude_launch_plan_with_options, build_codex_launch_plan_with_options,
@@ -177,6 +182,156 @@ pub struct AgyLaunchRequest {
 pub const AGY_SKIP_PERMISSIONS_ARG: &str = "--dangerously-skip-permissions";
 pub const CODEX_SKIP_PERMISSIONS_ARG: &str = "--dangerously-bypass-approvals-and-sandbox";
 pub const CLAUDE_SKIP_PERMISSIONS_ARG: &str = "--dangerously-skip-permissions";
+
+/// Codex 0.177.1+ flag that skips the shared background server when `-c` overrides are used,
+/// eliminating the startup warning without touching `~/.codex/config.toml`.
+pub const CODEX_NO_DAEMON_ARG: &str = "--no-daemon";
+
+const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const CODEX_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const CODEX_PROBE_MAX_STDOUT_BYTES: u64 = 128 * 1024;
+const CODEX_PROBE_CACHE_LIMIT: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CodexProbeCacheKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+static CODEX_NO_DAEMON_CACHE: OnceLock<Mutex<HashMap<CodexProbeCacheKey, bool>>> = OnceLock::new();
+
+pub(super) fn should_push_codex_no_daemon_arg(
+    extra_args: &[String],
+    codex_no_daemon: bool,
+) -> bool {
+    if !codex_no_daemon {
+        return false;
+    }
+    !extra_args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            arg == CODEX_NO_DAEMON_ARG
+                || arg == "--remote"
+                || arg.starts_with("--remote=")
+        })
+}
+
+pub(super) fn help_output_supports_no_daemon(stdout: &str) -> bool {
+    stdout.split_whitespace().any(|tok| {
+        tok.trim_end_matches(|c: char| matches!(c, ',' | ':' | ';' | ')'))
+            .trim_start_matches('(')
+            == CODEX_NO_DAEMON_ARG
+    })
+}
+
+fn is_executable_binary(meta: &std::fs::Metadata) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Probe `bin_path --help` with a bounded timeout and stdout cap.
+///
+/// Returns `Some(true)` if the binary exited cleanly and advertised `--no-daemon`,
+/// `Some(false)` if it exited cleanly without `--no-daemon` or exited non-zero,
+/// and `None` on spawn error or timeout (so transient failures are not cached).
+pub(super) fn probe_codex_no_daemon_with_timeout(
+    bin_path: &Path,
+    timeout: Duration,
+) -> Option<bool> {
+    let mut child = Command::new(bin_path)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(CODEX_PROBE_MAX_STDOUT_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(CODEX_PROBE_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    let bytes = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        return Some(false);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    Some(help_output_supports_no_daemon(&text))
+}
+
+/// Detect whether the `codex` binary at `bin_path` supports `--no-daemon` (Codex 0.177.1+).
+///
+/// Results are cached per `(canonical_path, file_size, mtime)` so repeated preview/launch calls
+/// incur zero subprocess overhead, while binary upgrades invalidate the cache automatically.
+/// Fails safely to `false` on any error, missing binary, or timeout so older Codex versions
+/// never receive an unsupported flag.
+pub fn codex_supports_no_daemon(bin_path: &Path) -> bool {
+    let canonical = std::fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
+    let Ok(meta) = std::fs::metadata(&canonical) else {
+        return false;
+    };
+    if !is_executable_binary(&meta) {
+        return false;
+    }
+    let key = CodexProbeCacheKey {
+        path: canonical.clone(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    };
+
+    let cache = CODEX_NO_DAEMON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return cached;
+    }
+
+    let Some(supported) = probe_codex_no_daemon_with_timeout(&canonical, CODEX_PROBE_TIMEOUT) else {
+        return false;
+    };
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= CODEX_PROBE_CACHE_LIMIT {
+        guard.clear();
+    }
+    guard.insert(key, supported);
+    supported
+}
 
 pub(super) fn maybe_push_skip_permissions_arg(
     argv: &mut Vec<String>,

@@ -1,6 +1,6 @@
 import { byId, guest, invoke, navigation, status } from './dom';
 import { desktopState, usesGuest } from './state';
-import { beginDocking } from './docking';
+import { beginDocking, cancelDocking } from './docking';
 import { buildSshGuestUrl, buildTargetGuestUrl, syncTargetUi } from './host-target';
 import { clearGuestLoadTimer, isHostVisible, loadGuest } from './guest-bridge';
 import { render } from './lifecycle';
@@ -55,9 +55,13 @@ export function applySshHostsList(res: SshHostsListResponse | null | undefined):
             desktopState.activeSshHost = {
                 ...desktopState.activeSshHost,
                 disconnected: true,
+                loadTimedOut: false,
                 error: (res.error && res.error.trim()) ? res.error.trim() : 'SSH 隧道已断开',
             };
+            clearGuestLoadTimer();
+            cancelDocking();
             stopSshHealthPoll();
+            render();
         }
     }
     renderSshHostUi();
@@ -422,6 +426,8 @@ export async function connectSshHost(
     if (desktopState.sshBusy) return false;
     desktopState.sshBusy = true;
     desktopState.sshSwitchError = null;
+    clearGuestLoadTimer();
+    stopSshHealthPoll();
     closeSshHostMenu();
     renderSshHostUi();
     try {
@@ -436,6 +442,7 @@ export async function connectSshHost(
             remote_port: res.remote_port,
             local_port: res.local_port,
             disconnected: false,
+            loadTimedOut: false,
             error: '',
         };
         clearGuestLoadTimer();
@@ -467,7 +474,6 @@ export async function connectSshHost(
         beginDocking('stage', '连接 ' + res.name);
         render();
         loadGuest(buildSshGuestUrl(desktopState.activeSshHost), getCurrentPage(), false, true);
-        startSshHealthPoll();
         void refreshSshHosts();
         return true;
     } catch (error) {
@@ -479,6 +485,7 @@ export async function connectSshHost(
             desktopState.activeSshHost = {
                 ...desktopState.activeSshHost,
                 disconnected: true,
+                loadTimedOut: false,
                 error: msg,
             };
         } else {
@@ -493,6 +500,11 @@ export async function connectSshHost(
         return false;
     } finally {
         desktopState.sshBusy = false;
+        if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+            startSshHealthPoll();
+        } else {
+            stopSshHealthPoll();
+        }
         renderSshHostUi();
     }
 }
@@ -508,6 +520,10 @@ export async function switchToLocalHost(): Promise<void> {
     }
 
     desktopState.sshBusy = true;
+    clearGuestLoadTimer();
+    stopSshHealthPoll();
+    desktopState.guestReady = false;
+    desktopState.guestOrigin = '';
     renderSshHostUi();
     try {
         try {
@@ -519,6 +535,7 @@ export async function switchToLocalHost(): Promise<void> {
         }
         desktopState.activeSshHost = null;
         clearGuestLoadTimer();
+        stopSshHealthPoll();
         desktopState.guestReady = false;
         desktopState.guestOrigin = '';
         guest?.removeAttribute('src');
@@ -573,6 +590,11 @@ export async function switchToLocalHost(): Promise<void> {
         }
     } finally {
         desktopState.sshBusy = false;
+        if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+            startSshHealthPoll();
+        } else {
+            stopSshHealthPoll();
+        }
         renderSshHostUi();
     }
 }

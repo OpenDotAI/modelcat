@@ -150,6 +150,10 @@ fn build_ssh_forward_args_enforces_security_options_and_separator() {
     assert!(args.contains(&"-N".to_string()));
     assert!(args.contains(&"-T".to_string()));
     assert!(args.contains(&"BatchMode=yes".to_string()));
+    assert!(
+        args.windows(2).any(|w| w == ["-o", "Compression=yes"]),
+        "expected -o Compression=yes in ssh forward args: {args:?}"
+    );
     assert!(args.contains(&"ExitOnForwardFailure=yes".to_string()));
     assert!(args.contains(&"127.0.0.1:41234:127.0.0.1:19701".to_string()));
     let sep_idx = args.iter().position(|a| a == "--").unwrap();

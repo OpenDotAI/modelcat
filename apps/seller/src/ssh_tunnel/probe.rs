@@ -49,6 +49,8 @@ pub fn build_ssh_forward_args(
         "-o".into(),
         "BatchMode=yes".into(),
         "-o".into(),
+        "Compression=yes".into(),
+        "-o".into(),
         "ConnectTimeout=10".into(),
         "-o".into(),
         "ExitOnForwardFailure=yes".into(),

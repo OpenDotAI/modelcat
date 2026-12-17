@@ -620,10 +620,17 @@ fn cross_pool_auto_launch_plans_emit_r_auto_and_bare_slug_vs_locked_scope() {
         agy_explicit_cat.env.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
         Some("http://127.0.0.1:19701/r/cat")
     );
-    assert!(agy_explicit_cat.settings_json.contains(r#""model":"gemini-2.5-pro""#));
+    assert!(agy_explicit_cat
+        .settings_json
+        .contains(r#""model":"gemini-api://modelcat/models/gemini-2.5-pro""#));
     assert_eq!(
         agy_explicit_cat.argv.windows(2).find(|w| w[0] == "--model"),
-        Some(&["--model".to_string(), "gemini-2.5-pro".to_string()][..])
+        Some(
+            &[
+                "--model".to_string(),
+                "gemini-api://modelcat/models/gemini-2.5-pro".to_string()
+            ][..]
+        )
     );
 
     // Auto (`None`) and bare unscoped AGY model with `cross_pool_auto == true` emit `/r/auto`.
@@ -756,4 +763,180 @@ fn split_launcher_route_scope_moves_scope_to_base_url_and_preserves_bare_slug() 
             "must not rewrite ({base}, {model})"
         );
     }
+}
+
+#[test]
+fn agy_model_slug_validation_and_formatting_reject_percent_smuggling_foreign_urls_and_empty_inputs()
+{
+    let root = TempDirGuard::new("agy-slug-hardening");
+
+    // Empty / whitespace inputs format to empty string consistently.
+    assert_eq!(format_agy_cli_model_arg(""), "");
+    assert_eq!(format_agy_cli_model_arg("   \t  "), "");
+
+    // Foreign gemini-api:// URLs and percent-encoded smuggling payloads must NEVER pass through.
+    for rejected in [
+        "cat%2fclaude-opus-5-5-high",
+        "foo%3acountTokens",
+        "claude%3falt=sse",
+        "claude%23frag",
+        "gemini-api://evil.com/models/foo",
+        "gemini-api://modelcat/models/",
+        "gemini-api://modelcat/models/cat%2fclaude-opus-5-5-high",
+        "gemini-api://modelcat/models/foo%3acountTokens",
+    ] {
+        assert_eq!(
+            format_agy_cli_model_arg(rejected),
+            "",
+            "format_agy_cli_model_arg must reject '{rejected}'"
+        );
+        assert!(
+            build_launch_plan(
+                root.path(),
+                "http://127.0.0.1:19701",
+                "sk-test",
+                Some(rejected),
+                &[],
+            )
+            .is_err(),
+            "build_launch_plan must reject '{rejected}'"
+        );
+    }
+
+    // Percent-encoding smuggling is also rejected for Codex and Claude launch plans.
+    for pct_slug in ["cat%2fclaude-opus-5-5-high", "foo%3acountTokens"] {
+        assert!(
+            build_codex_launch_plan(
+                root.path(),
+                "http://127.0.0.1:19701",
+                "sk-test",
+                Some(pct_slug),
+                &[],
+            )
+            .is_err(),
+            "build_codex_launch_plan must reject '{pct_slug}'"
+        );
+        assert!(
+            build_claude_launch_plan(
+                root.path(),
+                "http://127.0.0.1:19701",
+                "sk-test",
+                Some(pct_slug),
+                &[],
+            )
+            .is_err(),
+            "build_claude_launch_plan must reject '{pct_slug}'"
+        );
+    }
+}
+
+#[test]
+fn codex_no_daemon_flag_placement_backward_compat_and_dedup_rules() {
+    let root = TempDirGuard::new("codex-no-daemon");
+
+    // 1. codex_no_daemon = true adds `--no-daemon` immediately before `-c` and formats cleanly.
+    let on = build_codex_launch_plan_with_options(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-secret",
+        Some("gpt-5.4"),
+        &["--search".to_string()],
+        true,
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(on.argv[0], "codex");
+    assert_eq!(on.argv[1], CODEX_NO_DAEMON_ARG);
+    assert_eq!(on.argv[2], "-c");
+    assert_eq!(on.argv[3], "model_provider=\"modelcat\"");
+    assert_eq!(on.argv[4], "-c");
+    assert_eq!(on.argv[6], "-m");
+    assert_eq!(on.argv[7], "gpt-5.4");
+    assert_eq!(on.argv[8], CODEX_SKIP_PERMISSIONS_ARG);
+    assert_eq!(on.argv[9], "--search");
+    assert!(
+        on.shell_command.contains(
+            "codex --no-daemon -c 'model_provider=\"modelcat\"' -c 'model_providers.modelcat={ name=\"ModelCat\", base_url=\"http://127.0.0.1:19701/v1\", env_key=\"MODELCAT_API_KEY\", wire_api=\"responses\" }' -m 'gpt-5.4' --dangerously-bypass-approvals-and-sandbox '--search'"
+        ),
+        "unexpected formatted shell_command: {}",
+        on.shell_command
+    );
+    assert!(on.display_command.contains("codex --no-daemon -c "));
+    assert!(!on.display_command.contains("sk-secret"));
+
+    // 2. codex_no_daemon = false omits `--no-daemon` (older Codex compatibility).
+    let off = build_codex_launch_plan_with_options(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-secret",
+        Some("gpt-5.4"),
+        &[],
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(off.argv[0], "codex");
+    assert_eq!(off.argv[1], "-c");
+    assert!(!off.argv.iter().any(|a| a == CODEX_NO_DAEMON_ARG));
+    assert!(!off.shell_command.contains(CODEX_NO_DAEMON_ARG));
+    assert!(!off.display_command.contains(CODEX_NO_DAEMON_ARG));
+
+    // 3. extra_args already containing `--no-daemon` does NOT duplicate it.
+    let dedup = build_codex_launch_plan_with_options(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-secret",
+        Some("gpt-5.4"),
+        &[CODEX_NO_DAEMON_ARG.to_string()],
+        true,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        dedup
+            .argv
+            .iter()
+            .filter(|a| a.as_str() == CODEX_NO_DAEMON_ARG)
+            .count(),
+        1
+    );
+
+    // 4. extra_args containing `--remote` or `--remote=<addr>` suppresses `--no-daemon`.
+    for remote_args in [
+        vec!["--remote".to_string(), "ws://127.0.0.1:4500".to_string()],
+        vec!["--remote=ws://127.0.0.1:4500".to_string()],
+    ] {
+        let remote_plan = build_codex_launch_plan_with_options(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            Some("gpt-5.4"),
+            &remote_args,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(
+            !remote_plan.argv.iter().any(|a| a == CODEX_NO_DAEMON_ARG),
+            "must omit --no-daemon when extra_args={remote_args:?}"
+        );
+    }
+
+    // 5. `--remote` appearing only after `--` (positional prompt text) still allows `--no-daemon`.
+    let after_dd = build_codex_launch_plan_with_options(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-secret",
+        Some("gpt-5.4"),
+        &["--".to_string(), "--remote".to_string()],
+        true,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(after_dd.argv[1], CODEX_NO_DAEMON_ARG);
 }

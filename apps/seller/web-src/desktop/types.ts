@@ -381,6 +381,7 @@ export interface ActiveSshHostState {
     remote_port: number;
     local_port: number;
     disconnected: boolean;
+    loadTimedOut?: boolean;
     error: string;
 }
 

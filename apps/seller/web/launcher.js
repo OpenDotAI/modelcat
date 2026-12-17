@@ -455,6 +455,46 @@
     const err = asApiError(error);
     return err.code === "proxy_unavailable" || Boolean(err.egress_reason);
   }
+  var AGY_CUSTOM_MODEL_URI_PREFIX = "gemini-api://modelcat/models/";
+  function isAgyBuiltinGeminiModel(model) {
+    const m = model.trim();
+    if (m.startsWith("gemini-4-neon") || m.startsWith("gemini-4-hydrogen")) {
+      const suffix = m.startsWith("gemini-4-neon") ? m.slice("gemini-4-neon".length) : m.slice("gemini-4-hydrogen".length);
+      return suffix === "" || suffix === "-low" || suffix === "-medium" || suffix === "-high" || suffix === "-xhigh";
+    }
+    for (const base of ["gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"]) {
+      if (m.startsWith(base)) {
+        const suffix = m.slice(base.length);
+        return suffix === "" || suffix === "-low" || suffix === "-medium" || suffix === "-high";
+      }
+    }
+    if (m.startsWith("gemini-3.1-pro")) {
+      const suffix = m.slice("gemini-3.1-pro".length);
+      return suffix === "" || suffix === "-low" || suffix === "-high";
+    }
+    return false;
+  }
+  function isSafeAgyModelSlug(slug) {
+    if (!slug) return false;
+    if (/\s/.test(slug) || slug.includes("://")) return false;
+    if (/[?#\\%:]/.test(slug)) return false;
+    return !slug.split("/").some((seg) => !seg || seg === "." || seg === "..");
+  }
+  function formatAgyCliModelArg(model) {
+    const trimmed = model.trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith(AGY_CUSTOM_MODEL_URI_PREFIX)) {
+      const rest = trimmed.slice(AGY_CUSTOM_MODEL_URI_PREFIX.length);
+      return isSafeAgyModelSlug(rest) ? trimmed : "";
+    }
+    if (isAgyBuiltinGeminiModel(trimmed)) {
+      return trimmed;
+    }
+    if (!isSafeAgyModelSlug(trimmed)) {
+      return "";
+    }
+    return AGY_CUSTOM_MODEL_URI_PREFIX + trimmed;
+  }
 
   // launcher/models.ts
   function isDirectToolConn(conn, tool) {
@@ -1761,7 +1801,8 @@
               nextCliTools[toolId] = {
                 bin: typeof entry.bin === "string" && entry.bin.trim() ? entry.bin.trim() : CLI_TOOL_SPECS[toolId].bin,
                 installed: entry.installed,
-                path: typeof entry.path === "string" ? entry.path : null
+                path: typeof entry.path === "string" ? entry.path : null,
+                supports_no_daemon: Boolean(entry.supports_no_daemon)
               };
             }
           }
@@ -2551,12 +2592,15 @@
         const providerTable = 'model_providers.modelcat={ name="ModelCat", base_url="' + tomlEscapeBasic(baseUrl) + '", env_key="MODELCAT_API_KEY", wire_api="responses" }';
         const cmd = [
           "MODELCAT_API_KEY=" + shellQuote(apiKey),
-          "codex",
+          "codex"
+        ];
+        if (state.cliTools.codex?.supports_no_daemon) cmd.push("--no-daemon");
+        cmd.push(
           "-c",
           shellQuote('model_provider="modelcat"'),
           "-c",
           shellQuote(providerTable)
-        ];
+        );
         if (model) cmd.push("-m", shellQuote(model));
         if (state.skipPermissions) cmd.push("--dangerously-bypass-approvals-and-sandbox");
         parts.push(cmd.join(" "));
@@ -2583,8 +2627,9 @@
         if (state.skipPermissions) cmd.push("--dangerously-skip-permissions");
         parts.push(cmd.join(" "));
       } else {
-        const settings = { model_provider: "gemini" };
-        if (model) settings.model = model;
+        const cliModel = model ? formatAgyCliModelArg(model) : "";
+        const settings = { modelProvider: "gemini" };
+        if (cliModel) settings.model = cliModel;
         const cmd = [
           "GEMINI_API_KEY=" + shellQuote(apiKey),
           "GOOGLE_GEMINI_BASE_URL=" + shellQuote(scopedOrigin),
@@ -2592,6 +2637,7 @@
           "--settings",
           shellQuote(JSON.stringify(settings))
         ];
+        if (cliModel) cmd.push("--model", shellQuote(cliModel));
         if (state.skipPermissions) cmd.push("--dangerously-skip-permissions");
         parts.push(cmd.join(" "));
       }

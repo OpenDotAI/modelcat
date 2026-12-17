@@ -47,7 +47,7 @@ pub use manager::{clamp_cols, clamp_rows, EmbeddedTerminalManager};
 use mode_state::TerminalModeState;
 pub use proxy::{build_proxy_status, is_allowed_terminal_ws_origin, is_loopback_request_headers};
 pub use pty_command::{resolve_pty_command, CliToolStatus};
-pub(crate) use pty_command::detect_cli_tools;
+pub(crate) use pty_command::{detect_cli_tools, detect_codex_supports_no_daemon};
 #[cfg(test)]
 use pty_command::resolve_pty_command_with_path;
 pub use session::{TerminalSession, TerminalSubscription};

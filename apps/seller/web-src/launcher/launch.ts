@@ -11,6 +11,7 @@ import {
     EMBEDDED_TERMINAL_ID,
     asApiError,
     errorMessage,
+    formatAgyCliModelArg,
     isProxyUnavailableApiError,
     normalizeDirForStorage,
     shellQuote,
@@ -39,9 +40,12 @@ export function registerLaunch(ctx: LauncherContext): void {
             const cmd = [
                 'MODELCAT_API_KEY=' + shellQuote(apiKey),
                 'codex',
+            ];
+            if (state.cliTools.codex?.supports_no_daemon) cmd.push('--no-daemon');
+            cmd.push(
                 '-c', shellQuote('model_provider="modelcat"'),
                 '-c', shellQuote(providerTable),
-            ];
+            );
             if (model) cmd.push('-m', shellQuote(model));
             if (state.skipPermissions) cmd.push('--dangerously-bypass-approvals-and-sandbox');
             parts.push(cmd.join(' '));
@@ -66,14 +70,16 @@ export function registerLaunch(ctx: LauncherContext): void {
             if (state.skipPermissions) cmd.push('--dangerously-skip-permissions');
             parts.push(cmd.join(' '));
         } else {
-            const settings: { model_provider: string; model?: string } = { model_provider: 'gemini' };
-            if (model) settings.model = model;
+            const cliModel = model ? formatAgyCliModelArg(model) : '';
+            const settings: { modelProvider: string; model?: string } = { modelProvider: 'gemini' };
+            if (cliModel) settings.model = cliModel;
             const cmd = [
                 'GEMINI_API_KEY=' + shellQuote(apiKey),
                 'GOOGLE_GEMINI_BASE_URL=' + shellQuote(scopedOrigin),
                 'agy',
                 '--settings', shellQuote(JSON.stringify(settings)),
             ];
+            if (cliModel) cmd.push('--model', shellQuote(cliModel));
             if (state.skipPermissions) cmd.push('--dangerously-skip-permissions');
             parts.push(cmd.join(' '));
         }

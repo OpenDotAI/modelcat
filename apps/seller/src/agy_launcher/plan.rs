@@ -8,10 +8,105 @@ use super::terminal::{
     format_plan_shell_command, normalize_base_url, toml_escape_basic, validate_no_control_chars,
 };
 use super::{
-    maybe_push_skip_permissions_arg, AgyLaunchPlan, EphemeralAgySettings, EphemeralClaudeSettings,
-    EphemeralCodexSettings, AGY_SKIP_PERMISSIONS_ARG, CLAUDE_SKIP_PERMISSIONS_ARG,
+    maybe_push_skip_permissions_arg, should_push_codex_no_daemon_arg, AgyLaunchPlan,
+    EphemeralAgySettings, EphemeralClaudeSettings, EphemeralCodexSettings,
+    AGY_SKIP_PERMISSIONS_ARG, CLAUDE_SKIP_PERMISSIONS_ARG, CODEX_NO_DAEMON_ARG,
     CODEX_SKIP_PERMISSIONS_ARG,
 };
+
+/// Custom model URI prefix recognized by Antigravity CLI (`agy`) when running with
+/// `modelProvider: "gemini"`. Passing `gemini-api://modelcat/models/<model>` bypasses
+/// `agy`'s built-in Gemini model whitelist and sends requests to
+/// `$GOOGLE_GEMINI_BASE_URL/v1beta/models/modelcat/models/<model>:<method>`.
+pub const AGY_CUSTOM_MODEL_URI_PREFIX: &str = "gemini-api://modelcat/models/";
+
+/// Returns `true` only for Gemini model IDs natively recognized by Antigravity CLI (`agy`)
+/// in `modelProvider: "gemini"` mode without requiring a custom `gemini-api://` URI.
+///
+/// Verified empirically against `agy 1.5.32`:
+/// - `gemini-4-neon`, `gemini-4-hydrogen`: bare, `-low`, `-medium`, `-high`, `-xhigh`
+/// - `gemini-4-carbon`, `gemini-4-argon`: bare, `-low`, `-medium`, `-high`
+/// - `gemini-3.8-flash`, `gemini-3.7-flash`, `gemini-3.6-flash`: bare, `-low`, `-medium`, `-high`
+/// - `gemini-3.1-pro`: bare, `-low`, `-high`
+///
+/// All other models (including `claude-opus-5-5-*`, `claude-sonnet-5-5-*`, `gemini-2.5-pro`,
+/// `gemini-3-pro-high`, `gemini-3.1-pro-preview`, etc.) are rejected locally by `agy` unless
+/// wrapped with `gemini-api://modelcat/models/<model>`.
+pub fn is_agy_builtin_gemini_model(model: &str) -> bool {
+    let m = model.trim();
+    if let Some(suffix) = m
+        .strip_prefix("gemini-4-neon")
+        .or_else(|| m.strip_prefix("gemini-4-hydrogen"))
+    {
+        return matches!(suffix, "" | "-low" | "-medium" | "-high" | "-xhigh");
+    }
+    if let Some(suffix) = m
+        .strip_prefix("gemini-4-carbon")
+        .or_else(|| m.strip_prefix("gemini-4-argon"))
+        .or_else(|| m.strip_prefix("gemini-3.8-flash"))
+        .or_else(|| m.strip_prefix("gemini-3.7-flash"))
+        .or_else(|| m.strip_prefix("gemini-3.6-flash"))
+    {
+        return matches!(suffix, "" | "-low" | "-medium" | "-high");
+    }
+    if let Some(suffix) = m.strip_prefix("gemini-3.1-pro") {
+        return matches!(suffix, "" | "-low" | "-high");
+    }
+    false
+}
+
+/// Format a resolved model slug for Antigravity CLI (`agy`) `--settings` and `--model`.
+///
+/// Built-in Gemini models stay unwrapped so `agy` keeps native effort/UI behavior; all other
+/// valid models (e.g. Claude on Antigravity, Gemini 2.5/3.0, custom CAT models) are wrapped as
+/// `gemini-api://modelcat/models/<model>`. Already-wrapped `gemini-api://modelcat/models/<model>`
+/// values are kept as-is to prevent double-wrapping. Empty, foreign-scheme, or unsafe slugs
+/// return an empty string.
+pub fn format_agy_cli_model_arg(model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix(AGY_CUSTOM_MODEL_URI_PREFIX) {
+        return if validate_model_slug_segments(rest, false).is_ok() {
+            trimmed.to_owned()
+        } else {
+            String::new()
+        };
+    }
+    if is_agy_builtin_gemini_model(trimmed) {
+        return trimmed.to_owned();
+    }
+    if validate_model_slug_segments(trimmed, false).is_err() {
+        return String::new();
+    }
+    format!("{AGY_CUSTOM_MODEL_URI_PREFIX}{trimmed}")
+}
+
+fn validate_model_slug_segments(slug: &str, allow_colon: bool) -> Result<()> {
+    if slug.is_empty() {
+        bail!("模型标识不能为空");
+    }
+    if slug.chars().any(char::is_whitespace) {
+        bail!("模型标识不能包含空白字符");
+    }
+    if slug.contains("://") {
+        bail!("模型标识不允许包含自定义协议 URL");
+    }
+    if slug
+        .bytes()
+        .any(|b| matches!(b, b'?' | b'#' | b'\\' | b'%') || (!allow_colon && b == b':'))
+    {
+        bail!("模型标识包含非法字符");
+    }
+    if slug
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        bail!("模型标识路径格式无效");
+    }
+    Ok(())
+}
 
 struct ValidatedLaunchInputs<'a> {
     project_dir: &'a str,
@@ -25,6 +120,7 @@ fn validate_launch_inputs<'a>(
     api_key: &str,
     model: Option<&'a str>,
     extra_args: &[String],
+    is_agy: bool,
 ) -> Result<ValidatedLaunchInputs<'a>> {
     let project_dir_str = project_dir
         .to_str()
@@ -55,6 +151,15 @@ fn validate_launch_inputs<'a>(
             if trimmed.is_empty() {
                 None
             } else {
+                if is_agy {
+                    if let Some(rest) = trimmed.strip_prefix(AGY_CUSTOM_MODEL_URI_PREFIX) {
+                        validate_model_slug_segments(rest, false)?;
+                    } else {
+                        validate_model_slug_segments(trimmed, false)?;
+                    }
+                } else {
+                    validate_model_slug_segments(trimmed, true)?;
+                }
                 Some(trimmed)
             }
         }
@@ -306,7 +411,7 @@ pub(crate) fn build_launch_plan_with_options(
     auto_split_scope: bool,
     skip_permissions: bool,
 ) -> Result<AgyLaunchPlan> {
-    let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
+    let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args, true)?;
     let (scoped_base_url, effective_model) = if auto_split_scope {
         split_optional_launcher_route_scope(&validated.base_url, validated.model)
     } else {
@@ -315,10 +420,14 @@ pub(crate) fn build_launch_plan_with_options(
             validated.model.map(str::to_owned),
         )
     };
+    let cli_model = effective_model
+        .as_deref()
+        .map(format_agy_cli_model_arg)
+        .filter(|m| !m.is_empty());
 
     let settings = EphemeralAgySettings {
         model_provider: "gemini",
-        model: effective_model.as_deref(),
+        model: cli_model.as_deref(),
     };
     let settings_json =
         serde_json::to_string(&settings).context("无法生成 Antigravity 启动配置")?;
@@ -334,14 +443,14 @@ pub(crate) fn build_launch_plan_with_options(
     masked_env.insert("GEMINI_API_KEY".to_string(), "••••".to_string());
 
     let mut argv = Vec::with_capacity(
-        3 + usize::from(effective_model.is_some()) * 2
+        3 + usize::from(cli_model.is_some()) * 2
             + usize::from(skip_permissions)
             + extra_args.len(),
     );
     argv.push("agy".to_string());
     argv.push("--settings".to_string());
     argv.push(settings_json.clone());
-    if let Some(ref m) = effective_model {
+    if let Some(ref m) = cli_model {
         argv.push("--model".to_string());
         argv.push(m.clone());
     }
@@ -385,6 +494,7 @@ pub fn build_codex_launch_plan(
         extra_args,
         true,
         false,
+        false,
     )
 }
 
@@ -406,6 +516,7 @@ pub fn build_codex_launch_plan_with_auto(
             extra_args,
             false,
             false,
+            false,
         );
     }
     build_codex_launch_plan_with_options(
@@ -415,6 +526,7 @@ pub fn build_codex_launch_plan_with_auto(
         model,
         extra_args,
         true,
+        false,
         false,
     )
 }
@@ -427,8 +539,10 @@ pub(crate) fn build_codex_launch_plan_with_options(
     extra_args: &[String],
     auto_split_scope: bool,
     skip_permissions: bool,
+    codex_no_daemon: bool,
 ) -> Result<AgyLaunchPlan> {
-    let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
+    let validated =
+        validate_launch_inputs(project_dir, base_url, api_key, model, extra_args, false)?;
     // Determine whether the caller's base_url already ends with `/v1` in its URL path BEFORE
     // appending `/r/{scope}` (so e.g. `/r/pin/v1` still gets its required `/v1` API suffix and
     // hostnames like `http://v1` are never misread as `/v1`).
@@ -469,12 +583,17 @@ pub(crate) fn build_codex_launch_plan_with_options(
         toml_escape_basic(&codex_base_url),
     );
 
+    let push_no_daemon = should_push_codex_no_daemon_arg(extra_args, codex_no_daemon);
     let mut argv = Vec::with_capacity(
-        5 + usize::from(effective_model.is_some()) * 2
+        5 + usize::from(push_no_daemon)
+            + usize::from(effective_model.is_some()) * 2
             + usize::from(skip_permissions)
             + extra_args.len(),
     );
     argv.push("codex".to_string());
+    if push_no_daemon {
+        argv.push(CODEX_NO_DAEMON_ARG.to_string());
+    }
     argv.push("-c".to_string());
     argv.push("model_provider=\"modelcat\"".to_string());
     argv.push("-c".to_string());
@@ -584,7 +703,8 @@ pub(crate) fn build_claude_launch_plan_with_options(
     force_pin_helpers: bool,
     skip_permissions: bool,
 ) -> Result<AgyLaunchPlan> {
-    let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
+    let validated =
+        validate_launch_inputs(project_dir, base_url, api_key, model, extra_args, false)?;
     let pin_helper_models = force_pin_helpers
         || (auto_split_scope && validated.model.is_some_and(is_pinned_claude_model));
     let (scoped_base_url, effective_model) = if auto_split_scope {

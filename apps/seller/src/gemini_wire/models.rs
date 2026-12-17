@@ -108,7 +108,10 @@ pub async fn get_model(
     scope: Option<axum::Extension<connections::RouteScope>>,
 ) -> Response {
     let model = params.get("rest").map(String::as_str).unwrap_or_default();
-    let clean = model.trim().trim_start_matches('/').trim_start_matches("models/");
+    let clean = super::strip_gemini_model_prefix(model);
+    if clean.is_empty() {
+        return gemini_error(StatusCode::NOT_FOUND, "NOT_FOUND", "Model not found");
+    }
     let (pinned_id, scoped_display_name) = if let Some(axum::Extension(ref route_scope)) = scope {
         let Some(bare) = route_scope.extract_scoped_bare_model(clean) else {
             return gemini_error(

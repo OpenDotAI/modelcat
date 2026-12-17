@@ -228,7 +228,7 @@ async fn t9_agy_launcher_command_construction_and_zero_config_mutation() {
         settings,
         json!({
             "modelProvider": "gemini",
-            "model": "gemini-2.5-pro"
+            "model": "gemini-api://modelcat/models/gemini-2.5-pro"
         })
     );
     assert_eq!(
@@ -246,7 +246,7 @@ async fn t9_agy_launcher_command_construction_and_zero_config_mutation() {
             "--settings".to_string(),
             plan.settings_json.clone(),
             "--model".to_string(),
-            "gemini-2.5-pro".to_string(),
+            "gemini-api://modelcat/models/gemini-2.5-pro".to_string(),
             "--verbose".to_string()
         ]
     );
