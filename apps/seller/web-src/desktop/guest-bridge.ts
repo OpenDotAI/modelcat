@@ -64,6 +64,9 @@ import {
 } from './ssh-hosts';
 import type { GuestMessage, HostCatRelayConfig, RuntimeHealth, WorkspaceArrivalTarget } from './types';
 
+const LOCAL_GUEST_LOAD_TIMEOUT_MS = 10_000;
+const SSH_GUEST_LOAD_TIMEOUT_MS = 30_000;
+
 export const visibilityState = {
     hostWindowVisible: !document.hidden,
     hostWindowFocused: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
@@ -89,12 +92,14 @@ export function loadGuest(url: string, destination: string, fromLaunch = false, 
     guest.src = target.href;
     if (!isLegacyVm() || sshMode) {
         const expectedOrigin = desktopState.guestOrigin;
+        const timeoutMs = sshMode ? SSH_GUEST_LOAD_TIMEOUT_MS : LOCAL_GUEST_LOAD_TIMEOUT_MS;
         desktopState.guestLoadTimer = setTimeout(() => {
             if (!desktopState.guestReady && desktopState.guestOrigin === expectedOrigin && (!isLegacyVm() || sshMode)) {
                 if (desktopState.activeSshHost && sshMode) {
                     desktopState.activeSshHost = {
                         ...desktopState.activeSshHost,
                         disconnected: true,
+                        loadTimedOut: true,
                         error: 'SSH 远端页面响应超时，请重新连接或切回本机。',
                     };
                     cancelDocking();
@@ -115,7 +120,7 @@ export function loadGuest(url: string, destination: string, fromLaunch = false, 
                 }
                 render();
             }
-        }, 10000);
+        }, timeoutMs);
     }
 }
 
@@ -367,6 +372,21 @@ export function initGuestBridge(): void {
             void invoke<void>('close_workspace_authorization', { attempt: message.attempt }).catch(() => {});
         } else if (message?.type === 'workspace-ready') {
             clearGuestLoadTimer();
+            if (
+                desktopState.activeSshHost?.disconnected
+                && desktopState.activeSshHost.loadTimedOut
+                && desktopState.activeSshHost.origin === event.origin
+            ) {
+                desktopState.activeSshHost = {
+                    ...desktopState.activeSshHost,
+                    disconnected: false,
+                    loadTimedOut: false,
+                    error: '',
+                };
+                renderSshHostUi();
+                startSshHealthPoll();
+                void pollSshTunnelHealthOnce();
+            }
             desktopState.guestReady = true;
             desktopState.bootFailed = false;
             sendThemeToGuest();

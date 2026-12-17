@@ -55,6 +55,7 @@ export function applySshHostsList(res: SshHostsListResponse | null | undefined):
             desktopState.activeSshHost = {
                 ...desktopState.activeSshHost,
                 disconnected: true,
+                loadTimedOut: false,
                 error: (res.error && res.error.trim()) ? res.error.trim() : 'SSH 隧道已断开',
             };
             stopSshHealthPoll();
@@ -436,6 +437,7 @@ export async function connectSshHost(
             remote_port: res.remote_port,
             local_port: res.local_port,
             disconnected: false,
+            loadTimedOut: false,
             error: '',
         };
         clearGuestLoadTimer();
@@ -479,6 +481,7 @@ export async function connectSshHost(
             desktopState.activeSshHost = {
                 ...desktopState.activeSshHost,
                 disconnected: true,
+                loadTimedOut: false,
                 error: msg,
             };
         } else {

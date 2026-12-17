@@ -5039,6 +5039,7 @@
         desktopState.activeSshHost = {
           ...desktopState.activeSshHost,
           disconnected: true,
+          loadTimedOut: false,
           error: res.error && res.error.trim() ? res.error.trim() : "SSH 隧道已断开"
         };
         stopSshHealthPoll();
@@ -5372,6 +5373,7 @@
         remote_port: res.remote_port,
         local_port: res.local_port,
         disconnected: false,
+        loadTimedOut: false,
         error: ""
       };
       clearGuestLoadTimer();
@@ -5414,6 +5416,7 @@
         desktopState.activeSshHost = {
           ...desktopState.activeSshHost,
           disconnected: true,
+          loadTimedOut: false,
           error: msg
         };
       } else {
@@ -7975,6 +7978,8 @@
   }
 
   // desktop/guest-bridge.ts
+  var LOCAL_GUEST_LOAD_TIMEOUT_MS = 1e4;
+  var SSH_GUEST_LOAD_TIMEOUT_MS = 3e4;
   var visibilityState = {
     hostWindowVisible: !document.hidden,
     hostWindowFocused: typeof document.hasFocus === "function" ? document.hasFocus() : true
@@ -7998,12 +8003,14 @@
     guest.src = target.href;
     if (!isLegacyVm() || sshMode) {
       const expectedOrigin = desktopState.guestOrigin;
+      const timeoutMs = sshMode ? SSH_GUEST_LOAD_TIMEOUT_MS : LOCAL_GUEST_LOAD_TIMEOUT_MS;
       desktopState.guestLoadTimer = setTimeout(() => {
         if (!desktopState.guestReady && desktopState.guestOrigin === expectedOrigin && (!isLegacyVm() || sshMode)) {
           if (desktopState.activeSshHost && sshMode) {
             desktopState.activeSshHost = {
               ...desktopState.activeSshHost,
               disconnected: true,
+              loadTimedOut: true,
               error: "SSH 远端页面响应超时，请重新连接或切回本机。"
             };
             cancelDocking();
@@ -8022,7 +8029,7 @@
           }
           render();
         }
-      }, 1e4);
+      }, timeoutMs);
     }
   }
   function sendToGuest(message) {
@@ -8245,6 +8252,17 @@
         });
       } else if (message?.type === "workspace-ready") {
         clearGuestLoadTimer();
+        if (desktopState.activeSshHost?.disconnected && desktopState.activeSshHost.loadTimedOut && desktopState.activeSshHost.origin === event.origin) {
+          desktopState.activeSshHost = {
+            ...desktopState.activeSshHost,
+            disconnected: false,
+            loadTimedOut: false,
+            error: ""
+          };
+          renderSshHostUi();
+          startSshHealthPoll();
+          void pollSshTunnelHealthOnce();
+        }
         desktopState.guestReady = true;
         desktopState.bootFailed = false;
         sendThemeToGuest();

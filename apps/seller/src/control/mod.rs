@@ -4,6 +4,7 @@ mod auth;
 mod bridge_api;
 mod cat_api;
 mod cat_check_api;
+mod compression;
 mod launcher_api;
 mod local_router;
 mod status;
@@ -18,6 +19,8 @@ mod tests_compat_cat_relay;
 mod tests_compat_routing;
 #[cfg(test)]
 mod tests_compat_terminal;
+#[cfg(test)]
+mod tests_compression;
 #[cfg(test)]
 mod tests_terminal_files;
 #[cfg(test)]
@@ -202,7 +205,9 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/shutdown", post(accounts_api::shutdown));
     #[cfg(feature = "oauth-preview")]
     let protected = protected.merge(crate::claude_oauth_preview::management());
-    let protected = protected.layer(middleware::from_fn_with_state(app.clone(), auth::auth));
+    let protected = protected
+        .layer(middleware::from_fn(compression::gzip_control_middleware))
+        .layer(middleware::from_fn_with_state(app.clone(), auth::auth));
     let public = assets::public_routes();
     #[cfg(feature = "oauth-preview")]
     let public = public.merge(crate::claude_oauth_preview::browser());
