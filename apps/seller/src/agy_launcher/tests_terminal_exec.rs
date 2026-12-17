@@ -66,21 +66,26 @@ fn codex_and_agy_launch_plans_emit_scoped_base_url_and_bare_model_slug() {
             .contains(&format!(r#""model":"{expected_bare}""#)));
     }
 
-    for (model, expected_scope_base, expected_bare) in [
+    for (model, expected_scope_base, expected_cli_model) in [
         (
             "my/antigravity-preview-05-2026",
             "http://127.0.0.1:19701/r/my",
-            "antigravity-preview-05-2026",
+            "gemini-api://modelcat/models/antigravity-preview-05-2026",
         ),
         (
             "cat/gemini-2.5-pro",
             "http://127.0.0.1:19701/r/cat",
-            "gemini-2.5-pro",
+            "gemini-api://modelcat/models/gemini-2.5-pro",
         ),
         (
             "pin/conn_1/gemini-2.5-pro",
             "http://127.0.0.1:19701/r/pin/conn_1",
-            "gemini-2.5-pro",
+            "gemini-api://modelcat/models/gemini-2.5-pro",
+        ),
+        (
+            "my/gemini-4-neon-high",
+            "http://127.0.0.1:19701/r/my",
+            "gemini-4-neon-high",
         ),
     ] {
         let agy = build_launch_plan(
@@ -98,22 +103,22 @@ fn codex_and_agy_launch_plans_emit_scoped_base_url_and_bare_model_slug() {
         );
         assert!(agy
             .settings_json
-            .contains(&format!(r#""model":"{expected_bare}""#)));
+            .contains(&format!(r#""model":"{expected_cli_model}""#)));
         assert_eq!(
             agy.argv
                 .windows(2)
                 .find(|w| w[0] == "--model")
                 .map(|w| w[1].as_str()),
-            Some(expected_bare),
-            "agy --model must be bare model slug for {model}: {:?}",
+            Some(expected_cli_model),
+            "agy --model mismatch for {model}: {:?}",
             agy.argv
         );
         assert!(agy
             .shell_command
-            .contains(&format!("--model '{expected_bare}'")));
+            .contains(&format!("--model '{expected_cli_model}'")));
         assert!(agy
             .display_command
-            .contains(&format!("--model '{expected_bare}'")));
+            .contains(&format!("--model '{expected_cli_model}'")));
     }
 }
 

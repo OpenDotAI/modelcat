@@ -376,12 +376,12 @@ fn readable_launcher_model_ids_routing_disambiguation_and_legacy_compat() {
             assert_eq!(agy_plan["base_url"], "http://127.0.0.1:19701/r/my");
             let agy_cmd = agy_plan["display_command"].as_str().unwrap();
             assert!(agy_cmd.contains("GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:19701/r/my'"));
-            assert!(agy_cmd.contains("--model 'gemini-2.5-pro'"));
+            assert!(agy_cmd.contains("--model 'gemini-api://modelcat/models/gemini-2.5-pro'"));
             assert!(!agy_cmd.contains("--model 'my/"));
             assert!(agy_plan["settings_json"]
                 .as_str()
                 .unwrap()
-                .contains(r#""model":"gemini-2.5-pro""#));
+                .contains(r#""model":"gemini-api://modelcat/models/gemini-2.5-pro""#));
             assert!(!agy_cmd.contains("connection/"));
 
             // 4. Verify end-to-end routing for readable aliases across ALL 4 wires + legacy compat!

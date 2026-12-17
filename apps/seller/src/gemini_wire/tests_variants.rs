@@ -36,6 +36,12 @@ fn generic_antigravity_variant_matching_and_thinking_effort_extraction() {
     );
     assert_eq!(
         extract_gemini_thinking_effort(&json!({
+            "generationConfig": {"thinkingConfig": {"thinkingBudget": -1}}
+        })),
+        None
+    );
+    assert_eq!(
+        extract_gemini_thinking_effort(&json!({
             "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}}
         })),
         Some(ThinkingEffort::Low)

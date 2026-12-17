@@ -173,7 +173,14 @@ async fn dispatch_model_action_inner(
     let want_sse = is_stream || query_has_alt_sse(query);
 
     let requested_effort = connections::extract_gemini_thinking_effort(&body_json);
-    let stripped = raw_model_part.trim().trim_start_matches("models/");
+    let stripped = super::strip_gemini_model_prefix(raw_model_part);
+    if stripped.is_empty() {
+        return gemini_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            "Expected /v1beta/models/<model>:<method>",
+        );
+    }
     let (pinned_id, auto_local_model) = if let Some(ref route_scope) = scope {
         let Some(bare) = route_scope.extract_scoped_bare_model(stripped) else {
             return gemini_error(

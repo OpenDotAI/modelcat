@@ -51,6 +51,11 @@ pub(crate) fn extract_gemini_thinking_effort(body: &Value) -> Option<ThinkingEff
         .or_else(|| thinking_cfg.get("thinking_budget"))
         .and_then(Value::as_i64)
     {
+        // Negative values (e.g. `-1` sent by `agy` for custom `gemini-api://` models)
+        // mean dynamic/automatic thinking budget rather than low effort.
+        if budget < 0 {
+            return None;
+        }
         return Some(match budget {
             ..=4096 => ThinkingEffort::Low,
             4097..=16384 => ThinkingEffort::Medium,

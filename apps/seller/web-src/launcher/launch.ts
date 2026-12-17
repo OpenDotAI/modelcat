@@ -11,6 +11,7 @@ import {
     EMBEDDED_TERMINAL_ID,
     asApiError,
     errorMessage,
+    formatAgyCliModelArg,
     isProxyUnavailableApiError,
     normalizeDirForStorage,
     shellQuote,
@@ -66,14 +67,16 @@ export function registerLaunch(ctx: LauncherContext): void {
             if (state.skipPermissions) cmd.push('--dangerously-skip-permissions');
             parts.push(cmd.join(' '));
         } else {
-            const settings: { model_provider: string; model?: string } = { model_provider: 'gemini' };
-            if (model) settings.model = model;
+            const cliModel = model ? formatAgyCliModelArg(model) : '';
+            const settings: { modelProvider: string; model?: string } = { modelProvider: 'gemini' };
+            if (cliModel) settings.model = cliModel;
             const cmd = [
                 'GEMINI_API_KEY=' + shellQuote(apiKey),
                 'GOOGLE_GEMINI_BASE_URL=' + shellQuote(scopedOrigin),
                 'agy',
                 '--settings', shellQuote(JSON.stringify(settings)),
             ];
+            if (cliModel) cmd.push('--model', shellQuote(cliModel));
             if (state.skipPermissions) cmd.push('--dangerously-skip-permissions');
             parts.push(cmd.join(' '));
         }

@@ -182,18 +182,19 @@ fn build_launch_plan_escapes_spaces_and_single_quotes_and_masks_key() {
     assert_eq!(plan.base_url, "http://127.0.0.1:19701");
     assert_eq!(plan.project_dir, project.to_str().unwrap());
 
-    // Validate ephemeral --settings JSON.
+    // Validate ephemeral --settings JSON (`gemini-2.5-pro` is non-built-in in `agy`,
+    // so it is wrapped in `gemini-api://modelcat/models/`).
     let parsed: serde_json::Value = serde_json::from_str(&plan.settings_json).unwrap();
     assert_eq!(
         parsed,
         serde_json::json!({
             "modelProvider": "gemini",
-            "model": "gemini-2.5-pro"
+            "model": "gemini-api://modelcat/models/gemini-2.5-pro"
         })
     );
     assert_eq!(
         plan.settings_json,
-        r#"{"modelProvider":"gemini","model":"gemini-2.5-pro"}"#
+        r#"{"modelProvider":"gemini","model":"gemini-api://modelcat/models/gemini-2.5-pro"}"#
     );
 
     assert_eq!(
@@ -209,9 +210,9 @@ fn build_launch_plan_escapes_spaces_and_single_quotes_and_masks_key() {
         vec![
             "agy",
             "--settings",
-            r#"{"modelProvider":"gemini","model":"gemini-2.5-pro"}"#,
+            r#"{"modelProvider":"gemini","model":"gemini-api://modelcat/models/gemini-2.5-pro"}"#,
             "--model",
-            "gemini-2.5-pro",
+            "gemini-api://modelcat/models/gemini-2.5-pro",
             "--prompt",
             "hello 'world'",
         ]
@@ -230,7 +231,7 @@ fn build_launch_plan_escapes_spaces_and_single_quotes_and_masks_key() {
         .shell_command
         .contains("GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:19701'"));
     assert!(plan.shell_command.contains(
-        r#"agy --settings '{"modelProvider":"gemini","model":"gemini-2.5-pro"}' --model 'gemini-2.5-pro'"#
+        r#"agy --settings '{"modelProvider":"gemini","model":"gemini-api://modelcat/models/gemini-2.5-pro"}' --model 'gemini-api://modelcat/models/gemini-2.5-pro'"#
     ));
     assert!(plan
         .shell_command
@@ -443,7 +444,7 @@ fn write_ephemeral_script_sets_0700_and_contains_self_delete() {
     assert!(content.contains("(sleep 3 && rm -f -- \"$0\") >/dev/null 2>&1 &\n"));
     assert!(!content.contains("\nrm -f -- \"$0\"\n"));
     assert!(content.contains(
-        "exec agy --settings '{\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}' --model 'gemini-2.5-pro' '--verbose'\n"
+        "exec agy --settings '{\"modelProvider\":\"gemini\",\"model\":\"gemini-api://modelcat/models/gemini-2.5-pro\"}' --model 'gemini-api://modelcat/models/gemini-2.5-pro' '--verbose'\n"
     ));
 
     // Confirm generated script has valid POSIX /bin/sh syntax.
@@ -646,11 +647,11 @@ fn ephemeral_script_executes_with_env_args_and_self_deletes() {
     assert!(captured.contains("URL=http://127.0.0.1:19701\n"));
     assert!(captured.contains("ARGC=6\n"));
     assert!(captured.contains("ARG=--settings\n"));
-    assert!(
-        captured.contains("ARG={\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}\n")
-    );
+    assert!(captured.contains(
+        "ARG={\"modelProvider\":\"gemini\",\"model\":\"gemini-api://modelcat/models/gemini-2.5-pro\"}\n"
+    ));
     assert!(captured.contains("ARG=--model\n"));
-    assert!(captured.contains("ARG=gemini-2.5-pro\n"));
+    assert!(captured.contains("ARG=gemini-api://modelcat/models/gemini-2.5-pro\n"));
     assert!(captured.contains("ARG=--prompt\n"));
     assert!(captured.contains("ARG=hello 'world'\n"));
 }
@@ -732,4 +733,194 @@ fn build_codex_launch_plan_omits_model_when_none_or_blank_and_rejects_invalid_in
     assert!(build_codex_launch_plan(root.path(), "http://127.0.0.1:19701", "  ", None, &[]).is_err());
     assert!(build_codex_launch_plan(root.path(), "ftp://127.0.0.1:19701", "k", None, &[]).is_err());
     assert!(build_codex_launch_plan(root.path(), "http://127.0.0.1:19701", "k\n", None, &[]).is_err());
+}
+
+#[test]
+fn agy_custom_model_uri_wrapping_builtin_matrix_double_wrap_and_validation() {
+    let root = TempDirGuard::new("agy-custom-uri");
+
+    // 1. Built-in Gemini models verified against agy 1.5.32 stay unwrapped.
+    for builtin in [
+        "gemini-4-neon",
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-4-carbon",
+        "gemini-4-carbon-low",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-high",
+        "gemini-4-argon",
+        "gemini-4-argon-low",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-high",
+        "gemini-3.8-flash",
+        "gemini-3.8-flash-low",
+        "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-high",
+        "gemini-3.7-flash",
+        "gemini-3.7-flash-high",
+        "gemini-3.6-flash",
+        "gemini-3.6-flash-high",
+        "gemini-3.1-pro",
+        "gemini-3.1-pro-low",
+        "gemini-3.1-pro-high",
+    ] {
+        assert!(
+            is_agy_builtin_gemini_model(builtin),
+            "expected {builtin} to be recognized as built-in"
+        );
+        assert_eq!(format_agy_cli_model_arg(builtin), builtin);
+    }
+
+    // 2. Non-built-in models (Claude on Antigravity, Gemini 2.5/3.0, preview, unsupported effort)
+    //    must wrap into `gemini-api://modelcat/models/<model>`.
+    for custom in [
+        "claude-opus-5-5-high",
+        "claude-opus-5-5-medium",
+        "claude-opus-5-5-low",
+        "claude-sonnet-5-5-high",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-3-pro-high",
+        "gemini-3.1-pro-medium",
+        "gemini-3.1-pro-preview",
+        "gemini-4-carbon-xhigh",
+        "gemini-4-neon-max",
+    ] {
+        assert!(
+            !is_agy_builtin_gemini_model(custom),
+            "expected {custom} to NOT be recognized as built-in"
+        );
+        assert_eq!(
+            format_agy_cli_model_arg(custom),
+            format!("{AGY_CUSTOM_MODEL_URI_PREFIX}{custom}")
+        );
+    }
+
+    // 3. Scoped models split scope into GOOGLE_GEMINI_BASE_URL and wrap only non-built-in slugs.
+    let cases = [
+        (
+            "my/claude-opus-5-5-high",
+            "http://127.0.0.1:19701/r/my",
+            "gemini-api://modelcat/models/claude-opus-5-5-high",
+        ),
+        (
+            "cat/claude-sonnet-5-5-high",
+            "http://127.0.0.1:19701/r/cat",
+            "gemini-api://modelcat/models/claude-sonnet-5-5-high",
+        ),
+        (
+            "pin/work-agy/gemini-2.5-pro",
+            "http://127.0.0.1:19701/r/pin/work-agy",
+            "gemini-api://modelcat/models/gemini-2.5-pro",
+        ),
+        (
+            "my/gemini-4-neon-high",
+            "http://127.0.0.1:19701/r/my",
+            "gemini-4-neon-high",
+        ),
+    ];
+    for (input_model, expected_base, expected_cli_model) in cases {
+        let plan = build_launch_plan(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "sk-test",
+            Some(input_model),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plan.base_url, expected_base);
+        assert_eq!(
+            plan.env.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
+            Some(expected_base)
+        );
+        assert_eq!(
+            plan.argv
+                .windows(2)
+                .find(|w| w[0] == "--model")
+                .map(|w| w[1].as_str()),
+            Some(expected_cli_model),
+            "unexpected --model for {input_model}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&plan.settings_json).unwrap();
+        assert_eq!(parsed["model"], expected_cli_model);
+    }
+
+    // 4. Double-wrap guard: already-wrapped ModelCat custom URI is kept as-is.
+    let prewrapped = "gemini-api://modelcat/models/claude-opus-5-5-high";
+    assert_eq!(format_agy_cli_model_arg(prewrapped), prewrapped);
+    let plan_prewrapped = build_launch_plan(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-test",
+        Some(prewrapped),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        plan_prewrapped
+            .argv
+            .windows(2)
+            .find(|w| w[0] == "--model")
+            .map(|w| w[1].as_str()),
+        Some(prewrapped)
+    );
+
+    // 5. Strict validation blocks URL smuggling, whitespace, path traversal, and invalid chars.
+    for bad_model in [
+        "gemini-api://evil.com/models/claude-opus-5-5-high",
+        "https://evil.com/models/claude-opus-5-5-high",
+        "http://127.0.0.1:9999/models/foo",
+        "claude opus",
+        "claude\topus",
+        "../secret",
+        "foo/../bar",
+        "foo/./bar",
+        "foo//bar",
+        "/leading",
+        "trailing/",
+        "claude?alt=sse",
+        "claude#frag",
+        "claude\\bar",
+        "claude:streamGenerateContent",
+        "gemini-api://modelcat/models/",
+        "gemini-api://modelcat/models/../escape",
+        "gemini-api://modelcat/models/foo?bar=1",
+    ] {
+        assert!(
+            build_launch_plan(
+                root.path(),
+                "http://127.0.0.1:19701",
+                "sk-test",
+                Some(bad_model),
+                &[],
+            )
+            .is_err(),
+            "expected invalid agy model '{bad_model}' to be rejected"
+        );
+    }
+
+    // Codex still accepts Ollama colon tags (e.g. `qwen2.5:14b`) while rejecting URLs/traversal.
+    assert!(build_codex_launch_plan(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-test",
+        Some("qwen2.5:14b"),
+        &[],
+    )
+    .is_ok());
+    assert!(build_codex_launch_plan(
+        root.path(),
+        "http://127.0.0.1:19701",
+        "sk-test",
+        Some("https://evil.com/model"),
+        &[],
+    )
+    .is_err());
 }

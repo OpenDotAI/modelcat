@@ -284,3 +284,35 @@ export function isProxyUnavailableApiError(error: unknown): boolean {
     const err = asApiError(error);
     return err.code === 'proxy_unavailable' || Boolean(err.egress_reason);
 }
+
+export const AGY_CUSTOM_MODEL_URI_PREFIX = 'gemini-api://modelcat/models/';
+
+export function isAgyBuiltinGeminiModel(model: string): boolean {
+    const m = model.trim();
+    if (m.startsWith('gemini-4-neon') || m.startsWith('gemini-4-hydrogen')) {
+        const suffix = m.startsWith('gemini-4-neon')
+            ? m.slice('gemini-4-neon'.length)
+            : m.slice('gemini-4-hydrogen'.length);
+        return suffix === '' || suffix === '-low' || suffix === '-medium' || suffix === '-high' || suffix === '-xhigh';
+    }
+    for (const base of ['gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash']) {
+        if (m.startsWith(base)) {
+            const suffix = m.slice(base.length);
+            return suffix === '' || suffix === '-low' || suffix === '-medium' || suffix === '-high';
+        }
+    }
+    if (m.startsWith('gemini-3.1-pro')) {
+        const suffix = m.slice('gemini-3.1-pro'.length);
+        return suffix === '' || suffix === '-low' || suffix === '-high';
+    }
+    return false;
+}
+
+export function formatAgyCliModelArg(model: string): string {
+    const trimmed = model.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('gemini-api://') || isAgyBuiltinGeminiModel(trimmed)) {
+        return trimmed;
+    }
+    return AGY_CUSTOM_MODEL_URI_PREFIX + trimmed;
+}

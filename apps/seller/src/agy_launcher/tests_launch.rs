@@ -620,10 +620,17 @@ fn cross_pool_auto_launch_plans_emit_r_auto_and_bare_slug_vs_locked_scope() {
         agy_explicit_cat.env.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
         Some("http://127.0.0.1:19701/r/cat")
     );
-    assert!(agy_explicit_cat.settings_json.contains(r#""model":"gemini-2.5-pro""#));
+    assert!(agy_explicit_cat
+        .settings_json
+        .contains(r#""model":"gemini-api://modelcat/models/gemini-2.5-pro""#));
     assert_eq!(
         agy_explicit_cat.argv.windows(2).find(|w| w[0] == "--model"),
-        Some(&["--model".to_string(), "gemini-2.5-pro".to_string()][..])
+        Some(
+            &[
+                "--model".to_string(),
+                "gemini-api://modelcat/models/gemini-2.5-pro".to_string()
+            ][..]
+        )
     );
 
     // Auto (`None`) and bare unscoped AGY model with `cross_pool_auto == true` emit `/r/auto`.

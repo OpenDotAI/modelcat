@@ -19,8 +19,9 @@ mod tests_terminal_exec;
 pub use plan::{
     apply_auto_route_scope_url, apply_cross_pool_auto_scope, build_claude_launch_plan,
     build_claude_launch_plan_with_auto, build_codex_launch_plan, build_codex_launch_plan_with_auto,
-    build_launch_plan, build_launch_plan_with_auto, is_pinned_claude_model,
-    split_launcher_route_scope,
+    build_launch_plan, build_launch_plan_with_auto, format_agy_cli_model_arg,
+    is_agy_builtin_gemini_model, is_pinned_claude_model, split_launcher_route_scope,
+    AGY_CUSTOM_MODEL_URI_PREFIX,
 };
 pub(crate) use plan::{
     build_claude_launch_plan_with_options, build_codex_launch_plan_with_options,
