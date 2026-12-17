@@ -1,5 +1,11 @@
 # ModelCat updates
 
+## 0.2.2-build.23 (2026-12-17)
+
+- **模型来源归类精准化（`has_key`）**：携带 API Key 的 `127.0.0.1` 等回环地址网关保持归入「API Key」分类，无 Key 的本机推理服务（`lbe serve`、LM Studio、llama.cpp、vLLM、Ollama）继续归入「本地模型」。
+- **编辑连接切换协议保留密钥**：在同一 `base` 地址下切换「接口格式」（`Chat Completions` / `Responses` / `Messages` / `Gemini`）时自动保留已保存的 API Key（修改 `base` 主机或路径时严格拒绝复用防泄露），并修复从 `Gemini` 切出时的协议回弹问题。
+- **`/v1/responses → /v1/chat/completions` 流式与工具协议桥接**：内置 OpenAI Responses 到 Chat Completions 双向协议桥接（支持多轮工具调用、Codex `apply_patch` `type: "custom"` 工具、推理增量、流内错误透传及 `stream_options` 400 自动回退）；Codex 启动器同步支持 `OpenAI 兼容 (Chat Completions)` 与 `Ollama` 来源，并保持原生 `Responses` 来源优先。
+
 ## 0.2.2-build.22 (2026-12-17)
 
 - **终端 Agent 状态识别精准化**：在子代理运行、命令执行及进度旋转期间（`Generating · ...`、`Running command...`、`subagent`、`esc to cancel` 及 Braille 旋转指示符等）稳定保持 `working` 状态，避免提前误报为「已完成」或「待确认」。

@@ -317,12 +317,22 @@ pub(super) async fn tested_connection(
         input.protocol,
         Protocol::ChatCompletions | Protocol::Responses | Protocol::Messages
     ) && is_loopback_base_url(&base);
+    let can_reuse_saved_key = |old: &Connection| {
+        old.base.trim_end_matches('/') == base.trim_end_matches('/')
+            && !old.key.is_empty()
+            && !matches!(
+                old.protocol,
+                Protocol::Ollama | Protocol::CatPlatform | Protocol::Antigravity
+            )
+            && !old.is_codex_oauth()
+            && !old.is_claude_oauth()
+    };
     let key = if local {
         ""
     } else if input.key.trim().is_empty() {
         original
             .as_ref()
-            .filter(|old| old.base == base && old.protocol == input.protocol)
+            .filter(|old| can_reuse_saved_key(old))
             .map(|old| old.key.as_str())
             .unwrap_or("")
     } else {

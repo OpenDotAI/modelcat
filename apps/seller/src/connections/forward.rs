@@ -146,12 +146,14 @@ pub(crate) async fn forward_cat_platform(
     if cat_model.wire == "messages" && path == "/v1/messages/count_tokens" {
         return failure(StatusCode::NOT_FOUND, "该模型不支持 Token 统计");
     }
-    let wire_matches = matches!(
-        (cat_model.wire.as_str(), path),
-        ("responses", "/v1/responses")
-            | ("chat_completions", "/v1/chat/completions")
-            | ("messages", "/v1/messages")
-    );
+    let bridge_responses = cat_model.wire == "chat_completions" && path == "/v1/responses";
+    let wire_matches = bridge_responses
+        || matches!(
+            (cat_model.wire.as_str(), path),
+            ("responses", "/v1/responses")
+                | ("chat_completions", "/v1/chat/completions")
+                | ("messages", "/v1/messages")
+        );
     if !wire_matches {
         return failure(StatusCode::BAD_REQUEST, "请求接口与该 CAT 模型协议不匹配");
     }
@@ -162,17 +164,6 @@ pub(crate) async fn forward_cat_platform(
     };
     let origin = match crate::cat_relay::validate_gateway_url(&connection.base) {
         Ok(o) => o,
-        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
-    };
-    let is_stream = body["stream"] == true;
-    let http = match cat_platform_client(&origin, is_stream) {
-        Ok(c) => c,
-        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
-    };
-    let ipv4_http = cat_platform_client_ipv4(&origin, is_stream).ok().flatten();
-    let endpoint_str = format!("{origin}{path}");
-    let endpoint = match Url::parse(&endpoint_str) {
-        Ok(u) => u,
         Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
     };
     let upstream_model = if cat_model.source == CatModelSource::SelfFree
@@ -188,8 +179,42 @@ pub(crate) async fn forward_cat_platform(
     } else {
         cat_model.invoke_model.clone()
     };
-    body["model"] = json!(upstream_model);
-    let bytes = Bytes::from(body.to_string().into_bytes());
+    let requested_model = body["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cat_model.model)
+        .to_owned();
+    let (bytes, is_stream, custom_tool_names) = if bridge_responses {
+        let raw = serde_json::to_vec(&body).unwrap_or_default();
+        match super::responses_bridge::translate_responses_request_to_chat(&raw, &upstream_model) {
+            Ok(tr) => (Bytes::from(tr.body), tr.is_stream, tr.custom_tool_names),
+            Err(err) => return failure(StatusCode::BAD_REQUEST, format!("请求转换失败：{err}")),
+        }
+    } else {
+        let stream = body["stream"] == true;
+        body["model"] = json!(upstream_model);
+        (
+            Bytes::from(body.to_string().into_bytes()),
+            stream,
+            std::collections::HashSet::new(),
+        )
+    };
+    let http = match cat_platform_client(&origin, is_stream) {
+        Ok(c) => c,
+        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+    };
+    let ipv4_http = cat_platform_client_ipv4(&origin, is_stream).ok().flatten();
+    let upstream_path = if bridge_responses {
+        "/v1/chat/completions"
+    } else {
+        path
+    };
+    let endpoint_str = format!("{origin}{upstream_path}");
+    let endpoint = match Url::parse(&endpoint_str) {
+        Ok(u) => u,
+        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+    };
     let record = LocalRecord {
         model: cat_model.model.clone(),
         source_id: Some(connection.id.clone()),
@@ -216,7 +241,7 @@ pub(crate) async fn forward_cat_platform(
     };
     let incoming_headers = if is_messages { headers.cloned() } else { None };
     trace_response(app, record, trace, async move {
-        let build_req = |client: &Client| {
+        let build_req_with = |client: &Client, payload: Bytes| {
             let mut request = client
                 .post(endpoint.clone())
                 .header(header::AUTHORIZATION, auth_val.clone())
@@ -228,43 +253,91 @@ pub(crate) async fn forward_cat_platform(
                 }
                 request = apply_anthropic_headers(request, incoming_headers.as_ref());
             }
-            let mut request = request.body(bytes.clone());
+            let mut request = request.body(payload);
             if !is_stream {
                 request = request.timeout(Duration::from_secs(120));
             }
             request
         };
-        match send_cat_platform_request_with_ipv4_fallback(
+        let mut upstream = match send_cat_platform_request_with_ipv4_fallback(
             &http,
             ipv4_http.as_ref(),
             is_stream,
-            build_req,
+            |client| build_req_with(client, bytes.clone()),
         )
         .await
         {
-            Ok(upstream) => {
-                if upstream.status().is_redirection() {
-                    return Ok(failure(StatusCode::BAD_GATEWAY, "CAT 平台返回了重定向"));
-                }
+            Ok(resp) => resp,
+            Err(err) if err.is_timeout() => {
+                return Err(failure(StatusCode::GATEWAY_TIMEOUT, "等待 CAT 平台响应超时"));
+            }
+            Err(_) => return Err(failure(StatusCode::BAD_GATEWAY, "无法连接 CAT 平台")),
+        };
+        if bridge_responses && is_stream && upstream.status() == StatusCode::BAD_REQUEST {
+            if let Some(stripped) = super::responses_bridge::strip_stream_options(&bytes) {
+                let status = upstream.status();
                 let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
                 let cat_lane = upstream.headers().get("x-cat-lane").cloned();
-                let mut response =
-                    (upstream.status(), Body::from_stream(upstream.bytes_stream())).into_response();
-                if let Some(content_type) = content_type {
-                    response
-                        .headers_mut()
-                        .insert(header::CONTENT_TYPE, content_type);
+                let err_bytes = super::responses_bridge::read_bounded_bytes(upstream).await?;
+                if super::responses_bridge::is_stream_options_error(&err_bytes) {
+                    let retry_payload = Bytes::from(stripped);
+                    upstream = match send_cat_platform_request_with_ipv4_fallback(
+                        &http,
+                        ipv4_http.as_ref(),
+                        is_stream,
+                        |client| build_req_with(client, retry_payload.clone()),
+                    )
+                    .await
+                    {
+                        Ok(resp) => resp,
+                        Err(err) if err.is_timeout() => {
+                            return Err(failure(StatusCode::GATEWAY_TIMEOUT, "等待 CAT 平台响应超时"));
+                        }
+                        Err(_) => return Err(failure(StatusCode::BAD_GATEWAY, "无法连接 CAT 平台")),
+                    };
+                } else {
+                    let mut response = (status, err_bytes).into_response();
+                    if let Some(content_type) = content_type {
+                        response
+                            .headers_mut()
+                            .insert(header::CONTENT_TYPE, content_type);
+                    }
+                    if let Some(cat_lane) = cat_lane {
+                        response.headers_mut().insert("x-cat-lane", cat_lane);
+                    }
+                    return Ok(response);
                 }
-                if let Some(cat_lane) = cat_lane {
-                    response.headers_mut().insert("x-cat-lane", cat_lane);
-                }
-                Ok(response)
             }
-            Err(err) if err.is_timeout() => {
-                Err(failure(StatusCode::GATEWAY_TIMEOUT, "等待 CAT 平台响应超时"))
-            }
-            Err(_) => Err(failure(StatusCode::BAD_GATEWAY, "无法连接 CAT 平台")),
         }
+        if upstream.status().is_redirection() {
+            return Ok(failure(StatusCode::BAD_GATEWAY, "CAT 平台返回了重定向"));
+        }
+        let cat_lane = upstream.headers().get("x-cat-lane").cloned();
+        if bridge_responses {
+            let mut response = super::responses_bridge::bridge_chat_upstream_response(
+                upstream,
+                &requested_model,
+                is_stream,
+                custom_tool_names,
+            )
+            .await?;
+            if let Some(cat_lane) = cat_lane {
+                response.headers_mut().insert("x-cat-lane", cat_lane);
+            }
+            return Ok(response);
+        }
+        let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+        let mut response =
+            (upstream.status(), Body::from_stream(upstream.bytes_stream())).into_response();
+        if let Some(content_type) = content_type {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, content_type);
+        }
+        if let Some(cat_lane) = cat_lane {
+            response.headers_mut().insert("x-cat-lane", cat_lane);
+        }
+        Ok(response)
     })
     .await
 }
@@ -420,16 +493,48 @@ pub(super) async fn forward(
     model: String,
     resource: &'static str,
     headers: Option<&axum::http::HeaderMap>,
+    body: Value,
+    trace: Option<Uuid>,
+) -> Response {
+    forward_with_bridge(app, connection, model, resource, headers, body, trace, false).await
+}
+
+pub(super) async fn forward_with_bridge(
+    app: Arc<App>,
+    connection: Connection,
+    model: String,
+    resource: &'static str,
+    headers: Option<&axum::http::HeaderMap>,
     mut body: Value,
     trace: Option<Uuid>,
+    bridge_responses: bool,
 ) -> Response {
     if app.stopping.load(std::sync::atomic::Ordering::Relaxed) {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
     }
     let oauth = connection.is_codex_oauth();
     let claude_oauth = connection.is_claude_oauth();
-    let buffer = oauth && body["stream"] != true;
-    let is_stream = !buffer && (oauth || body["stream"] == true);
+    let requested_model = body["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&model)
+        .to_owned();
+    let bridged_payload = if bridge_responses {
+        let raw = serde_json::to_vec(&body).unwrap_or_default();
+        match super::responses_bridge::translate_responses_request_to_chat(&raw, &model) {
+            Ok(tr) => Some(tr),
+            Err(err) => return failure(StatusCode::BAD_REQUEST, format!("请求转换失败：{err}")),
+        }
+    } else {
+        None
+    };
+    let buffer = !bridge_responses && oauth && body["stream"] != true;
+    let is_stream = if let Some(ref tr) = bridged_payload {
+        tr.is_stream
+    } else {
+        !buffer && (oauth || body["stream"] == true)
+    };
     // Refresh Claude OAuth credentials BEFORE resolving proxy / HTTP client / canary so any
     // updated network_policy or base URL is always honored on the outbound request.
     let connection = if claude_oauth && connection.claude_oauth.is_some() {
@@ -550,8 +655,15 @@ pub(super) async fn forward(
         connection
     };
     let incoming_headers = headers.cloned();
-    body["model"] = json!(model);
-    let bytes = body.to_string().into_bytes();
+    let (bytes, custom_tool_names) = if let Some(tr) = bridged_payload {
+        (tr.body, tr.custom_tool_names)
+    } else {
+        body["model"] = json!(model);
+        (body.to_string().into_bytes(), std::collections::HashSet::new())
+    };
+    let stream_options_retry_bytes = (bridge_responses && is_stream)
+        .then(|| super::responses_bridge::strip_stream_options(&bytes))
+        .flatten();
     let record = LocalRecord {
         model,
         source_id: Some(connection.id.clone()),
@@ -749,7 +861,45 @@ pub(super) async fn forward(
             other => other,
         };
         match final_attempt {
-            Ok(upstream) => {
+            Ok(mut upstream) => {
+                if bridge_responses && is_stream && upstream.status() == StatusCode::BAD_REQUEST {
+                    if let Some(stripped) = stream_options_retry_bytes {
+                        let status = upstream.status();
+                        let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+                        let err_bytes =
+                            super::responses_bridge::read_bounded_bytes(upstream).await?;
+                        if super::responses_bridge::is_stream_options_error(&err_bytes) {
+                            upstream = match build_forward_request(
+                                &client,
+                                &endpoint,
+                                &connection,
+                                stripped,
+                            )
+                            .send()
+                            .await
+                            {
+                                Ok(resp) => resp,
+                                Err(error) if error.is_timeout() => {
+                                    return Err(failure(
+                                        StatusCode::GATEWAY_TIMEOUT,
+                                        "等待模型服务响应超时",
+                                    ));
+                                }
+                                Err(_) => {
+                                    return Err(failure(StatusCode::BAD_GATEWAY, "无法连接模型服务"));
+                                }
+                            };
+                        } else {
+                            let mut response = (status, err_bytes).into_response();
+                            if let Some(content_type) = content_type {
+                                response
+                                    .headers_mut()
+                                    .insert(header::CONTENT_TYPE, content_type);
+                            }
+                            return Ok(response);
+                        }
+                    }
+                }
                 if oauth {
                     codex::observe_codex_quota_headers(
                         &ws_pool,
@@ -796,6 +946,15 @@ pub(super) async fn forward(
                     }
                     return crate::control::buffered_response(&bytes).map(|value|Json(value).into_response())
                         .ok_or_else(||failure(StatusCode::BAD_GATEWAY,"Codex 回复未完成"));
+                }
+                if bridge_responses {
+                    return super::responses_bridge::bridge_chat_upstream_response(
+                        upstream,
+                        &requested_model,
+                        is_stream,
+                        custom_tool_names,
+                    )
+                    .await;
                 }
                 // Codex streams Responses events even when it omits the media type.
                 let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned()

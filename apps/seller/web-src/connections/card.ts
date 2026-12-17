@@ -22,6 +22,7 @@ import {
   isCodexOauth,
   isGeminiKey,
   isLocalModelConnection,
+  isLoopbackBaseUrl,
   isSubscription,
   matchOfficialApiPreset,
   matchesModelTokens,
@@ -197,7 +198,11 @@ export function registerCard(ctx: ConnectionsContext): void {
       }
     }
 
-    if (!isLocalModelConnection(connection) && !isCatPlatform(connection)) {
+    if (
+      !isLocalModelConnection(connection) &&
+      !isCatPlatform(connection) &&
+      !isLoopbackBaseUrl(connection.base)
+    ) {
       const proxy = proxyChipInfo(connection.network_policy);
       appendMeta(metaRow, proxy.text, { strict: proxy.strict });
     }

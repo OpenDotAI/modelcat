@@ -14,6 +14,7 @@ mod private_bridge;
 mod probe;
 mod probe_providers;
 mod proxy;
+pub(crate) mod responses_bridge;
 mod routing;
 mod sale;
 mod sale_lanes;
@@ -21,6 +22,8 @@ mod storage;
 mod types;
 mod view;
 
+#[cfg(test)]
+mod responses_bridge_tests;
 #[cfg(test)]
 mod tests_cat_and_variants;
 #[cfg(test)]
@@ -83,8 +86,9 @@ pub(crate) use proxy::{proxy, proxy_pooled, run_trial, run_trial_with_trace, tri
 #[allow(unused_imports)]
 pub(crate) use routing::{
     canonical_cat_route_exists, cat_model_bare_slug, is_literal_non_cat_model,
-    resolve_auto_v1_route, resolve_launcher_scope_and_model, resolve_scoped_model,
-    resolve_scoped_model_for_path, AutoV1Target,
+    readable_alias_for_launcher, resolve_auto_v1_route, resolve_launcher_scope_and_model,
+    resolve_readable_alias_for_v1_path, resolve_scoped_model, resolve_scoped_model_for_path,
+    AutoV1Target,
 };
 #[allow(unused_imports)]
 pub(crate) use sale::{sale_route, AntigravitySale, LaneUnusable};

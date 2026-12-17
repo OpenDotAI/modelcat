@@ -1087,6 +1087,7 @@
     if (c.protocol === "ollama") return true;
     if (isCatPlatform(c)) return false;
     if (isAntigravity(c) || isCodexOauth(c) || isClaudeOauth(c)) return false;
+    if (c.has_key) return false;
     return isLoopbackBaseUrl(c.base);
   }
   function isSubscription(c) {
@@ -2552,7 +2553,7 @@
           appendMeta(metaRow, host, { mono: true });
         }
       }
-      if (!isLocalModelConnection(connection) && !isCatPlatform(connection)) {
+      if (!isLocalModelConnection(connection) && !isCatPlatform(connection) && !isLoopbackBaseUrl(connection.base)) {
         const proxy = proxyChipInfo(connection.network_policy);
         appendMeta(metaRow, proxy.text, { strict: proxy.strict });
       }
@@ -4399,7 +4400,7 @@
       const isLoopback = !catPlatform && isLoopbackBaseUrl(baseInput.value.trim());
       const local = isOllamaProto || isLocalDrawer;
       const agy = !catPlatform && !local && authSelect.value === "antigravity";
-      const geminiKey = !catPlatform && !local && (authSelect.value === "gemini_api_key" || protocolSelect.value === "gemini_api_key");
+      const geminiKey = !catPlatform && !local && (state.drawerCategory === "custom" ? protocolSelect.value === "gemini_api_key" : authSelect.value === "gemini_api_key" || protocolSelect.value === "gemini_api_key");
       const codexOauth = !catPlatform && !local && authSelect.value === "oauth";
       const claudeOauth = !catPlatform && !local && authSelect.value === "claude_oauth";
       const customKey = !catPlatform && !local && !agy && !geminiKey && !codexOauth && !claudeOauth;
@@ -4505,11 +4506,12 @@
       else if (isLocalDrawer)
         baseNote.textContent = "例如 http://127.0.0.1:8000/v1（支持 lbe serve / LM Studio / llama.cpp / vLLM / MLX 等本机服务）";
       else baseNote.textContent = "只填主机地址将自动补齐 /v1";
+      const originalHasReusableKey = Boolean(original) && original?.has_key !== false && original?.protocol !== "ollama" && !isCatPlatform(original) && !isAntigravity(original) && !isCodexOauth(original) && !isClaudeOauth(original);
       const keyFieldLabel = requireById("connection-key-label").querySelector(
         "label"
       );
       if (keyFieldLabel) {
-        const nextKeyLabel = catPlatform ? "CAT API Key" : isLoopback ? "API Key（可选）" : "API Key";
+        const nextKeyLabel = catPlatform ? "CAT API Key" : isLoopback && !originalHasReusableKey ? "API Key（可选）" : "API Key";
         if (keyFieldLabel.textContent?.trim() !== nextKeyLabel) {
           keyFieldLabel.textContent = nextKeyLabel;
           window.modelcatVisuals?.setIcon(keyFieldLabel, "key");
@@ -4548,13 +4550,16 @@
       }
       submitConnection.hidden = waitingOAuth || agySecretBlocked;
       submitConnection.disabled = busyOAuth || state.savingConnection || globalCatMissingKey || agySecretBlocked;
+      const stripTrailingSlash = (value) => value.replace(/\/+$/, "");
       const normalizedBase = baseInput.value.trim();
-      const sameGeminiBase = geminiKey && (!normalizedBase || normalizedBase === original?.base || !original?.base && normalizedBase === OFFICIAL_API_PRESETS.gemini.base);
+      const normalizedBaseTrimmed = stripTrailingSlash(normalizedBase);
+      const originalBaseTrimmed = stripTrailingSlash(String(original?.base || ""));
+      const sameBase = Boolean(originalBaseTrimmed) && normalizedBaseTrimmed === originalBaseTrimmed;
+      const sameGeminiBase = geminiKey && (!normalizedBase ? !originalBaseTrimmed || originalBaseTrimmed === OFFICIAL_API_PRESETS.gemini.base : sameBase || !originalBaseTrimmed && normalizedBaseTrimmed === OFFICIAL_API_PRESETS.gemini.base);
       const defaultCatBase = state.catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
-      const effectiveCatBase = (normalizedBase || defaultCatBase).replace(/\/+$/, "");
-      const originalCatBase = String(original?.base || "").replace(/\/+$/, "");
-      const canReuseCatKey = catPlatform && state.drawerCatKeyMode === "override" && Boolean(original?.has_cat_key) && original?.cat_key_mode === "override" && effectiveCatBase === originalCatBase;
-      const canReuse = catPlatform ? canReuseCatKey : Boolean(original) && original?.protocol === protocolSelect.value && (sameGeminiBase || original?.base === normalizedBase);
+      const effectiveCatBase = stripTrailingSlash(normalizedBase || defaultCatBase);
+      const canReuseCatKey = catPlatform && state.drawerCatKeyMode === "override" && Boolean(original?.has_cat_key) && original?.cat_key_mode === "override" && effectiveCatBase === originalBaseTrimmed;
+      const canReuse = catPlatform ? canReuseCatKey : originalHasReusableKey && (sameGeminiBase || sameBase);
       const keyOptionalForLoopback = isOllamaProto || isLoopback;
       keyInput.required = !hideKey && !canReuse && !keyOptionalForLoopback;
       keyInput.placeholder = canReuseCatKey ? "已保存（" + (original?.cat_key_masked || "••••") + "），留空保持不变" : canReuse ? "留空以保留现有密钥" : catPlatform ? "粘贴 CAT API Key" : officialApi ? officialPreset.keyPlaceholder : geminiKey ? "AIzaSy..." : isLoopback ? "本机回环服务无需鉴权时可留空" : "sk-...";
@@ -4566,6 +4571,9 @@
       else actions.renderClaudeMeta(null);
     }
     protocolSelect.onchange = () => {
+      if (state.drawerCategory === "custom") {
+        authSelect.value = protocolSelect.value === "gemini_api_key" ? "gemini_api_key" : "key";
+      }
       if (state.drawerCategory === "ollama" && !state.editing) {
         const curBase = baseInput.value.trim();
         if (protocolSelect.value === "ollama" && !curBase) {
@@ -5170,7 +5178,7 @@
         if (!state.api) return;
         const endpoint = state.editing ? "/api/connections/" + state.editing : "/api/connections";
         const label = labelInput.value.trim();
-        const protocol = catPlatform ? "cat_platform" : agy ? "antigravity" : claudeOauth ? "messages" : authSelect.value === "gemini_api_key" ? "gemini_api_key" : protocolSelect.value;
+        const protocol = catPlatform ? "cat_platform" : agy ? "antigravity" : claudeOauth ? "messages" : authSelect.value === "gemini_api_key" && state.drawerCategory !== "custom" ? "gemini_api_key" : protocolSelect.value;
         const initialLabel = submit.textContent;
         state.savingConnection = true;
         actions.updateProtocol();

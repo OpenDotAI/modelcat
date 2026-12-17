@@ -455,7 +455,7 @@ fn normalize_launcher_model(model: Option<&str>, expected_wire: &str) -> Option<
         return None;
     }
     if connections::is_model_id(raw) {
-        if let Some(readable) = connections::readable_alias_for_id_and_wire(raw, expected_wire) {
+        if let Some(readable) = connections::readable_alias_for_launcher(raw, expected_wire) {
             return Some(readable);
         }
     }
