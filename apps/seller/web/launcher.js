@@ -474,11 +474,24 @@
     }
     return false;
   }
+  function isSafeAgyModelSlug(slug) {
+    if (!slug) return false;
+    if (/\s/.test(slug) || slug.includes("://")) return false;
+    if (/[?#\\%:]/.test(slug)) return false;
+    return !slug.split("/").some((seg) => !seg || seg === "." || seg === "..");
+  }
   function formatAgyCliModelArg(model) {
     const trimmed = model.trim();
     if (!trimmed) return "";
-    if (trimmed.startsWith("gemini-api://") || isAgyBuiltinGeminiModel(trimmed)) {
+    if (trimmed.startsWith(AGY_CUSTOM_MODEL_URI_PREFIX)) {
+      const rest = trimmed.slice(AGY_CUSTOM_MODEL_URI_PREFIX.length);
+      return isSafeAgyModelSlug(rest) ? trimmed : "";
+    }
+    if (isAgyBuiltinGeminiModel(trimmed)) {
       return trimmed;
+    }
+    if (!isSafeAgyModelSlug(trimmed)) {
+      return "";
     }
     return AGY_CUSTOM_MODEL_URI_PREFIX + trimmed;
   }

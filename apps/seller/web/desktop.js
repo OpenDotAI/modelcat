@@ -5042,7 +5042,10 @@
           loadTimedOut: false,
           error: res.error && res.error.trim() ? res.error.trim() : "SSH 隧道已断开"
         };
+        clearGuestLoadTimer();
+        cancelDocking();
         stopSshHealthPoll();
+        render();
       }
     }
     renderSshHostUi();
@@ -5359,6 +5362,8 @@
     if (desktopState.sshBusy) return false;
     desktopState.sshBusy = true;
     desktopState.sshSwitchError = null;
+    clearGuestLoadTimer();
+    stopSshHealthPoll();
     closeSshHostMenu();
     renderSshHostUi();
     try {
@@ -5404,7 +5409,6 @@
       beginDocking("stage", "连接 " + res.name);
       render();
       loadGuest(buildSshGuestUrl(desktopState.activeSshHost), getCurrentPage(), false, true);
-      startSshHealthPoll();
       void refreshSshHosts();
       return true;
     } catch (error) {
@@ -5431,6 +5435,11 @@
       return false;
     } finally {
       desktopState.sshBusy = false;
+      if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+        startSshHealthPoll();
+      } else {
+        stopSshHealthPoll();
+      }
       renderSshHostUi();
     }
   }
@@ -5444,6 +5453,10 @@
       return;
     }
     desktopState.sshBusy = true;
+    clearGuestLoadTimer();
+    stopSshHealthPoll();
+    desktopState.guestReady = false;
+    desktopState.guestOrigin = "";
     renderSshHostUi();
     try {
       try {
@@ -5454,6 +5467,7 @@
       }
       desktopState.activeSshHost = null;
       clearGuestLoadTimer();
+      stopSshHealthPoll();
       desktopState.guestReady = false;
       desktopState.guestOrigin = "";
       guest?.removeAttribute("src");
@@ -5507,6 +5521,11 @@
       }
     } finally {
       desktopState.sshBusy = false;
+      if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+        startSshHealthPoll();
+      } else {
+        stopSshHealthPoll();
+      }
       renderSshHostUi();
     }
   }
@@ -8006,16 +8025,18 @@
       const timeoutMs = sshMode ? SSH_GUEST_LOAD_TIMEOUT_MS : LOCAL_GUEST_LOAD_TIMEOUT_MS;
       desktopState.guestLoadTimer = setTimeout(() => {
         if (!desktopState.guestReady && desktopState.guestOrigin === expectedOrigin && (!isLegacyVm() || sshMode)) {
-          if (desktopState.activeSshHost && sshMode) {
-            desktopState.activeSshHost = {
-              ...desktopState.activeSshHost,
-              disconnected: true,
-              loadTimedOut: true,
-              error: "SSH 远端页面响应超时，请重新连接或切回本机。"
-            };
-            cancelDocking();
-            renderSshHostUi();
-            render();
+          if (sshMode) {
+            if (desktopState.activeSshHost && !desktopState.sshBusy && !desktopState.activeSshHost.disconnected && desktopState.activeSshHost.origin === expectedOrigin) {
+              desktopState.activeSshHost = {
+                ...desktopState.activeSshHost,
+                disconnected: true,
+                loadTimedOut: true,
+                error: "SSH 远端页面响应超时，请重新连接或切回本机。"
+              };
+              cancelDocking();
+              renderSshHostUi();
+              render();
+            }
             return;
           }
           desktopState.bootFailed = true;
@@ -8251,8 +8272,11 @@
         void invoke("close_workspace_authorization", { attempt: message.attempt }).catch(() => {
         });
       } else if (message?.type === "workspace-ready") {
-        clearGuestLoadTimer();
-        if (desktopState.activeSshHost?.disconnected && desktopState.activeSshHost.loadTimedOut && desktopState.activeSshHost.origin === event.origin) {
+        if (desktopState.sshBusy) return;
+        if (desktopState.activeSshHost?.disconnected) {
+          if (!desktopState.activeSshHost.loadTimedOut || desktopState.activeSshHost.origin !== event.origin) {
+            return;
+          }
           desktopState.activeSshHost = {
             ...desktopState.activeSshHost,
             disconnected: false,
@@ -8263,6 +8287,7 @@
           startSshHealthPoll();
           void pollSshTunnelHealthOnce();
         }
+        clearGuestLoadTimer();
         desktopState.guestReady = true;
         desktopState.bootFailed = false;
         sendThemeToGuest();

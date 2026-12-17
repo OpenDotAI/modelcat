@@ -764,3 +764,68 @@ fn split_launcher_route_scope_moves_scope_to_base_url_and_preserves_bare_slug() 
         );
     }
 }
+
+#[test]
+fn agy_model_slug_validation_and_formatting_reject_percent_smuggling_foreign_urls_and_empty_inputs()
+{
+    let root = TempDirGuard::new("agy-slug-hardening");
+
+    // Empty / whitespace inputs format to empty string consistently.
+    assert_eq!(format_agy_cli_model_arg(""), "");
+    assert_eq!(format_agy_cli_model_arg("   \t  "), "");
+
+    // Foreign gemini-api:// URLs and percent-encoded smuggling payloads must NEVER pass through.
+    for rejected in [
+        "cat%2fclaude-opus-5-5-high",
+        "foo%3acountTokens",
+        "claude%3falt=sse",
+        "claude%23frag",
+        "gemini-api://evil.com/models/foo",
+        "gemini-api://modelcat/models/",
+        "gemini-api://modelcat/models/cat%2fclaude-opus-5-5-high",
+        "gemini-api://modelcat/models/foo%3acountTokens",
+    ] {
+        assert_eq!(
+            format_agy_cli_model_arg(rejected),
+            "",
+            "format_agy_cli_model_arg must reject '{rejected}'"
+        );
+        assert!(
+            build_launch_plan(
+                root.path(),
+                "http://127.0.0.1:19701",
+                "sk-test",
+                Some(rejected),
+                &[],
+            )
+            .is_err(),
+            "build_launch_plan must reject '{rejected}'"
+        );
+    }
+
+    // Percent-encoding smuggling is also rejected for Codex and Claude launch plans.
+    for pct_slug in ["cat%2fclaude-opus-5-5-high", "foo%3acountTokens"] {
+        assert!(
+            build_codex_launch_plan(
+                root.path(),
+                "http://127.0.0.1:19701",
+                "sk-test",
+                Some(pct_slug),
+                &[],
+            )
+            .is_err(),
+            "build_codex_launch_plan must reject '{pct_slug}'"
+        );
+        assert!(
+            build_claude_launch_plan(
+                root.path(),
+                "http://127.0.0.1:19701",
+                "sk-test",
+                Some(pct_slug),
+                &[],
+            )
+            .is_err(),
+            "build_claude_launch_plan must reject '{pct_slug}'"
+        );
+    }
+}

@@ -95,16 +95,23 @@ export function loadGuest(url: string, destination: string, fromLaunch = false, 
         const timeoutMs = sshMode ? SSH_GUEST_LOAD_TIMEOUT_MS : LOCAL_GUEST_LOAD_TIMEOUT_MS;
         desktopState.guestLoadTimer = setTimeout(() => {
             if (!desktopState.guestReady && desktopState.guestOrigin === expectedOrigin && (!isLegacyVm() || sshMode)) {
-                if (desktopState.activeSshHost && sshMode) {
-                    desktopState.activeSshHost = {
-                        ...desktopState.activeSshHost,
-                        disconnected: true,
-                        loadTimedOut: true,
-                        error: 'SSH 远端页面响应超时，请重新连接或切回本机。',
-                    };
-                    cancelDocking();
-                    renderSshHostUi();
-                    render();
+                if (sshMode) {
+                    if (
+                        desktopState.activeSshHost
+                        && !desktopState.sshBusy
+                        && !desktopState.activeSshHost.disconnected
+                        && desktopState.activeSshHost.origin === expectedOrigin
+                    ) {
+                        desktopState.activeSshHost = {
+                            ...desktopState.activeSshHost,
+                            disconnected: true,
+                            loadTimedOut: true,
+                            error: 'SSH 远端页面响应超时，请重新连接或切回本机。',
+                        };
+                        cancelDocking();
+                        renderSshHostUi();
+                        render();
+                    }
                     return;
                 }
                 desktopState.bootFailed = true;
@@ -371,12 +378,14 @@ export function initGuestBridge(): void {
         } else if (desktopState.guestReady && message?.type === 'close-workspace-authorization') {
             void invoke<void>('close_workspace_authorization', { attempt: message.attempt }).catch(() => {});
         } else if (message?.type === 'workspace-ready') {
-            clearGuestLoadTimer();
-            if (
-                desktopState.activeSshHost?.disconnected
-                && desktopState.activeSshHost.loadTimedOut
-                && desktopState.activeSshHost.origin === event.origin
-            ) {
+            if (desktopState.sshBusy) return;
+            if (desktopState.activeSshHost?.disconnected) {
+                if (
+                    !desktopState.activeSshHost.loadTimedOut
+                    || desktopState.activeSshHost.origin !== event.origin
+                ) {
+                    return;
+                }
                 desktopState.activeSshHost = {
                     ...desktopState.activeSshHost,
                     disconnected: false,
@@ -387,6 +396,7 @@ export function initGuestBridge(): void {
                 startSshHealthPoll();
                 void pollSshTunnelHealthOnce();
             }
+            clearGuestLoadTimer();
             desktopState.guestReady = true;
             desktopState.bootFailed = false;
             sendThemeToGuest();

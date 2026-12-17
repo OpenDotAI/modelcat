@@ -379,3 +379,139 @@ fn gzip_middleware_never_buffers_or_compresses_sse_or_streams() {
             }
         });
 }
+
+#[test]
+fn append_vary_accept_encoding_preserves_multiple_and_non_utf8_headers_without_duplicates() {
+    // Multiple existing Vary headers must all be preserved alongside Accept-Encoding.
+    let mut headers = HeaderMap::new();
+    headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    headers.append(header::VARY, HeaderValue::from_static("Authorization"));
+    compression::append_vary_accept_encoding(&mut headers);
+    let values: Vec<Vec<u8>> = headers
+        .get_all(header::VARY)
+        .iter()
+        .map(|v| v.as_bytes().to_vec())
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            b"Origin".to_vec(),
+            b"Authorization".to_vec(),
+            b"Accept-Encoding".to_vec()
+        ]
+    );
+
+    // Calling again must NOT duplicate Accept-Encoding.
+    compression::append_vary_accept_encoding(&mut headers);
+    let values_after: Vec<Vec<u8>> = headers
+        .get_all(header::VARY)
+        .iter()
+        .map(|v| v.as_bytes().to_vec())
+        .collect();
+    assert_eq!(values_after, values);
+
+    // Non-UTF-8 Vary header must also be preserved verbatim alongside Accept-Encoding.
+    let mut non_utf8 = HeaderMap::new();
+    let raw_non_utf8 = HeaderValue::from_bytes(b"X-Custom-\xFF").unwrap();
+    non_utf8.append(header::VARY, raw_non_utf8);
+    compression::append_vary_accept_encoding(&mut non_utf8);
+    let non_utf8_vals: Vec<&[u8]> = non_utf8
+        .get_all(header::VARY)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    assert_eq!(
+        non_utf8_vals,
+        vec![b"X-Custom-\xFF".as_slice(), b"Accept-Encoding".as_slice()]
+    );
+
+    // Wildcard `*` or comma-separated `accept-encoding` must not append another value.
+    let mut star = HeaderMap::new();
+    star.append(header::VARY, HeaderValue::from_static("*"));
+    compression::append_vary_accept_encoding(&mut star);
+    assert_eq!(star.get_all(header::VARY).iter().count(), 1);
+
+    let mut combined = HeaderMap::new();
+    combined.append(
+        header::VARY,
+        HeaderValue::from_static("Origin, accept-encoding"),
+    );
+    compression::append_vary_accept_encoding(&mut combined);
+    assert_eq!(combined.get_all(header::VARY).iter().count(), 1);
+}
+
+struct FailingExactBody;
+
+impl axum::body::HttpBody for FailingExactBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(Some(Err(std::io::Error::other(
+            "injected body read failure",
+        ))))
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(256)
+    }
+}
+
+#[test]
+fn gzip_middleware_returns_500_without_stale_headers_on_body_error() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let app = Router::new()
+                .route(
+                    "/fail-body",
+                    get(|| async {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::CONTENT_LENGTH, "256")
+                            .body(Body::new(FailingExactBody))
+                            .unwrap()
+                    }),
+                )
+                .layer(middleware::from_fn(compression::gzip_control_middleware));
+
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/fail-body")
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(
+                matches!(
+                    resp.headers()
+                        .get(header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok()),
+                    None | Some("0")
+                ),
+                "must not leak stale Content-Length from original 200 response, got {:?}",
+                resp.headers().get(header::CONTENT_LENGTH)
+            );
+            assert!(
+                resp.headers().get(header::CONTENT_TYPE).is_none(),
+                "must not leak original 200 Content-Type on 500 error response"
+            );
+            assert!(
+                resp.headers().get(header::CONTENT_ENCODING).is_none(),
+                "must not set Content-Encoding on 500 error response"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert!(body.is_empty());
+        });
+}

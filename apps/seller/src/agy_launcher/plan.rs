@@ -57,13 +57,27 @@ pub fn is_agy_builtin_gemini_model(model: &str) -> bool {
 /// Format a resolved model slug for Antigravity CLI (`agy`) `--settings` and `--model`.
 ///
 /// Built-in Gemini models stay unwrapped so `agy` keeps native effort/UI behavior; all other
-/// models (e.g. Claude on Antigravity, Gemini 2.5/3.0, custom CAT models) are wrapped as
-/// `gemini-api://modelcat/models/<model>`. Already-wrapped `gemini-api://` values are kept
-/// as-is to prevent double-wrapping.
+/// valid models (e.g. Claude on Antigravity, Gemini 2.5/3.0, custom CAT models) are wrapped as
+/// `gemini-api://modelcat/models/<model>`. Already-wrapped `gemini-api://modelcat/models/<model>`
+/// values are kept as-is to prevent double-wrapping. Empty, foreign-scheme, or unsafe slugs
+/// return an empty string.
 pub fn format_agy_cli_model_arg(model: &str) -> String {
     let trimmed = model.trim();
-    if trimmed.starts_with("gemini-api://") || is_agy_builtin_gemini_model(trimmed) {
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix(AGY_CUSTOM_MODEL_URI_PREFIX) {
+        return if validate_model_slug_segments(rest, false).is_ok() {
+            trimmed.to_owned()
+        } else {
+            String::new()
+        };
+    }
+    if is_agy_builtin_gemini_model(trimmed) {
         return trimmed.to_owned();
+    }
+    if validate_model_slug_segments(trimmed, false).is_err() {
+        return String::new();
     }
     format!("{AGY_CUSTOM_MODEL_URI_PREFIX}{trimmed}")
 }
@@ -80,7 +94,7 @@ fn validate_model_slug_segments(slug: &str, allow_colon: bool) -> Result<()> {
     }
     if slug
         .bytes()
-        .any(|b| matches!(b, b'?' | b'#' | b'\\') || (!allow_colon && b == b':'))
+        .any(|b| matches!(b, b'?' | b'#' | b'\\' | b'%') || (!allow_colon && b == b':'))
     {
         bail!("模型标识包含非法字符");
     }
@@ -405,7 +419,10 @@ pub(crate) fn build_launch_plan_with_options(
             validated.model.map(str::to_owned),
         )
     };
-    let cli_model = effective_model.as_deref().map(format_agy_cli_model_arg);
+    let cli_model = effective_model
+        .as_deref()
+        .map(format_agy_cli_model_arg)
+        .filter(|m| !m.is_empty());
 
     let settings = EphemeralAgySettings {
         model_provider: "gemini",

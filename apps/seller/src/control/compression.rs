@@ -72,14 +72,7 @@ pub(super) fn append_vary_accept_encoding(headers: &mut HeaderMap) {
     if already_covered {
         return;
     }
-    if let Some(existing) = headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
-        let merged = format!("{existing}, Accept-Encoding");
-        if let Ok(val) = HeaderValue::from_str(&merged) {
-            headers.insert(header::VARY, val);
-            return;
-        }
-    }
-    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
 }
 
 fn is_compressible_content_type(content_type: &str) -> bool {
@@ -156,7 +149,9 @@ pub(super) async fn gzip_control_middleware(req: Request<Body>, next: Next) -> R
 
     let (mut parts, body) = response.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, MAX_GZIP_BYTES).await else {
-        return Response::from_parts(parts, Body::empty());
+        let mut err_resp = Response::new(Body::empty());
+        *err_resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        return err_resp;
     };
     if let Some(compressed) = gzip_bytes(&bytes) {
         if compressed.len() < bytes.len() {
