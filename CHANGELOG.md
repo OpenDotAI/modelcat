@@ -1,5 +1,11 @@
 # ModelCat updates
 
+## 0.2.2-build.24 (2026-12-17)
+
+- **Antigravity 启动器非内置模型透传与思考变体路由修复**：为非 Antigravity 内置模型（如 `claude-opus-5-5-*`、`claude-sonnet-5-5-*`、`gemini-2.5-*` 等）自动启用 `gemini-api://modelcat/models/` URL 透传，修复 `thinkingBudget: -1` 变体路由问题，并拦截百分号编码模型名走私风险。
+- **SSH 弱网链路与首屏加载优化**：SSH 隧道默认开启压缩，服务端为静态资源与状态接口新增 HTTP gzip 压缩与 ETag/304 缓存校验，并将 SSH 远端首屏加载超时放宽至 30s 同时修复切页/重连竞态与自动恢复。
+- **Codex 0.177.1+ 自动启用 `--no-daemon`**：启动前自动探测本地 Codex 版本能力并按需追加 `--no-daemon`，消除 0.177.1+ 启动时的共享后台服务警告，同时完全兼容旧版 Codex。
+
 ## 0.2.2-build.23 (2026-12-17)
 
 - **模型来源归类精准化（`has_key`）**：携带 API Key 的 `127.0.0.1` 等回环地址网关保持归入「API Key」分类，无 Key 的本机推理服务（`lbe serve`、LM Studio、llama.cpp、vLLM、Ollama）继续归入「本地模型」。
