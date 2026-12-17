@@ -40,7 +40,10 @@ export function isDirectToolConn(conn: LauncherConnection | null | undefined, to
         return conn.protocol === 'antigravity' || conn.protocol === 'gemini_api_key';
     }
     if (tool === 'codex') {
-        return conn.source_kind === 'oauth_codex' || conn.protocol === 'responses';
+        return conn.source_kind === 'oauth_codex'
+            || conn.protocol === 'responses'
+            || conn.protocol === 'chat_completions'
+            || conn.protocol === 'ollama';
     }
     if (tool === 'claude') {
         return conn.source_kind === 'oauth_claude' || conn.protocol === 'messages';
@@ -53,13 +56,49 @@ export function catModelMatchesTool(model: LauncherModel | null | undefined, too
         ? model.wires.map(w => String(w || '').toLowerCase()).filter(Boolean)
         : (model?.wire ? [String(model.wire).toLowerCase()] : []);
     const expectedWire = tool === 'agy' ? 'gemini' : (tool === 'codex' ? 'responses' : 'messages');
-    if (wires.length > 0) return wires.includes(expectedWire);
+    if (wires.length > 0) {
+        if (wires.includes(expectedWire)) return true;
+        if (tool === 'codex' && wires.includes('chat_completions')) return true;
+        return false;
+    }
     const raw = String(model?.name || model?.invoke_model || '').toLowerCase();
     if (!raw) return false;
     if (tool === 'agy') return raw.includes('gemini');
     if (tool === 'codex') return /(^|\/)(gpt-|codex|o[134](-|$))/.test(raw);
     if (tool === 'claude') return raw.includes('claude');
     return false;
+}
+
+function modelWiresLower(model: LauncherModel | null | undefined): string[] {
+    return Array.isArray(model?.wires)
+        ? model.wires.map(w => String(w || '').toLowerCase()).filter(Boolean)
+        : (model?.wire ? [String(model.wire).toLowerCase()] : []);
+}
+
+function catCodexDedupKey(model: LauncherModel): string {
+    const lane = isCatSelfFree(model) ? 'free' : 'paid';
+    const ident = String(model.cli_model || model.invoke_model || model.name || '').trim();
+    return `${lane}:${ident}`;
+}
+
+function filterCatModelsForTool(models: LauncherModel[] | undefined, tool: ToolId): LauncherModel[] {
+    const list = Array.isArray(models) ? models : [];
+    const matching = list.filter(
+        model =>
+            catModelMatchesTool(model, tool)
+            && !isNonChatUtilityModel(String(model.invoke_model || model.name || ''))
+    );
+    if (tool !== 'codex') return matching;
+    const nativeResponsesKeys = new Set<string>();
+    for (const model of matching) {
+        if (isCatModelUsable(model) && modelWiresLower(model).includes('responses')) {
+            nativeResponsesKeys.add(catCodexDedupKey(model));
+        }
+    }
+    return matching.filter(model => {
+        if (modelWiresLower(model).includes('responses')) return true;
+        return !nativeResponsesKeys.has(catCodexDedupKey(model));
+    });
 }
 
 export function isCatModelUsable(model: LauncherModel | null | undefined): boolean {
@@ -210,11 +249,7 @@ export function computeToolStats(snapshot: LauncherSnapshot | null, tool: ToolId
     let catPaidCount = 0;
 
     for (const conn of catConns) {
-        const matching = (conn.models || []).filter(
-            model =>
-                catModelMatchesTool(model, tool)
-                && !isNonChatUtilityModel(String(model.invoke_model || model.name || ''))
-        );
+        const matching = filterCatModelsForTool(conn.models, tool);
         if (!matching.length) continue;
         catAllForTool.push(conn);
         if (conn.enabled === false) continue;
@@ -519,14 +554,8 @@ export function buildModelGroups(snapshot: LauncherSnapshot | null, tool: ToolId
     for (const conn of connections) {
         if (!isCatConn(conn) || conn.enabled === false) continue;
         const catHealthy = (conn.pool_health?.status || 'healthy') === 'healthy';
-        for (const model of conn.models || []) {
-            if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model)) continue;
-            if (
-                isNonChatUtilityModel(String(model.invoke_model || ''))
-                || isNonChatUtilityModel(String(model.name || ''))
-            ) {
-                continue;
-            }
+        for (const model of filterCatModelsForTool(conn.models, tool)) {
+            if (!isCatModelUsable(model)) continue;
             const legacyId = String(model.id || '').trim();
             const cliModel = String(model.cli_model || legacyId).trim();
             if (!cliModel) continue;

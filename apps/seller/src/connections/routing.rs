@@ -24,6 +24,88 @@ pub(crate) fn canonical_cat_route_exists(canonical_id: &str) -> bool {
     })
 }
 
+fn is_responses_bridged_wire(wire: &str, expected_wire: &str) -> bool {
+    expected_wire == "responses" && wire == "chat_completions"
+}
+
+fn pick_best_alias_target<'a>(
+    targets: &'a [ReadableAliasTarget],
+    expected_wire: Option<&str>,
+) -> Option<&'a ReadableAliasTarget> {
+    if targets.len() == 1 {
+        return targets.first();
+    }
+    if let Some(wire) = expected_wire {
+        if let Some(hit) = targets.iter().find(|t| t.enabled && t.wire == wire) {
+            return Some(hit);
+        }
+        if wire == "responses" {
+            if let Some(hit) = targets
+                .iter()
+                .find(|t| t.enabled && is_responses_bridged_wire(&t.wire, wire))
+            {
+                return Some(hit);
+            }
+        }
+        if let Some(hit) = targets.iter().find(|t| t.wire == wire) {
+            return Some(hit);
+        }
+        if wire == "responses" {
+            if let Some(hit) = targets
+                .iter()
+                .find(|t| is_responses_bridged_wire(&t.wire, wire))
+            {
+                return Some(hit);
+            }
+        }
+    }
+    targets
+        .iter()
+        .find(|t| t.enabled)
+        .or_else(|| targets.first())
+}
+
+/// Returns the readable alias for `canonical_id` when that alias resolves back to `canonical_id`
+/// for a launcher wire (preferring native `responses`, with `chat_completions` bridge fallback
+/// when no native `responses` route owns the same alias).
+pub(crate) fn readable_alias_for_launcher(
+    canonical_id: &str,
+    expected_wire: &str,
+) -> Option<String> {
+    if expected_wire != "responses" {
+        return super::aliases::readable_alias_for_id_and_wire(canonical_id, expected_wire);
+    }
+    let entries = saved().ok()?;
+    let aliases = compute_readable_aliases(&entries);
+    let alias = aliases.alias_for_id(canonical_id)?;
+    let targets = aliases.by_alias.get(alias)?;
+    if pick_best_alias_target(targets, Some(expected_wire))
+        .map(|t| t.canonical_id.as_str())
+        == Some(canonical_id)
+    {
+        Some(alias.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Resolve a readable alias (`my/...`, `cat/...`, `pin/...`) for an incoming `/v1/...` HTTP path,
+/// preferring native wire matches first and falling back to bridged `chat_completions` on
+/// `/v1/responses` when no native `responses` route owns the alias.
+pub(crate) fn resolve_readable_alias_for_v1_path(alias: &str, path: &str) -> Option<String> {
+    if path != "/v1/responses" {
+        return super::aliases::resolve_readable_alias_for_path(alias, path);
+    }
+    let trimmed = alias.trim();
+    if trimmed.is_empty() || !is_readable_alias_prefix(trimmed) {
+        return None;
+    }
+    let entries = saved().ok()?;
+    let aliases = compute_readable_aliases(&entries);
+    let targets = aliases.by_alias.get(trimmed)?;
+    pick_best_alias_target(targets, wire_for_http_path(path)).map(|t| t.canonical_id.clone())
+}
+
 /// Resolve a launcher model selection (`connection/<id>/<hash>` or readable alias) against
 /// saved connections into its exact `(RouteScope, bare_model)` pair.
 ///
@@ -42,7 +124,11 @@ pub(crate) fn resolve_launcher_scope_and_model(
 
     let (alias_key, target_canonical) = if is_model_id(trimmed) {
         let alias = aliases.alias_for_id(trimmed)?;
-        if aliases.resolve(alias, Some(expected_wire)) != Some(trimmed) {
+        let targets = aliases.by_alias.get(alias)?;
+        if pick_best_alias_target(targets, Some(expected_wire))
+            .map(|t| t.canonical_id.as_str())
+            != Some(trimmed)
+        {
             return None;
         }
         (alias, Some(trimmed))
@@ -55,15 +141,8 @@ pub(crate) fn resolve_launcher_scope_and_model(
     let targets = aliases.by_alias.get(alias_key)?;
     let chosen = if let Some(cid) = target_canonical {
         targets.iter().find(|t| t.canonical_id == cid)
-    } else if targets.len() == 1 {
-        targets.first()
     } else {
-        targets
-            .iter()
-            .find(|t| t.enabled && t.wire == expected_wire)
-            .or_else(|| targets.iter().find(|t| t.wire == expected_wire))
-            .or_else(|| targets.iter().find(|t| t.enabled))
-            .or_else(|| targets.first())
+        pick_best_alias_target(targets, Some(expected_wire))
     }?;
 
     Some((chosen.scope.clone(), chosen.bare_model.clone()))
@@ -124,8 +203,24 @@ pub(crate) fn resolve_scoped_model(
             if let Some(hit) = matches.iter().find(|t| t.enabled && t.wire == wire) {
                 return Some(hit.canonical_id.clone());
             }
+            if wire == "responses" {
+                if let Some(hit) = matches
+                    .iter()
+                    .find(|t| t.enabled && is_responses_bridged_wire(&t.wire, wire))
+                {
+                    return Some(hit.canonical_id.clone());
+                }
+            }
             if let Some(hit) = matches.iter().find(|t| t.wire == wire) {
                 return Some(hit.canonical_id.clone());
+            }
+            if wire == "responses" {
+                if let Some(hit) = matches
+                    .iter()
+                    .find(|t| is_responses_bridged_wire(&t.wire, wire))
+                {
+                    return Some(hit.canonical_id.clone());
+                }
             }
         }
         if let Some(hit) = matches.iter().find(|t| t.enabled) {
@@ -193,6 +288,8 @@ pub(super) fn local_conn_matches_v1_path(conn: &Connection, path: &str) -> bool 
         && conn.protocol != Protocol::CatPlatform
         && !conn.protocol.is_gemini_family()
         && (conn.protocol.resource() == wanted_suffix
+            || (matches!(conn.protocol, Protocol::ChatCompletions | Protocol::Ollama)
+                && wanted_suffix == "responses")
             || (conn.protocol == Protocol::Ollama && wanted_suffix == "messages")
             || (matches!(conn.protocol, Protocol::Messages | Protocol::Ollama)
                 && wanted_suffix == "messages/count_tokens"))
@@ -261,10 +358,31 @@ pub(crate) fn resolve_auto_v1_route(bare_model: &str, path: &str) -> Result<Opti
     let Some(wire) = wire_for_http_path(path) else {
         return Ok(None);
     };
-    if let Some(id) = find_enabled_cat_lane_model(&entries, bare, wire, CatModelSource::SelfFree) {
+    if let Some(id) = find_enabled_cat_lane_model(&entries, bare, wire, CatModelSource::SelfFree)
+        .or_else(|| {
+            (wire == "responses").then(|| {
+                find_enabled_cat_lane_model(
+                    &entries,
+                    bare,
+                    "chat_completions",
+                    CatModelSource::SelfFree,
+                )
+            })?
+        })
+    {
         return Ok(Some(AutoV1Target::CatSelfFree(id)));
     }
     if let Some(id) = find_enabled_cat_lane_model(&entries, bare, wire, CatModelSource::MarketPaid)
+        .or_else(|| {
+            (wire == "responses").then(|| {
+                find_enabled_cat_lane_model(
+                    &entries,
+                    bare,
+                    "chat_completions",
+                    CatModelSource::MarketPaid,
+                )
+            })?
+        })
     {
         return Ok(Some(AutoV1Target::CatMarketPaid(id)));
     }

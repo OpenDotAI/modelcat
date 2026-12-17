@@ -645,7 +645,7 @@ export function registerDrawerForm(ctx: ConnectionsContext): void {
           ? 'antigravity'
           : claudeOauth
             ? 'messages'
-            : authSelect.value === 'gemini_api_key'
+            : authSelect.value === 'gemini_api_key' && state.drawerCategory !== 'custom'
               ? 'gemini_api_key'
               : protocolSelect.value;
       const initialLabel = submit.textContent;

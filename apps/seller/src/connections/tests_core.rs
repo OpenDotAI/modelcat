@@ -647,3 +647,314 @@ fn codex_forward_falls_back_to_http_when_ws_rejected_426() {
     });
 }
 
+#[test]
+fn connection_view_exposes_has_key_without_leaking_secret() {
+    let make_conn = |id: &str, base: &str, protocol: Protocol, key: &str| Connection {
+        id: id.into(),
+        label: id.into(),
+        base: base.into(),
+        protocol,
+        models: vec!["demo-model".into()],
+        key: key.into(),
+        oauth: None,
+        antigravity: None,
+        claude_oauth: None,
+        network_policy: AccountNetworkPolicy::default(),
+        enabled: true,
+        private_bridge_enabled: false,
+        cat_models: vec![],
+        cat_key_mode: CatKeyMode::Global,
+    };
+
+    let secret = "sk-super-secret-agent-plan";
+    let keyed_loopback = make_conn(
+        "agent-plan",
+        "http://127.0.0.1:18322/v1/",
+        Protocol::ChatCompletions,
+        secret,
+    );
+    let keyless_loopback = make_conn(
+        "linbo-edge",
+        "http://127.0.0.1:8000/v1/",
+        Protocol::ChatCompletions,
+        "",
+    );
+    let ollama = make_conn("local-ollama", "http://127.0.0.1:11434", Protocol::Ollama, "");
+
+    let keyed_view = keyed_loopback
+        .view_with_context_origin_and_aliases(None, None, None, None, None, None, 0);
+    assert_eq!(keyed_view["has_key"], json!(true));
+    assert!(keyed_view.get("key").is_none());
+    assert!(
+        !keyed_view.to_string().contains(secret),
+        "connection view must never expose raw API keys"
+    );
+
+    let keyless_view = keyless_loopback
+        .view_with_context_origin_and_aliases(None, None, None, None, None, None, 0);
+    assert_eq!(keyless_view["has_key"], json!(false));
+
+    let ollama_view =
+        ollama.view_with_context_origin_and_aliases(None, None, None, None, None, None, 0);
+    assert_eq!(ollama_view["has_key"], json!(false));
+}
+
+#[test]
+fn tested_connection_preserves_key_on_protocol_switch_for_same_base() {
+    crate::testenv::with_temp_data_dir("preserve-key-protocol-switch", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let expected_key = "sk-loopback-agent-plan";
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1/", listener.local_addr().unwrap());
+            let router = Router::new().route(
+                "/v1/models",
+                get(move |headers: axum::http::HeaderMap| async move {
+                    let bearer_ok = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        == Some(&format!("Bearer {expected_key}"));
+                    let anthropic_ok = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(expected_key);
+                    if bearer_ok || anthropic_ok {
+                        Json(json!({"data":[{"id":"gpt-5.4"}]})).into_response()
+                    } else {
+                        StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let app = App::open_for_mode(true).await.unwrap();
+
+            // 1. Loopback API-key gateway: ChatCompletions -> Responses -> Messages with empty key input.
+            let created = save_connection(
+                &app,
+                None,
+                ConnectionInput {
+                    label: "Agent plan".into(),
+                    base: base.clone(),
+                    protocol: Protocol::ChatCompletions,
+                    key: expected_key.into(),
+                    network_policy: None,
+                    cat_relay_key: None,
+                    enabled: None,
+                    cat_key_mode: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(created.key, expected_key);
+
+            let (switched_responses, _, _) = lifecycle::tested_connection(
+                &app,
+                Some(created.id.clone()),
+                ConnectionInput {
+                    label: "Agent plan".into(),
+                    base: base.clone(),
+                    protocol: Protocol::Responses,
+                    key: String::new(),
+                    network_policy: None,
+                    cat_relay_key: None,
+                    enabled: Some(true),
+                    cat_key_mode: None,
+                },
+            )
+            .await
+            .expect("switching ChatCompletions -> Responses on same loopback base should reuse saved key");
+            assert_eq!(switched_responses.protocol, Protocol::Responses);
+            assert_eq!(switched_responses.key, expected_key);
+
+            let (switched_messages, _, _) = lifecycle::tested_connection(
+                &app,
+                Some(created.id.clone()),
+                ConnectionInput {
+                    label: "Agent plan".into(),
+                    base: base.clone(),
+                    protocol: Protocol::Messages,
+                    key: String::new(),
+                    network_policy: None,
+                    cat_relay_key: None,
+                    enabled: Some(true),
+                    cat_key_mode: None,
+                },
+            )
+            .await
+            .expect("switching ChatCompletions -> Messages on same loopback base should reuse saved key");
+            assert_eq!(switched_messages.protocol, Protocol::Messages);
+            assert_eq!(switched_messages.key, expected_key);
+
+            // 2. Remote HTTPS connection: switching ChatCompletions -> Responses on the same base
+            // reuses old.key and passes API key validation (fails only later on dead local proxy).
+            let dead_proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead_proxy_addr = dead_proxy.local_addr().unwrap();
+            drop(dead_proxy);
+
+            let remote_conn = Connection {
+                id: "remote-https-1".into(),
+                label: "Remote API".into(),
+                base: "https://api.example.com/v1/".into(),
+                protocol: Protocol::ChatCompletions,
+                models: vec!["gpt-4o".into()],
+                key: "sk-remote-secret".into(),
+                oauth: None,
+                antigravity: None,
+                claude_oauth: None,
+                network_policy: AccountNetworkPolicy {
+                    mode: EgressMode::DedicatedProxy {
+                        proxy_url: format!("http://{dead_proxy_addr}"),
+                    },
+                    strict_egress_lock: false,
+                    ip_probe_url: None,
+                },
+                enabled: true,
+                private_bridge_enabled: false,
+                cat_models: vec![],
+                cat_key_mode: CatKeyMode::Global,
+            };
+            persist(&[created, remote_conn]).unwrap();
+
+            let remote_err = lifecycle::tested_connection(
+                &app,
+                Some("remote-https-1".into()),
+                ConnectionInput {
+                    label: "Remote API".into(),
+                    base: "https://api.example.com/v1/".into(),
+                    protocol: Protocol::Responses,
+                    key: String::new(),
+                    network_policy: None,
+                    cat_relay_key: None,
+                    enabled: Some(true),
+                    cat_key_mode: None,
+                },
+            )
+            .await
+            .err()
+            .expect("dead proxy should prevent network discovery");
+            assert!(
+                !remote_err.to_string().contains("请输入有效的 API Key"),
+                "same-base HTTPS protocol switch must reuse saved API key instead of failing key validation, got: {remote_err}"
+            );
+
+            server.abort();
+        });
+    });
+}
+
+#[test]
+fn tested_connection_does_not_reuse_key_when_base_changes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    crate::testenv::with_temp_data_dir("no-key-reuse-different-base", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = App::open_for_mode(true).await.unwrap();
+
+            // 1. Remote host change must reject empty key (SSRF / key-exfiltration boundary).
+            let remote_conn = Connection {
+                id: "remote-host-1".into(),
+                label: "Remote Host".into(),
+                base: "https://api.example.com/v1/".into(),
+                protocol: Protocol::ChatCompletions,
+                models: vec!["gpt-4o".into()],
+                key: "sk-do-not-leak".into(),
+                oauth: None,
+                antigravity: None,
+                claude_oauth: None,
+                network_policy: AccountNetworkPolicy::default(),
+                enabled: true,
+                private_bridge_enabled: false,
+                cat_models: vec![],
+                cat_key_mode: CatKeyMode::Global,
+            };
+
+            // 2. Loopback port change must not leak old.key to a different local service.
+            let leaked_auth = Arc::new(AtomicBool::new(false));
+            let leaked_auth_srv = Arc::clone(&leaked_auth);
+            let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_b = format!("http://{}/v1/", listener_b.local_addr().unwrap());
+            let router_b = Router::new().route(
+                "/v1/models",
+                get(move |headers: axum::http::HeaderMap| {
+                    let leaked_auth_srv = Arc::clone(&leaked_auth_srv);
+                    async move {
+                        if headers.contains_key(header::AUTHORIZATION)
+                            || headers.contains_key("x-api-key")
+                        {
+                            leaked_auth_srv.store(true, Ordering::SeqCst);
+                        }
+                        Json(json!({"data":[{"id":"local-b"}]})).into_response()
+                    }
+                }),
+            );
+            let server_b =
+                tokio::spawn(async move { axum::serve(listener_b, router_b).await.unwrap() });
+
+            let loopback_a = Connection {
+                id: "loopback-a".into(),
+                label: "Loopback A".into(),
+                base: "http://127.0.0.1:18322/v1/".into(),
+                protocol: Protocol::ChatCompletions,
+                models: vec!["local-a".into()],
+                key: "sk-secret-a".into(),
+                oauth: None,
+                antigravity: None,
+                claude_oauth: None,
+                network_policy: AccountNetworkPolicy::default(),
+                enabled: true,
+                private_bridge_enabled: false,
+                cat_models: vec![],
+                cat_key_mode: CatKeyMode::Global,
+            };
+            persist(&[remote_conn, loopback_a]).unwrap();
+
+            let err = lifecycle::tested_connection(
+                &app,
+                Some("remote-host-1".into()),
+                ConnectionInput {
+                    label: "Remote Host".into(),
+                    base: "https://other.example.com/v1/".into(),
+                    protocol: Protocol::Responses,
+                    key: String::new(),
+                    network_policy: None,
+                    cat_relay_key: None,
+                    enabled: Some(true),
+                    cat_key_mode: None,
+                },
+            )
+            .await
+            .err()
+            .expect("changing remote host with empty key must be rejected");
+            assert!(
+                err.to_string().contains("请输入有效的 API Key"),
+                "expected API key rejection on host change, got: {err}"
+            );
+
+            let (moved_loopback, _, _) = lifecycle::tested_connection(
+                &app,
+                Some("loopback-a".into()),
+                ConnectionInput {
+                    label: "Loopback B".into(),
+                    base: base_b,
+                    protocol: Protocol::Responses,
+                    key: String::new(),
+                    network_policy: None,
+                    cat_relay_key: None,
+                    enabled: Some(true),
+                    cat_key_mode: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                moved_loopback.key.is_empty(),
+                "changing loopback port with empty key must not carry over prior secret"
+            );
+            assert!(
+                !leaked_auth.load(Ordering::SeqCst),
+                "prior API key must never be sent to the new loopback endpoint"
+            );
+
+            server_b.abort();
+        });
+    });
+}
+

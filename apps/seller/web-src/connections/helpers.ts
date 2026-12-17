@@ -162,6 +162,7 @@ export function isLocalModelConnection(c: ExtendedConnectionItem | null | undefi
   if (c.protocol === 'ollama') return true;
   if (isCatPlatform(c)) return false;
   if (isAntigravity(c) || isCodexOauth(c) || isClaudeOauth(c)) return false;
+  if (c.has_key) return false;
   return isLoopbackBaseUrl(c.base);
 }
 

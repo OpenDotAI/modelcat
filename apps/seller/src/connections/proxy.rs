@@ -2,7 +2,8 @@ use super::aliases::{is_model_id, resolve, resolve_cat_model, resolve_readable_a
 use super::claude;
 use super::codex;
 use super::forward::{
-    apply_anthropic_headers, failure, forward, forward_cat_platform, trace_response,
+    apply_anthropic_headers, failure, forward, forward_cat_platform, forward_with_bridge,
+    trace_response,
 };
 use super::storage::saved;
 use super::types::{Connection, Protocol};
@@ -138,17 +139,37 @@ pub(crate) async fn proxy(
                 return forward_cat_platform(app, connection, cat_model, path, headers, body, None)
                     .await;
             }
-            let resource = match path.strip_prefix("/v1/") {
-                Some("messages") if connection.protocol == Protocol::Ollama => "messages",
+            let (resource, bridge_responses) = match path.strip_prefix("/v1/") {
+                Some("responses")
+                    if matches!(
+                        connection.protocol,
+                        Protocol::ChatCompletions | Protocol::Ollama
+                    ) =>
+                {
+                    ("chat/completions", true)
+                }
+                Some("messages") if connection.protocol == Protocol::Ollama => ("messages", false),
                 Some("messages/count_tokens")
                     if matches!(connection.protocol, Protocol::Messages | Protocol::Ollama) =>
                 {
-                    "messages/count_tokens"
+                    ("messages/count_tokens", false)
                 }
-                Some(path) if path == connection.protocol.resource() => connection.protocol.resource(),
+                Some(path) if path == connection.protocol.resource() => {
+                    (connection.protocol.resource(), false)
+                }
                 _ => return failure(StatusCode::BAD_REQUEST, "请求接口与模型来源协议不匹配"),
             };
-            forward(app, connection, model, resource, headers, body, None).await
+            forward_with_bridge(
+                app,
+                connection,
+                model,
+                resource,
+                headers,
+                body,
+                None,
+                bridge_responses,
+            )
+            .await
         }
         Err(error) => failure(StatusCode::NOT_FOUND, error),
     }
@@ -239,8 +260,8 @@ pub(crate) async fn proxy_pooled(
         Err(err) => return failure(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
     let wanted_suffix = path.strip_prefix("/v1/").unwrap_or("");
-    let matching: Vec<Connection> = entries
-        .into_iter()
+    let native_matching: Vec<Connection> = entries
+        .iter()
         .filter(|c| {
             c.enabled
                 && c.protocol != Protocol::CatPlatform
@@ -251,10 +272,41 @@ pub(crate) async fn proxy_pooled(
                     || (matches!(c.protocol, Protocol::Messages | Protocol::Ollama)
                         && wanted_suffix == "messages/count_tokens"))
         })
+        .cloned()
         .collect();
+    let (matching, bridge_responses) =
+        if !native_matching.is_empty() || wanted_suffix != "responses" {
+            (native_matching, false)
+        } else {
+            let bridged: Vec<Connection> = entries
+                .into_iter()
+                .filter(|c| {
+                    c.enabled
+                        && matches!(c.protocol, Protocol::ChatCompletions | Protocol::Ollama)
+                        && c.models.iter().any(|m| m.trim() == model)
+                })
+                .collect();
+            (bridged, true)
+        };
     if matching.is_empty() {
         return failure(StatusCode::NOT_FOUND, "未找到支持该模型与协议的可用来源");
     }
+
+    let requested_model = body["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(model)
+        .to_owned();
+    let bridged_req = if bridge_responses {
+        let raw = serde_json::to_vec(&body).unwrap_or_default();
+        match super::responses_bridge::translate_responses_request_to_chat(&raw, model) {
+            Ok(pair) => Some(pair),
+            Err(err) => return failure(StatusCode::BAD_REQUEST, format!("请求转换失败：{err}")),
+        }
+    } else {
+        None
+    };
 
     let mut conn_map: HashMap<String, Connection> = HashMap::with_capacity(matching.len());
     let mut candidates: Vec<PoolCandidate> = Vec::with_capacity(matching.len());
@@ -316,8 +368,12 @@ pub(crate) async fn proxy_pooled(
         let oauth = connection.is_codex_oauth();
         let claude_oauth = connection.is_claude_oauth();
         let mut req_body = body.clone();
-        let buffer = oauth && req_body["stream"] != true;
-        let is_stream = !buffer && (oauth || req_body["stream"] == true);
+        let buffer = !bridge_responses && oauth && req_body["stream"] != true;
+        let is_stream = if let Some((_, stream)) = &bridged_req {
+            *stream
+        } else {
+            !buffer && (oauth || req_body["stream"] == true)
+        };
 
         // Refresh Claude OAuth credentials BEFORE resolving proxy / HTTP client / canary so a
         // concurrently edited network_policy or base URL is always honored on the outbound call.
@@ -529,8 +585,12 @@ pub(crate) async fn proxy_pooled(
             }
         }
 
-        req_body["model"] = json!(model);
-        let payload_bytes = req_body.to_string().into_bytes();
+        let payload_bytes = if let Some((ref bytes, _)) = bridged_req {
+            bytes.clone()
+        } else {
+            req_body["model"] = json!(model);
+            req_body.to_string().into_bytes()
+        };
         let bytes_out = payload_bytes.len() as u64;
 
         let is_count_tokens = resource == "messages/count_tokens";
@@ -878,7 +938,16 @@ pub(crate) async fn proxy_pooled(
             ..Default::default()
         };
         let conn_id_for_sse = connection.id;
+        let bridged_model = requested_model.clone();
         return trace_response(app.clone(), record, None, async move {
+            if bridge_responses {
+                return super::responses_bridge::bridge_chat_upstream_response(
+                    upstream,
+                    &bridged_model,
+                    is_stream,
+                )
+                .await;
+            }
             if buffer {
                 let mut bytes = Vec::new();
                 let mut stream = upstream.bytes_stream();

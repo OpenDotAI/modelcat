@@ -351,6 +351,7 @@ impl Connection {
             "protocol": self.protocol,
             "wire": self.protocol.wire(),
             "oauth": self.oauth.is_some() || self.antigravity.is_some() || self.claude_oauth.is_some(),
+            "has_key": !self.key.is_empty(),
             "offer_provider": self.offer_provider(),
             "source_kind": source_kind.as_str(),
             "upstream_origin": upstream_origin,

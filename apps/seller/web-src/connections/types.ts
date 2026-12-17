@@ -116,6 +116,7 @@ export interface ExtendedConnectionModel extends ConnectionModel {
 
 export interface ExtendedConnectionItem extends ConnectionItem {
   oauth?: boolean;
+  has_key?: boolean;
   source_kind?: string;
   plan?: string;
   cat_key_masked?: string;

@@ -7,6 +7,10 @@ import {
   OFFICIAL_API_DEFAULT_LABELS,
   OFFICIAL_API_PRESETS,
   byId,
+  isAntigravity,
+  isCatPlatform,
+  isClaudeOauth,
+  isCodexOauth,
   isLoopbackBaseUrl,
   isOfficialApiProvider,
   matchOfficialApiPreset,
@@ -158,7 +162,9 @@ export function registerProtocolForm(ctx: ConnectionsContext): void {
     const geminiKey =
       !catPlatform &&
       !local &&
-      (authSelect.value === 'gemini_api_key' || protocolSelect.value === 'gemini_api_key');
+      (state.drawerCategory === 'custom'
+        ? protocolSelect.value === 'gemini_api_key'
+        : authSelect.value === 'gemini_api_key' || protocolSelect.value === 'gemini_api_key');
     const codexOauth = !catPlatform && !local && authSelect.value === 'oauth';
     const claudeOauth = !catPlatform && !local && authSelect.value === 'claude_oauth';
     const customKey =
@@ -296,13 +302,22 @@ export function registerProtocolForm(ctx: ConnectionsContext): void {
         '例如 http://127.0.0.1:8000/v1（支持 lbe serve / LM Studio / llama.cpp / vLLM / MLX 等本机服务）';
     else baseNote.textContent = '只填主机地址将自动补齐 /v1';
 
+    const originalHasReusableKey =
+      Boolean(original) &&
+      original?.has_key !== false &&
+      original?.protocol !== 'ollama' &&
+      !isCatPlatform(original) &&
+      !isAntigravity(original) &&
+      !isCodexOauth(original) &&
+      !isClaudeOauth(original);
+
     const keyFieldLabel = requireById('connection-key-label').querySelector<HTMLLabelElement>(
       'label'
     );
     if (keyFieldLabel) {
       const nextKeyLabel = catPlatform
         ? 'CAT API Key'
-        : isLoopback
+        : isLoopback && !originalHasReusableKey
           ? 'API Key（可选）'
           : 'API Key';
       if (keyFieldLabel.textContent?.trim() !== nextKeyLabel) {
@@ -362,26 +377,28 @@ export function registerProtocolForm(ctx: ConnectionsContext): void {
     submitConnection.disabled =
       busyOAuth || state.savingConnection || globalCatMissingKey || agySecretBlocked;
 
+    const stripTrailingSlash = (value: string): string => value.replace(/\/+$/, '');
     const normalizedBase = baseInput.value.trim();
+    const normalizedBaseTrimmed = stripTrailingSlash(normalizedBase);
+    const originalBaseTrimmed = stripTrailingSlash(String(original?.base || ''));
+    const sameBase = Boolean(originalBaseTrimmed) && normalizedBaseTrimmed === originalBaseTrimmed;
     const sameGeminiBase =
       geminiKey &&
-      (!normalizedBase ||
-        normalizedBase === original?.base ||
-        (!original?.base && normalizedBase === OFFICIAL_API_PRESETS.gemini.base));
+      (!normalizedBase
+        ? !originalBaseTrimmed || originalBaseTrimmed === OFFICIAL_API_PRESETS.gemini.base
+        : sameBase ||
+          (!originalBaseTrimmed && normalizedBaseTrimmed === OFFICIAL_API_PRESETS.gemini.base));
     const defaultCatBase = state.catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
-    const effectiveCatBase = (normalizedBase || defaultCatBase).replace(/\/+$/, '');
-    const originalCatBase = String(original?.base || '').replace(/\/+$/, '');
+    const effectiveCatBase = stripTrailingSlash(normalizedBase || defaultCatBase);
     const canReuseCatKey =
       catPlatform &&
       state.drawerCatKeyMode === 'override' &&
       Boolean(original?.has_cat_key) &&
       original?.cat_key_mode === 'override' &&
-      effectiveCatBase === originalCatBase;
+      effectiveCatBase === originalBaseTrimmed;
     const canReuse = catPlatform
       ? canReuseCatKey
-      : Boolean(original) &&
-        original?.protocol === protocolSelect.value &&
-        (sameGeminiBase || original?.base === normalizedBase);
+      : originalHasReusableKey && (sameGeminiBase || sameBase);
     const keyOptionalForLoopback = isOllamaProto || isLoopback;
     keyInput.required = !hideKey && !canReuse && !keyOptionalForLoopback;
     keyInput.placeholder = canReuseCatKey
@@ -431,6 +448,9 @@ export function registerProtocolForm(ctx: ConnectionsContext): void {
   }
 
   protocolSelect.onchange = () => {
+    if (state.drawerCategory === 'custom') {
+      authSelect.value = protocolSelect.value === 'gemini_api_key' ? 'gemini_api_key' : 'key';
+    }
     if (state.drawerCategory === 'ollama' && !state.editing) {
       const curBase = baseInput.value.trim();
       if (protocolSelect.value === 'ollama' && !curBase) {

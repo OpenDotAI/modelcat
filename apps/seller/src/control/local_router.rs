@@ -410,7 +410,7 @@ async fn local_proxy_with_scope_and_trace(
         }
         return connections::proxy(app, id, uri.path(), Some(&headers), request).await;
     }
-    if let Some(id) = connections::resolve_readable_alias_for_path(model, uri.path()) {
+    if let Some(id) = connections::resolve_readable_alias_for_v1_path(model, uri.path()) {
         return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
     }
     if uri.path() == "/v1/chat/completions" {
