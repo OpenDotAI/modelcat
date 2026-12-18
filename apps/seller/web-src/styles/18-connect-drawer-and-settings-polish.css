@@ -532,6 +532,10 @@
     padding-top: 12px;
     border-top: 1px solid var(--divider);
 }
+#host-general-panel > .settings-row + .settings-row,
+#host-general-panel > #appearance-error + .settings-row {
+    margin-top: 14px;
+}
 .settings-row-label {
     font-size: 13.5px;
     font-weight: 560;

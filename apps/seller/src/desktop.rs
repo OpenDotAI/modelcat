@@ -1,4 +1,5 @@
 mod host_commands;
+mod menu_bar;
 mod platform_ui;
 mod workspace_commands;
 
@@ -82,16 +83,33 @@ fn emit_main_window_visibility(app: &tauri::AppHandle, visible: bool, focused: b
     }
 }
 
-fn hide_or_close_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
-    #[cfg(target_os = "macos")]
-    {
-        emit_main_window_visibility(app, false, false);
-        let _ = window.hide();
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = window;
-        handle_desktop_quit(app);
+fn hide_or_close_main_window(app: &tauri::AppHandle) {
+    let keep_in_menu_bar = app
+        .state::<Arc<menu_bar::MenuBarState>>()
+        .keep_in_menu_bar();
+    match menu_bar::close_action(keep_in_menu_bar, cfg!(target_os = "macos")) {
+        menu_bar::CloseAction::HideAccessory => {
+            let app_handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                emit_main_window_visibility(&app_handle, false, false);
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                menu_bar::enter_background(&app_handle);
+            });
+        }
+        menu_bar::CloseAction::HideKeepDock => {
+            let app_handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                emit_main_window_visibility(&app_handle, false, false);
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            });
+        }
+        menu_bar::CloseAction::Quit => {
+            handle_desktop_quit(app);
+        }
     }
 }
 
@@ -109,7 +127,7 @@ fn handle_desktop_close(app: &tauri::AppHandle) {
         if window.url().is_ok_and(|url| url.scheme() == "tauri") {
             let _ = window.eval("window.modelcatHandleCloseShortcut?.()");
         } else {
-            hide_or_close_main_window(app, &window);
+            hide_or_close_main_window(app);
         }
     }
 }
@@ -120,7 +138,7 @@ fn hide_main_window(app: tauri::AppHandle, window: tauri::WebviewWindow) {
         let _ = window.close();
         return;
     }
-    hide_or_close_main_window(&app, &window);
+    hide_or_close_main_window(&app);
 }
 
 fn is_predefined_close_window(kind: &MenuItemKind<tauri::Wry>) -> bool {
@@ -141,16 +159,23 @@ fn is_predefined_separator(kind: &MenuItemKind<tauri::Wry>) -> bool {
     )
 }
 
-fn show_main_window(app: &tauri::AppHandle) {
+pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     if app.state::<Arc<LocalHostState>>().is_exiting() {
         return;
     }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        emit_main_window_visibility(app, true, true);
-    }
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if app_handle.state::<Arc<LocalHostState>>().is_exiting() {
+            return;
+        }
+        menu_bar::restore_foreground(&app_handle);
+        if let Some(window) = app_handle.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            emit_main_window_visibility(&app_handle, true, true);
+        }
+    });
 }
 
 fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
@@ -276,16 +301,19 @@ pub fn run() -> Result<()> {
     let ssh_tunnel = Arc::new(SshTunnelManager::default());
     let updater = Arc::new(channel_node::updater::UpdaterState::new());
     let window_visibility = Arc::new(MainWindowVisibility::default());
+    let menu_bar_state = Arc::new(menu_bar::MenuBarState::default());
     let result = tauri::Builder::default()
         .manage(state)
         .manage(local_host)
         .manage(ssh_tunnel)
         .manage(updater)
         .manage(window_visibility)
+        .manage(menu_bar_state)
         .manage(crate::codex_login::CodexLogin::default())
         .manage(crate::codex_login::AuthorizationWindows::default())
         .invoke_handler(tauri::generate_handler![
             platform_ui::desktop_appearance,
+            menu_bar::desktop_menu_bar,
             hide_main_window,
             host_commands::host_target_get,
             host_commands::host_target_set,
@@ -403,6 +431,14 @@ pub fn run() -> Result<()> {
             Ok(menu)
         })
         .on_menu_event(|app, event| {
+            if event.id() == menu_bar::MENU_BAR_OPEN_ID {
+                show_main_window(app);
+                return;
+            }
+            if event.id() == menu_bar::MENU_BAR_QUIT_ID {
+                handle_desktop_quit(app);
+                return;
+            }
             if event.id() == "desktop-close" {
                 handle_desktop_close(app);
                 return;
@@ -436,10 +472,7 @@ pub fn run() -> Result<()> {
                             .unwrap();
                     let _ = window.navigate(url);
                 }
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-                emit_main_window_visibility(app, true, true);
+                show_main_window(app);
             }
         })
         .setup(|app| {
@@ -474,6 +507,7 @@ pub fn run() -> Result<()> {
 
             let appearance = saved_appearance(app.handle()).unwrap_or_default();
             app.set_theme(appearance.theme());
+            menu_bar::configure(app.handle());
             let nav_host = local_host.clone();
             let nav_ssh = ssh_tunnel.clone();
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("vm.html".into()))
@@ -525,15 +559,7 @@ pub fn run() -> Result<()> {
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                #[cfg(target_os = "macos")]
-                {
-                    emit_main_window_visibility(window.app_handle(), false, false);
-                    let _ = window.hide();
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    handle_desktop_quit(window.app_handle());
-                }
+                hide_or_close_main_window(window.app_handle());
             }
             if let tauri::WindowEvent::Focused(focused) = event {
                 let visible = window.is_visible().unwrap_or(true)

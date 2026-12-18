@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="16 11 221 221">
+  <!--
+    macOS menu bar template icon, derived from web/modelcat.svg.
+    Pure black + alpha (AppKit tints it for light/dark menu bars); the face
+    details are cut out of the silhouette so the cat stays readable at 18pt.
+    Rendered to menubar-template@2x.png (36x36) — see the PR / README note.
+  -->
+  <defs>
+    <mask id="face" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <rect x="0" y="0" width="256" height="256" fill="#fff"/>
+      <path fill="#000" d="M122 52 137 61 124 70Z M190 55 200 45 202 62Z"/>
+      <path fill="#000"
+            d="M165 115C165 107 175 101 186 102
+               C196 102 205 107 204 114
+               C203 121 195 125 184 125
+               C174 125 166 122 165 115Z"/>
+      <path d="M155 94Q160 86 168 91M193 86Q199 80 206 85"
+            fill="none" stroke="#000" stroke-width="9" stroke-linecap="round"/>
+    </mask>
+  </defs>
+  <g fill="#000">
+    <path fill="none" stroke="#000" stroke-width="19" stroke-linecap="round"
+          d="M104 148C80 163 46 159 34 138 25 121 34 105 48 105"/>
+    <path d="M85 168L109 180L88 206C84 212 75 213 69 208C64 203 64 196 69 189Z"/>
+    <path d="M155 156L188 170C197 173 198 183 192 189C189 192 184 193 179 191L139 178Z"/>
+    <path mask="url(#face)"
+          d="M78 157C79 141 98 126 117 117
+             C110 104 109 90 116 77L111 49
+             C110 43 115 40 120 42L147 56
+             C156 52 166 50 176 51L195 34
+             C200 30 206 33 207 39L211 69
+             C224 81 229 96 224 110
+             C218 128 198 137 176 137
+             C173 145 167 153 161 159
+             C158 168 152 175 142 179
+             C131 183 119 184 108 182C96 182 89 178 83 171
+             C80 168 78 163 78 157Z"/>
+  </g>
+</svg>
