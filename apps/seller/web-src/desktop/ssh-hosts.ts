@@ -7,6 +7,7 @@ import { render } from './lifecycle';
 import { getCurrentPage, openPage, savePage, setCurrentPage } from './navigation';
 import { syncHostCatRelayPanel } from './cat-relay';
 import { syncHostWorkspaceConfigPanel } from './workspace-config';
+import { syncMenuBarStatus, updateMenuBarTerminalCounts } from './menu-bar';
 import { resetHostNodeCaches } from './index';
 import type {
     HostTargetView,
@@ -410,6 +411,7 @@ export function renderSshHostUi(): void {
             }
         }
     }
+    syncMenuBarStatus();
 }
 
 export function closeSshHostMenu(restoreFocus = false): void {
@@ -742,6 +744,7 @@ export async function connectSshHost(
         guest?.removeAttribute('src');
         resetHostNodeCaches();
         navigation.setTerminalBadge?.({ count: 0, unread: false });
+        updateMenuBarTerminalCounts({ count: 0, blockedCount: 0, workingCount: 0, doneCount: 0 });
 
         const targetPage = SSH_GUEST_PAGES.has(getCurrentPage()) ? getCurrentPage() : 'terminal';
         setCurrentPage(targetPage);
@@ -873,6 +876,7 @@ export async function switchToLocalHost(): Promise<void> {
         guest?.removeAttribute('src');
         resetHostNodeCaches();
         navigation.setTerminalBadge?.({ count: 0, unread: false });
+        updateMenuBarTerminalCounts({ count: 0, blockedCount: 0, workingCount: 0, doneCount: 0 });
 
         if (desktopState.targetMode === 'local_host') {
             try {

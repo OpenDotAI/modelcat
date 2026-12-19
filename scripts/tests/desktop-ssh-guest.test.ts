@@ -469,6 +469,8 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                   return 'light';
                 case 'desktop_menu_bar':
                   return { enabled: true, supported: true };
+                case 'desktop_update_menu_bar_status':
+                  return null;
                 case 'host_open_external_url':
                   mock.externalOpenUrls.push(String(args?.url ?? ''));
                   return null;

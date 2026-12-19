@@ -24,6 +24,7 @@ import {
     renderHostEgressTraffic,
     resolveEgressTierBadgeBase,
 } from './egress-format';
+import { setMenuBarEgressActive } from './menu-bar';
 import type {
     HostCatRelayCheckResult,
     HostCatRelayConfig,
@@ -377,6 +378,7 @@ export function renderHostEgressProfile(profile: HostEgressProfile | null | unde
     if (!card || !badge) return;
 
     egressState.profile = profile || null;
+    setMenuBarEgressActive(Boolean(egressState.profile?.ok || egressState.proxyStatus?.proxy_url));
     const egressUrl = resolveHostCatEgressUrl();
     if (!profile) {
         if (panel) panel.dataset.mode = 'idle';
@@ -696,6 +698,7 @@ export function resetHostEgressProxyOffline(): void {
 
 export function renderHostEgressProxyStatus(proxyStatus: HostTerminalProxyStatus | null | undefined): void {
     egressState.proxyStatus = proxyStatus || null;
+    setMenuBarEgressActive(Boolean(egressState.profile?.ok || egressState.proxyStatus?.proxy_url));
     const panel = byId('host-egress-panel');
     const urlEl = byId('host-egress-proxy-url');
     const copyBtn = byId<HTMLButtonElement>('host-egress-proxy-copy');
@@ -839,6 +842,7 @@ export function resetEgressCache(): void {
     egressState.profile = null;
     egressState.regions = null;
     egressState.proxyStatus = null;
+    setMenuBarEgressActive(false);
     stopHostEgressPoll();
     resetHostEgressProxyOffline();
     resetHostEgressPrewarmCache();

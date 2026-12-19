@@ -23,6 +23,7 @@ import {
     setCurrentPage,
 } from './navigation';
 import { syncHostCatRelayPanel } from './cat-relay';
+import { syncMenuBarStatus } from './menu-bar';
 import { syncHostWorkspaceConfigPanel } from './workspace-config';
 import type { HostTargetView, SshHostsListResponse, VmLimitKey, VmLimits, VmResourcesResponse } from './types';
 
@@ -48,6 +49,7 @@ export function render(): void {
     if (stageMain) stageMain.hidden = showGuest;
     document.body.dataset.entry = !desktopState.ready ? 'loading' : signIn ? 'login' : desktopState.verified ? 'workspace' : 'settings';
     renderNavigation();
+    syncMenuBarStatus();
 
     const bootLoader = byId('boot-loader');
     const bootText = byId('boot-loader-text');

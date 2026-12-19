@@ -17,6 +17,11 @@ interface PlaywrightResponse {
   url(): string;
 }
 
+interface PlaywrightFrame {
+  url(): string;
+  evaluate<R, A = unknown>(fn: (arg: A) => R, arg?: A): Promise<R>;
+}
+
 interface PlaywrightLocator {
   screenshot(options: { path: string }): Promise<unknown>;
 }
@@ -31,6 +36,7 @@ interface PlaywrightPage {
     options?: { timeout?: number; polling?: number | 'raf' },
   ): Promise<unknown>;
   evaluate<R, A = unknown>(fn: (arg: A) => R, arg?: A): Promise<R>;
+  frames(): PlaywrightFrame[];
   locator(selector: string): PlaywrightLocator;
   screenshot(options: { path: string }): Promise<unknown>;
   on(event: 'console', listener: (msg: PlaywrightConsoleMessage) => void): void;
@@ -309,6 +315,8 @@ describe('desktop menu bar residency setting (Playwright)', () => {
           appearance: (savedAppearanceRaw as 'light' | 'dark' | null) ?? cfg.initialAppearance,
           failNextSave: cfg.failNextSave,
           calls: [] as Array<{ enabled?: boolean }>,
+          statusUpdates: [] as Array<Record<string, unknown>>,
+          updateCheckForces: [] as boolean[],
         };
 
         (window as unknown as Record<string, unknown>).__MENU_BAR_MOCK__ = state;
@@ -338,6 +346,12 @@ describe('desktop menu bar residency setting (Playwright)', () => {
                   }
                   return { enabled: state.enabled, supported: state.supported };
                 }
+                case 'desktop_update_menu_bar_status': {
+                  if (args?.status && typeof args.status === 'object') {
+                    state.statusUpdates.push(args.status as Record<string, unknown>);
+                  }
+                  return null;
+                }
                 case 'host_target_get':
                 case 'host_start_local':
                   return {
@@ -357,6 +371,7 @@ describe('desktop menu bar residency setting (Playwright)', () => {
                     ssh_aliases: [],
                   };
                 case 'host_update_check':
+                  state.updateCheckForces.push(Boolean(args?.force));
                   return {
                     current_version: '0.2.2',
                     latest_version: '0.2.2',
@@ -660,6 +675,107 @@ describe('desktop menu bar residency setting (Playwright)', () => {
       assert.equal(snap.rowHidden, true);
       assert.equal(snap.rowDisplay, 'none');
       assert.equal(snap.generalTitle, '外观');
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('syncs runtime/terminal status to menu bar and routes check-updates cleanly', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+
+    const h = await openSettingsGeneral({ initialEnabled: true, supported: true });
+    try {
+      // Wait for initial running=true menu bar status sync.
+      await h.page.waitForFunction(
+        () => {
+          const mock = (window as unknown as { __MENU_BAR_MOCK__: { statusUpdates: Array<{ running?: boolean }> } })
+            .__MENU_BAR_MOCK__;
+          return mock.statusUpdates.some((s) => s.running === true);
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      // Menu bar "打开终端" routes via window.modelcatOpenPage('terminal') -> loads guest iframe.
+      await h.page.evaluate(() => {
+        (window as unknown as { modelcatOpenPage?: (dest: string, sec?: string) => void }).modelcatOpenPage?.(
+          'terminal',
+        );
+      });
+      await h.page.waitForFunction(
+        () => document.body.hasAttribute('data-guest-visible'),
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+
+      // Post a real terminal-badge postMessage from the guest iframe -> menu bar status receives exact counts.
+      const guestOrigin = `http://127.0.0.1:${guestPort}`;
+      const guestFrame = h.page.frames().find((f) => f.url().startsWith(guestOrigin));
+      assert.ok(guestFrame, `expected guest iframe for ${guestOrigin}`);
+      await guestFrame.evaluate(() => {
+        window.parent.postMessage(
+          {
+            type: 'terminal-badge',
+            count: 3,
+            unread: true,
+            blockedCount: 1,
+            workingCount: 1,
+            doneCount: 1,
+          },
+          '*',
+        );
+      });
+
+      await h.page.waitForFunction(
+        () => {
+          const mock = (
+            window as unknown as {
+              __MENU_BAR_MOCK__: { statusUpdates: Array<{ terminal_blocked_count?: number }> };
+            }
+          ).__MENU_BAR_MOCK__;
+          return mock.statusUpdates.some((s) => s.terminal_blocked_count === 1);
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      const latestStatus = await h.page.evaluate(() => {
+        const mock = (
+          window as unknown as {
+            __MENU_BAR_MOCK__: { statusUpdates: Array<Record<string, unknown>> };
+          }
+        ).__MENU_BAR_MOCK__;
+        return mock.statusUpdates[mock.statusUpdates.length - 1];
+      });
+      assert.equal(latestStatus.running, true);
+      assert.equal(latestStatus.ssh_host_name, null);
+      assert.equal(latestStatus.terminal_count, 3);
+      assert.equal(latestStatus.terminal_blocked_count, 1);
+      assert.equal(latestStatus.terminal_working_count, 1);
+      assert.equal(latestStatus.terminal_done_count, 1);
+
+      // Menu bar "检查更新…" invokes window.modelcatOpenPage('settings', 'check-updates') -> opens Update tab & forces check.
+      await h.page.evaluate(() => {
+        (window as unknown as { modelcatOpenPage?: (dest: string, sec?: string) => void }).modelcatOpenPage?.(
+          'settings',
+          'check-updates',
+        );
+      });
+      await h.page.waitForFunction(
+        () => {
+          const panel = document.querySelector<HTMLElement>('[data-settings-panel="update"]');
+          const mock = (window as unknown as { __MENU_BAR_MOCK__: { updateCheckForces: boolean[] } })
+            .__MENU_BAR_MOCK__;
+          return Boolean(panel && !panel.hidden && mock.updateCheckForces.includes(true));
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
       h.assertNoErrors();
     } finally {
       await h.cleanup();
