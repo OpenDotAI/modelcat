@@ -5995,9 +5995,9 @@
     if (!pos) return null;
     const { col, bufferRow } = pos;
     const core = term._core;
-    const rawBuf = core?._bufferService?.buffer;
-    const rawLine = rawBuf?.lines?.get?.(bufferRow);
-    const cellData = rawBuf?.getNullCell?.();
+    const active = term.buffer?.active;
+    const rawLine = core?._bufferService?.buffer?.lines?.get?.(bufferRow);
+    const cellData = active?.getNullCell?.();
     if (rawLine?.loadCell && cellData) {
       rawLine.loadCell(col, cellData);
       const urlId = cellData.hasExtendedAttrs?.() ? cellData.extended?.urlId : 0;
@@ -6008,7 +6008,6 @@
         }
       }
     }
-    const active = term.buffer?.active;
     const curLine = active?.getLine(bufferRow);
     if (!active || !curLine) return null;
     const lines = [];
