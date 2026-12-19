@@ -6294,6 +6294,186 @@
     }, { capture: true, signal });
   }
 
+  // terminal/unicode.ts
+  var TERMINAL_UNICODE_VERSION = "15-emoji";
+  var KIND_NORMAL = 0;
+  var KIND_KEYCAP_BASE = 1;
+  var KIND_KEYCAP_VS16 = 2;
+  var KIND_EMOJI_TEXT = 3;
+  var KIND_EMOJI_MOD_BASE_TEXT = 4;
+  var KIND_EMOJI_BASE = 5;
+  var KIND_EMOJI_MOD_BASE = 6;
+  var KIND_EMOJI_MODIFIER = 7;
+  var KIND_REGIONAL_INDICATOR = 8;
+  var KIND_EMOJI_ZWJ = 9;
+  var MAX_CACHE_ENTRIES = 16384;
+  var RE_EMOJI_PRESENTATION = new RegExp("^\\p{Emoji_Presentation}$", "u");
+  var RE_EXTENDED_PICTOGRAPHIC = new RegExp("^\\p{Extended_Pictographic}$", "u");
+  var RE_EMOJI_MODIFIER_BASE = new RegExp("^\\p{Emoji_Modifier_Base}$", "u");
+  var RE_ZERO_WIDTH_FALLBACK = /^[\p{Mn}\p{Me}\p{Cf}]$/u;
+  function extractWidth(props) {
+    return props >> 1 & 3;
+  }
+  function extractCharKind(props) {
+    return props >> 3;
+  }
+  function createPropertyValue(charKind, width, shouldJoin = false) {
+    return (charKind & 16777215) << 3 | (width & 3) << 1 | (shouldJoin ? 1 : 0);
+  }
+  var PROP_ZERO = createPropertyValue(KIND_NORMAL, 0, false);
+  var PROP_ASCII_1 = createPropertyValue(KIND_NORMAL, 1, false);
+  var PROP_KEYCAP_BASE = createPropertyValue(KIND_KEYCAP_BASE, 1, false);
+  function fallbackBaseWcwidth(cp) {
+    if (cp < 32 || cp >= 127 && cp < 160) return 0;
+    if (cp < 127) return 1;
+    if (cp >= 4352 && cp <= 4447 || cp === 9001 || cp === 9002 || cp >= 11904 && cp <= 42191 && cp !== 12351 || cp >= 44032 && cp <= 55203 || cp >= 63744 && cp <= 64255 || cp >= 65040 && cp <= 65049 || cp >= 65072 && cp <= 65135 || cp >= 65280 && cp <= 65376 || cp >= 65504 && cp <= 65510 || cp >= 131072 && cp <= 196605 || cp >= 196608 && cp <= 262141) {
+      return 2;
+    }
+    if (cp >= 55296 && cp <= 57343) return 1;
+    if (cp <= 1114111 && RE_ZERO_WIDTH_FALLBACK.test(String.fromCodePoint(cp))) {
+      return 0;
+    }
+    return 1;
+  }
+  function isEmojiJoinSourceKind(kind) {
+    return kind === KIND_EMOJI_BASE || kind === KIND_EMOJI_MOD_BASE || kind === KIND_EMOJI_TEXT || kind === KIND_EMOJI_MOD_BASE_TEXT;
+  }
+  function createTerminalUnicodeProvider(baseProvider) {
+    const safeBase = baseProvider && baseProvider.version !== TERMINAL_UNICODE_VERSION ? baseProvider : null;
+    const cache = /* @__PURE__ */ new Map();
+    function classify(cp) {
+      const cached = cache.get(cp);
+      if (cached !== void 0) return cached;
+      let packed;
+      if (cp < 0 || cp > 1114111 || cp >= 55296 && cp <= 57343) {
+        packed = KIND_NORMAL << 2 | 1;
+      } else {
+        const rawBaseWidth = safeBase ? safeBase.wcwidth(cp) : fallbackBaseWcwidth(cp);
+        const baseWidth = rawBaseWidth === 0 ? 0 : rawBaseWidth === 2 ? 2 : 1;
+        if (baseWidth === 0) {
+          packed = KIND_NORMAL << 2 | 0;
+        } else if (cp >= 127462 && cp <= 127487) {
+          packed = KIND_REGIONAL_INDICATOR << 2 | 2;
+        } else if (cp >= 127995 && cp <= 127999) {
+          packed = KIND_EMOJI_MODIFIER << 2 | 2;
+        } else if (cp >= 19968 && cp <= 40959) {
+          packed = KIND_NORMAL << 2 | 2;
+        } else {
+          const ch = String.fromCodePoint(cp);
+          if (RE_EMOJI_PRESENTATION.test(ch)) {
+            const kind = RE_EMOJI_MODIFIER_BASE.test(ch) ? KIND_EMOJI_MOD_BASE : KIND_EMOJI_BASE;
+            packed = kind << 2 | 2;
+          } else if (RE_EXTENDED_PICTOGRAPHIC.test(ch)) {
+            if (baseWidth === 2) {
+              packed = KIND_EMOJI_BASE << 2 | 2;
+            } else {
+              const kind = RE_EMOJI_MODIFIER_BASE.test(ch) ? KIND_EMOJI_MOD_BASE_TEXT : KIND_EMOJI_TEXT;
+              packed = kind << 2 | 1;
+            }
+          } else {
+            packed = KIND_NORMAL << 2 | baseWidth;
+          }
+        }
+      }
+      if (cache.size >= MAX_CACHE_ENTRIES) {
+        cache.clear();
+      }
+      cache.set(cp, packed);
+      return packed;
+    }
+    return {
+      version: TERMINAL_UNICODE_VERSION,
+      wcwidth(codepoint) {
+        if (codepoint < 32) return 0;
+        if (codepoint < 127) return 1;
+        if (codepoint < 160) return 0;
+        return classify(codepoint) & 3;
+      },
+      charProperties(codepoint, preceding) {
+        if (codepoint < 127) {
+          if (codepoint < 32) return PROP_ZERO;
+          if (codepoint >= 48 && codepoint <= 57 || codepoint === 35 || codepoint === 42) {
+            return PROP_KEYCAP_BASE;
+          }
+          return PROP_ASCII_1;
+        }
+        if (codepoint < 160) {
+          return PROP_ZERO;
+        }
+        const entry = classify(codepoint);
+        const baseWidth = entry & 3;
+        const kind = entry >> 2;
+        if (preceding === 0) {
+          return createPropertyValue(kind, baseWidth, false);
+        }
+        const prevWidth = extractWidth(preceding);
+        const prevKind = extractCharKind(preceding);
+        if (baseWidth === 0) {
+          if (prevWidth === 0) {
+            return PROP_ZERO;
+          }
+          if (codepoint === 65039) {
+            if (prevKind === KIND_EMOJI_TEXT || prevKind === KIND_EMOJI_MOD_BASE_TEXT) {
+              return createPropertyValue(KIND_EMOJI_BASE, 2, true);
+            }
+            if (prevKind === KIND_KEYCAP_BASE) {
+              return createPropertyValue(KIND_KEYCAP_VS16, prevWidth, true);
+            }
+            if (prevKind === KIND_EMOJI_BASE || prevKind === KIND_EMOJI_MOD_BASE) {
+              return createPropertyValue(prevKind, prevWidth, true);
+            }
+            return createPropertyValue(KIND_NORMAL, prevWidth, true);
+          }
+          if (codepoint === 8419) {
+            if (prevKind === KIND_KEYCAP_VS16 || prevKind === KIND_KEYCAP_BASE) {
+              return createPropertyValue(KIND_EMOJI_BASE, 2, true);
+            }
+            return createPropertyValue(KIND_NORMAL, prevWidth, true);
+          }
+          if (codepoint === 8205) {
+            if (isEmojiJoinSourceKind(prevKind)) {
+              return createPropertyValue(KIND_EMOJI_ZWJ, prevWidth, true);
+            }
+            return createPropertyValue(KIND_NORMAL, prevWidth, true);
+          }
+          if (codepoint === 65038) {
+            return createPropertyValue(KIND_NORMAL, prevWidth, true);
+          }
+          const preservedKind = prevKind === KIND_EMOJI_BASE || prevKind === KIND_EMOJI_MOD_BASE ? prevKind : KIND_NORMAL;
+          return createPropertyValue(preservedKind, prevWidth, true);
+        }
+        if (prevKind === KIND_EMOJI_ZWJ && prevWidth > 0 && isEmojiJoinSourceKind(kind)) {
+          const nextKind = kind === KIND_EMOJI_MOD_BASE || kind === KIND_EMOJI_MOD_BASE_TEXT ? KIND_EMOJI_MOD_BASE : KIND_EMOJI_BASE;
+          return createPropertyValue(nextKind, Math.max(prevWidth, 2), true);
+        }
+        if (kind === KIND_EMOJI_MODIFIER && prevWidth > 0 && (prevKind === KIND_EMOJI_MOD_BASE || prevKind === KIND_EMOJI_MOD_BASE_TEXT)) {
+          return createPropertyValue(KIND_EMOJI_BASE, Math.max(prevWidth, 2), true);
+        }
+        if (kind === KIND_REGIONAL_INDICATOR && prevKind === KIND_REGIONAL_INDICATOR && prevWidth === 2) {
+          return createPropertyValue(KIND_NORMAL, 2, true);
+        }
+        return createPropertyValue(kind, baseWidth, false);
+      }
+    };
+  }
+  var sharedXtermUnicodeProvider = null;
+  function activateTerminalUnicodeProvider(term) {
+    const unicode = term.unicode;
+    if (!unicode) return false;
+    if (unicode.activeVersion === TERMINAL_UNICODE_VERSION) return true;
+    if (!sharedXtermUnicodeProvider) {
+      const core = term._core;
+      const v6 = core?.unicodeService?._providers?.["6"] ?? (core?.unicodeService?._activeProvider?.version === "6" ? core.unicodeService._activeProvider : null);
+      if (v6) {
+        sharedXtermUnicodeProvider = createTerminalUnicodeProvider(v6);
+      }
+    }
+    const provider = sharedXtermUnicodeProvider ?? createTerminalUnicodeProvider(null);
+    unicode.register(provider);
+    unicode.activeVersion = provider.version;
+    return true;
+  }
+
   // terminal/ws.ts
   var GATEKEEPER_HINT_ANSI = "\r\n\x1B[33m提示：进程可能被 macOS 安全机制（Gatekeeper）拦截。若系统弹窗提示「无法验证开发者」，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在系统终端先运行一次确认放行后再重试。\x1B[0m\r\n";
   var KITTY_KEYBOARD_ENABLE_RE = /\x1b\[(?:>[1-9]\d*u|\?u|>4;[12]m)/;
@@ -6693,6 +6873,7 @@
       const FitAddonCtor = window.FitAddon?.FitAddon;
       const WebLinksCtor = window.WebLinksAddon?.WebLinksAddon;
       const term = TerminalCtor ? new TerminalCtor({
+        allowProposedApi: true,
         fontFamily: TERM_FONT_FAMILY,
         fontSize: state.currentTermFontSize,
         lineHeight: TERM_LINE_HEIGHT,
@@ -6708,6 +6889,7 @@
       }) : null;
       let fitAddon = null;
       if (term) {
+        activateTerminalUnicodeProvider(term);
         if (FitAddonCtor) {
           fitAddon = new FitAddonCtor();
           term.loadAddon(fitAddon);

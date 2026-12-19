@@ -7,6 +7,7 @@ import {
 import { attachTerminalImeController } from './ime';
 import { attachMouseTrackingLinkHandler, openTerminalExternalUrl } from './links';
 import { createTerminalFileLinkProvider, stripAnsiForPathScan } from './preview/index';
+import { activateTerminalUnicodeProvider } from './unicode';
 import {
     TERM_FONT_FAMILY,
     TERM_LINE_HEIGHT,
@@ -453,6 +454,7 @@ export function registerWsController(ctx: TerminalContext): void {
 
         const term: XtermTerminal | null = TerminalCtor
             ? new TerminalCtor({
+                allowProposedApi: true,
                 fontFamily: TERM_FONT_FAMILY,
                 fontSize: state.currentTermFontSize,
                 lineHeight: TERM_LINE_HEIGHT,
@@ -470,6 +472,7 @@ export function registerWsController(ctx: TerminalContext): void {
 
         let fitAddon: XtermFitAddon | null = null;
         if (term) {
+            activateTerminalUnicodeProvider(term);
             if (FitAddonCtor) {
                 fitAddon = new FitAddonCtor();
                 term.loadAddon(fitAddon);

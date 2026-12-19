@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 interface PlaywrightConsoleMessage {
   type(): string;
@@ -1021,9 +1021,12 @@ describe('terminal Cmd+Click link resolution does not corrupt xterm _nullCell (P
   });
 
   it('plain-text /Volumes/<Name With Spaces>/... and quoted paths resolve intact without false positives', async () => {
-    const { detectTerminalFilePaths } = await import(
-      '../../apps/seller/web-src/terminal/preview/paths.ts'
-    );
+    const pathsModuleUrl = pathToFileURL(
+      path.resolve(__dirname, '../../apps/seller/web-src/terminal/preview/paths.ts'),
+    ).href;
+    const { detectTerminalFilePaths } = (await import(pathsModuleUrl)) as {
+      detectTerminalFilePaths(lineText: string): Array<{ index: number; length: number; path: string }>;
+    };
 
     const extVolume =
       'See /Volumes/Lexar SSD/Dev/modelcat/repo/apps/seller/src/net_policy/client_cache.rs:42:10 for details';

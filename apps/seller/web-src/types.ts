@@ -508,6 +508,18 @@ export interface XtermTerminalModes {
   readonly wraparoundMode?: boolean;
 }
 
+export interface XtermUnicodeVersionProvider {
+  readonly version: string;
+  wcwidth(codepoint: number): 0 | 1 | 2;
+  charProperties(codepoint: number, preceding: number): number;
+}
+
+export interface XtermUnicodeApi {
+  register(provider: XtermUnicodeVersionProvider): void;
+  readonly versions: string[];
+  activeVersion: string;
+}
+
 export interface XtermTerminal {
   cols: number;
   rows: number;
@@ -516,6 +528,7 @@ export interface XtermTerminal {
   textarea?: HTMLTextAreaElement;
   buffer?: XtermBuffer;
   modes?: XtermTerminalModes;
+  unicode?: XtermUnicodeApi;
   open(parent: HTMLElement): void;
   loadAddon(addon: unknown): void;
   write(data: string | Uint8Array, callback?: () => void): void;
