@@ -396,6 +396,14 @@ export interface SshSwitchError {
     message: string;
 }
 
+export type SshAutoReconnectStatus =
+    | 'idle'
+    | 'scheduled'
+    | 'waiting_online'
+    | 'paused_hidden'
+    | 'exhausted'
+    | 'non_retryable';
+
 export interface HostRemoteClientGuide {
     clientName: string;
     endpointLabel: string;

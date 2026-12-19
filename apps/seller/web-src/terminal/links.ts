@@ -24,7 +24,6 @@ interface XtermCoreAccess {
     _bufferService?: {
         buffer?: {
             lines?: { get?(index: number): XtermCoreBufferLine | undefined };
-            getNullCell?(): XtermCoreBufferCell;
         };
     };
     _oscLinkService?: {
@@ -188,9 +187,12 @@ export function resolveTerminalLinkAtPointer(
 
     // 1. Check OSC 8 hyperlink directly on the clicked cell
     const core = (term as unknown as { _core?: XtermCoreAccess })._core;
-    const rawBuf = core?._bufferService?.buffer;
-    const rawLine = rawBuf?.lines?.get?.(bufferRow);
-    const cellData = rawBuf?.getNullCell?.();
+    const active = term.buffer?.active;
+    const rawLine = core?._bufferService?.buffer?.lines?.get?.(bufferRow);
+    // Always allocate a fresh CellData via the public buffer API (`active.getNullCell()`).
+    // Never call internal `rawBuf.getNullCell()`: it returns xterm's mutable `_nullCell` singleton
+    // without resetting `.content`, so `loadCell()` would corrupt future erased/resized cells.
+    const cellData = active?.getNullCell?.() as XtermCoreBufferCell | undefined;
     if (rawLine?.loadCell && cellData) {
         rawLine.loadCell(col, cellData);
         const urlId = cellData.hasExtendedAttrs?.() ? cellData.extended?.urlId : 0;
@@ -203,7 +205,6 @@ export function resolveTerminalLinkAtPointer(
     }
 
     // 2. Gather wrapped buffer lines around bufferRow for plain URL / file path detection
-    const active = term.buffer?.active;
     const curLine = active?.getLine(bufferRow);
     if (!active || !curLine) return null;
     const lines: string[] = [];

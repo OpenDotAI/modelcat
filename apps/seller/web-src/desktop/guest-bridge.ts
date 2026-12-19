@@ -55,9 +55,13 @@ import {
     scheduleHostRemoteConnectPoll,
 } from './remote-access';
 import {
+    cancelSshAutoReconnect,
     closeSshHostMenu,
+    onSshInvoluntaryDisconnect,
+    pauseSshAutoReconnectForHidden,
     pollSshTunnelHealthOnce,
     renderSshHostUi,
+    resumeSshAutoReconnectOnVisible,
     startSshHealthPoll,
     stopSshHealthPoll,
     switchToLocalHost,
@@ -115,6 +119,8 @@ export function loadGuest(url: string, destination: string, fromLaunch = false, 
                             error: 'SSH 远端页面响应超时，请重新连接或切回本机。',
                         };
                         cancelDocking();
+                        stopSshHealthPoll();
+                        onSshInvoluntaryDisconnect();
                         renderSshHostUi();
                         render();
                     }
@@ -245,6 +251,7 @@ export function applyHostVisibilityChange(): void {
         skipWorkspaceArrival();
         stopHostEgressPoll();
         stopSshHealthPoll();
+        pauseSshAutoReconnectForHidden();
         clearHostEgressProxyWarmupTimer();
         clearHostRemoteConnectPoll();
         clearHostCatAccountRetry(false);
@@ -252,9 +259,13 @@ export function applyHostVisibilityChange(): void {
     } else if (!wasVisible) {
         window.vmMonitor?.setVisible(isLegacyVm() && desktopState.verified && desktopState.running && !desktopState.stopping && getCurrentPage() === 'tools');
         syncHostEgressPoll();
-        if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
-            void pollSshTunnelHealthOnce();
-            startSshHealthPoll();
+        if (desktopState.activeSshHost) {
+            if (desktopState.activeSshHost.disconnected) {
+                resumeSshAutoReconnectOnVisible();
+            } else {
+                void pollSshTunnelHealthOnce();
+                startSshHealthPoll();
+            }
         }
         if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
         if (
@@ -398,6 +409,7 @@ export function initGuestBridge(): void {
                     loadTimedOut: false,
                     error: '',
                 };
+                cancelSshAutoReconnect();
                 renderSshHostUi();
                 startSshHealthPoll();
                 void pollSshTunnelHealthOnce();
