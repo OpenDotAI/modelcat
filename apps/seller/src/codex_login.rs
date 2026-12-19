@@ -647,7 +647,7 @@ pub async fn codex_account(
     if window.label() != "main" { return Err("账号操作无效".into()); }
     let root = crate::vm::codex_profile(action == "start").map_err(|e| e.to_string())?;
     account_action(&root, &state, &action, proxy.as_deref(), profile_id.as_deref(), || {
-        let _ = window.set_focus();
+        crate::desktop::show_main_window(window.app_handle());
     }).await.map_err(|e| e.to_string())
 }
 

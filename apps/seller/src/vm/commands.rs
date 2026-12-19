@@ -470,7 +470,7 @@ pub fn stop_workspace(app: &tauri::AppHandle, exit: bool) {
                 url.query_pairs_mut().append_pair("status", &message);
             }
             let _ = window.navigate(url);
-            let _ = window.set_focus();
+            crate::desktop::show_main_window(&app);
         }
     });
 }

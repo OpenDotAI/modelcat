@@ -39,6 +39,7 @@ export interface DesktopState {
     verificationInterrupted: boolean;
     savedStopOnExit: boolean;
     savedAppearance: AppearanceMode;
+    savedKeepInMenuBar: boolean;
     sshHosts: SshHostView[];
     sshAliases: string[];
     activeSshHost: ActiveSshHostState | null;
@@ -76,6 +77,7 @@ export const desktopState: DesktopState = {
     verificationInterrupted: false,
     savedStopOnExit: true,
     savedAppearance: 'system',
+    savedKeepInMenuBar: true,
     sshHosts: [],
     sshAliases: [],
     activeSshHost: null,

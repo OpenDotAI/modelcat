@@ -5,6 +5,11 @@ export type DockingScope = 'stage' | 'window';
 export type TargetModeKind = 'local_host' | 'remote_vps' | 'legacy_vm';
 export type SettingsTab = 'cat' | 'general' | 'shortcuts' | 'update';
 export type AppearanceMode = 'system' | 'light' | 'dark';
+
+export interface MenuBarPreference {
+    enabled: boolean;
+    supported: boolean;
+}
 export type HostProxyMode = 'auto' | 'off' | 'custom';
 export type RefreshButtonState = 'idle' | 'spinning' | 'done' | 'error';
 export type BindingPanelMode = '' | 'file' | 'paste';

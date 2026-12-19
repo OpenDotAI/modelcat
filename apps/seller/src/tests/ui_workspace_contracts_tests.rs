@@ -907,8 +907,9 @@ fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
         desktop_rs.contains("desktop-window-visibility")
             && desktop_rs.contains("WindowEvent::Focused(focused)")
             && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), visible, *focused);")
-            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), false, false);")
-            && desktop_rs.contains("emit_main_window_visibility(app, true, true);"),
+            && desktop_rs.contains("hide_or_close_main_window(window.app_handle());")
+            && desktop_rs.contains("emit_main_window_visibility(&app_handle, false, false);")
+            && desktop_rs.contains("emit_main_window_visibility(&app_handle, true, true);"),
         "desktop.rs must emit desktop-window-visibility with distinct visible/focused state on focus/blur, hide, quit, and show"
     );
 

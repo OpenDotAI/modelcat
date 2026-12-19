@@ -711,6 +711,7 @@
     verificationInterrupted: false,
     savedStopOnExit: true,
     savedAppearance: "system",
+    savedKeepInMenuBar: true,
     sshHosts: [],
     sshAliases: [],
     activeSshHost: null,
@@ -8542,6 +8543,50 @@
     }
   }
 
+  // desktop/menu-bar.ts
+  var generalTitle = byId("host-general-title");
+  var menuBarRow = byId("menu-bar-row");
+  var menuBarToggle = byId("keep-in-menu-bar");
+  var menuBarError = byId("menu-bar-error");
+  async function updateMenuBar(enabled) {
+    if (!menuBarToggle) return;
+    menuBarToggle.disabled = true;
+    if (menuBarError) menuBarError.hidden = true;
+    let supported = true;
+    try {
+      const pref = await invoke(
+        "desktop_menu_bar",
+        typeof enabled === "boolean" ? { enabled } : {}
+      );
+      supported = Boolean(pref.supported);
+      if (!supported) {
+        if (menuBarRow) menuBarRow.hidden = true;
+        if (generalTitle) generalTitle.textContent = "外观";
+        return;
+      }
+      desktopState.savedKeepInMenuBar = Boolean(pref.enabled);
+      if (menuBarRow) menuBarRow.hidden = false;
+      if (generalTitle) generalTitle.textContent = "外观与窗口";
+    } catch (failure) {
+      if (menuBarError) {
+        menuBarError.textContent = String(failure);
+        menuBarError.hidden = false;
+      }
+    } finally {
+      if (supported) {
+        menuBarToggle.checked = desktopState.savedKeepInMenuBar;
+        menuBarToggle.disabled = false;
+      }
+    }
+  }
+  function initMenuBar() {
+    if (menuBarToggle) {
+      menuBarToggle.onchange = () => {
+        void updateMenuBar(menuBarToggle.checked);
+      };
+    }
+  }
+
   // desktop/tools.ts
   var TOOL_STATE_LABELS = {
     not_created: "未启动",
@@ -8855,6 +8900,7 @@
     initShortcuts();
     initGuestBridge();
     initAppearance();
+    initMenuBar();
     initLifecycle();
     initCatRelay();
     initEgress();
@@ -8868,6 +8914,7 @@
     const tauriApi = window.__TAURI__;
     if (tauriApi?.core?.invoke) {
       void updateAppearance();
+      void updateMenuBar();
       void refreshSshHosts();
       const tauriEvent = tauriApi.event;
       const listeners = tauriEvent ? Promise.all([

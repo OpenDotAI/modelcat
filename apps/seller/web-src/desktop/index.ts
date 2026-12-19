@@ -1,4 +1,5 @@
 import { initAppearance, updateAppearance } from './appearance';
+import { initMenuBar, updateMenuBar } from './menu-bar';
 import { initCatAccount, resetCatAccountCache } from './cat-account';
 import { initCatSidebarPill } from './cat-sidebar-pill';
 import { initCatRelay, resetCatRelayCache } from './cat-relay';
@@ -46,6 +47,7 @@ export function initDesktop(): void {
     initShortcuts();
     initGuestBridge();
     initAppearance();
+    initMenuBar();
     initLifecycle();
     initCatRelay();
     initEgress();
@@ -60,6 +62,7 @@ export function initDesktop(): void {
     const tauriApi = window.__TAURI__;
     if (tauriApi?.core?.invoke) {
         void updateAppearance();
+        void updateMenuBar();
         void refreshSshHosts();
         const tauriEvent = tauriApi.event;
         const listeners = tauriEvent

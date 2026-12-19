@@ -6267,6 +6267,67 @@ input, textarea { caret-color: var(--input-focus); }
     flex-wrap: wrap;
     gap: .75rem 1.25rem;
 }
+.settings-row[hidden] {
+    display: none;
+}
+.settings-switch-row {
+    flex-wrap: nowrap;
+}
+.settings-switch-row .settings-row-label {
+    cursor: pointer;
+}
+.settings-switch-row input[type="checkbox"][role="switch"] {
+    flex: none;
+    -webkit-appearance: none;
+    appearance: none;
+    position: relative;
+    width: 38px;
+    height: 22px;
+    min-height: 22px;
+    padding: 0;
+    border-radius: 20px;
+    border: 1px solid var(--control-border);
+    background: var(--chart-track);
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+.settings-switch-row input[type="checkbox"][role="switch"]::before {
+    content: "";
+    position: absolute;
+    inset: 2px auto 2px 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    transition: transform 140ms ease, background-color 140ms ease;
+}
+:root[data-theme="dark"] .settings-switch-row input[type="checkbox"][role="switch"]:not(:checked)::before {
+    background: rgba(255, 255, 255, 0.86);
+}
+.settings-switch-row input[type="checkbox"][role="switch"]:checked {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+.settings-switch-row input[type="checkbox"][role="switch"]:checked::before {
+    transform: translateX(16px);
+    background: var(--on-accent);
+}
+.settings-switch-row input[type="checkbox"][role="switch"]:disabled {
+    opacity: .55;
+    cursor: not-allowed;
+}
+#appearance-error,
+#menu-bar-error {
+    margin: 8px 0 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--danger);
+}
+#appearance-error[hidden],
+#menu-bar-error[hidden] {
+    display: none;
+}
 .settings-row-meta {
     display: grid;
     gap: .2rem;
@@ -13792,6 +13853,10 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 #host-cat-bridge-card > .remote-state-block {
     padding-top: 12px;
     border-top: 1px solid var(--divider);
+}
+#host-general-panel > .settings-row + .settings-row,
+#host-general-panel > #appearance-error + .settings-row {
+    margin-top: 14px;
 }
 .settings-row-label {
     font-size: 13.5px;

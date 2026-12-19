@@ -396,6 +396,8 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
               switch (cmd) {
                 case 'desktop_appearance':
                   return 'light';
+                case 'desktop_menu_bar':
+                  return { enabled: true, supported: true };
                 case 'host_target_get':
                 case 'host_start_local':
                   return localTargetView();

@@ -18,7 +18,6 @@ cc = { version = "1", optional = true }
 tauri-build = { version = "2", optional = true }
 
 [dependencies]
-tauri = { version = "2", optional = true }
 asale-client-core = { path = "../../vendor/asale/core" }
 asale-protocol = { path = "../../vendor/asale/protocol" }
 anyhow = "1"
@@ -53,9 +52,13 @@ uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+tauri = { version = "2", optional = true, features = ["tray-icon", "image-png"] }
 objc2 = { version = "0.6", optional = true }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenPanel", "NSResponder", "NSSavePanel", "NSWindow"], optional = true }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"], optional = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tauri = { version = "2", optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
