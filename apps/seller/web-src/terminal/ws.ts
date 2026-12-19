@@ -4,6 +4,7 @@ import {
     matchShortcutAction,
     matchTabNumberShortcut,
 } from '../shortcuts';
+import { registerOsc52ClipboardHandler, writeTerminalClipboard } from './clipboard';
 import { attachTerminalImeController } from './ime';
 import { attachMouseTrackingLinkHandler, openTerminalExternalUrl } from './links';
 import { createTerminalFileLinkProvider, stripAnsiForPathScan } from './preview/index';
@@ -528,7 +529,14 @@ export function registerWsController(ctx: TerminalContext): void {
         if (term) {
             const tabListenersAbort = new AbortController();
             const tabSignal = tabListenersAbort.signal;
-            entry.cleanupListeners = () => tabListenersAbort.abort();
+            const osc52Disposable = registerOsc52ClipboardHandler(
+                term,
+                () => !entry.disposed && state.isPageVisible && actions.isWindowVisible() && actions.isTabDisplayed(entry.id)
+            );
+            entry.cleanupListeners = () => {
+                tabListenersAbort.abort();
+                try { osc52Disposable?.dispose(); } catch { /* ignore */ }
+            };
 
             // Smooth Shift+Enter, Cmd+C / Cmd+V / Cmd+W / Cmd+1..9, and customizable shortcuts while preserving IME & Ctrl+key codes.
             term.attachCustomKeyEventHandler?.(ev => {
@@ -594,8 +602,8 @@ export function registerWsController(ctx: TerminalContext): void {
                 if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
                     if (key === 'c' && term.hasSelection()) {
                         const sel = term.getSelection();
-                        if (sel && navigator.clipboard?.writeText) {
-                            void navigator.clipboard.writeText(sel).catch(() => {});
+                        if (sel) {
+                            writeTerminalClipboard(sel);
                         }
                         return false;
                     }

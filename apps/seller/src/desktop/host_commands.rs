@@ -11,6 +11,56 @@ use tauri::Manager;
 #[cfg(target_os = "macos")]
 extern "C" {
     fn modelcat_reset_ime_context(cycle_responder: bool);
+    fn modelcat_write_clipboard_utf8(bytes: *const u8, len: usize) -> bool;
+}
+
+pub(super) const MAX_CLIPBOARD_WRITE_BYTES: usize = 1024 * 1024;
+
+pub(super) fn validate_clipboard_write_text(text: &str) -> std::result::Result<(), String> {
+    if text.is_empty() {
+        return Err("剪贴板内容不能为空".into());
+    }
+    if text.len() > MAX_CLIPBOARD_WRITE_BYTES {
+        return Err(format!(
+            "剪贴板内容超出上限（最多 {} 字节）",
+            MAX_CLIPBOARD_WRITE_BYTES
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(super) async fn host_write_clipboard(
+    window: tauri::WebviewWindow,
+    text: String,
+) -> std::result::Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口写入剪贴板".into());
+    }
+    validate_clipboard_write_text(&text)?;
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        window
+            .run_on_main_thread(move || {
+                let bytes = text.as_bytes();
+                let ok = unsafe { modelcat_write_clipboard_utf8(bytes.as_ptr(), bytes.len()) };
+                let _ = tx.send(ok);
+            })
+            .map_err(|e| format!("无法在主线程写入系统剪贴板：{e}"))?;
+        let ok = rx
+            .await
+            .map_err(|_| "写入系统剪贴板任务被中断".to_string())?;
+        if !ok {
+            return Err("写入 macOS 系统剪贴板失败".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        Err("当前平台暂不支持桌面宿主剪贴板写入".into())
+    }
 }
 
 static LAST_IME_RESET_AT: std::sync::Mutex<Option<std::time::Instant>> =

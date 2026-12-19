@@ -1,3 +1,4 @@
+use super::host_commands::{validate_clipboard_write_text, MAX_CLIPBOARD_WRITE_BYTES};
 use super::menu_bar::{
     close_action, format_egress_menu_label, format_runtime_status_label,
     format_terminal_menu_label, load_window_behavior, save_window_behavior, CloseAction,
@@ -337,4 +338,52 @@ fn pending_fullscreen_hide_deduplicates_completes_and_cancels_cleanly() {
     assert!(state.cancel());
     assert!(!state.cancel());
     assert!(!state.complete_if_matches(gen2));
+}
+
+#[test]
+fn validate_clipboard_write_text_enforces_non_empty_and_size_limit() {
+    assert!(validate_clipboard_write_text("").is_err());
+
+    // ASCII, multiline, CJK, emoji, and embedded NUL bytes within limit are allowed.
+    assert!(validate_clipboard_write_text("hello world").is_ok());
+    assert!(validate_clipboard_write_text("你好，ModelCat 🐱\n第二行\r\n\t缩进").is_ok());
+    assert!(validate_clipboard_write_text("before\0after").is_ok());
+
+    let exact_max = "a".repeat(MAX_CLIPBOARD_WRITE_BYTES);
+    assert!(validate_clipboard_write_text(&exact_max).is_ok());
+
+    let over_by_one = "a".repeat(MAX_CLIPBOARD_WRITE_BYTES + 1);
+    assert!(validate_clipboard_write_text(&over_by_one).is_err());
+
+    // Multi-byte UTF-8 enforces UTF-8 byte length, not char count.
+    let utf8_over = "中".repeat(MAX_CLIPBOARD_WRITE_BYTES / 3 + 1);
+    assert!(utf8_over.len() > MAX_CLIPBOARD_WRITE_BYTES);
+    assert!(validate_clipboard_write_text(&utf8_over).is_err());
+}
+
+#[test]
+fn desktop_osc52_clipboard_bridge_contract_invariants() {
+    let desktop_rs = include_str!("../desktop.rs");
+    let host_commands_rs = include_str!("host_commands.rs");
+    let desktop_js = include_str!("../../web/desktop.js");
+    let terminal_js = include_str!("../../web/terminal.js");
+
+    assert!(
+        desktop_rs.contains("host_commands::host_write_clipboard"),
+        "desktop.rs must register host_write_clipboard in invoke_handler"
+    );
+    assert!(
+        host_commands_rs.contains("window.label() != \"main\""),
+        "host_write_clipboard must restrict calls to main window"
+    );
+    assert!(
+        desktop_js.contains("terminal-clipboard-write")
+            && desktop_js.contains("host_write_clipboard"),
+        "desktop.js must bridge terminal-clipboard-write messages to host_write_clipboard"
+    );
+    assert!(
+        terminal_js.contains("registerOscHandler")
+            && terminal_js.contains("terminal-clipboard-write"),
+        "terminal.js must bundle OSC 52 clipboard handler"
+    );
 }

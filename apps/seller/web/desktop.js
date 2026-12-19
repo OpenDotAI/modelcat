@@ -8483,6 +8483,8 @@
   // desktop/guest-bridge.ts
   var LOCAL_GUEST_LOAD_TIMEOUT_MS = 1e4;
   var SSH_GUEST_LOAD_TIMEOUT_MS = 3e4;
+  var MAX_TERMINAL_CLIPBOARD_BYTES = 1024 * 1024;
+  var clipboardUtf8Encoder = new TextEncoder();
   var guestLoadSeq = 0;
   var visibilityState = {
     hostWindowVisible: !document.hidden,
@@ -8876,6 +8878,19 @@
         if (/^https?:\/\//i.test(trimmedUrl)) {
           void invoke("host_open_external_url", { url: trimmedUrl }).catch(() => {
           });
+        }
+      } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && isHostVisible() && message?.type === "terminal-clipboard-write" && typeof message.text === "string") {
+        const text = message.text;
+        if (text.length > 0 && text.length <= MAX_TERMINAL_CLIPBOARD_BYTES) {
+          const byteLen = clipboardUtf8Encoder.encode(text).byteLength;
+          if (byteLen > 0 && byteLen <= MAX_TERMINAL_CLIPBOARD_BYTES) {
+            void invoke("host_write_clipboard", { text }).catch(() => {
+              if (navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(text).catch(() => {
+                });
+              }
+            });
+          }
         }
       } else if (desktopState.guestReady && message?.type === "focus-guest") {
         if (usesGuest(getCurrentPage()) && getCurrentPage() === "terminal" && !desktopState.sshMenuOpen && !document.querySelector("dialog[open]")) {

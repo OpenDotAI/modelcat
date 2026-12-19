@@ -520,6 +520,13 @@ export interface XtermUnicodeApi {
   activeVersion: string;
 }
 
+export interface XtermParser {
+  registerOscHandler?(
+    ident: number,
+    callback: (data: string) => boolean | Promise<boolean>
+  ): XtermDisposable;
+}
+
 export interface XtermTerminal {
   cols: number;
   rows: number;
@@ -529,6 +536,7 @@ export interface XtermTerminal {
   buffer?: XtermBuffer;
   modes?: XtermTerminalModes;
   unicode?: XtermUnicodeApi;
+  parser?: XtermParser;
   open(parent: HTMLElement): void;
   loadAddon(addon: unknown): void;
   write(data: string | Uint8Array, callback?: () => void): void;

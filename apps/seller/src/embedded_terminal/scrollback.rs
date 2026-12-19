@@ -121,8 +121,10 @@ impl ScrollbackBuffer {
     /// When not truncated, the full boot/mode sequence is already verbatim in `snap`
     /// at its original position (so pre-TUI normal-buffer output stays in the normal
     /// buffer rather than being replayed into the alternate screen).
+    /// Also strips historical OSC 52 sequences so reconnecting or resyncing never
+    /// overwrites the user's current clipboard with stale text.
     pub(super) fn snapshot_with_modes(&self) -> Vec<u8> {
-        let snap = self.snapshot();
+        let snap = strip_osc52_sequences(self.snapshot());
         if !self.truncated {
             return snap;
         }
@@ -135,5 +137,68 @@ impl ScrollbackBuffer {
         out.extend_from_slice(&snap);
         out
     }
+}
+
+/// Match an OSC 52 introducer at `bytes[start..]` (`ESC ] 0* 52 ;` or UTF-8 C1
+/// `0xC2 0x9D 0* 52 ;`), returning the byte index right after `;` if matched.
+fn match_osc52_introducer(bytes: &[u8], start: usize) -> Option<usize> {
+    let after_prefix = if start + 2 <= bytes.len() && bytes[start] == 0x1b && bytes[start + 1] == b']'
+    {
+        start + 2
+    } else if start + 2 <= bytes.len() && bytes[start] == 0xc2 && bytes[start + 1] == 0x9d {
+        start + 2
+    } else {
+        return None;
+    };
+    let mut j = after_prefix;
+    while j < bytes.len() && bytes[j] == b'0' {
+        j += 1;
+    }
+    if j + 3 <= bytes.len() && &bytes[j..j + 3] == b"52;" {
+        Some(j + 3)
+    } else {
+        None
+    }
+}
+
+/// Strip OSC 52 clipboard-write/query sequences (`ESC ] 0* 52 ; ... BEL/ST` and UTF-8 C1
+/// `0xC2 0x9D 0* 52 ; ...`) from scrollback replay snapshots.
+pub(super) fn strip_osc52_sequences(bytes: Vec<u8>) -> Vec<u8> {
+    let has_osc52 = (0..bytes.len()).any(|idx| match_osc52_introducer(&bytes, idx).is_some());
+    if !has_osc52 {
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(after_intro) = match_osc52_introducer(&bytes, i) {
+            i = after_intro;
+            while i < bytes.len() {
+                match bytes[i] {
+                    0x07 | 0x18 | 0x1a => {
+                        i += 1;
+                        break;
+                    }
+                    0x1b => {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                        }
+                        break;
+                    }
+                    0xc2 if i + 1 < bytes.len() && bytes[i + 1] == 0x9c => {
+                        i += 2;
+                        break;
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 

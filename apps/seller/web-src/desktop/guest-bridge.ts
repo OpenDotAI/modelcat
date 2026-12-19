@@ -71,6 +71,8 @@ import type { GuestMessage, HostCatRelayConfig, RuntimeHealth, WorkspaceArrivalT
 
 const LOCAL_GUEST_LOAD_TIMEOUT_MS = 10_000;
 const SSH_GUEST_LOAD_TIMEOUT_MS = 30_000;
+const MAX_TERMINAL_CLIPBOARD_BYTES = 1024 * 1024;
+const clipboardUtf8Encoder = new TextEncoder();
 
 let guestLoadSeq = 0;
 
@@ -510,6 +512,24 @@ export function initGuestBridge(): void {
             const trimmedUrl = message.url.trim();
             if (/^https?:\/\//i.test(trimmedUrl)) {
                 void invoke('host_open_external_url', { url: trimmedUrl }).catch(() => {});
+            }
+        } else if (
+            desktopState.guestReady
+            && usesGuest(getCurrentPage())
+            && isHostVisible()
+            && message?.type === 'terminal-clipboard-write'
+            && typeof message.text === 'string'
+        ) {
+            const text = message.text;
+            if (text.length > 0 && text.length <= MAX_TERMINAL_CLIPBOARD_BYTES) {
+                const byteLen = clipboardUtf8Encoder.encode(text).byteLength;
+                if (byteLen > 0 && byteLen <= MAX_TERMINAL_CLIPBOARD_BYTES) {
+                    void invoke('host_write_clipboard', { text }).catch(() => {
+                        if (navigator.clipboard?.writeText) {
+                            void navigator.clipboard.writeText(text).catch(() => {});
+                        }
+                    });
+                }
             }
         } else if (desktopState.guestReady && message?.type === 'focus-guest') {
             if (usesGuest(getCurrentPage()) && getCurrentPage() === 'terminal' && !desktopState.sshMenuOpen && !document.querySelector('dialog[open]')) {

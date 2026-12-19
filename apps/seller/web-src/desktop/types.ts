@@ -103,6 +103,7 @@ export interface GuestMessage {
     handled?: boolean;
     stage?: number;
     reason?: string;
+    text?: unknown;
     [key: string]: unknown;
 }
 
