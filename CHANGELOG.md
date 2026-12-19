@@ -1,5 +1,9 @@
 # ModelCat updates
 
+## 0.2.2-build.28 (2026-12-19)
+
+- **启动器新增 Herdr 外部终端支持**：自动探测本机 `Herdr.app`（`/Applications`、`~/Applications`）与 `~/.local/bin/herdr-app`，通过临时脚本安全注入模型与固定出口环境变量并经 `herdr-app do space.new` 打开新终端空间（未运行时自动经 LaunchServices 冷启动并前置窗口，未完成 `herdr-core` 初始化时给出明确提示）。
+
 ## 0.2.2-build.27 (2026-12-19)
 
 - **修复终端 `⌘+Click` 链接导致的屏幕字符污染**：在鼠标追踪模式下 `⌘+Click` 链接改为分配独立 `CellData` 读取单元格属性，避免污染 `xterm.js` 内部空白格单例导致清行、清屏或调整窗口宽度后满屏出现重复字符。
