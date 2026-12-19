@@ -1019,4 +1019,40 @@ describe('terminal Cmd+Click link resolution does not corrupt xterm _nullCell (P
       await context.close();
     }
   });
+
+  it('plain-text /Volumes/<Name With Spaces>/... and quoted paths resolve intact without false positives', async () => {
+    const { detectTerminalFilePaths } = await import(
+      '../../apps/seller/web-src/terminal/preview/paths.ts'
+    );
+
+    const extVolume =
+      'See /Volumes/Lexar SSD/Dev/modelcat/repo/apps/seller/src/net_policy/client_cache.rs:42:10 for details';
+    assert.deepEqual(
+      detectTerminalFilePaths(extVolume).map((m) => m.path),
+      ['/Volumes/Lexar SSD/Dev/modelcat/repo/apps/seller/src/net_policy/client_cache.rs'],
+      'unquoted /Volumes/Lexar SSD/... path must be matched as one complete path without breaking into SSD/Dev/...',
+    );
+
+    const quotedSpaced = 'Opened "/Users/creek/My Project Docs/design spec.md" and \'/Volumes/my drive/app.ts:9\'';
+    assert.deepEqual(
+      detectTerminalFilePaths(quotedSpaced).map((m) => m.path),
+      ['/Users/creek/My Project Docs/design spec.md', '/Volumes/my drive/app.ts'],
+      'quoted absolute paths containing spaces must match cleanly',
+    );
+
+    const proseFalsePositive = 'Mounted /Volumes/Disk and check src/main.rs now';
+    assert.deepEqual(
+      detectTerminalFilePaths(proseFalsePositive).map((m) => m.path),
+      ['src/main.rs'],
+      'lowercase English prose after /Volumes/Disk must not be merged into a bogus path',
+    );
+
+    const plainFileUri =
+      'Link: file:///Volumes/Lexar%20SSD/Dev/modelcat/repo/apps/seller/src/net_policy/client_cache.rs';
+    assert.deepEqual(
+      detectTerminalFilePaths(plainFileUri).map((m) => m.path),
+      ['/Volumes/Lexar SSD/Dev/modelcat/repo/apps/seller/src/net_policy/client_cache.rs'],
+      'plain file:// URI must decode cleanly without duplicate spaced-volume match',
+    );
+  });
 });

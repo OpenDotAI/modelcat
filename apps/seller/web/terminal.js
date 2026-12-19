@@ -786,10 +786,44 @@
     if (!normalized || normalized === "/") return null;
     return normalized;
   }
+  var SPACED_QUOTED_PATH_RE = /(["'])((?:\/(?:Users|Volumes|tmp|var|private|opt|etc|home|root)\/|~\/)[^"'\r\n\x00-\x1f]{2,510}?)\1/g;
+  var SPACED_VOLUME_PATH_RE = /\/Volumes\/[A-Z0-9\u4e00-\u9fff][A-Za-z0-9._+-]*(?: [A-Z0-9\u4e00-\u9fff][A-Za-z0-9._+-]*){1,3}\/[^\s"'`<>()[\]{}|,;\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
   function detectTerminalFilePaths(lineText) {
     if (!lineText) return [];
     const scanText = lineText.length > MAX_PATH_SCAN_LINE_LEN ? lineText.slice(0, MAX_PATH_SCAN_LINE_LEN) : lineText;
     const matches = [];
+    const occupiedRanges = [];
+    const overlapsOccupied = (start, end) => occupiedRanges.some(([s, e]) => start < e && s < end);
+    SPACED_QUOTED_PATH_RE.lastIndex = 0;
+    let qm;
+    while ((qm = SPACED_QUOTED_PATH_RE.exec(scanText)) !== null) {
+      const inner = qm[2];
+      if (!inner || !inner.includes(" ") || !inner.includes(".") || inner.includes("://")) continue;
+      const cleaned = stripTrailingPunctuationAndLocation(inner);
+      const ext = extensionOf(cleaned);
+      if (!cleaned || !ext || !PREVIEWABLE_EXTENSIONS.has(ext)) continue;
+      const start = qm.index + 1;
+      const end = start + cleaned.length;
+      if (overlapsOccupied(start, end)) continue;
+      occupiedRanges.push([start, end]);
+      matches.push({ index: start, length: cleaned.length, path: cleaned });
+    }
+    SPACED_VOLUME_PATH_RE.lastIndex = 0;
+    let vm;
+    while ((vm = SPACED_VOLUME_PATH_RE.exec(scanText)) !== null) {
+      const raw = vm[0];
+      if (!raw || !raw.includes(".")) continue;
+      const before = scanText.slice(Math.max(0, vm.index - 24), vm.index);
+      if (/[A-Za-z0-9_@:/]$/.test(before) || /https?:\/\/[^\s]*$/i.test(before)) continue;
+      const cleaned = stripTrailingPunctuationAndLocation(raw);
+      const ext = extensionOf(cleaned);
+      if (!cleaned || !ext || !PREVIEWABLE_EXTENSIONS.has(ext)) continue;
+      const start = vm.index;
+      const end = start + cleaned.length;
+      if (overlapsOccupied(start, end)) continue;
+      occupiedRanges.push([start, end]);
+      matches.push({ index: start, length: cleaned.length, path: cleaned });
+    }
     const chunkRe = /[^\s"'`<>()[\]{}|,;\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
     let cm;
     while ((cm = chunkRe.exec(scanText)) !== null) {
@@ -798,7 +832,7 @@
       if (/^file:\/\//i.test(rawToken)) {
         const stripped = rawToken.replace(/[.,;:!?)\]}'"`>]+$/g, "");
         const decoded = decodeLocalFileUri(stripped);
-        if (decoded) {
+        if (decoded && !overlapsOccupied(cm.index, cm.index + stripped.length)) {
           matches.push({
             index: cm.index,
             length: stripped.length,
@@ -819,15 +853,18 @@
       const candidate = startOffset > 0 ? rawToken.slice(startOffset) : rawToken;
       if (candidate.length < 3 || candidate.length > 512 || !candidate.includes(".")) continue;
       const index = cm.index + startOffset;
+      if (overlapsOccupied(index, index + candidate.length)) continue;
       const before = scanText.slice(Math.max(0, index - 24), index);
       const path = isPreviewablePathCandidate(candidate, before);
       if (!path) continue;
+      if (overlapsOccupied(index, index + path.length)) continue;
       matches.push({
         index,
         length: path.length,
         path
       });
     }
+    matches.sort((a, b) => a.index - b.index);
     return matches;
   }
   function translateWrappedLine(active, lineIdx, isFinal) {

@@ -171,6 +171,10 @@ fn finish_hide_main_window(app: &tauri::AppHandle) {
 extern "C" fn on_fullscreen_exit_complete(gen: u64) {
     if let Some(app) = DESKTOP_APP_HANDLE.get() {
         let pending = app.state::<Arc<PendingFullscreenHide>>();
+        if gen == 0 {
+            pending.cancel();
+            return;
+        }
         if !pending.complete_if_matches(gen) {
             return;
         }
@@ -406,19 +410,27 @@ fn handle_stop_workspace(app: &tauri::AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-fn install_quit_shortcut(app: &tauri::AppHandle) {
+fn install_desktop_shortcuts(app: &tauri::AppHandle) {
     static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
     extern "C" fn quit() {
         if let Some(app) = APP.get() {
             handle_desktop_quit(app);
         }
     }
+    extern "C" fn close_window() {
+        if let Some(app) = APP.get() {
+            handle_desktop_close(app);
+        }
+    }
     extern "C" {
-        fn modelcat_install_quit_shortcut(quit: extern "C" fn());
+        fn modelcat_install_desktop_shortcuts(
+            quit: extern "C" fn(),
+            close_window: extern "C" fn(),
+        );
     }
     if APP.set(app.clone()).is_ok() {
         // Tauri calls setup on the AppKit main thread.
-        unsafe { modelcat_install_quit_shortcut(quit) };
+        unsafe { modelcat_install_desktop_shortcuts(quit, close_window) };
     }
 }
 
@@ -690,7 +702,7 @@ pub fn run() -> Result<()> {
             #[cfg(target_os = "macos")]
             {
                 let _ = DESKTOP_APP_HANDLE.set(app.handle().clone());
-                install_quit_shortcut(app.handle());
+                install_desktop_shortcuts(app.handle());
             }
             if matches!(initial_mode, TargetMode::LegacyVm) {
                 ensure_vm_monitor_started(app.handle());
