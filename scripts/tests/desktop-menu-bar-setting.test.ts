@@ -491,7 +491,7 @@ describe('desktop menu bar residency setting (Playwright)', () => {
       assert.equal(initial.labelText, '关闭窗口后常驻菜单栏');
       assert.equal(
         initial.hintText,
-        '关闭窗口时隐藏到菜单栏，终端和服务继续在后台运行；关闭后仍保留在程序坞。',
+        '关闭窗口时隐藏到菜单栏，终端和服务继续在后台运行；关闭此选项则窗口关闭后保留在程序坞。',
       );
       assert.ok(!initial.hintText.includes('·'), 'helper copy must not contain decorative middle dots');
       assert.equal(initial.checked, true, 'must default to checked (ON)');
