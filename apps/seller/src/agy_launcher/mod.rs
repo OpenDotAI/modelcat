@@ -47,18 +47,21 @@ pub enum TerminalApp {
     #[serde(rename = "wezterm", alias = "wez-term")]
     WezTerm,
     Kitty,
+    #[serde(rename = "herdr", alias = "herdr-app")]
+    Herdr,
     Terminal,
 }
 
 impl TerminalApp {
     /// Priority order for terminal auto-detection and default selection.
-    pub const ALL: [TerminalApp; 7] = [
+    pub const ALL: [TerminalApp; 8] = [
         TerminalApp::Cmux,
         TerminalApp::Ghostty,
         TerminalApp::ITerm2,
         TerminalApp::Warp,
         TerminalApp::WezTerm,
         TerminalApp::Kitty,
+        TerminalApp::Herdr,
         TerminalApp::Terminal,
     ];
 
@@ -71,6 +74,7 @@ impl TerminalApp {
             TerminalApp::Warp => "warp",
             TerminalApp::WezTerm => "wezterm",
             TerminalApp::Kitty => "kitty",
+            TerminalApp::Herdr => "herdr",
             TerminalApp::Terminal => "terminal",
         }
     }
@@ -84,11 +88,12 @@ impl TerminalApp {
             TerminalApp::Warp => "Warp",
             TerminalApp::WezTerm => "WezTerm",
             TerminalApp::Kitty => "Kitty",
+            TerminalApp::Herdr => "Herdr",
             TerminalApp::Terminal => "Terminal.app",
         }
     }
 
-    const fn app_bundle_names(self) -> &'static [&'static str] {
+    pub(super) const fn app_bundle_names(self) -> &'static [&'static str] {
         match self {
             TerminalApp::Cmux => &["cmux.app", "Cmux.app"],
             TerminalApp::Ghostty => &["Ghostty.app", "ghostty.app"],
@@ -96,6 +101,7 @@ impl TerminalApp {
             TerminalApp::Warp => &["Warp.app", "warp.app"],
             TerminalApp::WezTerm => &["WezTerm.app", "wezterm.app"],
             TerminalApp::Kitty => &["kitty.app", "Kitty.app"],
+            TerminalApp::Herdr => &["Herdr.app", "herdr.app"],
             TerminalApp::Terminal => &["Terminal.app"],
         }
     }
@@ -108,6 +114,7 @@ impl TerminalApp {
             TerminalApp::Warp => &[],
             TerminalApp::WezTerm => &["wezterm"],
             TerminalApp::Kitty => &["kitty"],
+            TerminalApp::Herdr => &["herdr-app"],
             TerminalApp::Terminal => &[],
         }
     }
@@ -123,6 +130,7 @@ impl TerminalApp {
             TerminalApp::Warp => &[],
             TerminalApp::WezTerm => &["/Applications/WezTerm.app/Contents/MacOS"],
             TerminalApp::Kitty => &["/Applications/kitty.app/Contents/MacOS"],
+            TerminalApp::Herdr => &[],
             TerminalApp::Terminal => &[],
         }
     }
@@ -146,6 +154,7 @@ impl FromStr for TerminalApp {
             "warp" | "warp.app" => Ok(TerminalApp::Warp),
             "wezterm" | "wez-term" | "wezterm.app" => Ok(TerminalApp::WezTerm),
             "kitty" | "kitty.app" => Ok(TerminalApp::Kitty),
+            "herdr" | "herdr.app" | "herdr-app" => Ok(TerminalApp::Herdr),
             "terminal" | "terminal.app" | "apple-terminal" => Ok(TerminalApp::Terminal),
             _ => bail!("不支持此终端：{s}"),
         }
@@ -395,7 +404,7 @@ pub(super) struct EphemeralClaudeSettings<'a> {
 
 /// Pure filesystem terminal detector with injectable search roots for offline tests.
 /// Results are returned in strict preference order:
-/// `cmux`, `Ghostty`, `iTerm2`, `Warp`, `WezTerm`, `Kitty`, `Terminal.app`.
+/// `cmux`, `Ghostty`, `iTerm2`, `Warp`, `WezTerm`, `Kitty`, `Herdr`, `Terminal.app`.
 pub fn detect_terminals_in(app_dirs: &[&Path], bin_dirs: &[&Path]) -> Vec<DetectedTerminal> {
     TerminalApp::ALL
         .iter()

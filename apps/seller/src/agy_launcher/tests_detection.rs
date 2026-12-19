@@ -10,7 +10,9 @@ use uuid::Uuid;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use super::terminal::{build_terminal_launch_spec, posix_shell_quote};
+use super::terminal::{
+    build_terminal_launch_spec, default_bin_dirs, find_herdr_cli_binary, posix_shell_quote,
+};
 use super::*;
 
 pub(super) struct TempDirGuard(PathBuf);
@@ -42,6 +44,7 @@ fn terminal_app_serde_and_from_str() {
         (TerminalApp::Warp, "warp", "Warp"),
         (TerminalApp::WezTerm, "wezterm", "WezTerm"),
         (TerminalApp::Kitty, "kitty", "Kitty"),
+        (TerminalApp::Herdr, "herdr", "Herdr"),
         (TerminalApp::Terminal, "terminal", "Terminal.app"),
     ];
 
@@ -69,7 +72,19 @@ fn terminal_app_serde_and_from_str() {
         serde_json::from_str::<TerminalApp>("\"wez-term\"").unwrap(),
         TerminalApp::WezTerm
     );
+    assert_eq!(
+        serde_json::from_str::<TerminalApp>("\"herdr-app\"").unwrap(),
+        TerminalApp::Herdr
+    );
     assert_eq!(TerminalApp::from_str("iTerm").unwrap(), TerminalApp::ITerm2);
+    assert_eq!(
+        TerminalApp::from_str("Herdr.app").unwrap(),
+        TerminalApp::Herdr
+    );
+    assert_eq!(
+        TerminalApp::from_str("herdr-app").unwrap(),
+        TerminalApp::Herdr
+    );
     assert_eq!(
         TerminalApp::from_str("Terminal.app").unwrap(),
         TerminalApp::Terminal
@@ -78,7 +93,7 @@ fn terminal_app_serde_and_from_str() {
 }
 
 #[test]
-fn detects_all_seven_terminals_in_priority_order() {
+fn detects_all_eight_terminals_in_priority_order() {
     let root = TempDirGuard::new("agy-detect-all");
     let apps = root.path().join("Applications");
     let utils = root.path().join("Utilities");
@@ -93,6 +108,7 @@ fn detects_all_seven_terminals_in_priority_order() {
     fs::create_dir_all(apps.join("Warp.app")).unwrap();
     fs::create_dir_all(apps.join("WezTerm.app")).unwrap();
     fs::create_dir_all(apps.join("kitty.app")).unwrap();
+    fs::create_dir_all(apps.join("Herdr.app")).unwrap();
     fs::create_dir_all(utils.join("Terminal.app")).unwrap();
 
     let detected = detect_terminals_in(&[apps.as_path(), utils.as_path()], &[bins.as_path()]);
@@ -106,6 +122,7 @@ fn detects_all_seven_terminals_in_priority_order() {
             TerminalApp::Warp,
             TerminalApp::WezTerm,
             TerminalApp::Kitty,
+            TerminalApp::Herdr,
             TerminalApp::Terminal,
         ]
     );
@@ -145,6 +162,7 @@ fn detects_cli_binaries_when_app_bundles_absent() {
     fs::write(bins.join("cmux"), b"#!/bin/sh\n").unwrap();
     fs::write(bins.join("wezterm"), b"#!/bin/sh\n").unwrap();
     fs::write(bins.join("kitty"), b"#!/bin/sh\n").unwrap();
+    fs::write(bins.join("herdr-app"), b"#!/bin/sh\n").unwrap();
 
     let detected = detect_terminals_in(&[empty_apps.as_path()], &[bins.as_path()]);
     let by_id = |id: TerminalApp| detected.iter().find(|t| t.id == id).unwrap();
@@ -159,8 +177,129 @@ fn detects_cli_binaries_when_app_bundles_absent() {
     assert!(!by_id(TerminalApp::Warp).available);
     assert!(by_id(TerminalApp::WezTerm).available);
     assert!(by_id(TerminalApp::Kitty).available);
+    assert!(by_id(TerminalApp::Herdr).available);
+    assert_eq!(
+        by_id(TerminalApp::Herdr).path.as_deref(),
+        Some(bins.join("herdr-app").to_str().unwrap())
+    );
     assert!(!by_id(TerminalApp::Terminal).available);
     assert_eq!(default_preferred_terminal(&detected), TerminalApp::Cmux);
+}
+
+#[test]
+fn detects_herdr_bundles_local_bin_and_ignores_legacy_herdr_or_hc() {
+    let root = TempDirGuard::new("herdr-detect");
+    let sys_apps = root.path().join("Applications");
+    let user_apps = root.path().join("home/Applications");
+    let local_bin = root.path().join("home/.local/bin");
+    let empty_apps = root.path().join("empty-apps");
+    fs::create_dir_all(&sys_apps).unwrap();
+    fs::create_dir_all(&user_apps).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&empty_apps).unwrap();
+
+    // 1. Legacy TUI `herdr` and `hc` must NOT false-match Herdr.app.
+    fs::write(local_bin.join("herdr"), b"#!/bin/sh\n").unwrap();
+    fs::write(local_bin.join("hc"), b"#!/bin/sh\n").unwrap();
+    let legacy_only = detect_terminals_in(&[empty_apps.as_path()], &[local_bin.as_path()]);
+    let herdr_legacy = legacy_only
+        .iter()
+        .find(|t| t.id == TerminalApp::Herdr)
+        .unwrap();
+    assert!(
+        !herdr_legacy.available,
+        "legacy `herdr` TUI and `hc` must NOT mark Herdr as available"
+    );
+    assert!(find_herdr_cli_binary(&[empty_apps.as_path()], &[local_bin.as_path()]).is_none());
+
+    // 2. Detects ~/Applications/Herdr.app and resolves <Herdr.app>/Contents/MacOS/Herdr
+    //    dynamically when `herdr-app` symlink is not in bin_dirs.
+    let user_bundle = user_apps.join("Herdr.app");
+    let user_bundle_bin = user_bundle.join("Contents/MacOS/Herdr");
+    fs::create_dir_all(user_bundle_bin.parent().unwrap()).unwrap();
+    fs::write(&user_bundle_bin, b"#!/bin/sh\n").unwrap();
+
+    let user_detected = detect_terminals_in(
+        &[sys_apps.as_path(), user_apps.as_path()],
+        &[local_bin.as_path()],
+    );
+    let herdr_user = user_detected
+        .iter()
+        .find(|t| t.id == TerminalApp::Herdr)
+        .unwrap();
+    assert!(herdr_user.available);
+    assert_eq!(herdr_user.path.as_deref(), user_bundle.to_str());
+    assert_eq!(
+        find_herdr_cli_binary(
+            &[sys_apps.as_path(), user_apps.as_path()],
+            &[local_bin.as_path()]
+        ),
+        Some(user_bundle_bin.clone())
+    );
+
+    // 3. Detects /Applications/Herdr.app with priority over ~/Applications/Herdr.app.
+    let sys_bundle = sys_apps.join("Herdr.app");
+    let sys_bundle_bin = sys_bundle.join("Contents/MacOS/Herdr");
+    fs::create_dir_all(sys_bundle_bin.parent().unwrap()).unwrap();
+    fs::write(&sys_bundle_bin, b"#!/bin/sh\n").unwrap();
+
+    let sys_detected = detect_terminals_in(
+        &[sys_apps.as_path(), user_apps.as_path()],
+        &[local_bin.as_path()],
+    );
+    let herdr_sys = sys_detected
+        .iter()
+        .find(|t| t.id == TerminalApp::Herdr)
+        .unwrap();
+    assert!(herdr_sys.available);
+    assert_eq!(herdr_sys.path.as_deref(), sys_bundle.to_str());
+    assert_eq!(
+        find_herdr_cli_binary(
+            &[sys_apps.as_path(), user_apps.as_path()],
+            &[local_bin.as_path()]
+        ),
+        Some(sys_bundle_bin)
+    );
+
+    // 4. Detects ~/.local/bin/herdr-app when app bundles are absent, and prefers `herdr-app`
+    //    for CLI invocation when present.
+    let herdr_app_cli = local_bin.join("herdr-app");
+    fs::write(&herdr_app_cli, b"#!/bin/sh\n").unwrap();
+    let cli_detected = detect_terminals_in(&[empty_apps.as_path()], &[local_bin.as_path()]);
+    let herdr_cli = cli_detected
+        .iter()
+        .find(|t| t.id == TerminalApp::Herdr)
+        .unwrap();
+    assert!(herdr_cli.available);
+    assert_eq!(herdr_cli.path.as_deref(), herdr_app_cli.to_str());
+    assert_eq!(
+        find_herdr_cli_binary(
+            &[sys_apps.as_path(), user_apps.as_path()],
+            &[local_bin.as_path()]
+        ),
+        Some(herdr_app_cli)
+    );
+
+    // 5. default_bin_dirs() includes $HOME/.local/bin so ~/.local/bin/herdr-app is found
+    //    even when PATH does not contain ~/.local/bin.
+    {
+        let _home_lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let original_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", root.path().join("home"));
+        let bin_dirs = default_bin_dirs();
+        if let Some(prev) = original_home {
+            std::env::set_var("HOME", prev);
+        } else {
+            std::env::remove_var("HOME");
+        }
+        assert!(
+            bin_dirs.contains(&local_bin),
+            "default_bin_dirs() must include $HOME/.local/bin, got {:?}",
+            bin_dirs
+        );
+    }
 }
 
 #[test]
@@ -513,13 +652,14 @@ fn never_touches_global_agy_settings_json() {
 }
 
 #[test]
-fn terminal_launch_specs_cover_all_seven_terminals() {
+fn terminal_launch_specs_cover_all_eight_terminals() {
     let root = TempDirGuard::new("agy-specs");
     let bins = root.path().join("bin");
     fs::create_dir_all(&bins).unwrap();
     fs::write(bins.join("cmux"), b"").unwrap();
     fs::write(bins.join("wezterm"), b"").unwrap();
     fs::write(bins.join("kitty"), b"").unwrap();
+    fs::write(bins.join("herdr-app"), b"").unwrap();
 
     let script = root.path().join("agy-test \"quoted\".command");
     let project = "/tmp/my 'dev' proj";
@@ -570,6 +710,23 @@ fn terminal_launch_specs_cover_all_seven_terminals() {
     assert_eq!(kitty.program, bins.join("kitty").to_str().unwrap());
     assert!(kitty.detached);
     assert_eq!(kitty.args[0..2], ["--directory", project]);
+
+    let herdr =
+        build_terminal_launch_spec(TerminalApp::Herdr, project, &script, &[&bins]).unwrap();
+    assert_eq!(herdr.program, bins.join("herdr-app").to_str().unwrap());
+    assert!(!herdr.detached);
+    assert_eq!(herdr.args.len(), 3);
+    assert_eq!(herdr.args[0..2], ["do", "space.new"]);
+    let payload: serde_json::Value = serde_json::from_str(&herdr.args[2]).unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "name": "Antigravity（my 'dev' proj）",
+            "folder": project,
+            "argv": ["/bin/sh", script.to_str().unwrap()],
+            "focus": true,
+        })
+    );
 
     let terminal =
         build_terminal_launch_spec(TerminalApp::Terminal, project, &script, &[&bins]).unwrap();

@@ -8,8 +8,9 @@ use anyhow::{bail, Result};
 use std::os::unix::fs::PermissionsExt;
 
 use super::terminal::{
-    build_terminal_cold_start_spec, is_terminal_running_from_pgrep_code, launch_terminal_app_with,
-    posix_shell_quote, LaunchCommandSpec,
+    build_terminal_cold_start_spec, execute_launch_spec_with_timeout,
+    is_terminal_running_from_pgrep_code, launch_herdr_with, launch_terminal_app_with,
+    posix_shell_quote, LaunchCommandSpec, HERDR_SETUP_INCOMPLETE_ERROR,
 };
 use super::tests_detection::TempDirGuard;
 use super::*;
@@ -615,4 +616,364 @@ fn skip_permissions_defaults_off_and_emits_exact_per_tool_flag_without_duplicati
         claude_dedup.argv.iter().filter(|a| a.as_str() == CLAUDE_SKIP_PERMISSIONS_ARG).count(),
         1
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn herdr_warm_launch_executes_space_new_json_and_focuses_via_open() {
+    let root = TempDirGuard::new("herdr-warm-exec");
+    let apps = root.path().join("Applications");
+    let herdr_app = apps.join("Herdr.app");
+    let bins = root.path().join("bin");
+    let launchers = root.path().join("launchers");
+    let project = root.path().join("my \"herdr\" 项目");
+    fs::create_dir_all(&herdr_app).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    fs::create_dir_all(&project).unwrap();
+
+    let log_file = root.path().join("calls.log");
+    let payload_file = root.path().join("payload.json");
+
+    let fake_herdr = bins.join("herdr-app");
+    let fake_herdr_body = format!(
+        "#!/bin/sh\n\
+         printf 'HERDR:%s|%s\\n' \"$1\" \"$2\" >> {log}\n\
+         printf '%s' \"$3\" > {payload}\n\
+         exit 0\n",
+        log = posix_shell_quote(log_file.to_str().unwrap()),
+        payload = posix_shell_quote(payload_file.to_str().unwrap()),
+    );
+    fs::write(&fake_herdr, fake_herdr_body).unwrap();
+    fs::set_permissions(&fake_herdr, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let fake_open = root.path().join("fake-open");
+    let fake_open_body = format!(
+        "#!/bin/sh\n\
+         printf 'OPEN:%s|%s\\n' \"$1\" \"$2\" >> {log}\n\
+         exit 0\n",
+        log = posix_shell_quote(log_file.to_str().unwrap()),
+    );
+    fs::write(&fake_open, fake_open_body).unwrap();
+    fs::set_permissions(&fake_open, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let plan = build_codex_launch_plan(
+        &project,
+        "http://127.0.0.1:19701",
+        "sk-herdr-warm",
+        Some("gpt-5.4"),
+        &[],
+    )
+    .unwrap();
+    let script = write_ephemeral_script(&launchers, &plan).unwrap();
+
+    launch_herdr_with(
+        &plan.project_dir,
+        &script,
+        &[apps.as_path()],
+        &[bins.as_path()],
+        fake_open.to_str().unwrap(),
+        |spec| execute_launch_spec_with_timeout(spec, Duration::from_secs(2)),
+        Duration::ZERO,
+        5,
+    )
+    .unwrap();
+
+    assert!(
+        script.exists(),
+        "ephemeral script must stay intact on successful launch so Herdr can execute it"
+    );
+
+    let log_lines: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        log_lines,
+        vec![
+            "HERDR:do|space.new".to_string(),
+            format!("OPEN:-a|{}", herdr_app.display()),
+        ]
+    );
+
+    let payload: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&payload_file).unwrap()).unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "name": "Codex（my \"herdr\" 项目）",
+            "folder": plan.project_dir,
+            "argv": ["/bin/sh", script.to_str().unwrap()],
+            "focus": true,
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn herdr_cold_launch_opens_app_polls_until_ready_and_focuses() {
+    let root = TempDirGuard::new("herdr-cold-exec");
+    let user_apps = root.path().join("home/Applications");
+    let herdr_app = user_apps.join("Herdr.app");
+    let bundle_bin = herdr_app.join("Contents/MacOS/Herdr");
+    let empty_bins = root.path().join("empty-bin");
+    let launchers = root.path().join("launchers");
+    let project = root.path().join("herdr-cold-proj");
+    fs::create_dir_all(bundle_bin.parent().unwrap()).unwrap();
+    fs::create_dir_all(&empty_bins).unwrap();
+    fs::create_dir_all(&project).unwrap();
+
+    let log_file = root.path().join("calls.log");
+    let opened_marker = root.path().join("opened.marker");
+    let count_file = root.path().join("poll.count");
+    let payload_file = root.path().join("payload.json");
+
+    // Put fake CLI binary at `<~/Applications/Herdr.app>/Contents/MacOS/Herdr` with empty bin_dirs
+    // to verify dynamic fallback resolution AND cold-boot polling together.
+    let fake_herdr_body = format!(
+        "#!/bin/sh\n\
+         printf 'HERDR:%s|%s\\n' \"$1\" \"$2\" >> {log}\n\
+         if [ ! -f {marker} ]; then\n\
+           echo 'no Herdr window available' >&2\n\
+           exit 1\n\
+         fi\n\
+         count=0\n\
+         if [ -f {count} ]; then count=$(cat {count}); fi\n\
+         count=$((count + 1))\n\
+         printf '%s' \"$count\" > {count}\n\
+         if [ \"$count\" -lt 2 ]; then\n\
+           echo 'socket not ready yet' >&2\n\
+           exit 1\n\
+         fi\n\
+         printf '%s' \"$3\" > {payload}\n\
+         exit 0\n",
+        log = posix_shell_quote(log_file.to_str().unwrap()),
+        marker = posix_shell_quote(opened_marker.to_str().unwrap()),
+        count = posix_shell_quote(count_file.to_str().unwrap()),
+        payload = posix_shell_quote(payload_file.to_str().unwrap()),
+    );
+    fs::write(&bundle_bin, fake_herdr_body).unwrap();
+    fs::set_permissions(&bundle_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let fake_open = root.path().join("fake-open");
+    let fake_open_body = format!(
+        "#!/bin/sh\n\
+         printf 'OPEN:%s|%s\\n' \"$1\" \"$2\" >> {log}\n\
+         touch {marker}\n\
+         exit 0\n",
+        log = posix_shell_quote(log_file.to_str().unwrap()),
+        marker = posix_shell_quote(opened_marker.to_str().unwrap()),
+    );
+    fs::write(&fake_open, fake_open_body).unwrap();
+    fs::set_permissions(&fake_open, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let plan = build_launch_plan(
+        &project,
+        "http://127.0.0.1:19701",
+        "sk-herdr-cold",
+        None,
+        &[],
+    )
+    .unwrap();
+    let script = write_ephemeral_script(&launchers, &plan).unwrap();
+
+    launch_herdr_with(
+        &plan.project_dir,
+        &script,
+        &[user_apps.as_path()],
+        &[empty_bins.as_path()],
+        fake_open.to_str().unwrap(),
+        |spec| execute_launch_spec_with_timeout(spec, Duration::from_secs(2)),
+        Duration::from_millis(10),
+        10,
+    )
+    .unwrap();
+
+    assert!(script.exists());
+    let log_lines: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        log_lines,
+        vec![
+            "HERDR:do|space.new".to_string(),
+            format!("OPEN:-a|{}", herdr_app.display()),
+            "HERDR:do|space.new".to_string(),
+            "HERDR:do|space.new".to_string(),
+            format!("OPEN:-a|{}", herdr_app.display()),
+        ]
+    );
+
+    let payload: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&payload_file).unwrap()).unwrap();
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "name": "Antigravity（herdr-cold-proj）",
+            "folder": plan.project_dir,
+            "argv": ["/bin/sh", script.to_str().unwrap()],
+            "focus": true,
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn herdr_launch_failures_cleanup_ephemeral_script_and_surface_clear_errors() {
+    let root = TempDirGuard::new("herdr-fail-exec");
+    let empty_apps = root.path().join("empty-apps");
+    let bins = root.path().join("bin");
+    let launchers = root.path().join("launchers");
+    let project = root.path().join("herdr-fail-proj");
+    fs::create_dir_all(&empty_apps).unwrap();
+    fs::create_dir_all(&bins).unwrap();
+    fs::create_dir_all(&project).unwrap();
+
+    let fake_open = root.path().join("fake-open");
+    let open_log = root.path().join("open.log");
+    fs::write(
+        &fake_open,
+        format!(
+            "#!/bin/sh\nprintf 'OPEN:%s|%s\\n' \"$1\" \"$2\" >> {}\nexit 0\n",
+            posix_shell_quote(open_log.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_open, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let plan = build_claude_launch_plan(
+        &project,
+        "http://127.0.0.1:19701",
+        "sk-herdr-fail",
+        None,
+        &[],
+    )
+    .unwrap();
+
+    // 1. Always-unavailable Herdr exhausts retries, cleans up ephemeral script,
+    //    falls back to `open -a Herdr` when no `.app` bundle exists, and returns Chinese error.
+    let fake_herdr = bins.join("herdr-app");
+    fs::write(&fake_herdr, "#!/bin/sh\necho 'no Herdr window' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&fake_herdr, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let script_retry_fail = write_ephemeral_script(&launchers, &plan).unwrap();
+    let err = launch_herdr_with(
+        &plan.project_dir,
+        &script_retry_fail,
+        &[empty_apps.as_path()],
+        &[bins.as_path()],
+        fake_open.to_str().unwrap(),
+        |spec| execute_launch_spec_with_timeout(spec, Duration::from_secs(1)),
+        Duration::ZERO,
+        3,
+    )
+    .unwrap_err();
+    assert!(
+        !script_retry_fail.exists(),
+        "ephemeral script must be deleted when Herdr never becomes ready"
+    );
+    assert!(err.to_string().contains("Herdr 启动超时或未就绪"));
+    assert!(err.to_string().contains("no Herdr window"));
+    assert_eq!(fs::read_to_string(&open_log).unwrap().trim(), "OPEN:-a|Herdr");
+
+    // 2. Uninitialized `herdr-core` setup error surfaces the exact actionable Chinese error
+    //    and cleans up the ephemeral script immediately without spawning `open`.
+    let _ = fs::remove_file(&open_log);
+    fs::write(
+        &fake_herdr,
+        "#!/bin/sh\necho 'herdr-core is not installed; complete setup first' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_herdr, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let script_setup_fail = write_ephemeral_script(&launchers, &plan).unwrap();
+    let setup_err = launch_herdr_with(
+        &plan.project_dir,
+        &script_setup_fail,
+        &[empty_apps.as_path()],
+        &[bins.as_path()],
+        fake_open.to_str().unwrap(),
+        |spec| execute_launch_spec_with_timeout(spec, Duration::from_secs(1)),
+        Duration::ZERO,
+        3,
+    )
+    .unwrap_err();
+    assert!(
+        !script_setup_fail.exists(),
+        "ephemeral script must be deleted when Herdr setup is incomplete"
+    );
+    assert_eq!(setup_err.to_string(), HERDR_SETUP_INCOMPLETE_ERROR);
+    assert!(
+        !open_log.exists(),
+        "setup-incomplete error on warm check should short-circuit without calling open"
+    );
+
+    // 3. Uninitialized `herdr-core` setup error appearing during cold-boot polling
+    //    short-circuits immediately, surfaces the exact Chinese error, and cleans up script.
+    let cold_marker = root.path().join("cold-setup.marker");
+    fs::write(
+        &fake_open,
+        format!(
+            "#!/bin/sh\ntouch {}\nexit 0\n",
+            posix_shell_quote(cold_marker.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_open, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        &fake_herdr,
+        format!(
+            "#!/bin/sh\n\
+             if [ ! -f {} ]; then\n\
+               echo 'no Herdr window' >&2\n\
+               exit 1\n\
+             fi\n\
+             echo 'herdr-core missing' >&2\n\
+             exit 1\n",
+            posix_shell_quote(cold_marker.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_herdr, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let script_cold_setup = write_ephemeral_script(&launchers, &plan).unwrap();
+    let cold_setup_err = launch_herdr_with(
+        &plan.project_dir,
+        &script_cold_setup,
+        &[empty_apps.as_path()],
+        &[bins.as_path()],
+        fake_open.to_str().unwrap(),
+        |spec| execute_launch_spec_with_timeout(spec, Duration::from_secs(1)),
+        Duration::ZERO,
+        5,
+    )
+    .unwrap_err();
+    assert!(!script_cold_setup.exists());
+    assert_eq!(cold_setup_err.to_string(), HERDR_SETUP_INCOMPLETE_ERROR);
+
+    // 4. Hanging `herdr-app` is terminated cleanly by bounded timeout and cleans up script.
+    fs::write(&fake_open, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_open, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&fake_herdr, "#!/bin/sh\nsleep 5\n").unwrap();
+    fs::set_permissions(&fake_herdr, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let script_timeout = write_ephemeral_script(&launchers, &plan).unwrap();
+    let timeout_err = launch_herdr_with(
+        &plan.project_dir,
+        &script_timeout,
+        &[empty_apps.as_path()],
+        &[bins.as_path()],
+        fake_open.to_str().unwrap(),
+        |spec| execute_launch_spec_with_timeout(spec, Duration::from_millis(80)),
+        Duration::ZERO,
+        1,
+    )
+    .unwrap_err();
+    assert!(
+        !script_timeout.exists(),
+        "ephemeral script must be deleted when herdr-app times out"
+    );
+    assert!(timeout_err.to_string().contains("timed out"));
 }
