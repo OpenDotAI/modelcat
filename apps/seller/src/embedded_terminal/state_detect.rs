@@ -1,4 +1,5 @@
 pub(super) const LAST_LINE_MAX_CHARS: usize = 120;
+const ACTIVE_STATUS_LINE_MAX_CHARS: usize = 320;
 pub(super) const ROLLING_TAIL_MAX_CHARS: usize = 512;
 pub(super) const RECENT_TAIL_LINE_LIMIT: usize = 6;
 pub(super) const BLOCKED_SETTLE_MS: i64 = 350;
@@ -358,10 +359,58 @@ pub fn is_differential_timer_tick_line(line: &str) -> bool {
     false
 }
 
+fn strip_midline_leading_decor(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start_matches(|c: char| {
+            c.is_whitespace()
+                || is_standalone_spinner_glyph(c)
+                || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',' | '/')
+        });
+        if let Some(rest) = s.strip_prefix('…') {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("...") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("..") {
+            // Avoid stripping parent-dir prefix `../` or malformed decimals like `..3`.
+            if rest.is_empty()
+                || rest.starts_with(|c: char| {
+                    c.is_whitespace()
+                        || is_standalone_spinner_glyph(c)
+                        || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',')
+                })
+            {
+                s = rest;
+                continue;
+            }
+        }
+        if let Some(rest) = s.strip_prefix('.') {
+            // Strip a lone residual dot from a shifted `...` ONLY when separated from digits
+            // (never strip the decimal point in `.3` or `.3s`).
+            if rest.is_empty()
+                || rest.starts_with(|c: char| {
+                    c.is_whitespace()
+                        || is_standalone_spinner_glyph(c)
+                        || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',')
+                })
+            {
+                s = rest;
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
 /// Detect short mid-line TUI differential cell patches (`col > 1` via CUP/HVP/CHA/HPA or
 /// relative CUF/CUB/CUU) that only repaint changed numeric/clock/timer/spinner digits in-place
 /// (e.g. `7s → 8s` emitting `"8"`, `0m07s → 0m08s` emitting `"8"` / `"08"` / `"m08"`,
-/// `01:07 → 01:08` emitting `":08"`, `1.2s → 1.3s` emitting `".3"` / `"1.3"`, `45%`, `·`),
+/// `01:07 → 01:08` emitting `":08"`, `1.2s → 1.3s` emitting `".3"` / `"1.3"`,
+/// width-shifted truncated status lines emitting `"... · 5m11"` / `"… · 5m11s"`, `45%`, `·`),
 /// while rejecting real prose, approval prompts, and normal identifiers.
 ///
 /// MUST ONLY be called when the line fragment originated at a mid-line cursor position, so
@@ -371,18 +420,17 @@ pub fn is_midline_differential_timer_fragment(line: &str) -> bool {
         return true;
     }
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 16 {
+    if trimmed.is_empty() || trimmed.chars().count() > 20 {
         return false;
     }
-    let inner = trimmed
-        .trim_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',' | '/')
-        })
-        .trim_start_matches(|c: char| {
-            is_standalone_spinner_glyph(c) || c.is_whitespace() || matches!(c, '·' | '•')
-        })
-        .trim();
+    let trimmed_end = trimmed.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',' | '/')
+    });
+    let inner = strip_midline_leading_decor(trimmed_end).trim();
     if inner.is_empty() {
+        return true;
+    }
+    if is_differential_timer_tick_line(inner) {
         return true;
     }
     if !inner.is_ascii() {
@@ -597,20 +645,162 @@ fn contains_word(haystack: &str, word: &str) -> bool {
     false
 }
 
+const SUBAGENT_DONE_WORDS: &[&str] = &[
+    "finished",
+    "completed",
+    "done",
+    "stopped",
+    "failed",
+    "exited",
+    "cancelled",
+    "canceled",
+    "took",
+    "ran",
+    "succeeded",
+];
+
+fn has_leading_agent_status_marker(s: &str) -> bool {
+    s.chars().next().is_some_and(|ch| {
+        is_braille_or_wheel_spinner(ch)
+            || matches!(
+                ch,
+                '●' | '○'
+                    | '◉'
+                    | '◎'
+                    | '•'
+                    | '▸'
+                    | '▹'
+                    | '▶'
+                    | '✶'
+                    | '✳'
+                    | '✢'
+                    | '✽'
+                    | '✻'
+                    | '⏳'
+                    | '⚙'
+                    | '⚡'
+                    | '🔄'
+            )
+    })
+}
+
+fn segment_starts_with_done_word(seg: &str) -> bool {
+    SUBAGENT_DONE_WORDS
+        .iter()
+        .any(|w| starts_with_word(seg, w))
+}
+
+/// Detect active subagent progress rows emitted by `agy` (e.g.
+/// `● Agent(self: Admin Web ...) · Gemini 4 Neon ... · 5m0s` or its 120-char preview-truncated
+/// form ending with `…`), while rejecting completed summaries (`● Agent(self: ...) completed in 5m0s`)
+/// and scrollback spawn notices (`● Spawned 1 subagent (ctrl+o to expand)`).
+fn is_active_agent_status_line(trimmed: &str, lower: &str) -> bool {
+    if !has_leading_agent_status_marker(trimmed) {
+        return false;
+    }
+    let body = lower.trim_start_matches(is_leading_status_decor);
+    let Some(after_agent_open) = body.strip_prefix("agent(") else {
+        return false;
+    };
+    let mut depth = 1usize;
+    let mut close_idx = None;
+    for (idx, ch) in after_agent_open.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close_pos) = close_idx else {
+        return body.ends_with('…') || body.ends_with("...");
+    };
+    let after_paren = after_agent_open[close_pos + 1..].trim();
+    if after_paren.is_empty() {
+        return false;
+    }
+    // Reject completed agent rows where a status segment begins with a completion word
+    // (e.g. `completed in 5m0s`, `finished · 5m0s`, `· done`, `· failed`), without rejecting
+    // live streaming thought snippets like `· Gemini 4 Neon Investigating why tests failed... · 2m15s`.
+    if after_paren
+        .split(|c: char| matches!(c, '·' | '•' | '|'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(segment_starts_with_done_word)
+    {
+        return false;
+    }
+    has_elapsed_timer(after_paren) || after_paren.contains("...") || after_paren.contains('…')
+}
+
+fn is_positive_subagent_count_segment(seg: &str) -> bool {
+    let candidate = seg
+        .strip_prefix("? for shortcuts")
+        .map(str::trim)
+        .unwrap_or(seg);
+    let mut parts = candidate.split_whitespace();
+    let (Some(num), Some(noun), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if !matches!(noun, "subagent" | "subagents") {
+        return false;
+    }
+    num.parse::<usize>().is_ok_and(|n| n >= 1)
+}
+
+/// Detect live `agy` status-bar footers reporting one or more running subagents
+/// (e.g. `? for shortcuts Gemini 4 Neon · high · 1 subagent · /agents`, `2 subagents · /agents`),
+/// while rejecting `0 subagents · /agents`, `● Spawned 1 subagent (ctrl+o to expand)`,
+/// completed summaries, and normal prose sentences.
+fn is_active_subagent_footer_bar(lower: &str) -> bool {
+    if !lower.contains("subagent") {
+        return false;
+    }
+    if !(lower.contains('·') || lower.contains('•') || lower.contains('|')) {
+        return false;
+    }
+    let segments: Vec<&str> = lower
+        .split(|c: char| matches!(c, '·' | '•' | '|'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.iter().any(|seg| segment_starts_with_done_word(seg)) {
+        return false;
+    }
+    if !segments
+        .iter()
+        .any(|seg| is_positive_subagent_count_segment(seg))
+    {
+        return false;
+    }
+    let has_agents_cmd = segments
+        .iter()
+        .any(|seg| *seg == "/agents" || (seg.starts_with("/ag") && seg.ends_with('…')));
+    let has_shortcut_chrome =
+        lower.contains("? for shortcuts") || lower.contains("shift+tab");
+    has_agents_cmd || has_shortcut_chrome
+}
+
 /// Case-insensitive matcher for active agent/subagent progress lines in `agy` / `claude` / `codex`
 /// TUIs (e.g. `Generating · 8m27s`, `Running command...`, `esc to cancel`, `1 subagent running`,
+/// `● Agent(self: ...) · Gemini 4 Neon ... · 5m0s`, `... · 1 subagent · /agents`,
 /// Braille spinners) while avoiding false positives on normal completed prose such as
-/// `"Thought for 31.6s"` or `"I finished generating the report."`.
+/// `"Thought for 31.6s"`, `"● Spawned 1 subagent (ctrl+o to expand)"`, or `"I finished generating the report."`.
 pub fn is_active_working_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return false;
     }
     let char_len = trimmed.chars().count();
-    if char_len > LAST_LINE_MAX_CHARS || is_blocked_prompt(trimmed) {
+    if char_len > ACTIVE_STATUS_LINE_MAX_CHARS || is_blocked_prompt(trimmed) {
         return false;
     }
-    // Active Braille / quarter-circle spinner prefix on a short status line.
+    // Active Braille / quarter-circle spinner prefix on a status line.
     if trimmed
         .chars()
         .next()
@@ -625,6 +815,12 @@ pub fn is_active_working_line(line: &str) -> bool {
     }
 
     let lower = trimmed.to_lowercase();
+    if is_active_agent_status_line(trimmed, &lower) || is_active_subagent_footer_bar(&lower) {
+        return true;
+    }
+    if char_len > LAST_LINE_MAX_CHARS {
+        return false;
+    }
     if has_active_cancel_hint(&lower) {
         return true;
     }
@@ -638,21 +834,11 @@ pub fn is_active_working_line(line: &str) -> bool {
     }
 
     // Active subagent status lines (e.g. `1 subagent running`, `2 subagents running · 3m12s`,
-    // `Subagent working...`, `Waiting for subagent`), excluding completed summaries.
+    // `Subagent working...`, `Waiting for subagent`), excluding completed summaries and `0 subagents`.
     if body.contains("subagent") {
-        const SUBAGENT_DONE_WORDS: &[&str] = &[
-            "finished",
-            "completed",
-            "done",
-            "stopped",
-            "failed",
-            "exited",
-            "cancelled",
-            "canceled",
-            "took",
-            "ran",
-        ];
         if !SUBAGENT_DONE_WORDS.iter().any(|w| contains_word(body, w))
+            && !contains_word(body, "0 subagent")
+            && !contains_word(body, "0 subagents")
             && (body.contains("subagent running")
                 || body.contains("subagents running")
                 || body.contains("subagent active")
@@ -707,9 +893,28 @@ pub fn is_active_working_line(line: &str) -> bool {
         && ACTIVE_VERBS.iter().any(|verb| starts_with_word(body, verb))
 }
 
+fn is_prompt_placeholder_line(lower: &str) -> bool {
+    let Some(after_prompt) = lower
+        .strip_prefix("> ")
+        .or_else(|| lower.strip_prefix("❯ "))
+        .or_else(|| lower.strip_prefix("› "))
+    else {
+        return false;
+    };
+    let ap = after_prompt.trim();
+    ap.is_empty()
+        || ap.starts_with("type ")
+        || ap.starts_with("ask ")
+        || ap.starts_with("send ")
+        || ap.starts_with("enter ")
+        || ap.starts_with("try ")
+        || ap.starts_with("describe ")
+        || ap.starts_with("message")
+}
+
 /// Detect TUI footer / input-chrome lines that frequently render below an active working
 /// spinner or `esc to cancel` hint (e.g. `Gemini 4 Neon · medium   ~/proj`, `>`, `? for shortcuts`)
-/// without matching substantive completed prose.
+/// without matching substantive completed prose or transcript item rows (`● ...`).
 pub(super) fn is_tui_footer_or_chrome_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -718,24 +923,19 @@ pub(super) fn is_tui_footer_or_chrome_line(line: &str) -> bool {
     if matches!(trimmed, ">" | "❯" | "›" | "»" | "$" | "%") {
         return true;
     }
+    // Transcript rows (`● Spawned 1 subagent ...`, `● Agent(...) finished · 5m0s`) are never footer chrome.
+    if trimmed.starts_with('●') {
+        return false;
+    }
     let lower = trimmed.to_lowercase();
-    if let Some(after_prompt) = lower
-        .strip_prefix("> ")
-        .or_else(|| lower.strip_prefix("❯ "))
-        .or_else(|| lower.strip_prefix("› "))
-    {
-        let ap = after_prompt.trim();
-        if ap.is_empty()
-            || ap.starts_with("type ")
-            || ap.starts_with("ask ")
-            || ap.starts_with("send ")
-            || ap.starts_with("enter ")
-            || ap.starts_with("try ")
-            || ap.starts_with("describe ")
-            || ap.starts_with("message")
-        {
-            return true;
-        }
+    if is_prompt_placeholder_line(&lower) {
+        return true;
+    }
+    if is_active_subagent_footer_bar(&lower) {
+        return true;
+    }
+    if is_active_working_line(trimmed) {
+        return false;
     }
     const SHORTCUT_HINTS: &[&str] = &[
         "? for shortcuts",
@@ -786,6 +986,62 @@ pub(super) fn is_tui_footer_or_chrome_line(line: &str) -> bool {
         "yolo",
     ];
     STATUS_BAR_MARKERS.iter().any(|pat| lower.contains(pat))
+}
+
+/// Detect low-value TUI footer/chrome or bare punctuation/ellipsis fragments that should not
+/// overwrite a substantive `meta.last_line` preview (while never hiding blocked prompts,
+/// shell paths like `/Users/creek/proj`, `git diff --stat` pipes, or normal prose).
+pub(super) fn is_preview_polluting_line(line: &str) -> bool {
+    if is_blocked_prompt(line) {
+        return false;
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
+        return true;
+    }
+    if trimmed.starts_with('●') {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if is_prompt_placeholder_line(&lower) || is_active_subagent_footer_bar(&lower) {
+        return true;
+    }
+    if is_active_working_line(trimmed) {
+        return false;
+    }
+    const FOOTER_CHROME_HINTS: &[&str] = &[
+        "? for shortcuts",
+        "shift+tab",
+        "tab to ",
+        "enter to send",
+        "enter to submit",
+        "% context",
+        "% left",
+        "bypass permissions",
+    ];
+    if FOOTER_CHROME_HINTS.iter().any(|pat| lower.contains(pat)) {
+        return true;
+    }
+    // Model/status footer bar like `Gemini 4 Neon · medium   ~/proj` or `Claude Sonnet · high`.
+    if !trimmed.ends_with('.') && !trimmed.ends_with('!') && !trimmed.ends_with('?') {
+        const MODEL_FOOTER_PREFIXES: &[&str] = &[
+            "gemini ",
+            "claude ",
+            "codex ",
+            "gpt-",
+            "o1",
+            "o3",
+            "o4",
+        ];
+        if trimmed.contains(" · ")
+            && MODEL_FOOTER_PREFIXES
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Scan the bottom of a visible line window (`<= RECENT_TAIL_LINE_LIMIT` lines) to determine

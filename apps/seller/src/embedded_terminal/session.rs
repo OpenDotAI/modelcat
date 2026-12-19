@@ -11,10 +11,10 @@ use super::ansi::PtyOutputTracker;
 use super::manager::{clamp_cols, clamp_rows};
 use super::scrollback::ScrollbackBuffer;
 use super::state_detect::{
-    is_blocked_prompt, is_terminal_protocol_report, tail_has_active_working_indicator,
-    ACTIVE_WORKING_STALL_TIMEOUT_MS, AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS,
-    POST_INPUT_ECHO_GUARD_MS, RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS,
-    WORKING_SPLIT_FRAME_COALESCE_MS,
+    is_blocked_prompt, is_preview_polluting_line, is_terminal_protocol_report,
+    tail_has_active_working_indicator, ACTIVE_WORKING_STALL_TIMEOUT_MS,
+    AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS,
+    RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS, WORKING_SPLIT_FRAME_COALESCE_MS,
 };
 use super::types::{
     TerminalError, TerminalEvent, TerminalSessionSummary, TerminalStatus, TerminalToolKind,
@@ -376,6 +376,7 @@ impl TerminalSession {
             && scan.chunk_lines.is_empty()
             && !scan.has_differential_timer_tick;
         let chunk_is_non_substantive = chunk_is_timer_only || chunk_is_control_only;
+        let had_input_since_output = meta.input_after_last_output;
         if !chunk_is_non_substantive || (chunk_is_timer_only && meta.active_working_indicator) {
             meta.last_output_at = now;
             meta.input_after_last_output = false;
@@ -385,11 +386,12 @@ impl TerminalSession {
                 .chunk_lines
                 .iter()
                 .rev()
-                .find(|l| !matches!(l.as_str(), ">" | "❯" | "›" | "»" | "$" | "%"))
+                .find(|l| !is_preview_polluting_line(l))
                 .cloned()
                 .or_else(|| {
                     if meta.last_line.is_none()
-                        || meta.last_line.as_deref().is_some_and(is_blocked_prompt)
+                        || (had_input_since_output
+                            && meta.last_line.as_deref().is_some_and(is_blocked_prompt))
                     {
                         scan.chunk_lines.last().cloned()
                     } else {
