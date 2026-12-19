@@ -44,6 +44,7 @@ interface PlaywrightPage {
   on(event: 'console', listener: (msg: PlaywrightConsoleMessage) => void): void;
   on(event: 'pageerror', listener: (err: Error) => void): void;
   on(event: 'response', listener: (res: PlaywrightResponse) => void): void;
+  on(event: 'popup', listener: (popup: PlaywrightPage) => void): void;
   close(): Promise<void>;
 }
 
@@ -85,6 +86,8 @@ interface DesktopUiSnapshot {
   dockingState: string;
   dockingHidden: boolean;
   sshHostsListCalls: number;
+  sshConnectCalls: number;
+  externalOpenUrls: string[];
   disconnectPending: boolean;
 }
 
@@ -211,14 +214,20 @@ function createDesktopShellServer(): http.Server {
   });
 }
 
-function createMockGuestServer(autoReady: boolean, markerId: string): http.Server {
+function createMockGuestServer(
+  autoReady: boolean,
+  markerId: string,
+  onDocumentRequest?: (url: string) => void,
+): http.Server {
   return http.createServer((req, res) => {
-    const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    const rawUrl = req.url || '/';
+    const pathname = new URL(rawUrl, 'http://127.0.0.1').pathname;
     if (pathname === '/favicon.ico') {
       res.writeHead(204);
       res.end();
       return;
     }
+    onDocumentRequest?.(rawUrl);
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
@@ -230,6 +239,15 @@ function createMockGuestServer(autoReady: boolean, markerId: string): http.Serve
 <body>
 <div id="${markerId}">${markerId}</div>
 <script>
+window.__guestToken = '';
+window.__guestSearch = location.search;
+(function () {
+  var frag = new URLSearchParams(location.hash.slice(1));
+  if (frag.has('token')) {
+    window.__guestToken = frag.get('token') || '';
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+})();
 window.__receivedHostMessages = [];
 window.addEventListener('message', function (ev) {
   window.__receivedHostMessages.push(ev.data);
@@ -251,10 +269,13 @@ interface Harness {
   consoleErrors: string[];
   pageErrors: string[];
   httpErrors: string[];
+  popupUrls: string[];
+  sshDocumentRequests: string[];
   snapshot(): Promise<DesktopUiSnapshot>;
   connectMacMini(): Promise<PlaywrightFrame>;
   releaseSshWorkspaceReady(frame: PlaywrightFrame): Promise<void>;
   setSshListState(state: { connected: boolean; active_host_id: string | null; error: string | null }): Promise<void>;
+  setNextSshToken(token: string): Promise<void>;
   setHoldDisconnect(hold: boolean): Promise<void>;
   resolveDisconnect(): Promise<void>;
   assertNoErrors(): void;
@@ -271,6 +292,7 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
   let shellOrigin = '';
   let localGuestPort = 0;
   let sshGuestPort = 0;
+  let activeSshDocumentRequests: string[] = [];
 
   before(async () => {
     if (!resolved.browserType) {
@@ -282,7 +304,9 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
 
     shellServer = createDesktopShellServer();
     localGuestServer = createMockGuestServer(true, 'local-guest-marker');
-    sshGuestServer = createMockGuestServer(false, 'ssh-guest-marker');
+    sshGuestServer = createMockGuestServer(false, 'ssh-guest-marker', (reqUrl) => {
+      activeSshDocumentRequests.push(reqUrl);
+    });
 
     const [shellPort, localPort, sshPort] = await Promise.all([
       listenServer(shellServer),
@@ -316,6 +340,9 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
     const httpErrors: string[] = [];
+    const popupUrls: string[] = [];
+    const sshDocumentRequests: string[] = [];
+    activeSshDocumentRequests = sshDocumentRequests;
 
     page.on('console', (msg) => {
       if (msg.type() === 'error') {
@@ -329,6 +356,10 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       if (res.status() >= 400) {
         httpErrors.push(`${res.status()} ${res.url()}`);
       }
+    });
+    page.on('popup', (popup) => {
+      popupUrls.push(popup.frames()[0]?.url() || 'popup');
+      void popup.close();
     });
 
     const localOrigin = `http://127.0.0.1:${localGuestPort}`;
@@ -352,11 +383,19 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
           sshConnected: false,
           sshActiveHostId: null as string | null,
           sshListError: null as string | null,
+          sshToken: 'ssh-test-token',
           sshHostsListCalls: 0,
+          sshConnectCalls: 0,
+          externalOpenUrls: [] as string[],
           holdDisconnect: false,
           disconnectPending: false,
           resolveDisconnectFn: null as (() => void) | null,
         };
+
+        window.open = ((url?: string | URL) => {
+          mock.externalOpenUrls.push(String(url ?? ''));
+          return null;
+        }) as typeof window.open;
 
         function buildSshList() {
           return {
@@ -392,12 +431,15 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
             listen: async () => () => {},
           },
           core: {
-            invoke: async (cmd: string) => {
+            invoke: async (cmd: string, args?: Record<string, unknown>) => {
               switch (cmd) {
                 case 'desktop_appearance':
                   return 'light';
                 case 'desktop_menu_bar':
                   return { enabled: true, supported: true };
+                case 'host_open_external_url':
+                  mock.externalOpenUrls.push(String(args?.url ?? ''));
+                  return null;
                 case 'host_target_get':
                 case 'host_start_local':
                   return localTargetView();
@@ -405,6 +447,7 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                   mock.sshHostsListCalls += 1;
                   return buildSshList();
                 case 'ssh_host_connect':
+                  mock.sshConnectCalls += 1;
                   mock.sshConnected = true;
                   mock.sshActiveHostId = hostDef.id;
                   mock.sshListError = null;
@@ -413,7 +456,7 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                     name: hostDef.name,
                     ssh_target: hostDef.ssh_target,
                     origin: cfg.sshOrigin,
-                    token: 'ssh-test-token',
+                    token: mock.sshToken,
                     remote_port: 19701,
                     local_port: cfg.sshPort,
                   };
@@ -503,8 +546,16 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
         const switcher = document.getElementById('sidebar-host-switcher') as HTMLButtonElement | null;
         const label = document.getElementById('sidebar-host-label');
         const docking = document.getElementById('docking-overlay');
-        const mock = (window as unknown as { __TEST_TAURI__: { sshHostsListCalls: number; disconnectPending: boolean } })
-          .__TEST_TAURI__;
+        const mock = (
+          window as unknown as {
+            __TEST_TAURI__: {
+              sshHostsListCalls: number;
+              sshConnectCalls: number;
+              externalOpenUrls: string[];
+              disconnectPending: boolean;
+            };
+          }
+        ).__TEST_TAURI__;
         return {
           guestVisible: document.body.hasAttribute('data-guest-visible'),
           guestCssVisibility: guest ? getComputedStyle(guest).visibility : '',
@@ -521,6 +572,8 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
           dockingState: docking?.dataset.docking || '',
           dockingHidden: Boolean(docking?.hidden),
           sshHostsListCalls: mock.sshHostsListCalls,
+          sshConnectCalls: mock.sshConnectCalls,
+          externalOpenUrls: [...mock.externalOpenUrls],
           disconnectPending: mock.disconnectPending,
         };
       });
@@ -587,6 +640,12 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       }, state);
     }
 
+    async function setNextSshToken(token: string): Promise<void> {
+      await page.evaluate((nextToken) => {
+        (window as unknown as { __TEST_TAURI__: { sshToken: string } }).__TEST_TAURI__.sshToken = nextToken;
+      }, token);
+    }
+
     async function setHoldDisconnect(hold: boolean): Promise<void> {
       await page.evaluate((value) => {
         (window as unknown as { __TEST_TAURI__: { holdDisconnect: boolean } }).__TEST_TAURI__.holdDisconnect = value;
@@ -609,6 +668,7 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       assert.deepEqual(consoleErrors, [], `unexpected console.error: ${consoleErrors.join(' | ')}`);
       assert.deepEqual(pageErrors, [], `unexpected pageerror: ${pageErrors.join(' | ')}`);
       assert.deepEqual(httpErrors, [], `unexpected HTTP >=400 responses: ${httpErrors.join(' | ')}`);
+      assert.deepEqual(popupUrls, [], `unexpected popup windows: ${popupUrls.join(' | ')}`);
     }
 
     async function cleanup(): Promise<void> {
@@ -622,10 +682,13 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       consoleErrors,
       pageErrors,
       httpErrors,
+      popupUrls,
+      sshDocumentRequests,
       snapshot,
       connectMacMini,
       releaseSshWorkspaceReady,
       setSshListState,
+      setNextSshToken,
       setHoldDisconnect,
       resolveDisconnect,
       assertNoErrors,
@@ -884,6 +947,115 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
         afterWait.sshHostsListCalls,
         pollsBeforeWait,
         'returning to local host must not leak any ssh_hosts_list health poll timers',
+      );
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 5: remote restarted -> click reconnect reloads same deterministic origin in-frame with zero external opens', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      await h.setNextSshToken('ssh-token-before-restart');
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      const initialSnap = await h.snapshot();
+      assert.equal(initialSnap.guestVisible, true);
+      assert.equal(initialSnap.switcherMode, 'ssh');
+      assert.equal(initialSnap.switcherState, 'online');
+      assert.equal(h.sshDocumentRequests.length, 1, 'expected initial SSH document load');
+      const initialToken = await initialFrame.evaluate(
+        () => (window as unknown as { __guestToken: string }).__guestToken,
+      );
+      assert.equal(initialToken, 'ssh-token-before-restart');
+
+      // Simulate remote ModelCat restart / tunnel drop detected by the 5s health poll.
+      await h.setSshListState({
+        connected: false,
+        active_host_id: 'host-macmini',
+        error: 'SSH 隧道已断开',
+      });
+      await h.page.clock.runFor(5_000);
+      await h.page.waitForFunction(
+        () => {
+          const bar = document.getElementById('ssh-reconnect-bar');
+          return Boolean(bar && !bar.hidden);
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      // Remote ModelCat is back up with a rotated control token on the SAME deterministic local origin.
+      await h.setNextSshToken('ssh-token-after-restart');
+      const reqsBeforeRetry = h.sshDocumentRequests.length;
+      await h.page.click('#ssh-reconnect-retry');
+
+      // Wait until the iframe actually performs a SECOND full HTTP document reload (not a fragment-only hashchange).
+      await h.page.waitForFunction(
+        (prevConnects: number) => {
+          const mock = (window as unknown as { __TEST_TAURI__: { sshConnectCalls: number } }).__TEST_TAURI__;
+          return mock.sshConnectCalls > prevConnects;
+        },
+        initialSnap.sshConnectCalls,
+        { timeout: 5000, polling: 20 },
+      );
+      const reloadDeadline = Date.now() + 5000;
+      while (Date.now() < reloadDeadline && h.sshDocumentRequests.length <= reqsBeforeRetry) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(
+        h.sshDocumentRequests.length,
+        reqsBeforeRetry + 1,
+        'clicking reconnect on the same deterministic origin must trigger a fresh document reload',
+      );
+      assert.notEqual(
+        h.sshDocumentRequests[h.sshDocumentRequests.length - 1],
+        h.sshDocumentRequests[reqsBeforeRetry - 1],
+        'reloaded SSH URL must include a fresh reload nonce query parameter',
+      );
+
+      // Find the reloaded SSH frame and confirm it received the rotated token cleanly inside the frame.
+      let reloadedFrame: PlaywrightFrame | undefined;
+      const frameDeadline = Date.now() + 5000;
+      while (Date.now() < frameDeadline) {
+        reloadedFrame = h.page.frames().find((f) => f.url().startsWith(`http://127.0.0.1:${sshGuestPort}`));
+        if (reloadedFrame) {
+          const tok = await reloadedFrame
+            .evaluate(() => (window as unknown as { __guestToken?: string }).__guestToken || '')
+            .catch(() => '');
+          if (tok === 'ssh-token-after-restart') break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(reloadedFrame, 'expected reloaded SSH guest iframe');
+      const reloadedToken = await reloadedFrame.evaluate(
+        () => (window as unknown as { __guestToken: string }).__guestToken,
+      );
+      assert.equal(reloadedToken, 'ssh-token-after-restart');
+
+      await h.releaseSshWorkspaceReady(reloadedFrame);
+      await h.page.clock.runFor(2000);
+
+      const reconnectedSnap = await h.snapshot();
+      assert.equal(reconnectedSnap.guestVisible, true, 'guest iframe must be visible after reconnect');
+      assert.equal(reconnectedSnap.guestCssVisibility, 'visible');
+      assert.equal(reconnectedSnap.guestInert, false);
+      assert.equal(reconnectedSnap.reconnectHidden, true, '#ssh-reconnect-bar must hide after reconnect');
+      assert.equal(reconnectedSnap.switcherMode, 'ssh');
+      assert.equal(reconnectedSnap.switcherState, 'online');
+      assert.equal(reconnectedSnap.switcherLabel, 'Mac mini');
+      assert.deepEqual(
+        reconnectedSnap.externalOpenUrls,
+        [],
+        `reconnect must NEVER invoke external browser opens: ${reconnectedSnap.externalOpenUrls.join(', ')}`,
       );
 
       h.assertNoErrors();

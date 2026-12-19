@@ -10,7 +10,10 @@ use crate::vm;
 use anyhow::Result;
 use channel_node::local_host::{LocalHostState, TargetMode, TARGET_MODE_FILE};
 use channel_node::ssh_tunnel::{SshTunnelManager, SSH_HOSTS_FILE};
-use platform_ui::{open_login, saved_appearance};
+use platform_ui::{
+    classify_webview_navigation, open_login, saved_appearance, should_open_url_externally,
+    WebviewNavigationDecision,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -517,24 +520,28 @@ pub fn run() -> Result<()> {
                 .incognito(true)
                 .disable_drag_drop_handler()
                 .on_navigation(move |target| {
-                    let allowed_tauri =
-                        target.scheme() == "tauri" && target.host_str() == Some("localhost");
-                    let origin = target.origin().ascii_serialization();
-                    let allowed_target =
-                        nav_host.is_origin_allowed(&origin) || nav_ssh.is_origin_allowed(&origin);
-                    let allowed_legacy_vm = nav_host.is_legacy_vm()
-                        && target.scheme() == "http"
-                        && target.host_str() == Some("127.0.0.1")
-                        && target.port() == Some(vm::workspace_host_port());
-                    if allowed_tauri || allowed_target || allowed_legacy_vm {
-                        true
-                    } else {
-                        open_login(target);
-                        false
+                    let legacy_vm_port = nav_host
+                        .is_legacy_vm()
+                        .then(vm::workspace_host_port);
+                    match classify_webview_navigation(
+                        target,
+                        |origin| {
+                            nav_host.is_origin_allowed(origin) || nav_ssh.is_origin_allowed(origin)
+                        },
+                        legacy_vm_port,
+                    ) {
+                        WebviewNavigationDecision::Allow => true,
+                        WebviewNavigationDecision::OpenExternal => {
+                            open_login(target);
+                            false
+                        }
+                        WebviewNavigationDecision::DenySilently => false,
                     }
                 })
                 .on_new_window(|target, _| {
-                    open_login(&target);
+                    if should_open_url_externally(&target) {
+                        open_login(&target);
+                    }
                     tauri::webview::NewWindowResponse::Deny
                 })
                 .on_page_load(|_, payload| {

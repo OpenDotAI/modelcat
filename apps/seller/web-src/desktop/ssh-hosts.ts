@@ -488,6 +488,8 @@ export async function connectSshHost(
                 loadTimedOut: false,
                 error: msg,
             };
+            cancelDocking();
+            render();
         } else {
             const targetHost = desktopState.sshHosts.find(h => h.id === id);
             desktopState.sshSwitchError = {

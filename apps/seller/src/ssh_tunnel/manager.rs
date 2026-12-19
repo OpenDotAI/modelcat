@@ -48,6 +48,7 @@ struct ActiveTunnel {
     host_id: String,
     ssh_target: String,
     local_port: u16,
+    remote_port: u16,
     origin: String,
     token: String,
     child: Child,
@@ -157,6 +158,46 @@ fn loopback_http_client(timeout: Duration) -> Result<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()?)
+}
+
+async fn check_forwarded_healthz(http: &reqwest::Client, origin: &str) -> bool {
+    if let Ok(resp) = http.get(format!("{origin}/healthz")).send().await {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                return val["ok"] == true || val["name"] == "channel-node";
+            }
+        }
+    }
+    false
+}
+
+async fn verify_forwarded_auth(
+    http: &reqwest::Client,
+    origin: &str,
+    token: &str,
+) -> Result<()> {
+    let auth_check = http
+        .get(format!("{origin}/api/status"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
+    match auth_check {
+        Ok(resp)
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                || resp.status() == reqwest::StatusCode::FORBIDDEN =>
+        {
+            bail!("远端管理密钥无效，请检查高级选项中的远端管理密钥或留空自动读取");
+        }
+        Ok(resp) if !resp.status().is_success() => {
+            let status_code = resp.status().as_u16();
+            bail!("远端 ModelCat 返回异常状态（HTTP {status_code}）");
+        }
+        Err(_) => {
+            bail!("无法通过 SSH 隧道验证远端 ModelCat 状态，请重试");
+        }
+        Ok(_) => Ok(()),
+    }
 }
 
 impl SshTunnelManager {
@@ -301,15 +342,145 @@ impl SshTunnelManager {
     }
 
     pub fn disconnect_sync(&self) {
-        self.set_allowed_origin(None);
-        let taken = self
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let taken = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            self.set_allowed_origin(None);
+            guard.take()
+        };
         if let Some(mut tunnel) = taken {
             tunnel.kill_and_reap();
         }
+    }
+
+    fn commit_active_tunnel(&self, new_tunnel: ActiveTunnel) {
+        let origin = new_tunnel.origin.clone();
+        let old_tunnel = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = guard.replace(new_tunnel);
+            // Update allowed_origin while holding `self.active` so concurrent `status()`
+            // or `active_endpoint()` calls can never observe a stale/cleared origin.
+            self.set_allowed_origin(Some(origin));
+            previous
+        };
+        if let Some(mut previous) = old_tunnel {
+            previous.kill_and_reap();
+        }
+    }
+
+    /// Reconcile an existing live tunnel for the same host before allocating a fresh local port:
+    /// - If the existing tunnel still forwards to `remote_port` and passes `/healthz` + `/api/status`
+    ///   with `token`, reuse it in place (refreshing the token and re-asserting `allowed_origin`
+    ///   atomically under `self.active`) so the deterministic local port never drifts.
+    /// - If the existing same-host tunnel is stale (remote port changed or health/auth fails after
+    ///   a remote ModelCat restart), tear it down cleanly so `allocate_local_tunnel_port` can
+    ///   reclaim the deterministic local port instead of falling back to an ephemeral port.
+    pub(super) async fn try_reuse_or_reap_same_host_tunnel(
+        &self,
+        profile: &SshHostProfile,
+        remote_port: u16,
+        token: &str,
+        http: &reqwest::Client,
+    ) -> Option<SshConnectResult> {
+        let existing_live = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut() {
+                Some(existing) if existing.host_id == profile.id => {
+                    if existing.poll_liveness() {
+                        Some((
+                            existing.origin.clone(),
+                            existing.local_port,
+                            existing.remote_port,
+                        ))
+                    } else {
+                        let dead = guard.take();
+                        self.set_allowed_origin(None);
+                        drop(guard);
+                        if let Some(mut dead) = dead {
+                            dead.kill_and_reap();
+                        }
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let (existing_origin, existing_local_port, existing_remote_port) = existing_live?;
+
+        if existing_remote_port == remote_port
+            && check_forwarded_healthz(http, &existing_origin).await
+            && verify_forwarded_auth(http, &existing_origin, token)
+                .await
+                .is_ok()
+        {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_mut() {
+                if existing.host_id == profile.id
+                    && existing.local_port == existing_local_port
+                    && existing.remote_port == existing_remote_port
+                    && existing.poll_liveness()
+                {
+                    existing.token = token.to_owned();
+                    existing.disconnected = false;
+                    existing.last_error = None;
+                    let origin = existing.origin.clone();
+                    self.set_allowed_origin(Some(origin.clone()));
+                    return Some(SshConnectResult {
+                        host_id: profile.id.clone(),
+                        name: profile.name.clone(),
+                        ssh_target: profile.ssh_target.clone(),
+                        origin,
+                        token: token.to_owned(),
+                        remote_port,
+                        local_port: existing_local_port,
+                    });
+                }
+            }
+        }
+
+        // Same-host tunnel is stale/unhealthy or targets an old remote port; reap it now
+        // so the fresh tunnel reclaims the deterministic local port cleanly.
+        let stale = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|t| t.host_id == profile.id && t.local_port == existing_local_port)
+            {
+                self.set_allowed_origin(None);
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut stale) = stale {
+            stale.kill_and_reap();
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_test_tunnel(
+        &self,
+        host_id: &str,
+        ssh_target: &str,
+        local_port: u16,
+        remote_port: u16,
+        token: &str,
+        child: Child,
+    ) {
+        let origin = format!("http://127.0.0.1:{local_port}");
+        self.commit_active_tunnel(ActiveTunnel {
+            host_id: host_id.to_owned(),
+            ssh_target: ssh_target.to_owned(),
+            local_port,
+            remote_port,
+            origin,
+            token: token.to_owned(),
+            child,
+            stderr_buf: Arc::new(Mutex::new(String::new())),
+            disconnected: false,
+            last_error: None,
+        });
     }
 
     pub async fn disconnect(&self) -> SshHostsListResponse {
@@ -334,16 +505,21 @@ impl SshTunnelManager {
     async fn connect_profile_locked(&self, profile: &SshHostProfile) -> Result<SshConnectResult> {
         // Only clear an already-dead tunnel for the same host before probing so its deterministic
         // local port can be reclaimed; never disconnect a live Host A before Host B is healthy.
-        {
+        let dead_same_host = {
             let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.as_mut() {
                 if existing.host_id == profile.id && !existing.poll_liveness() {
-                    if let Some(mut dead) = guard.take() {
-                        dead.kill_and_reap();
-                    }
                     self.set_allowed_origin(None);
+                    guard.take()
+                } else {
+                    None
                 }
+            } else {
+                None
             }
+        };
+        if let Some(mut dead) = dead_same_host {
+            dead.kill_and_reap();
         }
 
         let probe = probe_remote_modelcat(
@@ -353,6 +529,18 @@ impl SshTunnelManager {
             profile.remote_token.as_deref(),
         )
         .await?;
+
+        let http = loopback_http_client(Duration::from_secs(1))?;
+
+        // If reconnecting to the same host while its SSH child is still alive (e.g. remote
+        // ModelCat restarted without dropping sshd), reuse the live tunnel when healthy or reap
+        // it if stale so we reclaim the deterministic local port cleanly.
+        if let Some(reused) = self
+            .try_reuse_or_reap_same_host_tunnel(profile, probe.port, &probe.token, &http)
+            .await
+        {
+            return Ok(reused);
+        }
 
         let local_port = allocate_local_tunnel_port(&profile.id)?;
 
@@ -375,7 +563,6 @@ impl SshTunnelManager {
         let mut child_guard = ChildKillGuard::new(child);
         let stderr_buf = spawn_stderr_drain(child_guard.as_mut().and_then(|c| c.stderr.take()));
         let origin = format!("http://127.0.0.1:{local_port}");
-        let http = loopback_http_client(Duration::from_secs(1))?;
         let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
         let mut healthy = false;
 
@@ -392,15 +579,9 @@ impl SshTunnelManager {
                     format_ssh_stderr_error(&profile.ssh_target, &stderr_text, exit_status.code())
                 );
             }
-            if let Ok(resp) = http.get(format!("{origin}/healthz")).send().await {
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<serde_json::Value>().await {
-                        if val["ok"] == true || val["name"] == "channel-node" {
-                            healthy = true;
-                            break;
-                        }
-                    }
-                }
+            if check_forwarded_healthz(&http, &origin).await {
+                healthy = true;
+                break;
             }
             tokio::time::sleep(TUNNEL_POLL_INTERVAL).await;
         }
@@ -423,32 +604,10 @@ impl SshTunnelManager {
         }
 
         // Verify the control token against the forwarded endpoint before committing.
-        let auth_check = http
-            .get(format!("{origin}/api/status"))
-            .bearer_auth(&probe.token)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await;
-        match auth_check {
-            Ok(resp)
-                if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-                    || resp.status() == reqwest::StatusCode::FORBIDDEN =>
-            {
-                bail!(
-                    "远端管理密钥无效，请检查高级选项中的远端管理密钥或留空自动读取"
-                );
-            }
-            Ok(resp) if !resp.status().is_success() => {
-                let status_code = resp.status().as_u16();
-                bail!("远端 ModelCat 返回异常状态（HTTP {status_code}）");
-            }
-            Err(_) => {
-                bail!("无法通过 SSH 隧道验证远端 ModelCat 状态，请重试");
-            }
-            Ok(_) => {}
-        }
+        verify_forwarded_auth(&http, &origin, &probe.token).await?;
 
-        // Host B is healthy and authenticated — atomically swap in Host B and reap any previous tunnel.
+        // Host B is healthy and authenticated — atomically swap in Host B + allowed_origin
+        // before returning, then reap any previous tunnel.
         let child = child_guard
             .take()
             .ok_or_else(|| anyhow!("SSH 隧道进程状态异常"))?;
@@ -456,6 +615,7 @@ impl SshTunnelManager {
             host_id: profile.id.clone(),
             ssh_target: profile.ssh_target.clone(),
             local_port,
+            remote_port: probe.port,
             origin: origin.clone(),
             token: probe.token.clone(),
             child,
@@ -463,15 +623,7 @@ impl SshTunnelManager {
             disconnected: false,
             last_error: None,
         };
-        let old_tunnel = self
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(new_tunnel);
-        self.set_allowed_origin(Some(origin.clone()));
-        if let Some(mut previous) = old_tunnel {
-            previous.kill_and_reap();
-        }
+        self.commit_active_tunnel(new_tunnel);
 
         Ok(SshConnectResult {
             host_id: profile.id.clone(),

@@ -2,7 +2,10 @@ use super::menu_bar::{
     close_action, load_window_behavior, save_window_behavior, CloseAction, MenuBarState,
     WindowBehavior, WINDOW_BEHAVIOR_FILE,
 };
-use super::platform_ui::validate_external_http_url;
+use super::platform_ui::{
+    classify_webview_navigation, is_internal_workspace_url, should_open_url_externally_with_flags,
+    validate_external_http_url, WebviewNavigationDecision,
+};
 
 fn unique_test_dir(label: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("modelcat-desktop-{label}-{}", uuid::Uuid::new_v4()))
@@ -32,12 +35,110 @@ fn validate_external_http_url_allows_only_http_and_https() {
         "ssh://root@example.com",
         "ftp://example.com/file",
         "not a url",
+        "http://127.0.0.1:29137/?desktop=1&embedded=1&ssh=1&page=terminal&theme=light#token=deadbeef",
+        "http://127.0.0.1:19701/#token=secret",
+        "https://vps.example.com/?embedded=1&page=terminal",
     ] {
         assert!(
             validate_external_http_url(rejected).is_err(),
             "expected rejection for {rejected:?}"
         );
     }
+}
+
+#[test]
+fn classify_webview_navigation_allows_app_and_active_origins_and_never_opens_loopback_or_tokens() {
+    let url = |s: &str| tauri::Url::parse(s).unwrap();
+
+    // App shell & blank iframe unload are always allowed in-webview.
+    assert_eq!(
+        classify_webview_navigation(&url("tauri://localhost/vm.html"), |_| false, None),
+        WebviewNavigationDecision::Allow
+    );
+    assert_eq!(
+        classify_webview_navigation(&url("about:blank"), |_| false, None),
+        WebviewNavigationDecision::Allow
+    );
+
+    // Allowed active SSH origin loads in-webview even with embedded=1 and #token=...
+    let ssh_guest = url(
+        "http://127.0.0.1:29137/?desktop=1&embedded=1&ssh=1&page=terminal&theme=light#token=0123456789abcdef",
+    );
+    assert_eq!(
+        classify_webview_navigation(
+            &ssh_guest,
+            |origin| origin == "http://127.0.0.1:29137",
+            None
+        ),
+        WebviewNavigationDecision::Allow
+    );
+
+    // Disallowed SSH / loopback / embedded / tokenized URLs MUST be denied silently (NEVER OpenExternal).
+    for silent_deny in [
+        "http://127.0.0.1:29137/?desktop=1&embedded=1&ssh=1&page=terminal&theme=light#token=abc",
+        "http://127.0.0.1:29137/",
+        "http://localhost:19701/?desktop=1&embedded=1",
+        "http://sub.localhost:19701/terminal",
+        "http://[::1]:19701/?desktop=1&embedded=1#token=abc",
+        "https://127.0.0.1:19701/api/status",
+        "https://localhost/market",
+        "https://[::ffff:127.0.0.1]:19701/",
+        "https://0.0.0.0:19701/",
+        "https://example.com/?embedded=1",
+        "https://example.com/?desktop=1",
+        "https://example.com/#token=secret",
+        "https://example.com/#foo=1&token=secret",
+        "https://example.com/?token=secret",
+        "http://example.com/plain-http",
+    ] {
+        assert_eq!(
+            classify_webview_navigation(&url(silent_deny), |_| false, None),
+            WebviewNavigationDecision::DenySilently,
+            "expected DenySilently for {silent_deny}"
+        );
+    }
+
+    // Legitimate external HTTPS URLs (including token.opendot.pro!) open externally.
+    for external in [
+        "https://token.opendot.pro/market?view=account&tab=wallet",
+        "https://token.opendot.pro/market?view=buyer&tab=egress",
+        "https://claude.ai/oauth/authorize?client_id=abc&response_type=code&state=xyz",
+        "https://accounts.google.com/o/oauth2/v2/auth?scope=openid",
+    ] {
+        assert_eq!(
+            classify_webview_navigation(&url(external), |_| false, None),
+            WebviewNavigationDecision::OpenExternal,
+            "expected OpenExternal for {external}"
+        );
+        assert!(
+            !is_internal_workspace_url(&url(external)),
+            "external URL must not be treated as internal workspace URL: {external}"
+        );
+    }
+
+    // Legacy VM origin is allowed only when legacy_vm_port matches.
+    assert_eq!(
+        classify_webview_navigation(
+            &url("http://127.0.0.1:19701/?desktop=1&embedded=1"),
+            |_| false,
+            Some(19701)
+        ),
+        WebviewNavigationDecision::Allow
+    );
+    assert_eq!(
+        classify_webview_navigation(
+            &url("http://127.0.0.1:19701/?desktop=1&embedded=1"),
+            |_| false,
+            Some(19702)
+        ),
+        WebviewNavigationDecision::DenySilently
+    );
+
+    // Debug OAuth preview fixture opens externally only when debug_assertions && MODELCAT_OAUTH_PREVIEW.
+    let fixture = url("http://claude-oauth.fixture.invalid/authorize?client_id=test&state=123");
+    assert!(should_open_url_externally_with_flags(&fixture, true, true));
+    assert!(!should_open_url_externally_with_flags(&fixture, false, true));
+    assert!(!should_open_url_externally_with_flags(&fixture, true, false));
 }
 
 #[test]
