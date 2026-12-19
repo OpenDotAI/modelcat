@@ -325,3 +325,23 @@ bool modelcat_exit_fullscreen_then_notify(
         return true;
     }
 }
+
+bool modelcat_write_clipboard_utf8(const uint8_t *bytes, size_t len) {
+    if (![NSThread isMainThread] || !bytes || len == 0) {
+        return false;
+    }
+    @autoreleasepool {
+        NSString *text = [[NSString alloc] initWithBytes:bytes
+                                                  length:len
+                                                encoding:NSUTF8StringEncoding];
+        if (!text) {
+            return false;
+        }
+        NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+        if (!pasteboard) {
+            return false;
+        }
+        [pasteboard clearContents];
+        return [pasteboard setString:text forType:NSPasteboardTypeString] ? true : false;
+    }
+}

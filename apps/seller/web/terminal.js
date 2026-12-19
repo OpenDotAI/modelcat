@@ -6061,6 +6061,75 @@
     actions.closeProxyPopover = closeProxyPopover;
   }
 
+  // terminal/clipboard.ts
+  var MAX_TERMINAL_CLIPBOARD_BYTES = 1024 * 1024;
+  var MAX_OSC52_BASE64_CHARS = Math.ceil(MAX_TERMINAL_CLIPBOARD_BYTES / 3) * 4;
+  var MAX_OSC52_RAW_PAYLOAD_CHARS = MAX_OSC52_BASE64_CHARS + 256 * 1024;
+  var VALID_OSC52_TARGET_RE = /^[cps0-7]*$/;
+  var STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+  function isSupportedOsc52Target(target) {
+    if (target === "") return true;
+    return VALID_OSC52_TARGET_RE.test(target) && target.includes("c");
+  }
+  function parseOsc52ClipboardWrite(data) {
+    if (typeof data !== "string") return null;
+    const sepIdx = data.indexOf(";");
+    if (sepIdx === -1) return null;
+    const target = data.slice(0, sepIdx);
+    if (!isSupportedOsc52Target(target)) return null;
+    const rawPayload = data.slice(sepIdx + 1);
+    if (rawPayload.length === 0 || rawPayload.length > MAX_OSC52_RAW_PAYLOAD_CHARS) return null;
+    const cleaned = rawPayload.replace(/[\t\n\f\r ]+/g, "");
+    if (!cleaned || cleaned === "?") return null;
+    if (cleaned.length > MAX_OSC52_BASE64_CHARS) return null;
+    if (cleaned.length % 4 !== 0 || !STRICT_BASE64_RE.test(cleaned)) return null;
+    const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+    const expectedByteLen = cleaned.length / 4 * 3 - padding;
+    if (expectedByteLen <= 0 || expectedByteLen > MAX_TERMINAL_CLIPBOARD_BYTES) return null;
+    let binary;
+    try {
+      binary = globalThis.atob(cleaned);
+    } catch {
+      return null;
+    }
+    if (binary.length === 0 || binary.length > MAX_TERMINAL_CLIPBOARD_BYTES) return null;
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    if (!text || text.length > MAX_TERMINAL_CLIPBOARD_BYTES || utf8ByteLength(text) > MAX_TERMINAL_CLIPBOARD_BYTES) {
+      return null;
+    }
+    return text;
+  }
+  function writeTerminalClipboard(text) {
+    if (typeof text !== "string" || text.length === 0) return false;
+    if (text.length > MAX_TERMINAL_CLIPBOARD_BYTES || utf8ByteLength(text) > MAX_TERMINAL_CLIPBOARD_BYTES) {
+      return false;
+    }
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: "terminal-clipboard-write", text }, "*");
+      return true;
+    }
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).catch(() => {
+      });
+      return true;
+    }
+    return false;
+  }
+  function registerOsc52ClipboardHandler(term, canWrite) {
+    return term.parser?.registerOscHandler?.(52, (data) => {
+      if (!canWrite()) return true;
+      const text = parseOsc52ClipboardWrite(data);
+      if (text !== null) {
+        writeTerminalClipboard(text);
+      }
+      return true;
+    });
+  }
+
   // terminal/links.ts
   var TERMINAL_WEB_LINK_RE = /(https?|HTTPS?):\/\/[^\s"'!*(){}|\\^<>`]*[^\s"':,.!?{}|\\^~[\]`()<>]/g;
   function openTerminalExternalUrl(uri) {
@@ -6943,7 +7012,17 @@
       if (term) {
         const tabListenersAbort = new AbortController();
         const tabSignal = tabListenersAbort.signal;
-        entry.cleanupListeners = () => tabListenersAbort.abort();
+        const osc52Disposable = registerOsc52ClipboardHandler(
+          term,
+          () => !entry.disposed && state.isPageVisible && actions.isWindowVisible() && actions.isTabDisplayed(entry.id)
+        );
+        entry.cleanupListeners = () => {
+          tabListenersAbort.abort();
+          try {
+            osc52Disposable?.dispose();
+          } catch {
+          }
+        };
         term.attachCustomKeyEventHandler?.((ev) => {
           if (ev.type === "keydown" && ev.metaKey && ev.altKey && ev.shiftKey && !ev.ctrlKey && ev.code === "KeyI") {
             ev.preventDefault();
@@ -6983,9 +7062,8 @@
           if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
             if (key === "c" && term.hasSelection()) {
               const sel = term.getSelection();
-              if (sel && navigator.clipboard?.writeText) {
-                void navigator.clipboard.writeText(sel).catch(() => {
-                });
+              if (sel) {
+                writeTerminalClipboard(sel);
               }
               return false;
             }

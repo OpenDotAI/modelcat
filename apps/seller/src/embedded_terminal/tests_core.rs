@@ -849,3 +849,32 @@ fn embedded_terminal_detects_codex_no_daemon_capability_and_gates_pty_args() {
     let _ = std::fs::remove_dir_all(&modern_bin_dir);
     let _ = std::fs::remove_dir_all(&legacy_bin_dir);
 }
+
+#[test]
+fn scrollback_snapshot_with_modes_strips_osc52_while_preserving_visual_and_utf8_content() {
+    let mut sb = ScrollbackBuffer::new(4096);
+    // Mix BEL-terminated OSC 52, ST-terminated OSC 52, UTF-8 C1 OSC 52, OSC 8 hyperlink,
+    // CJK UTF-8 containing 0x9D (`丝` = E4 B8 9D), and aborted OSC 52 followed by CSI color.
+    let raw = concat!(
+        "before ",
+        "\x1b]52;c;SGVsbG8=\x07",
+        "\x1b]052;c;emVybw==\x07",
+        "mid ",
+        "\x1b]52;;5L2g5aW9\x1b\\",
+        "link ",
+        "\x1b]8;;https://example.com\x07click\x1b]8;;\x07",
+        " 丝52;c;not-osc ",
+        "\x1b]52;c;aborted\x1b[31mred\x1b[0m",
+        " after\n"
+    );
+    let mut payload = raw.as_bytes().to_vec();
+    payload.extend_from_slice(b"\xc2\x9d52;c;c1payload\xc2\x9c\xc2\x9d0052;c;c1zero\xc2\x9cTAIL");
+    sb.push(&payload);
+
+    let replayed = sb.snapshot_with_modes();
+    let text = String::from_utf8(replayed).expect("replayed scrollback must remain valid UTF-8");
+    assert_eq!(
+        text,
+        "before mid link \x1b]8;;https://example.com\x07click\x1b]8;;\x07 丝52;c;not-osc \x1b[31mred\x1b[0m after\nTAIL"
+    );
+}

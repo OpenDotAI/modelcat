@@ -490,6 +490,7 @@ pub fn run() -> Result<()> {
             workspace_commands::host_update_check,
             workspace_commands::host_update_apply,
             platform_ui::host_open_external_url,
+            host_commands::host_write_clipboard,
             host_commands::host_reset_ime_context,
             platform_ui::choose_project_directory,
             vm::vm_default_directory,
