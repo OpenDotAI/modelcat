@@ -11,10 +11,10 @@ use super::ansi::PtyOutputTracker;
 use super::manager::{clamp_cols, clamp_rows};
 use super::scrollback::ScrollbackBuffer;
 use super::state_detect::{
-    is_blocked_prompt, is_differential_timer_tick_line, is_terminal_protocol_report,
-    tail_has_active_working_indicator, ACTIVE_WORKING_STALL_TIMEOUT_MS,
-    AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS,
-    RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS, WORKING_SPLIT_FRAME_COALESCE_MS,
+    is_blocked_prompt, is_terminal_protocol_report, tail_has_active_working_indicator,
+    ACTIVE_WORKING_STALL_TIMEOUT_MS, AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS,
+    POST_INPUT_ECHO_GUARD_MS, RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS,
+    WORKING_SPLIT_FRAME_COALESCE_MS,
 };
 use super::types::{
     TerminalError, TerminalEvent, TerminalSessionSummary, TerminalStatus, TerminalToolKind,
@@ -366,42 +366,46 @@ impl TerminalSession {
             .rev()
             .take(RECENT_TAIL_LINE_LIMIT)
             .any(|l| is_blocked_prompt(l));
-        let chunk_is_timer_only = !chunk_has_blocked
-            && !scan.chunk_lines.is_empty()
-            && scan
-                .chunk_lines
-                .iter()
-                .all(|l| is_differential_timer_tick_line(l));
-        if !chunk_is_timer_only || meta.active_working_indicator {
+        let chunk_is_timer_only = !scan.attention_bell
+            && !chunk_has_blocked
+            && scan.has_differential_timer_tick
+            && scan.chunk_lines.is_empty();
+        let chunk_is_control_only = !scan.attention_bell
+            && !scan.had_erase
+            && scan.visible_bytes == 0
+            && scan.chunk_lines.is_empty()
+            && !scan.has_differential_timer_tick;
+        let chunk_is_non_substantive = chunk_is_timer_only || chunk_is_control_only;
+        if !chunk_is_non_substantive || (chunk_is_timer_only && meta.active_working_indicator) {
             meta.last_output_at = now;
             meta.input_after_last_output = false;
         }
-        if !chunk_is_timer_only {
+        if !chunk_is_non_substantive && !scan.chunk_lines.is_empty() {
             let next_last_line = scan
                 .chunk_lines
                 .iter()
                 .rev()
-                .find(|l| {
-                    !is_differential_timer_tick_line(l)
-                        && !matches!(l.as_str(), ">" | "❯" | "›" | "»" | "$" | "%")
-                })
-                .or_else(|| {
-                    scan.chunk_lines
-                        .iter()
-                        .rev()
-                        .find(|l| !is_differential_timer_tick_line(l))
-                })
+                .find(|l| !matches!(l.as_str(), ">" | "❯" | "›" | "»" | "$" | "%"))
                 .cloned()
                 .or_else(|| {
-                    scan.last_line
-                        .filter(|l| !is_differential_timer_tick_line(l))
+                    if meta.last_line.is_none()
+                        || meta.last_line.as_deref().is_some_and(is_blocked_prompt)
+                    {
+                        scan.chunk_lines.last().cloned()
+                    } else {
+                        None
+                    }
                 });
             if next_last_line.is_some() {
                 meta.last_line = next_last_line;
             }
+        } else if !chunk_is_non_substantive && meta.last_line.is_none() {
+            if let Some(fallback) = scan.last_line {
+                meta.last_line = Some(fallback);
+            }
         }
         let chunk_has_working = !chunk_has_blocked
-            && !chunk_is_timer_only
+            && !chunk_is_non_substantive
             && tail_has_active_working_indicator(&scan.chunk_lines);
         let tail_has_working =
             !chunk_has_blocked && tail_has_active_working_indicator(&scan.recent_lines);
@@ -432,7 +436,7 @@ impl TerminalSession {
             meta.acknowledged = false;
         }
         let ignore_timer_burst =
-            chunk_is_timer_only && !meta.command_armed && !meta.active_working_indicator;
+            (chunk_is_timer_only && !meta.active_working_indicator) || chunk_is_control_only;
         if scan.visible_bytes > 0 && !ignore_timer_burst {
             meta.visible_bytes_since_input =
                 meta.visible_bytes_since_input.saturating_add(scan.visible_bytes);

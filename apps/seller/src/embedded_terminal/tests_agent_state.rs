@@ -638,3 +638,361 @@ fn differential_timer_ticks_keep_working_alive_preserve_last_line_and_never_rear
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn is_midline_differential_timer_fragment_matches_timer_cells_and_rejects_prose() {
+    for frag in [
+        "0",
+        "8",
+        "9",
+        "08",
+        "18",
+        "123",
+        "1234",
+        ":08",
+        ":8",
+        ".3",
+        ".3s",
+        "1.2",
+        "31.6",
+        "m08",
+        "m08s",
+        "h02",
+        "h02m",
+        "1m08",
+        "1h02m08",
+        "0:08",
+        "1m 08",
+        "1h 02",
+        "1h 02m 08",
+        "1 00",
+        "10 00",
+        "1 0",
+        "1 00 00",
+        "1 00s",
+        "8%",
+        "45%",
+        "100%",
+        "12.3%",
+        "·",
+        ")",
+        "⠋ 8",
+        "· 8",
+        "8s",
+        "1m04s",
+    ] {
+        assert!(
+            is_midline_differential_timer_fragment(frag),
+            "expected mid-line differential timer fragment match for: {frag:?}"
+        );
+    }
+
+    for non_frag in [
+        "",
+        "done",
+        "ok",
+        "yes",
+        "Allow? [y/n]",
+        "Generating · 8s",
+        "1 Subagent · /agents",
+        "42 files",
+        "0.2.2",
+        "2ms",
+        "v2",
+        "#8",
+        "$8",
+        "12345",
+        "foo.rs",
+        "s1m",
+        "m1m",
+        "sh",
+        "100KB",
+        "100 200",
+        "1 2 3 4",
+    ] {
+        assert!(
+            !is_midline_differential_timer_fragment(non_frag),
+            "must NOT match non-timer mid-line output: {non_frag:?}"
+        );
+    }
+}
+
+#[test]
+fn midline_bare_digit_differential_ticks_never_overwrite_last_line_or_false_trigger_done() {
+    let dir = temp_dir("midline_bare_digit_ticks");
+    let mgr = EmbeddedTerminalManager::new();
+    let spawn_session = |kind: TerminalToolKind| {
+        let spec = base_spec(&dir, kind);
+        let resolved = ResolvedPtyCommand {
+            program: "/bin/cat".into(),
+            args: vec![],
+            cwd: dir.clone(),
+            env_set: BTreeMap::new(),
+            env_remove: vec![],
+        };
+        let created = mgr.create_session_with_command(spec, resolved).unwrap();
+        mgr.get_session(&created.id).unwrap()
+    };
+
+    let session = spawn_session(TerminalToolKind::Agy);
+    let t0 = Utc::now();
+
+    // 1) Active working line starts at column 1.
+    session.record_output_at(b"\x1b[30;1HGenerating \xc2\xb7 0m07s".to_vec(), t0);
+    let init_sum = session.summary_at(t0 + chrono::Duration::milliseconds(200));
+    assert_eq!(init_sum.agent_state, "working");
+    assert_eq!(init_sum.last_line.as_deref(), Some("Generating · 0m07s"));
+
+    // 2) Diverse mid-line differential repaints (CUP, CHA, HPA, CUU+CUF+CUD, CR+CUF, CUB,
+    //    split mid-line EL + digit, cell-by-cell CUP) must keep working alive and NEVER
+    //    overwrite last_line with "8" or fire a false "done".
+    let ticks: &[&[u8]] = &[
+        b"\x1b[30;91H8",
+        b"\x1b[30;91H9",
+        b"\x1b[30;90H1\x1b[30;91H0",
+        b"\x1b[91G12",
+        b"\x1b[91`13",
+        b"\x1b[30;88H:08",
+        b"\x1b[30;90H.4",
+        b"\x1b[30;88Hm08",
+        b"\x1b[2A\x1b[90C8\x1b[2B",
+        b"\r\x1b[90C9",
+        b"\x1b[2D8",
+        b"\x1b[30;91H\x1b[K",
+        b"8",
+        b"\x1b[s\x1b[30;91H8\x1b[u",
+        // Minute/clock/decimal rollovers across 1-col unchanged separator (`m`, `:`, `.`)
+        b"\x1b[30;14H1\x1b[30;16H00",
+        b"\x1b[30;14H1\x1b[1C00",
+        b"\x1b[14G1\x1b[16G00",
+        b"\x1b[30;14H1\x1b[30;16H0",
+        // Same-row col-1 box border or spinner + mid-line digit in one chunk
+        b"\x1b[30;1H\xe2\x94\x82\x1b[30;91H8",
+        b"\x1b[30;1H\xe2\x9c\xb3\x1b[30;91H8",
+        b"\r\x1b[2K\xe2\x94\x82\x1b[89C8",
+        b"\r\x1b[2K\xe2\x9c\xb3\x1b[89C8",
+        b"\n\x1b[1G\xe2\x9c\xb3\x1b[91G8",
+        // Coalesced CUB overwrites in one chunk
+        b"\x1b[30;90H7s\x1b[2D8s",
+        b"\x1b[30;90H07\x1b[2D08\x1b[2D09",
+    ];
+    let mut cursor = t0;
+    for (idx, chunk) in ticks.iter().enumerate() {
+        let gap_ms = if idx == 4 { 5000 } else { 1500 };
+        let before = session.summary_at(cursor + chrono::Duration::milliseconds(gap_ms - 50));
+        assert_eq!(
+            before.agent_state, "working",
+            "must stay working before mid-line tick #{idx}"
+        );
+        assert_eq!(
+            before.last_line.as_deref(),
+            Some("Generating · 0m07s"),
+            "last_line must stay intact before mid-line tick #{idx}"
+        );
+
+        cursor += chrono::Duration::milliseconds(gap_ms);
+        session.record_output_at(chunk.to_vec(), cursor);
+
+        let after = session.summary_at(cursor + chrono::Duration::milliseconds(200));
+        assert_eq!(
+            after.agent_state, "working",
+            "mid-line tick #{idx} must keep working alive"
+        );
+        assert_eq!(
+            after.last_line.as_deref(),
+            Some("Generating · 0m07s"),
+            "mid-line tick #{idx} must NEVER overwrite last_line with bare digit"
+        );
+    }
+
+    // Even 5s after the last mid-line tick, active_working_indicator is fresh -> still working.
+    assert_eq!(
+        session
+            .summary_at(cursor + chrono::Duration::seconds(5))
+            .agent_state,
+        "working"
+    );
+
+    // 3) Real completion output transitions cleanly to "done" with meaningful last_line.
+    let t_done = cursor + chrono::Duration::seconds(6);
+    session.record_output_at(b"\x1b[31;1HDone! All checks passed.\r\n> ".to_vec(), t_done);
+    let settled = session.summary_at(t_done + chrono::Duration::milliseconds(3600));
+    assert_eq!(settled.agent_state, "done");
+    assert_eq!(
+        settled.last_line.as_deref(),
+        Some("Done! All checks passed.")
+    );
+
+    // Stray mid-line bare digit while already "done" preserves "done" and real last_line.
+    let t_stray = t_done + chrono::Duration::seconds(5);
+    session.record_output_at(b"\x1b[30;91H8".to_vec(), t_stray);
+    let still_done = session.summary_at(t_stray + chrono::Duration::milliseconds(200));
+    assert_eq!(still_done.agent_state, "done");
+    assert_eq!(
+        still_done.last_line.as_deref(),
+        Some("Done! All checks passed.")
+    );
+
+    // Zero-visible-byte control-only chunks (e.g. DEC sync output or split mid-line EL) while
+    // already "done" must NOT bump last_output_at or flicker `done -> working -> done`!
+    let t_ctrl = t_stray + chrono::Duration::seconds(2);
+    session.record_output_at(b"\x1b[?2026h\x1b[30;91H\x1b[K\x1b[?2026l".to_vec(), t_ctrl);
+    let still_done_after_ctrl = session.summary_at(t_ctrl + chrono::Duration::milliseconds(100));
+    assert_eq!(
+        still_done_after_ctrl.agent_state, "done",
+        "control-only chunk while done must not flicker back to working"
+    );
+    assert_eq!(
+        still_done_after_ctrl.last_line.as_deref(),
+        Some("Done! All checks passed.")
+    );
+
+    // 4) After acknowledge(), 24+ bare-digit mid-line ticks while idle MUST stay "idle"
+    //    and NEVER re-trigger "done" or overwrite last_line!
+    session.acknowledge();
+    let mut t_idle = t_stray + chrono::Duration::seconds(1);
+    assert_eq!(session.summary_at(t_idle).agent_state, "idle");
+    let idle_ticks: &[&[u8]] = &[
+        b"\x1b[30;91H8",
+        b"\x1b[91G12",
+        b"\x1b[30;88H:08",
+        b"\x1b[2A\x1b[90C9\x1b[2B",
+    ];
+    for i in 0..24 {
+        t_idle += chrono::Duration::seconds(1);
+        session.record_output_at(idle_ticks[i % idle_ticks.len()].to_vec(), t_idle);
+        let sum = session.summary_at(t_idle + chrono::Duration::milliseconds(200));
+        assert_eq!(
+            sum.agent_state, "idle",
+            "idle session must stay idle on mid-line bare-digit tick #{i}"
+        );
+        assert_eq!(
+            sum.last_line.as_deref(),
+            Some("Done! All checks passed."),
+            "idle mid-line tick #{i} must not overwrite last_line"
+        );
+    }
+    assert_eq!(
+        session
+            .summary_at(t_idle + chrono::Duration::milliseconds(3600))
+            .agent_state,
+        "idle",
+        "24+ bare-digit mid-line ticks after acknowledge() must NEVER re-trigger done"
+    );
+
+    // 5) Real column-1 / newline-delimited numeric output (`42\r\n> `) MUST NOT be suppressed!
+    let spawn_silent_shell = || {
+        let spec = base_spec(&dir, TerminalToolKind::Shell);
+        let resolved = ResolvedPtyCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "stty -echo 2>/dev/null; printf '__READY__\\n'; exec sleep 60".into(),
+            ],
+            cwd: dir.clone(),
+            env_set: BTreeMap::new(),
+            env_remove: vec![],
+        };
+        let created = mgr.create_session_with_command(spec, resolved).unwrap();
+        let sess = mgr.get_session(&created.id).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !String::from_utf8_lossy(&sess.snapshot_scrollback()).contains("__READY__") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for PTY stty -echo readiness marker"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        sess.acknowledge();
+        sess
+    };
+
+    let shell = spawn_silent_shell();
+    shell.write_input(b"echo 42\r").unwrap();
+    let t_shell = Utc::now();
+    shell.record_output_at(
+        b"42\r\n> ".to_vec(),
+        t_shell + chrono::Duration::milliseconds(80),
+    );
+    assert_eq!(
+        shell
+            .summary_at(t_shell + chrono::Duration::milliseconds(500))
+            .agent_state,
+        "working",
+        "real column-1 numeric output must enter working"
+    );
+    let shell_done = shell.summary_at(t_shell + chrono::Duration::milliseconds(3700));
+    assert_eq!(shell_done.agent_state, "done");
+    assert_eq!(
+        shell_done.last_line.as_deref(),
+        Some("42"),
+        "real column-1 numeric output must preserve last_line == 42"
+    );
+
+    // 5b) Isolated mid-line timer tick right after Enter must NOT prematurely mark done
+    //     even when `command_armed` is true with an older `last_output_at`.
+    let shell2 = spawn_silent_shell();
+    shell2.record_output_at(b"creek@mac % ".to_vec(), t0);
+    shell2.acknowledge();
+    shell2.write_input(b"\r").unwrap();
+    let t_enter = Utc::now();
+    shell2.record_output_at(
+        b"\x1b[30;91H8".to_vec(),
+        t_enter + chrono::Duration::milliseconds(10),
+    );
+    assert_eq!(
+        shell2
+            .summary_at(t_enter + chrono::Duration::milliseconds(50))
+            .agent_state,
+        "idle",
+        "isolated mid-line timer tick before real command output must not prematurely mark done"
+    );
+    shell2.record_output_at(
+        b"\r\n8\r\n> ".to_vec(),
+        t_enter + chrono::Duration::milliseconds(80),
+    );
+    let shell2_done = shell2.summary_at(t_enter + chrono::Duration::milliseconds(3700));
+    assert_eq!(shell2_done.agent_state, "done");
+    assert_eq!(
+        shell2_done.last_line.as_deref(),
+        Some("8"),
+        "real column-1 single digit output after newline must preserve last_line == 8"
+    );
+
+    // 6) Centered modal approval prompt starting at col > 1 still triggers "blocked",
+    //    and cancelling it with Esc + bare `> ` clears the stale blocked prompt!
+    let modal = spawn_session(TerminalToolKind::Agy);
+    let t_modal = Utc::now();
+    modal.record_output_at(b"\x1b[10;5HAllow running bash? [y/N]".to_vec(), t_modal);
+    let modal_sum = modal.summary_at(t_modal + chrono::Duration::milliseconds(450));
+    assert_eq!(modal_sum.agent_state, "blocked");
+    assert_eq!(
+        modal_sum.last_line.as_deref(),
+        Some("Allow running bash? [y/N]")
+    );
+    modal.write_input(b"\x1b").unwrap();
+    let t_cancel = Utc::now();
+    modal.record_output_at(b"\r\n> ".to_vec(), t_cancel + chrono::Duration::milliseconds(20));
+    let after_cancel = modal.summary_at(t_cancel + chrono::Duration::milliseconds(600));
+    assert_eq!(
+        after_cancel.agent_state, "idle",
+        "bare prompt after cancelling a blocked dialog must clear stale blocked state"
+    );
+    assert_eq!(after_cancel.last_line.as_deref(), Some(">"));
+
+    // 7) Non-CUP trailing `\x1b[K` at end of an active working line must not wipe active_working_indicator.
+    let non_cup = spawn_session(TerminalToolKind::Agy);
+    let t_nc = Utc::now();
+    non_cup.record_output_at(b"Generating \xc2\xb7 0m07s".to_vec(), t_nc);
+    non_cup.record_output_at(b"\x1b[K".to_vec(), t_nc + chrono::Duration::milliseconds(250));
+    assert_eq!(
+        non_cup
+            .summary_at(t_nc + chrono::Duration::seconds(5))
+            .agent_state,
+        "working",
+        "trailing EL 0 at end of active working line must not clear working indicator"
+    );
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

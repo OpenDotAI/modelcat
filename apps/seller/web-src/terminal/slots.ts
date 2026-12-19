@@ -663,6 +663,7 @@ export function expandSlot(ctx: TerminalContext, slotIdx: number, focusTerm = tr
     actions.renderInfoBar();
     actions.scrollActiveTabIntoView();
     actions.emitBadgeUpdate();
+    actions.dismissAttentionToastIfDisplayed();
     if (state.isPageVisible) {
         requestAnimationFrame(() => {
             actions.applyPostGeometryPinAndFit(true, false);
@@ -698,6 +699,7 @@ export function focusSlot(ctx: TerminalContext, slotIdx: number, focusTerm = tru
     actions.renderInfoBar();
     actions.scrollActiveTabIntoView();
     actions.emitBadgeUpdate();
+    actions.dismissAttentionToastIfDisplayed();
     const focusedCwd = state.activeSessionId ? (state.tabs.get(state.activeSessionId)?.session.cwd ?? null) : null;
     state.previewController?.onFocusedSessionChanged(state.activeSessionId, focusedCwd);
 

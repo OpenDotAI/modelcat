@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 
 use super::state_detect::{
-    is_attention_osc_payload, is_differential_timer_tick_line, sanitize_preview_line,
-    AnsiParseState, RECENT_TAIL_LINE_LIMIT, ROLLING_TAIL_MAX_CHARS,
+    is_attention_osc_payload, is_differential_timer_tick_line,
+    is_midline_differential_timer_fragment, sanitize_preview_line, AnsiParseState,
+    RECENT_TAIL_LINE_LIMIT, ROLLING_TAIL_MAX_CHARS,
 };
 
 /// Stateful streaming PTY output stripper that extracts clean visible lines,
@@ -15,6 +16,7 @@ pub(super) struct PtyOutputTracker {
     completed_lines: VecDeque<String>,
     completed_chars: usize,
     current_line: String,
+    current_line_midline: bool,
     cr_pending: bool,
     last_cup_row: Option<u16>,
     last_cup_col: Option<u16>,
@@ -25,6 +27,7 @@ pub(super) struct ChunkScanOutcome {
     pub(super) visible_bytes: usize,
     pub(super) last_line: Option<String>,
     pub(super) chunk_lines: Vec<String>,
+    pub(super) has_differential_timer_tick: bool,
     pub(super) recent_lines: Vec<String>,
     pub(super) had_erase: bool,
 }
@@ -35,6 +38,7 @@ impl PtyOutputTracker {
         let mut visible_bytes = 0usize;
         let mut chunk_lines = Vec::new();
         let mut current_line_touched = false;
+        let mut has_differential_timer_tick = false;
         let mut had_erase = false;
         if bytes.is_empty() {
             return ChunkScanOutcome {
@@ -42,6 +46,7 @@ impl PtyOutputTracker {
                 visible_bytes: 0,
                 last_line: self.extract_last_line(),
                 chunk_lines,
+                has_differential_timer_tick: false,
                 recent_lines: self.recent_visible_lines(RECENT_TAIL_LINE_LIMIT),
                 had_erase: false,
             };
@@ -88,7 +93,7 @@ impl PtyOutputTracker {
                     }
                     '\r' => {
                         self.cr_pending = true;
-                        if self.last_cup_row.is_some() {
+                        if self.last_cup_row.is_some() || self.last_cup_col.is_some() {
                             self.last_cup_col = Some(1);
                         }
                         AnsiParseState::Ground
@@ -97,12 +102,11 @@ impl PtyOutputTracker {
                         self.cr_pending = false;
                         self.last_cup_row = None;
                         self.last_cup_col = None;
-                        if let Some(clean) = self.commit_current_line() {
-                            if current_line_touched {
-                                chunk_lines.push(clean);
-                            }
-                        }
-                        current_line_touched = false;
+                        self.commit_into_chunk(
+                            &mut chunk_lines,
+                            &mut current_line_touched,
+                            &mut has_differential_timer_tick,
+                        );
                         visible_bytes += 1;
                         AnsiParseState::Ground
                     }
@@ -119,6 +123,7 @@ impl PtyOutputTracker {
                         if self.cr_pending {
                             self.current_line.clear();
                             self.cr_pending = false;
+                            self.current_line_midline = false;
                         }
                         self.current_line.push(' ');
                         if let Some(col) = &mut self.last_cup_col {
@@ -133,6 +138,7 @@ impl PtyOutputTracker {
                         if self.cr_pending {
                             self.current_line.clear();
                             self.cr_pending = false;
+                            self.current_line_midline = false;
                         }
                         self.push_current_char(c);
                         if let Some(col) = &mut self.last_cup_col {
@@ -158,6 +164,20 @@ impl PtyOutputTracker {
                         esc_seen: false,
                         len: 0,
                     },
+                    // DECRC (Restore Cursor): isolate any prior mid-line differential patch.
+                    '8' => {
+                        if self.current_line_midline {
+                            self.cr_pending = false;
+                            self.commit_into_chunk(
+                                &mut chunk_lines,
+                                &mut current_line_touched,
+                                &mut has_differential_timer_tick,
+                            );
+                            self.last_cup_row = None;
+                            self.last_cup_col = None;
+                        }
+                        AnsiParseState::Ground
+                    }
                     c if ('\x20'..='\x2f').contains(&c) => AnsiParseState::EscIntermediate,
                     _ => AnsiParseState::Ground,
                 },
@@ -180,6 +200,7 @@ impl PtyOutputTracker {
                             &params,
                             &mut chunk_lines,
                             &mut current_line_touched,
+                            &mut has_differential_timer_tick,
                             &mut had_erase,
                         );
                         AnsiParseState::Ground
@@ -255,7 +276,11 @@ impl PtyOutputTracker {
 
         if current_line_touched {
             if let Some(cur) = sanitize_preview_line(&self.current_line) {
-                chunk_lines.push(cur);
+                if self.is_current_line_timer_tick(&cur) {
+                    has_differential_timer_tick = true;
+                } else {
+                    chunk_lines.push(cur);
+                }
             }
         }
 
@@ -264,6 +289,7 @@ impl PtyOutputTracker {
             visible_bytes,
             last_line: self.extract_last_line(),
             chunk_lines,
+            has_differential_timer_tick,
             recent_lines: self.recent_visible_lines(RECENT_TAIL_LINE_LIMIT),
             had_erase,
         }
@@ -285,47 +311,165 @@ impl PtyOutputTracker {
         }
     }
 
+    fn is_current_line_timer_tick(&self, clean: &str) -> bool {
+        is_differential_timer_tick_line(clean)
+            || (self.current_line_midline && is_midline_differential_timer_fragment(clean))
+    }
+
+    fn current_line_is_empty_or_chrome_or_timer(&self) -> bool {
+        match sanitize_preview_line(&self.current_line) {
+            None => true,
+            Some(clean) => self.is_current_line_timer_tick(&clean),
+        }
+    }
+
+    fn commit_into_chunk(
+        &mut self,
+        chunk_lines: &mut Vec<String>,
+        current_line_touched: &mut bool,
+        has_differential_timer_tick: &mut bool,
+    ) {
+        if let Some((clean, is_timer)) = self.commit_current_line() {
+            if *current_line_touched {
+                if is_timer {
+                    *has_differential_timer_tick = true;
+                } else {
+                    chunk_lines.push(clean);
+                }
+            }
+        }
+        *current_line_touched = false;
+    }
+
     fn handle_csi_final(
         &mut self,
         final_ch: char,
         params: &str,
         chunk_lines: &mut Vec<String>,
         current_line_touched: &mut bool,
+        has_differential_timer_tick: &mut bool,
         had_erase: &mut bool,
     ) {
         match final_ch {
-            // Cursor Forward (CUF): TUI apps frequently emit `\x1b[1C` instead of literal space.
+            // Cursor Forward (CUF): TUI apps emit `\x1b[1C` instead of literal space inside a
+            // line, or `\x1b[90C` from column 1 / empty line / border / spinner to patch a mid-line cell.
             'C' => {
+                let step = params.parse::<u16>().unwrap_or(1).max(1);
                 if self.cr_pending {
                     self.current_line.clear();
                     self.cr_pending = false;
-                }
-                if !self.current_line.is_empty() && !self.current_line.ends_with(' ') {
-                    self.current_line.push(' ');
-                    *current_line_touched = true;
-                }
-                if let Some(col) = &mut self.last_cup_col {
-                    let step = params.parse::<u16>().unwrap_or(1).max(1);
-                    *col = col.saturating_add(step);
+                    self.current_line_midline = true;
+                    self.last_cup_col = Some(1u16.saturating_add(step));
+                } else if self.current_line.is_empty() {
+                    self.current_line_midline = true;
+                    self.last_cup_col = Some(self.last_cup_col.unwrap_or(1).saturating_add(step));
+                } else if !*current_line_touched
+                    || (step > 1 && sanitize_preview_line(&self.current_line).is_none())
+                    || (step > 2 && self.current_line_is_empty_or_chrome_or_timer())
+                {
+                    let base_col = self
+                        .last_cup_col
+                        .unwrap_or_else(|| 1u16.saturating_add(self.current_line.chars().count().min(u16::MAX as usize) as u16));
+                    self.commit_into_chunk(
+                        chunk_lines,
+                        current_line_touched,
+                        has_differential_timer_tick,
+                    );
+                    self.current_line_midline = true;
+                    self.last_cup_col = Some(base_col.saturating_add(step));
+                } else {
+                    if !self.current_line.ends_with(' ') {
+                        self.current_line.push(' ');
+                        *current_line_touched = true;
+                    }
+                    if let Some(col) = &mut self.last_cup_col {
+                        *col = col.saturating_add(step);
+                    }
                 }
             }
-            // Erase in Line (EL): `\x1b[2K` or `\r\x1b[K` clears the active line.
+            // Cursor Backward (CUB): differential TUI cell overwrite (e.g. `\x1b[2D8`,
+            // or coalesced `\x1b[30;90H7s\x1b[2D8s`).
+            'D' => {
+                let step = params.parse::<u16>().unwrap_or(1).max(1);
+                let next_col = self.last_cup_col.map(|c| c.saturating_sub(step).max(1));
+                if !*current_line_touched
+                    || self.current_line.is_empty()
+                    || self.current_line_midline
+                    || self.current_line_is_empty_or_chrome_or_timer()
+                {
+                    self.cr_pending = false;
+                    self.commit_into_chunk(
+                        chunk_lines,
+                        current_line_touched,
+                        has_differential_timer_tick,
+                    );
+                    self.last_cup_col = next_col;
+                    self.current_line_midline = next_col.map_or(true, |c| c > 1);
+                } else {
+                    self.last_cup_col = next_col;
+                }
+            }
+            // Erase in Line (EL): `\x1b[2K` or `\r\x1b[K` clears the active line;
+            // mid-line `\x1b[K` only clears cells from cursor to EOL (not a full-line wipe).
             'K' => {
-                if params.is_empty() || params == "0" || params == "2" {
+                let at_col_one = self.cr_pending
+                    || (!self.current_line_midline
+                        && self
+                            .last_cup_col
+                            .map_or(self.current_line.is_empty(), |c| c <= 1));
+                let full_line_erase =
+                    params == "2" || ((params.is_empty() || params == "0") && at_col_one);
+                if full_line_erase {
                     *had_erase = true;
                 }
                 if params == "2" || (self.cr_pending && (params.is_empty() || params == "0")) {
                     self.current_line.clear();
                     self.cr_pending = false;
+                    self.current_line_midline = self.last_cup_col.is_some_and(|c| c > 1);
                     *current_line_touched = false;
                 }
             }
-            // Cursor Horizontal Absolute (CHA) col 1 acts like `\r`.
-            'G' => {
-                if params.is_empty() || params == "1" {
+            // Cursor Horizontal Absolute (CHA `G`) & Horizontal Position Absolute (HPA `` ` ``):
+            // col 1 acts like `\r`; col > 1 positions a mid-line differential patch.
+            'G' | '`' => {
+                let col = if params.is_empty() {
+                    1u16
+                } else {
+                    params.parse::<u16>().unwrap_or(1).max(1)
+                };
+                if col <= 1 {
                     self.cr_pending = true;
-                    if self.last_cup_row.is_some() {
-                        self.last_cup_col = Some(1);
+                    self.last_cup_col = Some(1);
+                } else {
+                    let should_split = self.cr_pending
+                        || self.current_line.is_empty()
+                        || !*current_line_touched
+                        || self.last_cup_col.is_some_and(|cur| {
+                            col < cur || col > cur.saturating_add(1)
+                        });
+                    if should_split {
+                        if self.cr_pending {
+                            self.current_line.clear();
+                            self.cr_pending = false;
+                        } else {
+                            self.commit_into_chunk(
+                                chunk_lines,
+                                current_line_touched,
+                                has_differential_timer_tick,
+                            );
+                        }
+                        *current_line_touched = false;
+                        self.last_cup_col = Some(col);
+                        self.current_line_midline = true;
+                    } else {
+                        if !self.current_line.is_empty()
+                            && !self.current_line.ends_with(' ')
+                            && self.last_cup_col.is_some_and(|cur| col > cur)
+                        {
+                            self.current_line.push(' ');
+                            *current_line_touched = true;
+                        }
+                        self.last_cup_col = Some(col);
                     }
                 }
             }
@@ -338,28 +482,79 @@ impl PtyOutputTracker {
                     self.cr_pending = true;
                 }
             }
-            // Cursor Down / Next Line in full-screen TUIs commits the completed row.
-            'B' | 'E' => {
+            // Cursor Up / Down (CUU `A`, CUD `B`) preserve horizontal column while committing row.
+            'A' | 'B' => {
+                let was_past_col1 = self
+                    .last_cup_col
+                    .map_or(!self.cr_pending && !self.current_line.is_empty(), |c| c > 1);
                 self.cr_pending = false;
+                self.commit_into_chunk(
+                    chunk_lines,
+                    current_line_touched,
+                    has_differential_timer_tick,
+                );
                 self.last_cup_row = None;
-                self.last_cup_col = None;
-                if let Some(clean) = self.commit_current_line() {
-                    if *current_line_touched {
-                        chunk_lines.push(clean);
-                    }
+                self.current_line_midline = was_past_col1;
+            }
+            // Cursor Next / Previous Line (CNL `E`, CPL `F`) commit row and move to column 1.
+            'E' | 'F' => {
+                self.cr_pending = false;
+                self.commit_into_chunk(
+                    chunk_lines,
+                    current_line_touched,
+                    has_differential_timer_tick,
+                );
+                self.last_cup_row = None;
+                self.last_cup_col = Some(1);
+                self.current_line_midline = false;
+            }
+            // Vertical Position Absolute (VPA `d`) moves to target row, preserving column.
+            'd' => {
+                let row = if params.is_empty() {
+                    Some(1u16)
+                } else {
+                    params.parse::<u16>().ok().map(|r| r.max(1))
+                };
+                if row != self.last_cup_row || !*current_line_touched {
+                    let was_past_col1 = self
+                        .last_cup_col
+                        .map_or(!self.cr_pending && !self.current_line.is_empty(), |c| c > 1);
+                    self.cr_pending = false;
+                    self.commit_into_chunk(
+                        chunk_lines,
+                        current_line_touched,
+                        has_differential_timer_tick,
+                    );
+                    self.last_cup_row = row;
+                    self.current_line_midline = was_past_col1;
                 }
-                *current_line_touched = false;
+            }
+            // SCORC (Restore Cursor `\x1b[u`): isolate any prior mid-line differential patch.
+            'u' => {
+                if self.current_line_midline {
+                    self.cr_pending = false;
+                    self.commit_into_chunk(
+                        chunk_lines,
+                        current_line_touched,
+                        has_differential_timer_tick,
+                    );
+                    self.last_cup_row = None;
+                    self.last_cup_col = None;
+                }
             }
             // Cursor Position (CUP `row;colH` / `f`) in full-screen TUIs:
             'H' | 'f' => {
                 let mut parts = params.split(';');
-                let row = parts.next().and_then(|s| {
-                    if s.is_empty() {
-                        Some(1u16)
-                    } else {
-                        s.parse::<u16>().ok()
-                    }
-                });
+                let row = parts
+                    .next()
+                    .and_then(|s| {
+                        if s.is_empty() {
+                            Some(1u16)
+                        } else {
+                            s.parse::<u16>().ok()
+                        }
+                    })
+                    .map(|r| r.max(1));
                 let col = parts
                     .next()
                     .and_then(|s| {
@@ -369,27 +564,46 @@ impl PtyOutputTracker {
                             s.parse::<u16>().ok()
                         }
                     })
+                    .map(|c| c.max(1))
                     .or(Some(1u16));
                 let same_row_jump = row == self.last_cup_row
                     && col.is_some_and(|c| {
-                        self.last_cup_col.is_some_and(|cur| {
-                            c < cur || (!*current_line_touched && c > cur.saturating_add(1))
-                        })
+                        if !*current_line_touched {
+                            c > 1
+                                || self.current_line_midline
+                                || self.last_cup_col.is_some_and(|cur| {
+                                    c < cur || c > cur.saturating_add(1)
+                                })
+                        } else {
+                            self.last_cup_col.is_some_and(|cur| {
+                                c < cur
+                                    || (c > cur.saturating_add(1)
+                                        && sanitize_preview_line(&self.current_line).is_none())
+                                    || (c > cur.saturating_add(2)
+                                        && self.current_line_is_empty_or_chrome_or_timer())
+                            })
+                        }
                     });
                 if row != self.last_cup_row || same_row_jump {
                     self.cr_pending = false;
-                    if let Some(clean) = self.commit_current_line() {
-                        if *current_line_touched {
-                            chunk_lines.push(clean);
-                        }
-                    }
-                    *current_line_touched = false;
+                    self.commit_into_chunk(
+                        chunk_lines,
+                        current_line_touched,
+                        has_differential_timer_tick,
+                    );
                     self.last_cup_row = row;
                     self.last_cup_col = col;
+                    self.current_line_midline = col.is_some_and(|c| c > 1);
                 } else {
-                    if !self.current_line.is_empty() && !self.current_line.ends_with(' ') {
+                    if !self.current_line.is_empty()
+                        && !self.current_line.ends_with(' ')
+                        && col.is_some_and(|c| self.last_cup_col.is_some_and(|cur| c > cur))
+                    {
                         self.current_line.push(' ');
                         *current_line_touched = true;
+                    }
+                    if self.current_line.is_empty() {
+                        self.current_line_midline = col.is_some_and(|c| c > 1);
                     }
                     self.last_cup_col = col;
                 }
@@ -398,11 +612,15 @@ impl PtyOutputTracker {
         }
     }
 
-    fn commit_current_line(&mut self) -> Option<String> {
+    fn commit_current_line(&mut self) -> Option<(String, bool)> {
+        let was_midline = self.current_line_midline;
+        self.current_line_midline = false;
         let raw = std::mem::take(&mut self.current_line);
         let clean = sanitize_preview_line(&raw)?;
-        if is_differential_timer_tick_line(&clean) {
-            return Some(clean);
+        let is_timer = is_differential_timer_tick_line(&clean)
+            || (was_midline && is_midline_differential_timer_fragment(&clean));
+        if is_timer {
+            return Some((clean, true));
         }
         let char_len = clean.chars().count();
         self.completed_chars += char_len;
@@ -414,12 +632,14 @@ impl PtyOutputTracker {
                 self.completed_chars = self.completed_chars.saturating_sub(removed.chars().count());
             }
         }
-        Some(clean)
+        Some((clean, false))
     }
 
     fn extract_last_line(&self) -> Option<String> {
         if let Some(current) = sanitize_preview_line(&self.current_line) {
-            return Some(current);
+            if !self.is_current_line_timer_tick(&current) {
+                return Some(current);
+            }
         }
         self.completed_lines.back().cloned()
     }
@@ -428,7 +648,8 @@ impl PtyOutputTracker {
         if limit == 0 {
             return Vec::new();
         }
-        let current = sanitize_preview_line(&self.current_line);
+        let current = sanitize_preview_line(&self.current_line)
+            .filter(|cur| !self.is_current_line_timer_tick(cur));
         let from_completed = limit.saturating_sub(usize::from(current.is_some()));
         let skip = self.completed_lines.len().saturating_sub(from_completed);
         let mut lines: Vec<String> = self
@@ -446,7 +667,9 @@ impl PtyOutputTracker {
     #[cfg(test)]
     pub(super) fn rolling_tail_text(&self) -> String {
         let mut lines: Vec<String> = self.completed_lines.iter().cloned().collect();
-        if let Some(cur) = sanitize_preview_line(&self.current_line) {
+        if let Some(cur) = sanitize_preview_line(&self.current_line)
+            .filter(|cur| !self.is_current_line_timer_tick(cur))
+        {
             lines.push(cur);
         }
         lines.join("\n")

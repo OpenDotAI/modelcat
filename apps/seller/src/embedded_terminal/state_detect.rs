@@ -358,6 +358,182 @@ pub fn is_differential_timer_tick_line(line: &str) -> bool {
     false
 }
 
+/// Detect short mid-line TUI differential cell patches (`col > 1` via CUP/HVP/CHA/HPA or
+/// relative CUF/CUB/CUU) that only repaint changed numeric/clock/timer/spinner digits in-place
+/// (e.g. `7s → 8s` emitting `"8"`, `0m07s → 0m08s` emitting `"8"` / `"08"` / `"m08"`,
+/// `01:07 → 01:08` emitting `":08"`, `1.2s → 1.3s` emitting `".3"` / `"1.3"`, `45%`, `·`),
+/// while rejecting real prose, approval prompts, and normal identifiers.
+///
+/// MUST ONLY be called when the line fragment originated at a mid-line cursor position, so
+/// genuine column-1 / newline-delimited numeric output (`echo 42\r\n> `) is never suppressed.
+pub fn is_midline_differential_timer_fragment(line: &str) -> bool {
+    if is_differential_timer_tick_line(line) {
+        return true;
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 16 {
+        return false;
+    }
+    let inner = trimmed
+        .trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',' | '/')
+        })
+        .trim_start_matches(|c: char| {
+            is_standalone_spinner_glyph(c) || c.is_whitespace() || matches!(c, '·' | '•')
+        })
+        .trim();
+    if inner.is_empty() {
+        return true;
+    }
+    if !inner.is_ascii() {
+        return false;
+    }
+    let lower = inner.to_ascii_lowercase();
+    if lower.contains(char::is_whitespace) {
+        let parts: Vec<&str> = lower.split_whitespace().collect();
+        if parts.len() == 2 || parts.len() == 3 {
+            // Case A: Spaced partial multi-unit timer updates where trailing unit didn't change
+            // (e.g. `1m 08`, `1h 02`, `1h 02m 08`).
+            let leading = &parts[..parts.len() - 1];
+            let last = parts[parts.len() - 1];
+            let mut last_rank = 0u8;
+            let mut leading_units_ok = true;
+            for part in leading {
+                if !is_single_unit_duration(part) || part.contains(':') {
+                    leading_units_ok = false;
+                    break;
+                }
+                let rank = match part.as_bytes().last() {
+                    Some(b'h') => 1,
+                    Some(b'm') => 2,
+                    _ => {
+                        leading_units_ok = false;
+                        break;
+                    }
+                };
+                if rank <= last_rank {
+                    leading_units_ok = false;
+                    break;
+                }
+                last_rank = rank;
+            }
+            if leading_units_ok
+                && !last.is_empty()
+                && last.len() <= 2
+                && last.bytes().all(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+
+            // Case B: Separator-skipped differential rollovers where an unchanged 1-col
+            // separator (`m`, `:`, `.`) becomes a space (e.g. `0m59s → 1m00s` as `1 00`,
+            // `00:59 → 01:00` as `01 00`, `0.9s → 1.0s` as `1 0`, `0:59:59 → 1:00:00` as `1 00 00`).
+            let leading_digits_ok = leading
+                .iter()
+                .all(|p| !p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit()));
+            let last_digits = last.strip_suffix('s').unwrap_or(last);
+            if leading_digits_ok
+                && !last_digits.is_empty()
+                && last_digits.len() <= 2
+                && last_digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    if lower.len() > 12 {
+        return false;
+    }
+    // 1) Bare 1–4 digit counter/timer cell patch (`8`, `08`, `18`, `123`).
+    if lower.len() <= 4 && lower.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    // 2) Short percentage cell patch (`8%`, `45%`, `100%`, `12.3%`).
+    if let Some(num) = lower.strip_suffix('%') {
+        if !num.is_empty() && num.len() <= 5 {
+            let mut dots = 0usize;
+            let mut has_digit = false;
+            let mut ok = true;
+            for b in num.bytes() {
+                if b.is_ascii_digit() {
+                    has_digit = true;
+                } else if b == b'.' && dots == 0 {
+                    dots += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && has_digit && !num.ends_with('.') {
+                return true;
+            }
+        }
+        return false;
+    }
+    // 3) Partial clock/decimal/unit-split timer fragment (`:08`, `.3`, `.3s`, `1.2`, `m08`,
+    //    `m08s`, `h02`, `1m08`, `0:08`, `1h02m08`), rejecting semver (`0.2.2`), adjacent letters
+    //    (`2ms`, `sh`), and non-increasing units (`s1m`, `m1m`).
+    let bytes = lower.as_bytes();
+    let mut has_digit = false;
+    let mut has_timer_marker = false;
+    let mut dot_count = 0usize;
+    let mut colon_count = 0usize;
+    let mut last_unit_rank = 0u8;
+    let mut prev_was_alpha = false;
+    let mut prev_was_sep = false;
+    for &b in bytes {
+        match b {
+            b'0'..=b'9' => {
+                has_digit = true;
+                prev_was_alpha = false;
+                prev_was_sep = false;
+            }
+            b':' => {
+                if prev_was_sep || colon_count >= 2 || dot_count > 0 || last_unit_rank > 0 {
+                    return false;
+                }
+                colon_count += 1;
+                has_timer_marker = true;
+                prev_was_alpha = false;
+                prev_was_sep = true;
+            }
+            b'.' => {
+                if prev_was_sep || dot_count >= 1 || colon_count > 0 {
+                    return false;
+                }
+                dot_count += 1;
+                has_timer_marker = true;
+                prev_was_alpha = false;
+                prev_was_sep = true;
+            }
+            b'h' | b'm' | b's' => {
+                if prev_was_alpha || colon_count > 0 {
+                    return false;
+                }
+                let rank = match b {
+                    b'h' => 1,
+                    b'm' => 2,
+                    b's' => 3,
+                    _ => unreachable!(),
+                };
+                if rank <= last_unit_rank {
+                    return false;
+                }
+                if dot_count > 0 && b != b's' {
+                    return false;
+                }
+                last_unit_rank = rank;
+                has_timer_marker = true;
+                prev_was_alpha = true;
+                prev_was_sep = false;
+            }
+            _ => return false,
+        }
+    }
+    has_digit && has_timer_marker && !bytes.ends_with(b":") && !bytes.ends_with(b".")
+}
+
 fn has_elapsed_timer(lower: &str) -> bool {
     lower
         .split(|c: char| {

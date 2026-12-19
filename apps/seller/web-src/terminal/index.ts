@@ -1100,6 +1100,7 @@ export function initTerminal(): void {
             syncRemoteUi();
             if (state.remoteMode) return;
             actions.reconcileStageLayout();
+            actions.dismissAttentionToastIfDisplayed();
             actions.syncTabStreams();
             const currentTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
             if (currentTab && !currentTab.disconnected && dom.statusBannerEl?.dataset.tone === 'error') {

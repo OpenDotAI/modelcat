@@ -7605,6 +7605,7 @@
     actions.renderInfoBar();
     actions.scrollActiveTabIntoView();
     actions.emitBadgeUpdate();
+    actions.dismissAttentionToastIfDisplayed();
     if (state.isPageVisible) {
       requestAnimationFrame(() => {
         actions.applyPostGeometryPinAndFit(true, false);
@@ -7637,6 +7638,7 @@
     actions.renderInfoBar();
     actions.scrollActiveTabIntoView();
     actions.emitBadgeUpdate();
+    actions.dismissAttentionToastIfDisplayed();
     const focusedCwd = state.activeSessionId ? state.tabs.get(state.activeSessionId)?.session.cwd ?? null : null;
     state.previewController?.onFocusedSessionChanged(state.activeSessionId, focusedCwd);
     if (focusTerm && state.activeSessionId && state.isPageVisible) {
@@ -8089,6 +8091,7 @@
         actions.renderInfoBar();
         actions.scrollActiveTabIntoView();
         actions.emitBadgeUpdate();
+        actions.dismissAttentionToastIfDisplayed();
         if (focus && state.isPageVisible && !state.quickLaunchOpen && !state.jumpPaletteOpen) {
           if (state.activeSessionId) {
             actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
@@ -8111,6 +8114,7 @@
       syncActiveFromFocusedSlot();
       actions.persistLayout();
       commitLayoutAndRefresh(focus, opts.forceResize ?? false);
+      actions.dismissAttentionToastIfDisplayed();
     }
     function reorderWorkspaces(sourceWorkspaceId, targetWorkspaceId, placeAfter) {
       if (!sourceWorkspaceId || !targetWorkspaceId || sourceWorkspaceId === targetWorkspaceId) return;
@@ -8137,6 +8141,7 @@
         }
       }
       reconcileStageLayout();
+      actions.dismissAttentionToastIfDisplayed();
       actions.renderTabBar();
       actions.renderInfoBar();
       actions.renderEmptyState();
@@ -9421,7 +9426,19 @@
         dom.attentionToastEl.hidden = true;
         dom.attentionToastEl.replaceChildren();
         delete dom.attentionToastEl.dataset.tone;
+        delete dom.attentionToastEl.dataset.sessionId;
       }
+    }
+    function dismissAttentionToastIfDisplayed() {
+      const toastSid = state.attentionToastSessionId;
+      if (!toastSid || !dom.attentionToastEl || dom.attentionToastEl.hidden) return;
+      if (!state.isPageVisible || !actions.isWindowVisible()) return;
+      if (!actions.isTabDisplayed(toastSid)) return;
+      const tone = dom.attentionToastEl.dataset.tone;
+      if (tone === "blocked" && state.activeSessionId !== toastSid) {
+        return;
+      }
+      hideAttentionToast();
     }
     function acknowledgeSession(sessionId) {
       const tab = state.tabs.get(sessionId);
@@ -9455,6 +9472,8 @@
           }).catch(() => {
           });
         }
+      } else if (state.attentionToastSessionId === sessionId) {
+        dismissAttentionToastIfDisplayed();
       }
       if (mutated) {
         actions.renderSlotHeaders();
@@ -9503,6 +9522,13 @@
         }
       }
       if (!dom.attentionToastEl) return;
+      const alreadyDisplayed = state.isPageVisible && actions.isTabDisplayed(session.id);
+      if (alreadyDisplayed && (kind === "done" || state.activeSessionId === session.id)) {
+        if (state.attentionToastSessionId === session.id) {
+          hideAttentionToast();
+        }
+        return;
+      }
       window.clearTimeout(state.attentionToastTimer);
       state.attentionToastSessionId = session.id;
       dom.attentionToastEl.dataset.tone = kind;
@@ -9911,6 +9937,7 @@
       }
     });
     actions.hideAttentionToast = hideAttentionToast;
+    actions.dismissAttentionToastIfDisplayed = dismissAttentionToastIfDisplayed;
     actions.showAttentionToast = showAttentionToast;
     actions.acknowledgeSession = acknowledgeSession;
     actions.jumpToSession = jumpToSession;
@@ -10002,6 +10029,8 @@
     function handleVisibilityChange() {
       if (document.hidden || !isWindowVisible()) {
         actions.finishStuckTerminalSelection();
+      } else {
+        actions.dismissAttentionToastIfDisplayed();
       }
       syncPolling();
       actions.syncTabStreams();
@@ -10045,11 +10074,18 @@
           const nextState = effectiveAgentState(s);
           state.prevAgentStates.set(s.id, nextState);
           if (state.hasSeededInitialAgentStates && prevState !== nextState) {
-            const isFocusedByUser = state.isPageVisible && isWindowVisible() && actions.isTabDisplayed(s.id) && state.activeSessionId === s.id;
+            const isDisplayedOnPage = state.isPageVisible && actions.isTabDisplayed(s.id);
+            const isFocusedByUser = isDisplayedOnPage && isWindowVisible() && state.activeSessionId === s.id;
             if (nextState === "blocked" && !isFocusedByUser) {
-              toastCandidate = { session: s, kind: "blocked" };
-            } else if (nextState === "done" && prevState !== void 0 && (s.tool_kind === "agy" || s.tool_kind === "codex" || s.tool_kind === "claude") && (!state.isPageVisible || !actions.isTabDisplayed(s.id) || !isWindowVisible()) && toastCandidate?.kind !== "blocked") {
-              toastCandidate = { session: s, kind: "done" };
+              const inApp = !isDisplayedOnPage || state.activeSessionId !== s.id;
+              if (!toastCandidate || toastCandidate.kind !== "blocked" || inApp && !toastCandidate.inApp) {
+                toastCandidate = { session: s, kind: "blocked", inApp };
+              }
+            } else if (nextState === "done" && prevState !== void 0 && (s.tool_kind === "agy" || s.tool_kind === "codex" || s.tool_kind === "claude") && (!isDisplayedOnPage || !isWindowVisible()) && toastCandidate?.kind !== "blocked") {
+              const inApp = !isDisplayedOnPage;
+              if (!toastCandidate || inApp && !toastCandidate.inApp) {
+                toastCandidate = { session: s, kind: "done", inApp };
+              }
             }
           }
           if (state.attentionToastSessionId === s.id && nextState !== "blocked" && nextState !== "done") {
@@ -10760,6 +10796,9 @@
     }
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("modelcat-visibility", handleVisibilityChange);
+    window.addEventListener("focus", () => {
+      actions.dismissAttentionToastIfDisplayed();
+    });
     actions.syncSessionsFromServer = syncSessionsFromServer;
     actions.createShellSession = createShellSession;
     actions.attachSession = attachSession;
@@ -11672,6 +11711,7 @@
         syncRemoteUi();
         if (state.remoteMode) return;
         actions.reconcileStageLayout();
+        actions.dismissAttentionToastIfDisplayed();
         actions.syncTabStreams();
         const currentTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
         if (currentTab && !currentTab.disconnected && dom.statusBannerEl?.dataset.tone === "error") {

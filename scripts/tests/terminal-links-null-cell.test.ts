@@ -76,6 +76,8 @@ interface TestHarnessWindow extends Window {
       opts?: Record<string, unknown>,
     ) => void;
     onShow: () => void;
+    onHide: () => void;
+    sync: (fromPoll?: boolean) => Promise<void>;
     attachSession: (session: Record<string, unknown>) => void;
   };
 }
@@ -228,6 +230,7 @@ const HARNESS_HTML = `<!doctype html>
 <body>
 <div id="terminal-workspace">
   <div id="term-stage"></div>
+  <div id="term-attention-toast" class="term-attention-toast" hidden></div>
 </div>
 <script>
   try {
@@ -571,6 +574,208 @@ describe('terminal Cmd+Click link resolution does not corrupt xterm _nullCell (P
       assert.deepEqual(consoleErrors, [], 'no console.error during terminal link test');
       assert.deepEqual(pageErrors, [], 'no uncaught pageerror during terminal link test');
       assert.deepEqual(httpErrors, [], 'no HTTP >= 400 responses during terminal link test');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('suppresses in-app done toast for already-displayed tab and auto-dismisses on return/focus', async (t) => {
+    if (!browser) {
+      t.skip(resolved.skipReason || 'Playwright unavailable');
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1024, height: 640 } });
+    const page = await context.newPage();
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const httpErrors: string[] = [];
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => {
+      pageErrors.push(err.message || String(err));
+    });
+    page.on('response', (res) => {
+      if (res.status() >= 400) httpErrors.push(`${res.status()} ${res.url()}`);
+    });
+
+    try {
+      await page.goto(`${origin}/__test/terminal-links.html`, { waitUntil: 'load' });
+
+      const result = await page.evaluate(async () => {
+        const w = window as TestHarnessWindow;
+        if (!w.modelcatTerminal) throw new Error('modelcatTerminal global missing');
+        const toastEl = document.getElementById('term-attention-toast');
+        if (!toastEl) throw new Error('term-attention-toast missing');
+
+        const sessions = [
+          {
+            id: 'sess-agy',
+            title: 'Antigravity',
+            status: 'running',
+            tool_kind: 'agy',
+            cwd: '/Users/creek',
+            agent_state: 'working',
+            last_line: 'Generating · 0m07s',
+            created_at: Date.now(),
+          },
+          {
+            id: 'sess-other',
+            title: 'Shell',
+            status: 'running',
+            tool_kind: 'shell',
+            cwd: '/tmp',
+            agent_state: 'idle',
+            last_line: 'creek@mac %',
+            created_at: Date.now() + 1,
+          },
+        ];
+
+        const mockApi = async (url: string): Promise<unknown> => {
+          if (url === '/api/terminal/sessions') {
+            return { sessions: sessions.map((s) => ({ ...s })) };
+          }
+          if (url.endsWith('/ticket')) {
+            return { ticket: 'test-ticket' };
+          }
+          return { ok: true };
+        };
+
+        w.modelcatTerminal.configure(mockApi, () => {}, {});
+        w.modelcatTerminal.onShow();
+        await w.modelcatTerminal.sync(false);
+        w.modelcatTerminal.attachSession({ ...sessions[0] });
+
+        // 1) Window hidden while sess-agy is already displayed: working -> done must NOT show in-app toast.
+        document.documentElement.dataset.windowHidden = 'true';
+        window.dispatchEvent(new Event('modelcat-visibility'));
+        sessions[0].agent_state = 'done';
+        sessions[0].last_line = 'Done! All checks passed.';
+        await w.modelcatTerminal.sync(true);
+        const hiddenWhenWindowHidden = toastEl.hidden;
+
+        // Restore window visibility and reset sess-agy back to working.
+        document.documentElement.dataset.windowHidden = 'false';
+        window.dispatchEvent(new Event('modelcat-visibility'));
+        sessions[0].agent_state = 'working';
+        sessions[0].last_line = 'Generating · 0m09s';
+        await w.modelcatTerminal.sync(true);
+
+        // 2) User switches away from Terminal page (onHide): working -> done DOES show toast,
+        //    and returning via onShow() immediately auto-dismisses it!
+        w.modelcatTerminal.onHide();
+        sessions[0].agent_state = 'done';
+        sessions[0].last_line = 'Build complete.';
+        await w.modelcatTerminal.sync(true);
+        const shownWhileOnOtherPage = !toastEl.hidden && toastEl.dataset.sessionId === 'sess-agy';
+
+        w.modelcatTerminal.onShow();
+        const dismissedOnReturnToPage = toastEl.hidden;
+
+        // 3) User switches to another tab (sess-other): sess-agy working -> done shows toast,
+        //    and switching back to sess-agy immediately auto-dismisses it!
+        sessions[0].agent_state = 'working';
+        sessions[0].last_line = 'Running tests...';
+        await w.modelcatTerminal.sync(true);
+        w.modelcatTerminal.attachSession({ ...sessions[1] });
+        sessions[0].agent_state = 'done';
+        sessions[0].last_line = 'All tests passed.';
+        await w.modelcatTerminal.sync(true);
+        const shownWhileOnOtherTab = !toastEl.hidden && toastEl.dataset.sessionId === 'sess-agy';
+
+        w.modelcatTerminal.attachSession({ ...sessions[0] });
+        const dismissedOnSwitchToTab = toastEl.hidden && toastEl.dataset.sessionId === undefined;
+
+        // 4) Hidden window + two sessions finishing in the same poll: displayed sess-agy must NOT
+        //    shadow background sess-other-ai's in-app toast!
+        sessions.push({
+          id: 'sess-bg-claude',
+          title: 'Claude',
+          status: 'running',
+          tool_kind: 'claude',
+          cwd: '/tmp/bg',
+          agent_state: 'working',
+          last_line: 'Working · 4s',
+          created_at: Date.now() + 2,
+        });
+        sessions[0].agent_state = 'working';
+        sessions[0].last_line = 'Generating · 0m10s';
+        await w.modelcatTerminal.sync(false);
+        w.modelcatTerminal.attachSession({ ...sessions[0] });
+        document.documentElement.dataset.windowHidden = 'true';
+        window.dispatchEvent(new Event('modelcat-visibility'));
+        sessions[2].agent_state = 'done';
+        sessions[2].last_line = 'Background task finished.';
+        sessions[0].agent_state = 'done';
+        sessions[0].last_line = 'Displayed task finished.';
+        await w.modelcatTerminal.sync(true);
+        const bgToastNotShadowed = !toastEl.hidden && toastEl.dataset.sessionId === 'sess-bg-claude';
+
+        // Restoring window visibility while still on sess-agy keeps bg toast; switching to sess-bg-claude dismisses it.
+        document.documentElement.dataset.windowHidden = 'false';
+        window.dispatchEvent(new Event('modelcat-visibility'));
+        const bgToastStaysWhileOnOtherTab = !toastEl.hidden && toastEl.dataset.sessionId === 'sess-bg-claude';
+        w.modelcatTerminal.attachSession({ ...sessions[2] });
+        const bgToastDismissedOnFocus = toastEl.hidden && toastEl.dataset.sessionId === undefined;
+
+        return {
+          hiddenWhenWindowHidden,
+          shownWhileOnOtherPage,
+          dismissedOnReturnToPage,
+          shownWhileOnOtherTab,
+          dismissedOnSwitchToTab,
+          bgToastNotShadowed,
+          bgToastStaysWhileOnOtherTab,
+          bgToastDismissedOnFocus,
+        };
+      });
+
+      assert.equal(
+        result.hiddenWhenWindowHidden,
+        true,
+        'in-app done toast must NOT appear for already-displayed tab when window is hidden',
+      );
+      assert.equal(
+        result.shownWhileOnOtherPage,
+        true,
+        'in-app done toast should show when user is on another ModelCat page',
+      );
+      assert.equal(
+        result.dismissedOnReturnToPage,
+        true,
+        'in-app done toast must auto-dismiss when returning to the terminal page displaying that tab',
+      );
+      assert.equal(
+        result.shownWhileOnOtherTab,
+        true,
+        'in-app done toast should show when another terminal tab is active',
+      );
+      assert.equal(
+        result.dismissedOnSwitchToTab,
+        true,
+        'in-app done toast must auto-dismiss and clear sessionId when switching back to that terminal tab',
+      );
+      assert.equal(
+        result.bgToastNotShadowed,
+        true,
+        'displayed done session while window hidden must not shadow a background done session in-app toast',
+      );
+      assert.equal(
+        result.bgToastStaysWhileOnOtherTab,
+        true,
+        'background session toast must remain visible until user actually views that background tab',
+      );
+      assert.equal(
+        result.bgToastDismissedOnFocus,
+        true,
+        'background session toast must dismiss as soon as user switches to it',
+      );
+
+      assert.deepEqual(consoleErrors, [], 'no console.error during attention toast test');
+      assert.deepEqual(pageErrors, [], 'no uncaught pageerror during attention toast test');
+      assert.deepEqual(httpErrors, [], 'no HTTP >= 400 responses during attention toast test');
     } finally {
       await context.close();
     }
