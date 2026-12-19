@@ -277,6 +277,23 @@ fn is_active_working_line_matches_agent_indicators_and_ignores_completed_prose()
         "⠹ Reading src/main.rs",
         "✳ Thinking…",
         "✻ Brewing… (1m 12s · esc to interrupt)",
+        // Screenshot 1 exact wide active subagent line (>120 chars), preview-truncated (120 chars), and short (<=100 chars).
+        "● Agent(self: Admin Web shadcn/ui Frontend Architect &...) · Gemini 4 Neon Targeting the feature pages implementation next. Ensuring all charting components adopt theme-awar... · 5m0s",
+        "● Agent(self: Admin Web shadcn/ui Frontend Architect &...) · Gemini 4 Neon Targeting the feature pages implementation n…",
+        "● Agent(self: Frontend Architect) · Gemini 4 Neon Building charts... · 5m0s",
+        "● Agent(research: Codebase Audit) · 12s",
+        "● Agent(self: Fix Failed Tests) · Gemini 4 Neon Running cargo test... · 1m20s",
+        "● Agent(self: Fix CI) · Gemini 4 Neon Investigating why the unit test failed... · 2m15s",
+        "● Agent(self: Refactor) · Gemini 4 Neon Almost done with dark mode... · 4m20s",
+        // Screenshot 1 exact agy live subagent footer bars.
+        "? for shortcuts Gemini 4 Neon · high · 1 subagent · /agents",
+        "? for shortcuts   Gemini 4 Neon · high · 1 subagent · /agents",
+        "? for shortcuts   1 subagent · /agents",
+        "Gemini 4 Neon · high · 2 subagents · /agents",
+        "~/fix-done-toast · 1 subagent · /agents",
+        "1 subagent · /ag…",
+        "2 subagents · /agents",
+        "1 subagent · /agents",
     ] {
         assert!(
             is_active_working_line(active),
@@ -308,6 +325,23 @@ fn is_active_working_line_matches_agent_indicators_and_ignores_completed_prose()
         "Enter to confirm · Esc to cancel",
         "Allow running rm -rf? [y/n]",
         "请确认是否执行",
+        // Scrollback spawn banner, zero-count footers, completed agent rows, and normal prose.
+        "● Spawned 1 subagent (ctrl+o to expand)",
+        "Spawned 1 subagent (ctrl+o to expand)",
+        "0 subagents · /agents",
+        "? for shortcuts Gemini 4 Neon · high · 0 subagents · /agents",
+        "0 subagents running",
+        "1 subagent finished",
+        "1 subagent completed",
+        "Agent(self: ...) completed in 5m0s",
+        "● Agent(self: ...) completed in 5m0s",
+        "● Agent(self: ...) finished · 5m0s",
+        "● Agent(self: ...) · done",
+        "● Agent(self: ...)",
+        "I launched 1 subagent to inspect the repo.",
+        "The 1 subagent returned its summary.",
+        "Notes · 1 subagent",
+        "1 subagent · ctrl+o to expand",
     ] {
         assert!(
             !is_active_working_line(inactive),
@@ -365,7 +399,8 @@ fn agent_state_stays_working_during_subagent_and_transitions_cleanly_on_completi
     );
     assert_eq!(
         sum2.last_line.as_deref(),
-        Some("Gemini 4 Neon · medium ~/proj")
+        Some("esc to cancel"),
+        "TUI footer bar must not pollute last_line when better status/output exists above it"
     );
 
     // Also verify bare "Running command...\r\nesc to cancel" where `last_line` IS "esc to cancel".
@@ -506,6 +541,8 @@ fn is_differential_timer_tick_line_matches_only_short_timer_and_spinner_fragment
         "Allow? [y/n]",
         "esc to cancel",
         "0123456789012345s",
+        "... · 5m11",
+        "… · 5m11s",
     ] {
         assert!(
             !is_differential_timer_tick_line(non_tick),
@@ -679,6 +716,18 @@ fn is_midline_differential_timer_fragment_matches_timer_cells_and_rejects_prose(
         "· 8",
         "8s",
         "1m04s",
+        "... · 5m11",
+        "… · 5m11s",
+        "... · 1m04",
+        "... 5m11",
+        "… 5m11",
+        "... · 5m11s",
+        ".. · 5m11",
+        ". · 5m11",
+        "... · 1m 04s",
+        "... · 1h02m03s",
+        "...",
+        "…",
     ] {
         assert!(
             is_midline_differential_timer_fragment(frag),
@@ -708,6 +757,12 @@ fn is_midline_differential_timer_fragment_matches_timer_cells_and_rejects_prose(
         "100KB",
         "100 200",
         "1 2 3 4",
+        "... done",
+        "... · done",
+        "... 42 files",
+        "../42",
+        "..3",
+        "... · 0.2.2",
     ] {
         assert!(
             !is_midline_differential_timer_fragment(non_frag),
@@ -991,6 +1046,312 @@ fn midline_bare_digit_differential_ticks_never_overwrite_last_line_or_false_trig
         "working",
         "trailing EL 0 at end of active working line must not clear working indicator"
     );
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agy_subagent_wide_status_line_footer_and_ellipsis_timer_ticks_full_lifecycle() {
+    // 1) Verify PtyOutputTracker classifies mid-line `... · 5m11` variants via CUP/CHA/CUF/CUU
+    //    as differential timer ticks without polluting chunk_lines, while NOT suppressing column-1 output.
+    let mut tracker = PtyOutputTracker::default();
+    let init = tracker.feed(
+        "● Agent(self: Admin Web shadcn/ui Frontend Architect &...) · Gemini 4 Neon  Targeting the feature pages implementation next. Ensuring all charting components adopt theme-awar... · 5m0s\r\n"
+            .as_bytes(),
+    );
+    assert!(!init.has_differential_timer_tick);
+    assert_eq!(init.chunk_lines.len(), 1);
+    assert!(
+        is_active_working_line(&init.chunk_lines[0]),
+        "preview-truncated 120-char Agent(...) status line must still match is_active_working_line: {:?}",
+        init.chunk_lines[0]
+    );
+
+    for midline_chunk in [
+        "\x1b[28;168H... · 5m11\x1b[30;3H".as_bytes(),
+        "\x1b[28;168H… · 5m11s\x1b[30;3H".as_bytes(),
+        "\x1b[168G... · 1m04".as_bytes(),
+        "\x1b[2A\r\x1b[167C... 5m11\x1b[2B".as_bytes(),
+        "\x1b[28;168H... · 5m12\x1b[K\x1b[30;3H".as_bytes(),
+    ] {
+        let scan = tracker.feed(midline_chunk);
+        assert!(
+            scan.has_differential_timer_tick,
+            "mid-line ellipsis timer chunk must set has_differential_timer_tick: {:?}",
+            String::from_utf8_lossy(midline_chunk)
+        );
+        assert!(
+            scan.chunk_lines.is_empty(),
+            "mid-line ellipsis timer chunk must not enter chunk_lines: {:?}",
+            scan.chunk_lines
+        );
+    }
+
+    // Column-1 `... · 5m11` must NOT be suppressed as a mid-line differential fragment.
+    let mut col1_tracker = PtyOutputTracker::default();
+    let col1 = col1_tracker.feed("... · 5m11\r\n".as_bytes());
+    assert!(
+        !col1.has_differential_timer_tick,
+        "column-1 output must never be suppressed by mid-line ellipsis timer filter"
+    );
+    assert_eq!(col1.chunk_lines, vec!["... · 5m11".to_owned()]);
+
+    // 2) Full TerminalSession lifecycle: parent replies + spawns subagent -> runs >5 minutes
+    //    with periodic `... · 5m11` ticks -> stays `working` -> completes cleanly to `done`!
+    let dir = temp_dir("agy_subagent_lifecycle");
+    let mgr = EmbeddedTerminalManager::new();
+    let spawn_agy = || {
+        let spec = base_spec(&dir, TerminalToolKind::Agy);
+        let resolved = ResolvedPtyCommand {
+            program: "/bin/cat".into(),
+            args: vec![],
+            cwd: dir.clone(),
+            env_set: BTreeMap::new(),
+            env_remove: vec![],
+        };
+        let created = mgr.create_session_with_command(spec, resolved).unwrap();
+        mgr.get_session(&created.id).unwrap()
+    };
+
+    let session = spawn_agy();
+    let t0 = Utc::now();
+    session.record_output_at(
+        concat!(
+            "I delegated the frontend architecture to a subagent.\r\n",
+            "● Spawned 1 subagent (ctrl+o to expand)\r\n",
+            "● Agent(self: Admin Web shadcn/ui Frontend Architect &...) · Gemini 4 Neon  Targeting the feature pages implementation next. Ensuring all charting components adopt theme-awar... · 0m01s\r\n",
+            "────────────────────────────────────────────────────────\r\n",
+            "> Type your message...\r\n",
+            "? for shortcuts                                                                        Gemini 4 Neon · high · 1 subagent · /agents"
+        )
+        .as_bytes()
+        .to_vec(),
+        t0,
+    );
+
+    let s_init = session.summary_at(t0 + chrono::Duration::seconds(5));
+    assert_eq!(
+        s_init.agent_state, "working",
+        "running agy subagent must stay working after 5s silence"
+    );
+    let initial_last_line = s_init.last_line.clone().unwrap_or_default();
+    assert!(
+        initial_last_line.starts_with("● Agent(self: Admin Web"),
+        "last_line should reflect active Agent(...) row instead of footer chrome, got: {initial_last_line:?}"
+    );
+
+    // Simulate >5 minutes (315s) of periodic mid-line `... · XmYY` ticks and occasional footer repaints.
+    let mut cursor = t0;
+    for step in 1..=21 {
+        let gap_secs = 15; // 15s >> WORKING_SETTLE_MS (3.5s); total 315s >> ACTIVE_WORKING_STALL_TIMEOUT_MS (120s)
+        let before = session.summary_at(cursor + chrono::Duration::seconds(gap_secs - 1));
+        assert_eq!(
+            before.agent_state, "working",
+            "must stay working before tick #{step} (elapsed {}s)",
+            step * gap_secs - 1
+        );
+        assert_eq!(
+            before.last_line.as_deref(),
+            Some(initial_last_line.as_str()),
+            "last_line must remain intact before tick #{step}"
+        );
+
+        cursor += chrono::Duration::seconds(gap_secs);
+        let mins = (step * gap_secs) / 60;
+        let secs = (step * gap_secs) % 60;
+        let chunk = match step % 4 {
+            0 => format!("\x1b[28;168H... · {mins}m{secs:02}\x1b[30;3H"),
+            1 => format!("\x1b[28;168H… · {mins}m{secs:02}s\x1b[30;3H"),
+            2 => format!("\x1b[2A\r\x1b[167C... {mins}m{secs:02}\x1b[2B"),
+            _ => "\x1b[30;1H\x1b[2K? for shortcuts   Gemini 4 Neon · high · 1 subagent · /agents"
+                .to_owned(),
+        };
+        session.record_output_at(chunk.into_bytes(), cursor);
+
+        let after = session.summary_at(cursor + chrono::Duration::seconds(4));
+        assert_eq!(
+            after.agent_state, "working",
+            "must stay working after tick #{step}"
+        );
+        assert_eq!(
+            after.last_line.as_deref(),
+            Some(initial_last_line.as_str()),
+            "tick #{step} must never overwrite last_line with timer fragment or footer chrome"
+        );
+    }
+
+    // Subagent finishes: `● Agent(...)` is cleared, footer drops `1 subagent · /agents`,
+    // and parent prints final summary.
+    let t_finish = cursor + chrono::Duration::seconds(5);
+    session.record_output_at(
+        concat!(
+            "\x1b[28;1H\x1b[2KAll 6 feature pages are implemented with theme-aware charts.\r\n",
+            "\x1b[29;1H\x1b[2K> Type your message...\r\n",
+            "\x1b[30;1H\x1b[2K? for shortcuts   Gemini 4 Neon · high"
+        )
+        .as_bytes()
+        .to_vec(),
+        t_finish,
+    );
+    assert_eq!(
+        session
+            .summary_at(t_finish + chrono::Duration::seconds(1))
+            .agent_state,
+        "working"
+    );
+    let done_sum = session.summary_at(t_finish + chrono::Duration::milliseconds(3600));
+    assert_eq!(
+        done_sum.agent_state, "done",
+        "must transition cleanly to done after subagent finishes and parent prints summary"
+    );
+    assert_eq!(
+        done_sum.last_line.as_deref(),
+        Some("All 6 feature pages are implemented with theme-aware charts."),
+        "Toast last_line must show substantive summary, not footer chrome"
+    );
+
+    // Subsequent footer-only repaint or bare ellipsis must not pollute last_line.
+    let t_footer = t_finish + chrono::Duration::seconds(6);
+    session.record_output_at(
+        "\x1b[30;1H\x1b[2K? for shortcuts   Gemini 4 Neon · high"
+            .as_bytes()
+            .to_vec(),
+        t_footer,
+    );
+    session.record_output_at(b"\r\n...\r\n".to_vec(), t_footer + chrono::Duration::seconds(1));
+    assert_eq!(
+        session
+            .summary_at(t_footer + chrono::Duration::seconds(5))
+            .last_line
+            .as_deref(),
+        Some("All 6 feature pages are implemented with theme-aware charts."),
+        "footer/ellipsis redraw must not overwrite substantive last_line"
+    );
+
+    // After acknowledge(), stray `... · 5m11` mid-line ticks must stay `idle` and NEVER fire false `done`!
+    session.acknowledge();
+    let mut t_idle = t_footer + chrono::Duration::seconds(6);
+    assert_eq!(session.summary_at(t_idle).agent_state, "idle");
+    for i in 0..10 {
+        t_idle += chrono::Duration::seconds(1);
+        session.record_output_at(
+            format!("\x1b[28;168H... · 5m{:02}\x1b[30;3H", 11 + i).into_bytes(),
+            t_idle,
+        );
+        let sum = session.summary_at(t_idle + chrono::Duration::milliseconds(300));
+        assert_eq!(
+            sum.agent_state, "idle",
+            "idle session must stay idle on stray ellipsis timer tick #{i}"
+        );
+        assert_eq!(
+            sum.last_line.as_deref(),
+            Some("All 6 feature pages are implemented with theme-aware charts."),
+            "stray ellipsis timer tick #{i} must not overwrite last_line"
+        );
+    }
+    assert_eq!(
+        session
+            .summary_at(t_idle + chrono::Duration::milliseconds(3600))
+            .agent_state,
+        "idle",
+        "stray ellipsis timer ticks after acknowledge() must never re-trigger done"
+    );
+
+    // 3) Scrollback `● Spawned 1 subagent (ctrl+o to expand)` alone (after footer drops count)
+    //    must NOT pin `working`!
+    let s_spawn_only = spawn_agy();
+    s_spawn_only.record_output_at(
+        concat!(
+            "● Spawned 1 subagent (ctrl+o to expand)\r\n",
+            "> Type your message...\r\n",
+            "? for shortcuts   Gemini 4 Neon · high"
+        )
+        .as_bytes()
+        .to_vec(),
+        t0,
+    );
+    assert_eq!(
+        s_spawn_only
+            .summary_at(t0 + chrono::Duration::milliseconds(3600))
+            .agent_state,
+        "done",
+        "scrollback Spawned 1 subagent banner without active footer/Agent row must settle to done"
+    );
+
+    // 4) Blocked prompts followed by TUI footer (single-chunk AND split-chunk) or containing ` · `
+    //    must remain `blocked`!
+    let s_blocked_footer = spawn_agy();
+    s_blocked_footer.record_output_at(
+        b"Allow running bash? [y/N]\r\n? for shortcuts   Gemini 4 Neon \xc2\xb7 high".to_vec(),
+        t0,
+    );
+    let bf_sum = s_blocked_footer.summary_at(t0 + chrono::Duration::milliseconds(450));
+    assert_eq!(bf_sum.agent_state, "blocked");
+    assert_eq!(bf_sum.last_line.as_deref(), Some("Allow running bash? [y/N]"));
+
+    let s_blocked_split = spawn_agy();
+    s_blocked_split.record_output_at(b"Allow running bash? [y/N]".to_vec(), t0);
+    s_blocked_split.record_output_at(
+        "\x1b[30;1H\x1b[2K? for shortcuts   Gemini 4 Neon · high"
+            .as_bytes()
+            .to_vec(),
+        t0 + chrono::Duration::milliseconds(100),
+    );
+    let bs_sum = s_blocked_split.summary_at(t0 + chrono::Duration::milliseconds(600));
+    assert_eq!(
+        bs_sum.agent_state, "blocked",
+        "split-chunk footer redraw with no user input must not clear blocked state"
+    );
+    assert_eq!(bs_sum.last_line.as_deref(), Some("Allow running bash? [y/N]"));
+
+    let s_blocked_dot = spawn_agy();
+    s_blocked_dot.record_output_at(b"Enter to confirm \xc2\xb7 Esc to cancel".to_vec(), t0);
+    let bd_sum = s_blocked_dot.summary_at(t0 + chrono::Duration::milliseconds(450));
+    assert_eq!(bd_sum.agent_state, "blocked");
+    assert_eq!(
+        bd_sum.last_line.as_deref(),
+        Some("Enter to confirm · Esc to cancel")
+    );
+
+    // 5) Completed `● Agent(...) finished · 5m0s` must stop active-working scan (not treated as chrome).
+    let s_agent_done = spawn_agy();
+    s_agent_done.record_output_at(
+        "Generating · 0m12s\r\n● Agent(self: Audit) finished · 5m0s\r\n"
+            .as_bytes()
+            .to_vec(),
+        t0,
+    );
+    assert_eq!(
+        s_agent_done
+            .summary_at(t0 + chrono::Duration::milliseconds(3600))
+            .agent_state,
+        "done",
+        "completed Agent row with middle dot must not be skipped as chrome"
+    );
+
+    // 6) Substantive shell paths, git diff --stat pipes, and prose mentioning `tokens`
+    //    must update last_line rather than being dropped as TUI chrome.
+    let s_substantive = spawn_agy();
+    s_substantive.record_output_at(b"Initial line\r\n".to_vec(), t0);
+    for expected in [
+        "/Users/creek/proj",
+        "session.rs | 10 +-",
+        "- Updated OAuth refresh tokens",
+    ] {
+        s_substantive.record_output_at(
+            format!("\r\n{expected}\r\n> ").into_bytes(),
+            t0 + chrono::Duration::seconds(1),
+        );
+        assert_eq!(
+            s_substantive
+                .summary_at(t0 + chrono::Duration::seconds(2))
+                .last_line
+                .as_deref(),
+            Some(expected),
+            "substantive output must update last_line: {expected:?}"
+        );
+    }
 
     mgr.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
