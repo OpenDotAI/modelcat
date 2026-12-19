@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 static const NSTimeInterval confirmationInterval = 2.0;
 static NSTimeInterval confirmationDeadline;
@@ -42,7 +43,31 @@ static void showHint(NSWindow *window) {
         @{NSAccessibilityAnnouncementKey:message, NSAccessibilityPriorityKey:@(NSAccessibilityPriorityHigh)});
 }
 
-void modelcat_install_quit_shortcut(void (*quit)(void)) {
+static BOOL isQuitKeyEvent(NSEvent *event) {
+    NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
+    if ([chars isEqualToString:@"q"]) {
+        return YES;
+    }
+    if (chars.length == 0 || [chars characterAtIndex:0] > 0x7f) {
+        return event.keyCode == 12; // kVK_ANSI_Q
+    }
+    return NO;
+}
+
+static BOOL isCloseKeyEvent(NSEvent *event) {
+    NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
+    if ([chars isEqualToString:@"w"]) {
+        return YES;
+    }
+    // Only fall back to physical ANSI W (keyCode 13) when charactersIgnoringModifiers is empty or
+    // non-ASCII (e.g., Cyrillic/Greek/IME), so layouts like Dvorak (Cmd+, on keyCode 13) are safe.
+    if (chars.length == 0 || [chars characterAtIndex:0] > 0x7f) {
+        return event.keyCode == 13; // kVK_ANSI_W
+    }
+    return NO;
+}
+
+void modelcat_install_desktop_shortcuts(void (*quit)(void), void (*close_window)(void)) {
     [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidResignActiveNotification
         object:NSApp queue:nil usingBlock:^(NSNotification * __unused notification) {
             hideHint();
@@ -51,8 +76,32 @@ void modelcat_install_quit_shortcut(void (*quit)(void)) {
         NSEventModifierFlagOption | NSEventModifierFlagShift;
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
         handler:^NSEvent *(NSEvent *event) {
-            if ((event.modifierFlags & relevant) != NSEventModifierFlagCommand ||
-                ![event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"q"]) {
+            NSEventModifierFlags flags = event.modifierFlags & relevant;
+            if (flags == NSEventModifierFlagCommand && isCloseKeyEvent(event)) {
+                if (confirmationDeadline) hideHint();
+                if (!close_window) {
+                    return event;
+                }
+                // Let native modal dialogs (NSOpenPanel / NSSavePanel) and floating NSPanels
+                // (About panel, sheets, etc.) handle Cmd+W through AppKit normally.
+                NSWindow *keyWin = NSApp.keyWindow;
+                if (NSApp.modalWindow != nil || !keyWin || [keyWin isKindOfClass:[NSPanel class]]) {
+                    return event;
+                }
+                if (event.isARepeat || quitting) {
+                    return nil;
+                }
+                // Discard any active IME marked text (e.g., WeType / Pinyin preedit) so the
+                // candidate bar cannot strand on screen when closing a terminal tab.
+                NSTextInputContext *ctx = [NSTextInputContext currentInputContext];
+                if (ctx) {
+                    [ctx discardMarkedText];
+                }
+                close_window();
+                return nil;
+            }
+
+            if (flags != NSEventModifierFlagCommand || !isQuitKeyEvent(event)) {
                 if (confirmationDeadline) hideHint();
                 return event;
             }
@@ -188,5 +237,91 @@ void modelcat_reset_ime_context(bool cycle_responder) {
                 }
             });
         }
+    }
+}
+
+static id<NSObject> fullscreenExitObserver = nil;
+static NSTimer *fullscreenExitTimer = nil;
+static uint64_t fullscreenExitGen = 0;
+
+static void clearFullscreenHideObserver(void) {
+    if (fullscreenExitObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:fullscreenExitObserver];
+        fullscreenExitObserver = nil;
+    }
+    if (fullscreenExitTimer) {
+        [fullscreenExitTimer invalidate];
+        fullscreenExitTimer = nil;
+    }
+}
+
+void modelcat_cancel_pending_fullscreen_hide(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            modelcat_cancel_pending_fullscreen_hide();
+        });
+        return;
+    }
+    fullscreenExitGen = 0;
+    clearFullscreenHideObserver();
+}
+
+bool modelcat_exit_fullscreen_then_notify(
+    void *ns_window_ptr,
+    uint64_t gen,
+    void (*on_complete)(uint64_t gen)
+) {
+    if (![NSThread isMainThread] || !ns_window_ptr || !on_complete || gen == 0) {
+        return false;
+    }
+    @autoreleasepool {
+        NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
+        if ((win.styleMask & NSWindowStyleMaskFullScreen) == 0) {
+            return false;
+        }
+        clearFullscreenHideObserver();
+        fullscreenExitGen = gen;
+        __weak NSWindow *weakWin = win;
+
+        void (^finishDeferred)(BOOL requireExitedMask) = ^(BOOL requireExitedMask) {
+            if (fullscreenExitGen != gen) {
+                return;
+            }
+            NSWindow *strongWin = weakWin;
+            if (requireExitedMask && strongWin && (strongWin.styleMask & NSWindowStyleMaskFullScreen) != 0) {
+                // Fullscreen exit failed or was vetoed; never hide/Accessory while still in a fullscreen Space.
+                fullscreenExitGen = 0;
+                clearFullscreenHideObserver();
+                on_complete(0);
+                return;
+            }
+            clearFullscreenHideObserver();
+            // Defer one main-queue runloop turn so AppKit's fullscreen exit notification stack unwinds
+            // cleanly before orderOut: and setActivationPolicy:Accessory execute.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (fullscreenExitGen != gen) {
+                    return;
+                }
+                fullscreenExitGen = 0;
+                on_complete(gen);
+            });
+        };
+
+        fullscreenExitObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSWindowDidExitFullScreenNotification
+                        object:win
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification * __unused notification) {
+            finishDeferred(NO);
+        }];
+
+        fullscreenExitTimer = [NSTimer scheduledTimerWithTimeInterval:2.5
+                                                              repeats:NO
+                                                                block:^(NSTimer * __unused timer) {
+            finishDeferred(YES);
+        }];
+
+        [win toggleFullScreen:nil];
+        return true;
     }
 }

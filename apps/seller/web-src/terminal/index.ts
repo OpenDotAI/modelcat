@@ -27,6 +27,7 @@ import {
     type ImeTraceSnapshot,
 } from './ime';
 import {
+    CLOSE_SHORTCUT_DEDUP_MS,
     type BannerMeta,
     type LayoutPresetId,
     type TabEntry,
@@ -151,7 +152,7 @@ export function initTerminal(): void {
         closingSessionIds: new Set<string>(),
         closingWorkspaceIds: new Set<string>(),
         hasSyncedFromServer: false,
-        lastCloseShortcutAt: 0,
+        lastCloseShortcutAt: -Infinity,
         sessionListSeq: 0,
         creatingShell: false,
         remoteMode: false,
@@ -713,8 +714,40 @@ export function initTerminal(): void {
             }
             return;
         }
-        if (ev.isComposing || ev.keyCode === 229) return;
         const lowerKey = ev.key.toLowerCase();
+        // Match macOS Cmd+W before the IME composing/229 bailout using physical code or key.
+        if (
+            !ev.defaultPrevented
+            && ev.metaKey
+            && !ev.ctrlKey
+            && !ev.altKey
+            && !ev.shiftKey
+            && (ev.code === 'KeyW' || lowerKey === 'w')
+        ) {
+            if (ev.repeat) {
+                if (
+                    document.querySelector('dialog[open]')
+                    || state.previewController?.isLightboxOpen()
+                    || state.jumpPaletteOpen
+                    || state.quickLaunchOpen
+                    || (state.isPageVisible && state.sessionsOrder.length > 0)
+                ) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                }
+                return;
+            }
+            if (
+                actions.closeTopOpenGuestDialog()
+                || actions.closeTransientOverlay()
+                || actions.closeFocusedSession()
+            ) {
+                ev.preventDefault();
+                ev.stopPropagation();
+            }
+            return;
+        }
+        if (ev.isComposing || ev.keyCode === 229) return;
 
         if (state.jumpPaletteOpen && !ev.defaultPrevented && !ev.metaKey && !ev.altKey) {
             if (ev.key === 'ArrowDown' || (ev.ctrlKey && lowerKey === 'n')) {
@@ -796,38 +829,6 @@ export function initTerminal(): void {
                     return;
                 }
             }
-        }
-
-        if (
-            !ev.defaultPrevented
-            && ev.metaKey
-            && !ev.ctrlKey
-            && !ev.altKey
-            && !ev.shiftKey
-            && lowerKey === 'w'
-        ) {
-            if (ev.repeat) {
-                if (
-                    document.querySelector('dialog[open]')
-                    || state.previewController?.isLightboxOpen()
-                    || state.jumpPaletteOpen
-                    || state.quickLaunchOpen
-                    || (state.isPageVisible && state.sessionsOrder.length > 0)
-                ) {
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                }
-                return;
-            }
-            if (
-                actions.closeTopOpenGuestDialog()
-                || actions.closeTransientOverlay()
-                || actions.closeFocusedSession()
-            ) {
-                ev.preventDefault();
-                ev.stopPropagation();
-            }
-            return;
         }
 
         if (ev.defaultPrevented || state.remoteMode || document.querySelector('dialog[open]')) {
@@ -1074,6 +1075,10 @@ export function initTerminal(): void {
             actions.syncTabStreams();
         },
         attachSession: actions.attachSession,
+        closeTopOpenGuestDialog: actions.closeTopOpenGuestDialog,
+        wasCloseShortcutRecentlyHandled(): boolean {
+            return performance.now() - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS;
+        },
         closeFocusedSession: actions.closeFocusedSession,
         closeTransientOverlay: actions.closeTransientOverlay,
         openJumpPalette: () => actions.openJumpPalette(),
@@ -1094,6 +1099,9 @@ export function initTerminal(): void {
             actions.estimateSize(typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined),
         applyTheme: applyThemeToAll,
         sync: actions.syncSessionsFromServer,
+        isVisible(): boolean {
+            return state.isPageVisible;
+        },
         onShow(): void {
             state.isPageVisible = true;
             actions.syncPolling();

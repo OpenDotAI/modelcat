@@ -16,6 +16,7 @@ import { createPreviewArtifactsController } from './artifacts';
 
 export {
     createTerminalFileLinkProvider,
+    decodeLocalFileUri,
     detectTerminalFilePaths,
     stripAnsiForPathScan,
     type TerminalPreviewController,

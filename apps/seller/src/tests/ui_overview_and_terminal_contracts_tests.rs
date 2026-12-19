@@ -664,7 +664,9 @@ fn desktop_smart_cmd_w_close_shortcut_invariants() {
     let terminal_js = include_str!("../../web/terminal.js");
     let workspace_js = include_str!("../../web/workspace.js");
 
-    // 1. Native desktop menu replaces default CloseWindow with desktop-close and exposes hide_main_window
+    // 1. Native desktop menu replaces default CloseWindow with desktop-close, exposes hide_main_window,
+    // and installs native AppKit Cmd+W shortcut monitoring alongside Cmd+Q.
+    let quit_shortcut_m = include_str!("../quit_shortcut.m");
     for expected in [
         "\"desktop-close\"",
         "\"Cmd+W\"",
@@ -673,10 +675,23 @@ fn desktop_smart_cmd_w_close_shortcut_invariants() {
         "is_predefined_close_window",
         "WINDOW_SUBMENU_ID",
         "window.modelcatHandleCloseShortcut?.()",
+        "modelcat_install_desktop_shortcuts",
     ] {
         assert!(
             desktop_rs.contains(expected),
             "desktop.rs must include smart Cmd+W handler contract {expected:?}"
+        );
+    }
+    for expected in [
+        "modelcat_install_desktop_shortcuts",
+        "isCloseKeyEvent",
+        "NSWindowDidExitFullScreenNotification",
+        "NSWindowStyleMaskFullScreen",
+        "dispatch_async(dispatch_get_main_queue()",
+    ] {
+        assert!(
+            quit_shortcut_m.contains(expected),
+            "quit_shortcut.m must include native Cmd+W & deferred fullscreen-exit contract {expected:?}"
         );
     }
 

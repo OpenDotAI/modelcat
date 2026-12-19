@@ -59,6 +59,8 @@ pub struct SshHostsListResponse {
     pub active_origin: Option<String>,
     pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_assets_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub ssh_aliases: Vec<String>,
 }
@@ -104,6 +106,8 @@ pub struct SshHostSaveResponse {
     pub active_origin: Option<String>,
     pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_assets_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub ssh_aliases: Vec<String>,
 }
@@ -117,6 +121,8 @@ pub struct SshConnectResult {
     pub token: String,
     pub remote_port: u16,
     pub local_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_assets_etag: Option<String>,
 }
 
 impl fmt::Debug for SshConnectResult {
@@ -129,6 +135,7 @@ impl fmt::Debug for SshConnectResult {
             .field("token", &"[REDACTED]")
             .field("remote_port", &self.remote_port)
             .field("local_port", &self.local_port)
+            .field("web_assets_etag", &self.web_assets_etag)
             .finish()
     }
 }
@@ -139,6 +146,8 @@ pub struct SshTunnelStatus {
     pub connected: bool,
     pub origin: Option<String>,
     pub local_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_assets_etag: Option<String>,
     pub error: Option<String>,
 }
 

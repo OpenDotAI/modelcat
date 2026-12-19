@@ -755,15 +755,93 @@
     }
     return null;
   }
+  function decodeLocalFileUri(rawUri) {
+    const trimmed = String(rawUri || "").trim();
+    if (!/^file:\/\//i.test(trimmed)) return null;
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "file:") return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "" && host !== "localhost") return null;
+    if (!parsed.pathname || !parsed.pathname.startsWith("/")) return null;
+    let decoded;
+    try {
+      decoded = decodeURIComponent(parsed.pathname);
+    } catch {
+      return null;
+    }
+    if (!decoded || decoded.includes("\0") || !decoded.startsWith("/")) {
+      return null;
+    }
+    const locMatch = decoded.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
+    if (locMatch && locMatch[1]) {
+      decoded = locMatch[1];
+    }
+    const normalized = normalizePosixPath(decoded);
+    if (!normalized || normalized === "/") return null;
+    return normalized;
+  }
+  var SPACED_QUOTED_PATH_RE = /(["'])((?:\/(?:Users|Volumes|tmp|var|private|opt|etc|home|root)\/|~\/)[^"'\r\n\x00-\x1f]{2,510}?)\1/g;
+  var SPACED_VOLUME_PATH_RE = /\/Volumes\/[A-Z0-9\u4e00-\u9fff][A-Za-z0-9._+-]*(?: [A-Z0-9\u4e00-\u9fff][A-Za-z0-9._+-]*){1,3}\/[^\s"'`<>()[\]{}|,;\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
   function detectTerminalFilePaths(lineText) {
     if (!lineText) return [];
     const scanText = lineText.length > MAX_PATH_SCAN_LINE_LEN ? lineText.slice(0, MAX_PATH_SCAN_LINE_LEN) : lineText;
     const matches = [];
+    const occupiedRanges = [];
+    const overlapsOccupied = (start, end) => occupiedRanges.some(([s, e]) => start < e && s < end);
+    SPACED_QUOTED_PATH_RE.lastIndex = 0;
+    let qm;
+    while ((qm = SPACED_QUOTED_PATH_RE.exec(scanText)) !== null) {
+      const inner = qm[2];
+      if (!inner || !inner.includes(" ") || !inner.includes(".") || inner.includes("://")) continue;
+      const cleaned = stripTrailingPunctuationAndLocation(inner);
+      const ext = extensionOf(cleaned);
+      if (!cleaned || !ext || !PREVIEWABLE_EXTENSIONS.has(ext)) continue;
+      const start = qm.index + 1;
+      const end = start + cleaned.length;
+      if (overlapsOccupied(start, end)) continue;
+      occupiedRanges.push([start, end]);
+      matches.push({ index: start, length: cleaned.length, path: cleaned });
+    }
+    SPACED_VOLUME_PATH_RE.lastIndex = 0;
+    let vm;
+    while ((vm = SPACED_VOLUME_PATH_RE.exec(scanText)) !== null) {
+      const raw = vm[0];
+      if (!raw || !raw.includes(".")) continue;
+      const before = scanText.slice(Math.max(0, vm.index - 24), vm.index);
+      if (/[A-Za-z0-9_@:/]$/.test(before) || /https?:\/\/[^\s]*$/i.test(before)) continue;
+      const cleaned = stripTrailingPunctuationAndLocation(raw);
+      const ext = extensionOf(cleaned);
+      if (!cleaned || !ext || !PREVIEWABLE_EXTENSIONS.has(ext)) continue;
+      const start = vm.index;
+      const end = start + cleaned.length;
+      if (overlapsOccupied(start, end)) continue;
+      occupiedRanges.push([start, end]);
+      matches.push({ index: start, length: cleaned.length, path: cleaned });
+    }
     const chunkRe = /[^\s"'`<>()[\]{}|,;\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+/g;
     let cm;
     while ((cm = chunkRe.exec(scanText)) !== null) {
       const rawToken = cm[0];
-      if (!rawToken || rawToken.includes("://") || !rawToken.includes(".")) continue;
+      if (!rawToken) continue;
+      if (/^file:\/\//i.test(rawToken)) {
+        const stripped = rawToken.replace(/[.,;:!?)\]}'"`>]+$/g, "");
+        const decoded = decodeLocalFileUri(stripped);
+        if (decoded && !overlapsOccupied(cm.index, cm.index + stripped.length)) {
+          matches.push({
+            index: cm.index,
+            length: stripped.length,
+            path: decoded
+          });
+        }
+        continue;
+      }
+      if (rawToken.includes("://") || !rawToken.includes(".")) continue;
       let startOffset = 0;
       const eqIdx = rawToken.lastIndexOf("=");
       if (eqIdx >= 0 && eqIdx + 1 < rawToken.length) {
@@ -775,15 +853,18 @@
       const candidate = startOffset > 0 ? rawToken.slice(startOffset) : rawToken;
       if (candidate.length < 3 || candidate.length > 512 || !candidate.includes(".")) continue;
       const index = cm.index + startOffset;
+      if (overlapsOccupied(index, index + candidate.length)) continue;
       const before = scanText.slice(Math.max(0, index - 24), index);
       const path = isPreviewablePathCandidate(candidate, before);
       if (!path) continue;
+      if (overlapsOccupied(index, index + path.length)) continue;
       matches.push({
         index,
         length: path.length,
         path
       });
     }
+    matches.sort((a, b) => a.index - b.index);
     return matches;
   }
   function translateWrappedLine(active, lineIdx, isFinal) {
@@ -899,36 +980,139 @@
     }
     return [lineIdx, col];
   }
+  function compareBufferPos(lineA, colA, lineB, colB) {
+    return lineA !== lineB ? lineA - lineB : colA - colB;
+  }
+  function rangesOverlap(aStartLine, aStartCol, aEndLine, aEndCol, bStartLine, bStartCol, bEndLine, bEndCol) {
+    return compareBufferPos(aStartLine, aStartCol, bEndLine, bEndCol) <= 0 && compareBufferPos(bStartLine, bStartCol, aEndLine, aEndCol) <= 0;
+  }
+  function collectOsc8SpansInWrappedGroup(term, zeroBasedLine) {
+    const active = term.buffer?.active;
+    if (!active || !active.getLine(zeroBasedLine)) return [];
+    const core = term._core;
+    const rawLines = core?._bufferService?.buffer?.lines;
+    const oscLinkService = core?._oscLinkService;
+    if (!rawLines?.get || !oscLinkService?.getLinkData) return [];
+    let firstLine = zeroBasedLine;
+    while (firstLine > 0 && zeroBasedLine - firstLine < 32 && active.getLine(firstLine)?.isWrapped) {
+      firstLine -= 1;
+    }
+    let lastLine = zeroBasedLine;
+    while (lastLine - zeroBasedLine < 32 && active.getLine(lastLine + 1)?.isWrapped) {
+      lastLine += 1;
+    }
+    const cell = active.getNullCell();
+    const peekCell = active.getNullCell();
+    const spans = [];
+    let current = null;
+    const flushCurrent = () => {
+      if (!current) return;
+      const uri = oscLinkService.getLinkData?.(current.urlId)?.uri?.trim() || "";
+      spans.push({
+        startLine: current.startLine,
+        startCol: current.startCol,
+        endLine: current.endLine,
+        endCol: current.endCol,
+        urlId: current.urlId,
+        uri
+      });
+      current = null;
+    };
+    for (let lineIdx = firstLine; lineIdx <= lastLine; lineIdx++) {
+      const pubLine = active.getLine(lineIdx);
+      const rawLine = rawLines.get(lineIdx);
+      if (!pubLine || !rawLine?.loadCell) {
+        flushCurrent();
+        continue;
+      }
+      const isWrappedToNext = lineIdx < lastLine && Boolean(active.getLine(lineIdx + 1)?.isWrapped);
+      const maxCol = isWrappedToNext ? pubLine.length : Math.min(pubLine.length, rawLine.getTrimmedLength?.() ?? pubLine.length);
+      for (let col = 0; col < maxCol; col++) {
+        rawLine.loadCell(col, cell);
+        if (isWrappedToNext && col === pubLine.length - 1 && cell.getChars?.() === "") {
+          const nextRawLine = rawLines.get(lineIdx + 1);
+          if (nextRawLine?.loadCell) {
+            nextRawLine.loadCell(0, peekCell);
+            if (peekCell.getWidth?.() === 2) {
+              continue;
+            }
+          }
+        }
+        const urlId = cell.hasExtendedAttrs?.() ? cell.extended?.urlId ?? 0 : 0;
+        const width = cell.getWidth?.() ?? 1;
+        if (width === 0 && current && current.endLine === lineIdx && col <= current.endCol) {
+          continue;
+        }
+        if (urlId > 0) {
+          const cellEndCol = Math.min(pubLine.length - 1, col + Math.max(1, width) - 1);
+          if (current && current.urlId === urlId) {
+            current.endLine = lineIdx;
+            current.endCol = cellEndCol;
+          } else {
+            flushCurrent();
+            current = {
+              urlId,
+              startLine: lineIdx,
+              startCol: col,
+              endLine: lineIdx,
+              endCol: cellEndCol
+            };
+          }
+        } else {
+          flushCurrent();
+        }
+      }
+      if (!isWrappedToNext) {
+        flushCurrent();
+      }
+    }
+    flushCurrent();
+    return spans;
+  }
   function createTerminalFileLinkProvider(term, onActivatePath) {
     return {
       provideLinks(bufferLineNumber, callback) {
         const zeroBasedLine = bufferLineNumber - 1;
-        const { lines, startLine } = getWindowedBufferLines(term, zeroBasedLine);
-        if (!lines.length) {
-          callback(void 0);
-          return;
-        }
-        const joined = lines.join("");
-        const found = detectTerminalFilePaths(joined);
-        if (!found.length) {
-          callback(void 0);
-          return;
-        }
         const links = [];
-        for (const item of found) {
-          const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index, true);
-          const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length, false);
-          if (sLine < 0 || sCol < 0 || eLine < 0 || eCol <= 0) continue;
+        const oscSpans = collectOsc8SpansInWrappedGroup(term, zeroBasedLine);
+        for (const span of oscSpans) {
+          if (span.startLine > zeroBasedLine || span.endLine < zeroBasedLine) continue;
+          const decodedPath = decodeLocalFileUri(span.uri);
+          if (!decodedPath) continue;
           links.push({
             range: {
-              start: { x: sCol + 1, y: sLine + 1 },
-              end: { x: eCol, y: eLine + 1 }
+              start: { x: span.startCol + 1, y: span.startLine + 1 },
+              end: { x: span.endCol + 1, y: span.endLine + 1 }
             },
-            text: item.path,
+            text: decodedPath,
             activate(_event, text) {
-              onActivatePath(text || item.path);
+              onActivatePath(text || decodedPath);
             }
           });
+        }
+        const { lines, startLine } = getWindowedBufferLines(term, zeroBasedLine);
+        if (lines.length) {
+          const joined = lines.join("");
+          const found = detectTerminalFilePaths(joined);
+          for (const item of found) {
+            const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index, true);
+            const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length, false);
+            if (sLine < 0 || sCol < 0 || eLine < 0 || eCol <= 0) continue;
+            const overlapsOsc = oscSpans.some(
+              (span) => rangesOverlap(sLine, sCol, eLine, eCol - 1, span.startLine, span.startCol, span.endLine, span.endCol)
+            );
+            if (overlapsOsc) continue;
+            links.push({
+              range: {
+                start: { x: sCol + 1, y: sLine + 1 },
+                end: { x: eCol, y: eLine + 1 }
+              },
+              text: item.path,
+              activate(_event, text) {
+                onActivatePath(text || item.path);
+              }
+            });
+          }
         }
         callback(links.length ? links : void 0);
       }
@@ -6003,8 +6187,14 @@
       const urlId = cellData.hasExtendedAttrs?.() ? cellData.extended?.urlId : 0;
       if (urlId) {
         const uri = core?._oscLinkService?.getLinkData?.(urlId)?.uri?.trim();
-        if (uri && /^https?:\/\//i.test(uri)) {
-          return { kind: "url", target: uri };
+        if (uri) {
+          if (/^https?:\/\//i.test(uri)) {
+            return { kind: "url", target: uri };
+          }
+          if (/^file:/i.test(uri)) {
+            const localPath = decodeLocalFileUri(uri);
+            return localPath ? { kind: "file", target: localPath } : null;
+          }
         }
       }
     }
@@ -6102,6 +6292,186 @@
       activeMouseUpHandler = onMouseUp;
       window.addEventListener("mouseup", onMouseUp, { capture: true, signal });
     }, { capture: true, signal });
+  }
+
+  // terminal/unicode.ts
+  var TERMINAL_UNICODE_VERSION = "15-emoji";
+  var KIND_NORMAL = 0;
+  var KIND_KEYCAP_BASE = 1;
+  var KIND_KEYCAP_VS16 = 2;
+  var KIND_EMOJI_TEXT = 3;
+  var KIND_EMOJI_MOD_BASE_TEXT = 4;
+  var KIND_EMOJI_BASE = 5;
+  var KIND_EMOJI_MOD_BASE = 6;
+  var KIND_EMOJI_MODIFIER = 7;
+  var KIND_REGIONAL_INDICATOR = 8;
+  var KIND_EMOJI_ZWJ = 9;
+  var MAX_CACHE_ENTRIES = 16384;
+  var RE_EMOJI_PRESENTATION = new RegExp("^\\p{Emoji_Presentation}$", "u");
+  var RE_EXTENDED_PICTOGRAPHIC = new RegExp("^\\p{Extended_Pictographic}$", "u");
+  var RE_EMOJI_MODIFIER_BASE = new RegExp("^\\p{Emoji_Modifier_Base}$", "u");
+  var RE_ZERO_WIDTH_FALLBACK = /^[\p{Mn}\p{Me}\p{Cf}]$/u;
+  function extractWidth(props) {
+    return props >> 1 & 3;
+  }
+  function extractCharKind(props) {
+    return props >> 3;
+  }
+  function createPropertyValue(charKind, width, shouldJoin = false) {
+    return (charKind & 16777215) << 3 | (width & 3) << 1 | (shouldJoin ? 1 : 0);
+  }
+  var PROP_ZERO = createPropertyValue(KIND_NORMAL, 0, false);
+  var PROP_ASCII_1 = createPropertyValue(KIND_NORMAL, 1, false);
+  var PROP_KEYCAP_BASE = createPropertyValue(KIND_KEYCAP_BASE, 1, false);
+  function fallbackBaseWcwidth(cp) {
+    if (cp < 32 || cp >= 127 && cp < 160) return 0;
+    if (cp < 127) return 1;
+    if (cp >= 4352 && cp <= 4447 || cp === 9001 || cp === 9002 || cp >= 11904 && cp <= 42191 && cp !== 12351 || cp >= 44032 && cp <= 55203 || cp >= 63744 && cp <= 64255 || cp >= 65040 && cp <= 65049 || cp >= 65072 && cp <= 65135 || cp >= 65280 && cp <= 65376 || cp >= 65504 && cp <= 65510 || cp >= 131072 && cp <= 196605 || cp >= 196608 && cp <= 262141) {
+      return 2;
+    }
+    if (cp >= 55296 && cp <= 57343) return 1;
+    if (cp <= 1114111 && RE_ZERO_WIDTH_FALLBACK.test(String.fromCodePoint(cp))) {
+      return 0;
+    }
+    return 1;
+  }
+  function isEmojiJoinSourceKind(kind) {
+    return kind === KIND_EMOJI_BASE || kind === KIND_EMOJI_MOD_BASE || kind === KIND_EMOJI_TEXT || kind === KIND_EMOJI_MOD_BASE_TEXT;
+  }
+  function createTerminalUnicodeProvider(baseProvider) {
+    const safeBase = baseProvider && baseProvider.version !== TERMINAL_UNICODE_VERSION ? baseProvider : null;
+    const cache = /* @__PURE__ */ new Map();
+    function classify(cp) {
+      const cached = cache.get(cp);
+      if (cached !== void 0) return cached;
+      let packed;
+      if (cp < 0 || cp > 1114111 || cp >= 55296 && cp <= 57343) {
+        packed = KIND_NORMAL << 2 | 1;
+      } else {
+        const rawBaseWidth = safeBase ? safeBase.wcwidth(cp) : fallbackBaseWcwidth(cp);
+        const baseWidth = rawBaseWidth === 0 ? 0 : rawBaseWidth === 2 ? 2 : 1;
+        if (baseWidth === 0) {
+          packed = KIND_NORMAL << 2 | 0;
+        } else if (cp >= 127462 && cp <= 127487) {
+          packed = KIND_REGIONAL_INDICATOR << 2 | 2;
+        } else if (cp >= 127995 && cp <= 127999) {
+          packed = KIND_EMOJI_MODIFIER << 2 | 2;
+        } else if (cp >= 19968 && cp <= 40959) {
+          packed = KIND_NORMAL << 2 | 2;
+        } else {
+          const ch = String.fromCodePoint(cp);
+          if (RE_EMOJI_PRESENTATION.test(ch)) {
+            const kind = RE_EMOJI_MODIFIER_BASE.test(ch) ? KIND_EMOJI_MOD_BASE : KIND_EMOJI_BASE;
+            packed = kind << 2 | 2;
+          } else if (RE_EXTENDED_PICTOGRAPHIC.test(ch)) {
+            if (baseWidth === 2) {
+              packed = KIND_EMOJI_BASE << 2 | 2;
+            } else {
+              const kind = RE_EMOJI_MODIFIER_BASE.test(ch) ? KIND_EMOJI_MOD_BASE_TEXT : KIND_EMOJI_TEXT;
+              packed = kind << 2 | 1;
+            }
+          } else {
+            packed = KIND_NORMAL << 2 | baseWidth;
+          }
+        }
+      }
+      if (cache.size >= MAX_CACHE_ENTRIES) {
+        cache.clear();
+      }
+      cache.set(cp, packed);
+      return packed;
+    }
+    return {
+      version: TERMINAL_UNICODE_VERSION,
+      wcwidth(codepoint) {
+        if (codepoint < 32) return 0;
+        if (codepoint < 127) return 1;
+        if (codepoint < 160) return 0;
+        return classify(codepoint) & 3;
+      },
+      charProperties(codepoint, preceding) {
+        if (codepoint < 127) {
+          if (codepoint < 32) return PROP_ZERO;
+          if (codepoint >= 48 && codepoint <= 57 || codepoint === 35 || codepoint === 42) {
+            return PROP_KEYCAP_BASE;
+          }
+          return PROP_ASCII_1;
+        }
+        if (codepoint < 160) {
+          return PROP_ZERO;
+        }
+        const entry = classify(codepoint);
+        const baseWidth = entry & 3;
+        const kind = entry >> 2;
+        if (preceding === 0) {
+          return createPropertyValue(kind, baseWidth, false);
+        }
+        const prevWidth = extractWidth(preceding);
+        const prevKind = extractCharKind(preceding);
+        if (baseWidth === 0) {
+          if (prevWidth === 0) {
+            return PROP_ZERO;
+          }
+          if (codepoint === 65039) {
+            if (prevKind === KIND_EMOJI_TEXT || prevKind === KIND_EMOJI_MOD_BASE_TEXT) {
+              return createPropertyValue(KIND_EMOJI_BASE, 2, true);
+            }
+            if (prevKind === KIND_KEYCAP_BASE) {
+              return createPropertyValue(KIND_KEYCAP_VS16, prevWidth, true);
+            }
+            if (prevKind === KIND_EMOJI_BASE || prevKind === KIND_EMOJI_MOD_BASE) {
+              return createPropertyValue(prevKind, prevWidth, true);
+            }
+            return createPropertyValue(KIND_NORMAL, prevWidth, true);
+          }
+          if (codepoint === 8419) {
+            if (prevKind === KIND_KEYCAP_VS16 || prevKind === KIND_KEYCAP_BASE) {
+              return createPropertyValue(KIND_EMOJI_BASE, 2, true);
+            }
+            return createPropertyValue(KIND_NORMAL, prevWidth, true);
+          }
+          if (codepoint === 8205) {
+            if (isEmojiJoinSourceKind(prevKind)) {
+              return createPropertyValue(KIND_EMOJI_ZWJ, prevWidth, true);
+            }
+            return createPropertyValue(KIND_NORMAL, prevWidth, true);
+          }
+          if (codepoint === 65038) {
+            return createPropertyValue(KIND_NORMAL, prevWidth, true);
+          }
+          const preservedKind = prevKind === KIND_EMOJI_BASE || prevKind === KIND_EMOJI_MOD_BASE ? prevKind : KIND_NORMAL;
+          return createPropertyValue(preservedKind, prevWidth, true);
+        }
+        if (prevKind === KIND_EMOJI_ZWJ && prevWidth > 0 && isEmojiJoinSourceKind(kind)) {
+          const nextKind = kind === KIND_EMOJI_MOD_BASE || kind === KIND_EMOJI_MOD_BASE_TEXT ? KIND_EMOJI_MOD_BASE : KIND_EMOJI_BASE;
+          return createPropertyValue(nextKind, Math.max(prevWidth, 2), true);
+        }
+        if (kind === KIND_EMOJI_MODIFIER && prevWidth > 0 && (prevKind === KIND_EMOJI_MOD_BASE || prevKind === KIND_EMOJI_MOD_BASE_TEXT)) {
+          return createPropertyValue(KIND_EMOJI_BASE, Math.max(prevWidth, 2), true);
+        }
+        if (kind === KIND_REGIONAL_INDICATOR && prevKind === KIND_REGIONAL_INDICATOR && prevWidth === 2) {
+          return createPropertyValue(KIND_NORMAL, 2, true);
+        }
+        return createPropertyValue(kind, baseWidth, false);
+      }
+    };
+  }
+  var sharedXtermUnicodeProvider = null;
+  function activateTerminalUnicodeProvider(term) {
+    const unicode = term.unicode;
+    if (!unicode) return false;
+    if (unicode.activeVersion === TERMINAL_UNICODE_VERSION) return true;
+    if (!sharedXtermUnicodeProvider) {
+      const core = term._core;
+      const v6 = core?.unicodeService?._providers?.["6"] ?? (core?.unicodeService?._activeProvider?.version === "6" ? core.unicodeService._activeProvider : null);
+      if (v6) {
+        sharedXtermUnicodeProvider = createTerminalUnicodeProvider(v6);
+      }
+    }
+    const provider = sharedXtermUnicodeProvider ?? createTerminalUnicodeProvider(null);
+    unicode.register(provider);
+    unicode.activeVersion = provider.version;
+    return true;
   }
 
   // terminal/ws.ts
@@ -6503,6 +6873,7 @@
       const FitAddonCtor = window.FitAddon?.FitAddon;
       const WebLinksCtor = window.WebLinksAddon?.WebLinksAddon;
       const term = TerminalCtor ? new TerminalCtor({
+        allowProposedApi: true,
         fontFamily: TERM_FONT_FAMILY,
         fontSize: state.currentTermFontSize,
         lineHeight: TERM_LINE_HEIGHT,
@@ -6518,6 +6889,7 @@
       }) : null;
       let fitAddon = null;
       if (term) {
+        activateTerminalUnicodeProvider(term);
         if (FitAddonCtor) {
           fitAddon = new FitAddonCtor();
           term.loadAddon(fitAddon);
@@ -6587,6 +6959,19 @@
             }
           }
           if (ev.type !== "keydown") return true;
+          const key = ev.key.toLowerCase();
+          if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && (ev.code === "KeyW" || key === "w")) {
+            if (ev.repeat) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              return false;
+            }
+            if (actions.closeTopOpenGuestDialog() || actions.closeTransientOverlay() || actions.closeFocusedSession()) {
+              ev.preventDefault();
+              ev.stopPropagation();
+            }
+            return false;
+          }
           if (ev.isComposing || ev.keyCode === 229) return true;
           if (ev.key === "Enter" && ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
             ev.preventDefault();
@@ -6595,20 +6980,7 @@
             sendTerminalInputChunk(entry, useCsiU ? "\x1B[13;2u" : "\x1B\r");
             return false;
           }
-          const key = ev.key.toLowerCase();
           if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
-            if (key === "w") {
-              if (ev.repeat) {
-                ev.preventDefault();
-                ev.stopPropagation();
-                return false;
-              }
-              if (actions.closeTopOpenGuestDialog() || actions.closeTransientOverlay() || actions.closeFocusedSession()) {
-                ev.preventDefault();
-                ev.stopPropagation();
-              }
-              return false;
-            }
             if (key === "c" && term.hasSelection()) {
               const sel = term.getSelection();
               if (sel && navigator.clipboard?.writeText) {
@@ -10904,7 +11276,7 @@
       closingSessionIds: /* @__PURE__ */ new Set(),
       closingWorkspaceIds: /* @__PURE__ */ new Set(),
       hasSyncedFromServer: false,
-      lastCloseShortcutAt: 0,
+      lastCloseShortcutAt: -Infinity,
       sessionListSeq: 0,
       creatingShell: false,
       remoteMode: false,
@@ -11390,8 +11762,22 @@
         }
         return;
       }
-      if (ev.isComposing || ev.keyCode === 229) return;
       const lowerKey = ev.key.toLowerCase();
+      if (!ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && (ev.code === "KeyW" || lowerKey === "w")) {
+        if (ev.repeat) {
+          if (document.querySelector("dialog[open]") || state.previewController?.isLightboxOpen() || state.jumpPaletteOpen || state.quickLaunchOpen || state.isPageVisible && state.sessionsOrder.length > 0) {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+          return;
+        }
+        if (actions.closeTopOpenGuestDialog() || actions.closeTransientOverlay() || actions.closeFocusedSession()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        return;
+      }
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (state.jumpPaletteOpen && !ev.defaultPrevented && !ev.metaKey && !ev.altKey) {
         if (ev.key === "ArrowDown" || ev.ctrlKey && lowerKey === "n") {
           ev.preventDefault();
@@ -11466,20 +11852,6 @@
             return;
           }
         }
-      }
-      if (!ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && lowerKey === "w") {
-        if (ev.repeat) {
-          if (document.querySelector("dialog[open]") || state.previewController?.isLightboxOpen() || state.jumpPaletteOpen || state.quickLaunchOpen || state.isPageVisible && state.sessionsOrder.length > 0) {
-            ev.preventDefault();
-            ev.stopPropagation();
-          }
-          return;
-        }
-        if (actions.closeTopOpenGuestDialog() || actions.closeTransientOverlay() || actions.closeFocusedSession()) {
-          ev.preventDefault();
-          ev.stopPropagation();
-        }
-        return;
       }
       if (ev.defaultPrevented || state.remoteMode || document.querySelector("dialog[open]")) {
         return;
@@ -11687,6 +12059,10 @@
         actions.syncTabStreams();
       },
       attachSession: actions.attachSession,
+      closeTopOpenGuestDialog: actions.closeTopOpenGuestDialog,
+      wasCloseShortcutRecentlyHandled() {
+        return performance.now() - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS;
+      },
       closeFocusedSession: actions.closeFocusedSession,
       closeTransientOverlay: actions.closeTransientOverlay,
       openJumpPalette: () => actions.openJumpPalette(),
@@ -11705,6 +12081,9 @@
       estimateSize: (targetSlotIndex) => actions.estimateSize(typeof targetSlotIndex === "number" ? targetSlotIndex : void 0),
       applyTheme: applyThemeToAll,
       sync: actions.syncSessionsFromServer,
+      isVisible() {
+        return state.isPageVisible;
+      },
       onShow() {
         state.isPageVisible = true;
         actions.syncPolling();

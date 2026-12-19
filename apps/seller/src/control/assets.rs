@@ -200,6 +200,45 @@ static XTERM_ADDON_WEB_LINKS_JS: StaticAsset = StaticAsset::new(
     true,
 );
 
+static WEB_ASSETS_ETAG: OnceLock<String> = OnceLock::new();
+
+pub fn web_assets_etag() -> &'static str {
+    WEB_ASSETS_ETAG.get_or_init(|| {
+        let assets: [(&str, &StaticAsset); 16] = [
+            ("index.html", &INDEX_HTML),
+            ("modelcat.svg", &MODELCAT_SVG),
+            ("grain.png", &GRAIN_PNG),
+            ("workspace.css", &WORKSPACE_CSS),
+            ("navigation.js", &NAVIGATION_JS),
+            ("visuals.js", &VISUALS_JS),
+            ("drawer.js", &DRAWER_JS),
+            ("request-history.js", &REQUEST_HISTORY_JS),
+            ("connections.js", &CONNECTIONS_JS),
+            ("launcher.js", &LAUNCHER_JS),
+            ("terminal.js", &TERMINAL_JS),
+            ("workspace.js", &WORKSPACE_JS),
+            ("vendor/xterm/xterm.js", &XTERM_JS),
+            ("vendor/xterm/xterm.css", &XTERM_CSS),
+            ("vendor/xterm/addon-fit.js", &XTERM_ADDON_FIT_JS),
+            ("vendor/xterm/addon-web-links.js", &XTERM_ADDON_WEB_LINKS_JS),
+        ];
+        let mut hasher = Sha256::new();
+        for (name, asset) in assets {
+            hasher.update(name.as_bytes());
+            hasher.update([0u8]);
+            hasher.update((asset.body.len() as u64).to_le_bytes());
+            hasher.update(asset.body);
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    })
+}
+
 pub(super) fn public_routes() -> Router<Arc<App>> {
     Router::new()
         .route("/", static_route(&INDEX_HTML))
@@ -227,6 +266,12 @@ pub(super) fn public_routes() -> Router<Arc<App>> {
         )
         .route(
             "/healthz",
-            get(|| async { Json(json!({"ok":true,"name":"channel-node"})) }),
+            get(|| async {
+                Json(json!({
+                    "ok": true,
+                    "name": "channel-node",
+                    "web_assets_etag": web_assets_etag(),
+                }))
+            }),
         )
 }

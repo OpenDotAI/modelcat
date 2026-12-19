@@ -525,3 +525,106 @@ fn same_host_reconnect_reaps_stale_live_tunnel_when_remote_port_changes_or_healt
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn probe_active_web_assets_etag_detects_upgrade_and_survives_transient_errors() {
+    use std::sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "modelcat-ssh-probe-etag-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let mgr = SshTunnelManager::new(dir.join("ssh-hosts.json"));
+    let child = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+
+    let phase = Arc::new(AtomicU8::new(0));
+    let phase_srv = Arc::clone(&phase);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let port = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/healthz",
+            axum::routing::get(move || {
+                let phase = Arc::clone(&phase_srv);
+                async move {
+                    match phase.load(Ordering::SeqCst) {
+                        0 => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "name": "channel-node",
+                                "web_assets_etag": "1111111111111111",
+                            })),
+                        ),
+                        1 => (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(serde_json::json!({ "ok": false })),
+                        ),
+                        _ => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "name": "channel-node",
+                                "web_assets_etag": "2222222222222222",
+                            })),
+                        ),
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr.port()
+    });
+
+    mgr.install_test_tunnel("host-macmini", "macmini", port, 19701, "tok", child);
+
+    rt.block_on(async {
+        assert_eq!(
+            mgr.probe_active_web_assets_etag().await.as_deref(),
+            Some("1111111111111111")
+        );
+        assert_eq!(
+            mgr.list_response().web_assets_etag.as_deref(),
+            Some("1111111111111111")
+        );
+
+        // Transient 503 during remote restart must NOT drop connection or wipe last etag.
+        phase.store(1, Ordering::SeqCst);
+        assert_eq!(mgr.probe_active_web_assets_etag().await, None);
+        let list_mid = mgr.list_response();
+        assert!(list_mid.connected);
+        assert_eq!(
+            list_mid.web_assets_etag.as_deref(),
+            Some("1111111111111111")
+        );
+
+        // Upgraded daemon returns a new web_assets_etag.
+        phase.store(2, Ordering::SeqCst);
+        assert_eq!(
+            mgr.probe_active_web_assets_etag().await.as_deref(),
+            Some("2222222222222222")
+        );
+        let list_after = mgr.list_response();
+        assert!(list_after.connected);
+        assert_eq!(
+            list_after.web_assets_etag.as_deref(),
+            Some("2222222222222222")
+        );
+    });
+
+    mgr.disconnect_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
