@@ -878,3 +878,336 @@ fn scrollback_snapshot_with_modes_strips_osc52_while_preserving_visual_and_utf8_
         "before mid link \x1b]8;;https://example.com\x07click\x1b]8;;\x07 丝52;c;not-osc \x1b[31mred\x1b[0m after\nTAIL"
     );
 }
+
+#[test]
+fn session_summary_tracks_live_pty_dimensions_and_serde_defaults() {
+    let dir = temp_dir("pty-dims");
+    let mgr = EmbeddedTerminalManager::new();
+    let mut spec = base_spec(&dir, TerminalToolKind::Agy);
+    spec.cols = 132;
+    spec.rows = 42;
+    let summary = mgr
+        .create_session_with_command(
+            spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(summary.cols, 132);
+    assert_eq!(summary.rows, 42);
+
+    let session = mgr.get_session(&summary.id).unwrap();
+    let sub1 = session.subscribe();
+    assert_eq!(sub1.cols, 132);
+    assert_eq!(sub1.rows, 42);
+    assert!(!sub1.truncated);
+    drop(sub1);
+
+    mgr.resize_session(&summary.id, 148, 46).unwrap();
+    let updated = session.summary();
+    assert_eq!(updated.cols, 148);
+    assert_eq!(updated.rows, 46);
+    assert_eq!(mgr.list_sessions()[0].cols, 148);
+    assert_eq!(mgr.list_sessions()[0].rows, 46);
+
+    let resync = session.resync_scrollback_detailed();
+    assert_eq!(resync.cols, 148);
+    assert_eq!(resync.rows, 46);
+    assert!(!resync.truncated);
+
+    // Backwards-compatibility: older JSON payloads omitting cols/rows deserialize cleanly to 0.
+    let mut val = serde_json::to_value(&updated).unwrap();
+    val.as_object_mut().unwrap().remove("cols");
+    val.as_object_mut().unwrap().remove("rows");
+    let legacy: TerminalSessionSummary = serde_json::from_value(val).unwrap();
+    assert_eq!(legacy.cols, 0);
+    assert_eq!(legacy.rows, 0);
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resize_with_redraw_nudge_guards_cooldown_supersede_and_min_cols() {
+    let dir = temp_dir("redraw-nudge");
+    let mgr = EmbeddedTerminalManager::new();
+
+    // 1. Brand-new Agy session with 0 output must NOT bounce.
+    let mut agy_spec = base_spec(&dir, TerminalToolKind::Agy);
+    agy_spec.cols = 120;
+    agy_spec.rows = 36;
+    let agy_summary = mgr
+        .create_session_with_command(
+            agy_spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let agy = mgr.get_session(&agy_summary.id).unwrap();
+    assert_eq!(
+        agy.resize_with_redraw_nudge(120, 36, true).unwrap(),
+        None,
+        "brand-new session with 0 output must not bounce"
+    );
+
+    // 2. Once Agy has output, same-size redraw request initiates a 1-col shrink bounce while
+    //    preserving logical target dimensions in summary().
+    agy.record_output(b"Reading file... 40s\r\n".to_vec());
+    let plan = agy
+        .resize_with_redraw_nudge(120, 36, true)
+        .unwrap()
+        .expect("running Agy with output at same size should schedule redraw nudge");
+    assert_eq!(plan.bounce_cols, 119);
+    assert_eq!(plan.target_cols, 120);
+    assert_eq!(plan.target_rows, 36);
+    assert_eq!(agy.summary().cols, 120);
+    assert_eq!(agy.summary().rows, 36);
+
+    // Immediate second nudge is suppressed by cooldown.
+    assert_eq!(
+        agy.resize_with_redraw_nudge(120, 36, true).unwrap(),
+        None,
+        "cooldown must suppress rapid consecutive redraw nudges"
+    );
+
+    // A concurrent real resize supersedes the pending restore plan so finish_redraw_nudge no-ops.
+    agy.resize(140, 44).unwrap();
+    assert!(
+        !agy.finish_redraw_nudge(plan).unwrap(),
+        "stale redraw plan must not overwrite newer resize"
+    );
+    assert_eq!(agy.summary().cols, 140);
+    assert_eq!(agy.summary().rows, 44);
+
+    // Different target size with allow_redraw_nudge=true resizes directly without bounce.
+    assert_eq!(agy.resize_with_redraw_nudge(110, 34, true).unwrap(), None);
+    assert_eq!(agy.summary().cols, 110);
+    assert_eq!(agy.summary().rows, 34);
+
+    // 3. Plain Shell session with normal output must NOT bounce; enabling alt-screen makes it eligible.
+    let mut shell_spec = base_spec(&dir, TerminalToolKind::Shell);
+    shell_spec.cols = 120;
+    shell_spec.rows = 36;
+    let shell_summary = mgr
+        .create_session_with_command(
+            shell_spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let shell = mgr.get_session(&shell_summary.id).unwrap();
+    shell.record_output(b"user@host ~ % ls\r\n".to_vec());
+    assert_eq!(
+        shell.resize_with_redraw_nudge(120, 36, true).unwrap(),
+        None,
+        "plain shell without TUI modes must not bounce"
+    );
+
+    shell.record_output(b"\x1b[?1049hVIM_SCREEN".to_vec());
+    let shell_plan = shell
+        .resize_with_redraw_nudge(120, 36, true)
+        .unwrap()
+        .expect("shell running alt-screen TUI must schedule redraw nudge");
+    assert_eq!(shell_plan.bounce_cols, 119);
+    assert!(
+        shell.finish_redraw_nudge(shell_plan).unwrap(),
+        "uninterrupted redraw plan must restore cleanly"
+    );
+
+    // 4. Minimum-width terminal (cols=20) bounces UP to 21 instead of underflowing below 20.
+    let mut tiny_spec = base_spec(&dir, TerminalToolKind::Codex);
+    tiny_spec.cols = 20;
+    tiny_spec.rows = 10;
+    let tiny_summary = mgr
+        .create_session_with_command(
+            tiny_spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let tiny = mgr.get_session(&tiny_summary.id).unwrap();
+    tiny.record_output(b"tiny frame\r\n".to_vec());
+    let tiny_plan = tiny
+        .resize_with_redraw_nudge(20, 10, true)
+        .unwrap()
+        .expect("minimum-width Codex session should bounce upward");
+    assert_eq!(tiny_plan.bounce_cols, 21);
+    assert!(tiny.finish_redraw_nudge(tiny_plan).unwrap());
+    assert_eq!(tiny.summary().cols, 20);
+    assert_eq!(tiny.summary().rows, 10);
+
+    // 5. Truncation flag propagates through subscribe() and resync_scrollback_detailed().
+    let flood = "X".repeat(4095) + "\n";
+    for _ in 0..160 {
+        tiny.record_output(flood.as_bytes().to_vec());
+    }
+    let sub_trunc = tiny.subscribe();
+    assert!(sub_trunc.truncated);
+    assert_eq!(sub_trunc.cols, 20);
+    assert_eq!(sub_trunc.rows, 10);
+    drop(sub_trunc);
+    let resync_trunc = tiny.resync_scrollback_detailed();
+    assert!(resync_trunc.truncated);
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn redraw_nudge_delivers_real_sigwinch_column_change_to_pty_child() {
+    let dir = temp_dir("redraw-sigwinch");
+    let mgr = EmbeddedTerminalManager::new();
+    let mut spec = base_spec(&dir, TerminalToolKind::Agy);
+    spec.cols = 120;
+    spec.rows = 36;
+    let summary = mgr
+        .create_session_with_command(
+            spec,
+            ResolvedPtyCommand {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "trap 'echo WINCH:$(stty size)' WINCH; echo CHILD_READY; while :; do sleep 0.05; done".into(),
+                ],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let session = mgr.get_session(&summary.id).unwrap();
+    let mut sub = session.subscribe();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let output = rt.block_on(async {
+        let mut buf = Vec::new();
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < ready_deadline {
+            if String::from_utf8_lossy(&session.snapshot_scrollback()).contains("CHILD_READY") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            String::from_utf8_lossy(&session.snapshot_scrollback()).contains("CHILD_READY"),
+            "child shell must print CHILD_READY"
+        );
+
+        let plan = session
+            .resize_with_redraw_nudge(120, 36, true)
+            .unwrap()
+            .expect("expected redraw nudge plan");
+        assert_eq!(plan.bounce_cols, 119);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(session.finish_redraw_nudge(plan).unwrap());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(120), sub.receiver.recv()).await {
+                Ok(Ok(TerminalEvent::Output(bytes))) => {
+                    buf.extend_from_slice(&bytes);
+                    let text = String::from_utf8_lossy(&buf);
+                    if text.contains("WINCH:36 120") {
+                        break;
+                    }
+                }
+                Ok(Ok(TerminalEvent::Exit(_))) => break,
+                _ => {
+                    if String::from_utf8_lossy(&session.snapshot_scrollback())
+                        .contains("WINCH:36 120")
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&session.snapshot_scrollback()).into_owned()
+    });
+
+    assert!(
+        output.contains("WINCH:36 119") && output.contains("WINCH:36 120"),
+        "redraw nudge must deliver both bounced (36 119) and restored (36 120) SIGWINCH events, got: {output:?}"
+    );
+
+    drop(sub);
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redraw_nudge_repaint_on_idle_ai_session_does_not_flip_agent_state_to_working_or_done() {
+    let dir = temp_dir("redraw-idle-state");
+    let mgr = EmbeddedTerminalManager::new();
+    let mut spec = base_spec(&dir, TerminalToolKind::Agy);
+    spec.cols = 120;
+    spec.rows = 36;
+    let summary = mgr
+        .create_session_with_command(
+            spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let session = mgr.get_session(&summary.id).unwrap();
+
+    // Seed initial output and acknowledge -> session is calm `idle`.
+    session.record_output(b"Antigravity ready\r\n> \r\n".to_vec());
+    session.acknowledge();
+    assert_eq!(session.summary().agent_state, "idle");
+    assert!(session.summary().unread_since.is_none());
+
+    // Trigger redraw nudge bounce + restore, then feed a large (>32 byte) full-screen idle repaint.
+    let plan = session
+        .resize_with_redraw_nudge(120, 36, true)
+        .unwrap()
+        .expect("expected redraw nudge plan");
+    assert!(session.finish_redraw_nudge(plan).unwrap());
+    session.record_output(
+        b"--------------------------------------------------------------------------------\r\nAntigravity CLI v1.0 - Use /model to switch models\r\n> \r\n".to_vec(),
+    );
+    let after_repaint = session.summary();
+    assert_eq!(
+        after_repaint.agent_state, "idle",
+        "synthetic redraw repaint on idle AI session must not falsely flip to working/done"
+    );
+    assert!(
+        after_repaint.unread_since.is_none(),
+        "synthetic redraw repaint must not mark session unread"
+    );
+
+    // Even during the suppression window, an explicit active-working indicator MUST still report `working`.
+    session.record_output(b"\r\nReading file src/main.rs... 3s (esc to cancel)\r\n".to_vec());
+    assert_eq!(session.summary().agent_state, "working");
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}

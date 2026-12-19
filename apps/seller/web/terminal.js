@@ -5742,15 +5742,17 @@
         restoreSavedScroll();
       });
     }
-    function fitTab(tab, sendResize = true, forceResize = false) {
+    function fitTab(tab, sendResize = true, forceResize = false, opts = {}) {
       if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
+      if (tab.awaitingReplay) return;
       if (!state.isPageVisible || !isTabDisplayed(tab.id)) return;
       if (isGeometrySuspended()) return;
       if (tab.paneEl.offsetWidth < 40 || tab.paneEl.offsetHeight < 40) return;
       try {
         const innerRect = tab.paneInnerEl.getBoundingClientRect();
         if (innerRect.width < 40 || innerRect.height < 40) return;
-        if (!forceResize && tab.lastInnerWidth > 0 && tab.lastInnerHeight > 0 && tab.lastFontSize === state.currentTermFontSize && Math.abs(innerRect.width - tab.lastInnerWidth) < 1 && Math.abs(innerRect.height - tab.lastInnerHeight) < 1 && tab.lastCols === tab.term.cols && tab.lastRows === tab.term.rows) {
+        const shouldRedraw = Boolean(opts.redraw || tab.pendingRedrawOnFit) && tab.session.status === "running";
+        if (!forceResize && !shouldRedraw && tab.lastInnerWidth > 0 && tab.lastInnerHeight > 0 && tab.lastFontSize === state.currentTermFontSize && Math.abs(innerRect.width - tab.lastInnerWidth) < 1 && Math.abs(innerRect.height - tab.lastInnerHeight) < 1 && tab.lastCols === tab.term.cols && tab.lastRows === tab.term.rows) {
           return;
         }
         const proposed = tab.fitAddon.proposeDimensions();
@@ -5807,11 +5809,13 @@
         const finalCols = tab.term.cols;
         const finalRows = tab.term.rows;
         const sizeChanged = finalCols !== tab.lastCols || finalRows !== tab.lastRows;
-        if (sendResize && finalCols > 0 && finalRows > 0 && (forceResize || sizeChanged)) {
-          if (actions.sendWsJson(tab, { type: "resize", cols: finalCols, rows: finalRows })) {
+        if (sendResize && finalCols > 0 && finalRows > 0 && (forceResize || sizeChanged || shouldRedraw)) {
+          const payload = shouldRedraw ? { type: "resize", cols: finalCols, rows: finalRows, redraw: true } : { type: "resize", cols: finalCols, rows: finalRows };
+          if (actions.sendWsJson(tab, payload)) {
             tab.lastCols = finalCols;
             tab.lastRows = finalRows;
-          } else if (state.api) {
+            tab.pendingRedrawOnFit = false;
+          } else if (state.api && !state.remoteMode) {
             tab.lastCols = finalCols;
             tab.lastRows = finalRows;
             void state.api(`/api/terminal/sessions/${encodeURIComponent(tab.id)}/resize`, {
@@ -6546,8 +6550,92 @@
   // terminal/ws.ts
   var GATEKEEPER_HINT_ANSI = "\r\n\x1B[33m提示：进程可能被 macOS 安全机制（Gatekeeper）拦截。若系统弹窗提示「无法验证开发者」，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在系统终端先运行一次确认放行后再重试。\x1B[0m\r\n";
   var KITTY_KEYBOARD_ENABLE_RE = /\x1b\[(?:>[1-9]\d*u|\?u|>4;[12]m)/;
+  var REPLAY_READY_FALLBACK_MS = 1500;
+  var REPLAY_DONE_FALLBACK_MS = 3e3;
+  var REPLAY_DONE_FALLBACK_MAX_MS = 12e3;
+  function replayDoneFallbackMs(replayBytes) {
+    if (!Number.isFinite(replayBytes) || replayBytes <= 0) return REPLAY_DONE_FALLBACK_MS;
+    const scaled = REPLAY_DONE_FALLBACK_MS + Math.ceil(replayBytes / 32768) * 1e3;
+    return Math.min(REPLAY_DONE_FALLBACK_MAX_MS, scaled);
+  }
+  function validSessionDims(cols, rows) {
+    const c = typeof cols === "number" && Number.isFinite(cols) ? Math.floor(cols) : 0;
+    const r = typeof rows === "number" && Number.isFinite(rows) ? Math.floor(rows) : 0;
+    if (c >= 20 && c <= 500 && r >= 5 && r <= 200) {
+      return { cols: c, rows: r };
+    }
+    return null;
+  }
   function registerWsController(ctx) {
     const { dom, state, actions } = ctx;
+    function resolveInitialTerminalDims(session) {
+      const fromSession = validSessionDims(session.cols, session.rows);
+      if (fromSession) return fromSession;
+      const est = actions.estimateSize();
+      return {
+        cols: Math.max(20, Math.min(500, Math.floor(est.cols || 120))),
+        rows: Math.max(5, Math.min(200, Math.floor(est.rows || 36)))
+      };
+    }
+    function alignTermToServerDims(tab, cols, rows) {
+      if (!tab.term) return;
+      const dims = validSessionDims(cols, rows);
+      if (!dims) return;
+      if (tab.term.cols !== dims.cols || tab.term.rows !== dims.rows) {
+        tab.term.resize(dims.cols, dims.rows);
+      }
+      tab.lastCols = dims.cols;
+      tab.lastRows = dims.rows;
+    }
+    function clearReplayFallback(tab) {
+      if (tab.replayFallbackTimer) {
+        window.clearTimeout(tab.replayFallbackTimer);
+        tab.replayFallbackTimer = 0;
+      }
+    }
+    function cancelPendingReplay(tab) {
+      clearReplayFallback(tab);
+      tab.replaySeq += 1;
+      tab.awaitingReplay = false;
+      tab.replayHadBytes = false;
+      tab.pendingRedrawOnFit = false;
+    }
+    function finishReplayAndFit(tab, expectedSeq, requestRedraw) {
+      if (tab.disposed || state.remoteMode || tab.replaySeq !== expectedSeq) return;
+      const postFitSeq = ++tab.replaySeq;
+      clearReplayFallback(tab);
+      tab.awaitingReplay = false;
+      tab.replayHadBytes = false;
+      tab.lastInnerWidth = 0;
+      tab.lastInnerHeight = 0;
+      const wantRedraw = requestRedraw && tab.session.status === "running";
+      if (wantRedraw) {
+        tab.pendingRedrawOnFit = true;
+      }
+      if (state.isPageVisible && actions.isTabDisplayed(tab.id)) {
+        tab.pinBottomUntil = Math.max(tab.pinBottomUntil, performance.now() + PIN_BOTTOM_WINDOW_MS);
+        actions.fitTab(tab, true, true, { redraw: wantRedraw });
+        actions.pinTabToBottom(tab);
+        requestAnimationFrame(() => {
+          if (!tab.disposed && !state.remoteMode && tab.term && tab.replaySeq === postFitSeq) {
+            actions.fitTab(tab, true, false);
+            if (tab.pinBottomUntil > performance.now()) {
+              actions.pinTabToBottom(tab);
+            }
+          }
+        });
+      }
+    }
+    function armReplayFallback(tab, expectedWs, expectedSeq, delayMs) {
+      clearReplayFallback(tab);
+      tab.replayFallbackTimer = window.setTimeout(() => {
+        tab.replayFallbackTimer = 0;
+        if (tab.disposed || tab.ws !== expectedWs || tab.replaySeq !== expectedSeq) return;
+        if (tab.awaitingReplay) {
+          finishReplayAndFit(tab, expectedSeq, tab.replayHadBytes || tab.outputBytes > 0);
+        }
+      }, delayMs);
+    }
     function scheduleOutputSettleSync() {
       if (!state.api || state.remoteMode) return;
       window.clearTimeout(state.settleBlockedSyncTimer);
@@ -6669,6 +6757,7 @@
       tab.reconnectTimer = 0;
       window.clearTimeout(tab.stableOpenTimer);
       tab.stableOpenTimer = 0;
+      cancelPendingReplay(tab);
       tab.suspended = true;
       if (tab.ws) {
         const ws = tab.ws;
@@ -6688,7 +6777,7 @@
           } else if (!tab.ws && !tab.connecting && !tab.reconnectTimer) {
             void connectTabWs(tab);
           }
-        } else if (tab.ws || tab.reconnectTimer || tab.stableOpenTimer) {
+        } else if (tab.ws || tab.reconnectTimer || tab.stableOpenTimer || tab.awaitingReplay || tab.replayFallbackTimer || tab.pendingRedrawOnFit) {
           suspendTabWs(tab);
         }
       }
@@ -6760,6 +6849,10 @@
       tab.reconnectTimer = 0;
       window.clearTimeout(tab.stableOpenTimer);
       tab.stableOpenTimer = 0;
+      clearReplayFallback(tab);
+      tab.replaySeq += 1;
+      tab.awaitingReplay = true;
+      tab.replayHadBytes = false;
       tab.suspended = false;
       tab.connecting = true;
       try {
@@ -6767,7 +6860,10 @@
           `/api/terminal/sessions/${encodeURIComponent(tab.id)}/ticket`,
           {}
         );
-        if (tab.disposed || !shouldStreamTab(tab)) return;
+        if (tab.disposed || !shouldStreamTab(tab)) {
+          cancelPendingReplay(tab);
+          return;
+        }
         const ticket = ticketResp?.ticket;
         if (!ticket) throw new Error("未能获取终端连接凭据");
         const ws = new WebSocket(wsUrlForSession(tab.id, ticket));
@@ -6778,6 +6874,7 @@
           if (tab.disposed || tab.ws !== ws) return;
           if (ws.readyState === WebSocket.CONNECTING) {
             tab.ws = null;
+            cancelPendingReplay(tab);
             try {
               ws.close();
             } catch {
@@ -6794,8 +6891,12 @@
             ws.close();
             return;
           }
+          const openReplaySeq = ++tab.replaySeq;
+          tab.awaitingReplay = true;
+          tab.replayHadBytes = false;
           if (tab.hasConnectedOnce && tab.term) {
             tab.term.reset();
+            alignTermToServerDims(tab, tab.session.cols, tab.session.rows);
             tab.outputBytes = 0;
             resetTabOutputScanner(tab);
             tab.exitNoticeShown = false;
@@ -6814,9 +6915,7 @@
             }
           }, 4e3);
           flushPendingInput(tab);
-          if (state.isPageVisible && actions.isTabDisplayed(tab.id)) {
-            actions.fitTab(tab, true, true);
-          }
+          armReplayFallback(tab, ws, openReplaySeq, REPLAY_READY_FALLBACK_MS);
         });
         ws.addEventListener("message", (event) => {
           if (tab.disposed || tab.ws !== ws) return;
@@ -6856,29 +6955,69 @@
               return;
             }
             if (msg?.type === "reset") {
+              const resetSeq = ++tab.replaySeq;
               tab.outputBytes = 0;
               resetTabOutputScanner(tab);
               tab.exitNoticeShown = false;
               tab.term?.reset();
+              const resetDims = validSessionDims(msg.cols, msg.rows);
+              if (resetDims) {
+                tab.session.cols = resetDims.cols;
+                tab.session.rows = resetDims.rows;
+              }
+              alignTermToServerDims(tab, msg.cols ?? tab.session.cols, msg.rows ?? tab.session.rows);
+              const replayBytes = typeof msg.replay_bytes === "number" && Number.isFinite(msg.replay_bytes) ? msg.replay_bytes : -1;
+              if (replayBytes > 0) {
+                tab.awaitingReplay = true;
+                tab.replayHadBytes = true;
+                armReplayFallback(tab, ws, resetSeq, replayDoneFallbackMs(replayBytes));
+              } else {
+                finishReplayAndFit(tab, resetSeq, false);
+              }
             } else if (msg?.type === "ready" && msg.session) {
+              const readySeq = ++tab.replaySeq;
               tab.session = { ...tab.session, ...msg.session };
               if (typeof msg.session.kitty_keyboard_active === "boolean") {
                 tab.kittyKeyboardActive = msg.session.kitty_keyboard_active;
               }
+              alignTermToServerDims(tab, msg.session.cols, msg.session.rows);
               actions.renderTabBar();
               actions.renderSlotHeaders();
               if (state.activeSessionId === tab.id) {
                 actions.renderInfoBar();
               }
-              if (state.isPageVisible && actions.isTabDisplayed(tab.id)) {
-                actions.fitTab(tab, true, true);
-                requestAnimationFrame(() => actions.fitTab(tab, true));
+              const replayBytes = typeof msg.replay_bytes === "number" && Number.isFinite(msg.replay_bytes) ? msg.replay_bytes : -1;
+              if (replayBytes > 0) {
+                tab.awaitingReplay = true;
+                tab.replayHadBytes = true;
+                armReplayFallback(tab, ws, readySeq, replayDoneFallbackMs(replayBytes));
+              } else {
+                finishReplayAndFit(tab, readySeq, false);
+              }
+            } else if (msg?.type === "replay_done") {
+              const doneSeq = tab.replaySeq;
+              const shouldRedraw = tab.replayHadBytes || tab.outputBytes > 0;
+              if (tab.term) {
+                tab.term.write("", () => {
+                  finishReplayAndFit(tab, doneSeq, shouldRedraw);
+                });
+              } else {
+                finishReplayAndFit(tab, doneSeq, shouldRedraw);
               }
             } else if (msg?.type === "exit") {
               tab.session.status = "exited";
               tab.session.agent_state = "exited";
               tab.session.exit_code = msg.code ?? null;
+              tab.pendingRedrawOnFit = false;
               state.prevAgentStates.set(tab.id, "exited");
+              if (tab.awaitingReplay) {
+                const exitSeq = tab.replaySeq;
+                if (tab.term) {
+                  tab.term.write("", () => finishReplayAndFit(tab, exitSeq, false));
+                } else {
+                  finishReplayAndFit(tab, exitSeq, false);
+                }
+              }
               writeExitNotice(tab, msg.code ?? null);
               actions.renderTabBar();
               actions.renderSlotHeaders();
@@ -6899,12 +7038,14 @@
           tab.wsConnectTimer = 0;
           window.clearTimeout(tab.stableOpenTimer);
           tab.stableOpenTimer = 0;
+          cancelPendingReplay(tab);
           if (tab.ws === ws) tab.ws = null;
           if (tab.disposed || tab.suspended) return;
           scheduleReconnect(tab);
         });
       } catch (err) {
         const errInfo = asApiError(err);
+        cancelPendingReplay(tab);
         if (!tab.disposed && !tab.suspended && errInfo.status !== 404 && errInfo.status !== 403) {
           if (!state.remoteMode && (state.activeSessionId === tab.id || actions.isTabDisplayed(tab.id))) {
             actions.setBanner("终端连接失败，正在重试：" + errorMessage(err), "error");
@@ -6915,7 +7056,7 @@
         tab.connecting = false;
       }
     }
-    function ensureTab(session) {
+    function ensureTab(session, opts = {}) {
       const existing = state.tabs.get(session.id);
       if (existing) {
         existing.session = { ...existing.session, ...session };
@@ -6925,8 +7066,13 @@
         if (session.unread_since && (!state.isPageVisible || !actions.isTabDisplayed(session.id))) {
           existing.unread = true;
         }
-        if (existing.session.status === "exited" && !existing.exitNoticeShown) {
-          writeExitNotice(existing, existing.session.exit_code ?? null);
+        if (existing.session.status === "exited") {
+          if (existing.awaitingReplay || existing.pendingRedrawOnFit || existing.replayFallbackTimer) {
+            cancelPendingReplay(existing);
+          }
+          if (!existing.exitNoticeShown) {
+            writeExitNotice(existing, existing.session.exit_code ?? null);
+          }
         }
         return existing;
       }
@@ -6941,8 +7087,11 @@
       const TerminalCtor = window.Terminal;
       const FitAddonCtor = window.FitAddon?.FitAddon;
       const WebLinksCtor = window.WebLinksAddon?.WebLinksAddon;
+      const initDims = resolveInitialTerminalDims(session);
       const term = TerminalCtor ? new TerminalCtor({
         allowProposedApi: true,
+        cols: initDims.cols,
+        rows: initDims.rows,
         fontFamily: TERM_FONT_FAMILY,
         fontSize: state.currentTermFontSize,
         lineHeight: TERM_LINE_HEIGHT,
@@ -6997,6 +7146,11 @@
         lastInnerWidth: 0,
         lastInnerHeight: 0,
         lastFontSize: 0,
+        awaitingReplay: session.status === "running" && !state.remoteMode,
+        replayHadBytes: false,
+        pendingRedrawOnFit: false,
+        replayFallbackTimer: 0,
+        replaySeq: 0,
         kittyKeyboardActive: Boolean(session.kitty_keyboard_active),
         pinBottomUntil: 0,
         wasAtBottomBeforeGeometry: false,
@@ -7230,7 +7384,7 @@
       state.tabs.set(session.id, entry);
       if (entry.session.status === "exited") {
         writeExitNotice(entry, entry.session.exit_code ?? null);
-      } else if (shouldStreamTab(entry)) {
+      } else if (!opts.deferConnect && shouldStreamTab(entry)) {
         void connectTabWs(entry);
       }
       return entry;
@@ -7244,6 +7398,7 @@
       window.clearTimeout(tab.reconnectTimer);
       window.clearTimeout(tab.stableOpenTimer);
       window.clearTimeout(tab.outputLineFlushTimer);
+      cancelPendingReplay(tab);
       tab.outputLineFlushTimer = 0;
       tab.outputLineBuf = "";
       tab.imeController?.dispose();
@@ -10520,7 +10675,7 @@
           seen.add(s.id);
           nextOrder.push(s.id);
           const prevState = state.prevAgentStates.get(s.id);
-          actions.ensureTab(s);
+          actions.ensureTab(s, { deferConnect: true });
           const nextState = effectiveAgentState(s);
           state.prevAgentStates.set(s.id, nextState);
           if (state.hasSeededInitialAgentStates && prevState !== nextState) {
@@ -10712,7 +10867,7 @@
       if (!state.sessionsOrder.includes(termSession.id)) {
         state.sessionsOrder.push(termSession.id);
       }
-      const tab = actions.ensureTab(termSession);
+      const tab = actions.ensureTab(termSession, { deferConnect: true });
       state.prevAgentStates.set(termSession.id, effectiveAgentState(termSession));
       tab.unread = false;
       tab.disconnected = false;
@@ -10766,6 +10921,8 @@
       const existingOwner = actions.findWorkspaceBySessionId(termSession.id);
       if (existingOwner) {
         actions.selectSession(termSession.id, true);
+        actions.reconcileStageLayout();
+        actions.syncTabStreams();
         return;
       }
       const activeIsSingleEmpty = state.workspaces.length > 0 && state.layoutPreset === "1x1" && state.slotSessionIds.length === 1 && !state.slotSessionIds[0];
@@ -11206,7 +11363,7 @@
         } else if (!state.sessionsOrder.includes(created.id)) {
           state.sessionsOrder.push(created.id);
         }
-        const nextTab = actions.ensureTab(created);
+        const nextTab = actions.ensureTab(created, { deferConnect: true });
         nextTab.unread = false;
         nextTab.disconnected = false;
         nextTab.reconnectAttempts = 0;
@@ -11228,6 +11385,7 @@
           actions.persistLayout();
           actions.renderTabBar();
           actions.emitBadgeUpdate();
+          actions.syncTabStreams();
         } else {
           actions.attachSession(created);
         }

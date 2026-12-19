@@ -10,6 +10,7 @@ import { attachMouseTrackingLinkHandler, openTerminalExternalUrl } from './links
 import { createTerminalFileLinkProvider, stripAnsiForPathScan } from './preview/index';
 import { activateTerminalUnicodeProvider } from './unicode';
 import {
+    PIN_BOTTOM_WINDOW_MS,
     TERM_FONT_FAMILY,
     TERM_LINE_HEIGHT,
     WS_CONNECT_TIMEOUT_MS,
@@ -34,9 +35,105 @@ const GATEKEEPER_HINT_ANSI =
     '\r\n\x1b[33m提示：进程可能被 macOS 安全机制（Gatekeeper）拦截。若系统弹窗提示「无法验证开发者」，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在系统终端先运行一次确认放行后再重试。\x1b[0m\r\n';
 
 const KITTY_KEYBOARD_ENABLE_RE = /\x1b\[(?:>[1-9]\d*u|\?u|>4;[12]m)/;
+const REPLAY_READY_FALLBACK_MS = 1500;
+const REPLAY_DONE_FALLBACK_MS = 3000;
+const REPLAY_DONE_FALLBACK_MAX_MS = 12000;
+
+function replayDoneFallbackMs(replayBytes: number): number {
+    if (!Number.isFinite(replayBytes) || replayBytes <= 0) return REPLAY_DONE_FALLBACK_MS;
+    const scaled = REPLAY_DONE_FALLBACK_MS + Math.ceil(replayBytes / 32768) * 1000;
+    return Math.min(REPLAY_DONE_FALLBACK_MAX_MS, scaled);
+}
+
+function validSessionDims(cols: unknown, rows: unknown): { cols: number; rows: number } | null {
+    const c = typeof cols === 'number' && Number.isFinite(cols) ? Math.floor(cols) : 0;
+    const r = typeof rows === 'number' && Number.isFinite(rows) ? Math.floor(rows) : 0;
+    if (c >= 20 && c <= 500 && r >= 5 && r <= 200) {
+        return { cols: c, rows: r };
+    }
+    return null;
+}
 
 export function registerWsController(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
+
+    function resolveInitialTerminalDims(session: TerminalSession): { cols: number; rows: number } {
+        const fromSession = validSessionDims(session.cols, session.rows);
+        if (fromSession) return fromSession;
+        const est = actions.estimateSize();
+        return {
+            cols: Math.max(20, Math.min(500, Math.floor(est.cols || 120))),
+            rows: Math.max(5, Math.min(200, Math.floor(est.rows || 36))),
+        };
+    }
+
+    function alignTermToServerDims(tab: TabEntry, cols: unknown, rows: unknown): void {
+        if (!tab.term) return;
+        const dims = validSessionDims(cols, rows);
+        if (!dims) return;
+        if (tab.term.cols !== dims.cols || tab.term.rows !== dims.rows) {
+            tab.term.resize(dims.cols, dims.rows);
+        }
+        // Keep lastCols/lastRows aligned with authoritative server PTY dimensions so
+        // fitTab() detects any mismatch when the tab is later displayed.
+        tab.lastCols = dims.cols;
+        tab.lastRows = dims.rows;
+    }
+
+    function clearReplayFallback(tab: TabEntry): void {
+        if (tab.replayFallbackTimer) {
+            window.clearTimeout(tab.replayFallbackTimer);
+            tab.replayFallbackTimer = 0;
+        }
+    }
+
+    function cancelPendingReplay(tab: TabEntry): void {
+        clearReplayFallback(tab);
+        tab.replaySeq += 1;
+        tab.awaitingReplay = false;
+        tab.replayHadBytes = false;
+        tab.pendingRedrawOnFit = false;
+    }
+
+    function finishReplayAndFit(tab: TabEntry, expectedSeq: number, requestRedraw: boolean): void {
+        if (tab.disposed || state.remoteMode || tab.replaySeq !== expectedSeq) return;
+        // Bump replaySeq so duplicate callbacks for the same replay (e.g. replay_done + exit
+        // or fallback timer racing a queued write callback) become harmless no-ops.
+        const postFitSeq = ++tab.replaySeq;
+        clearReplayFallback(tab);
+        tab.awaitingReplay = false;
+        tab.replayHadBytes = false;
+        tab.lastInnerWidth = 0;
+        tab.lastInnerHeight = 0;
+        const wantRedraw = requestRedraw && tab.session.status === 'running';
+        if (wantRedraw) {
+            tab.pendingRedrawOnFit = true;
+        }
+        if (state.isPageVisible && actions.isTabDisplayed(tab.id)) {
+            tab.pinBottomUntil = Math.max(tab.pinBottomUntil, performance.now() + PIN_BOTTOM_WINDOW_MS);
+            actions.fitTab(tab, true, true, { redraw: wantRedraw });
+            actions.pinTabToBottom(tab);
+            requestAnimationFrame(() => {
+                if (!tab.disposed && !state.remoteMode && tab.term && tab.replaySeq === postFitSeq) {
+                    actions.fitTab(tab, true, false);
+                    if (tab.pinBottomUntil > performance.now()) {
+                        actions.pinTabToBottom(tab);
+                    }
+                }
+            });
+        }
+    }
+
+    function armReplayFallback(tab: TabEntry, expectedWs: WebSocket, expectedSeq: number, delayMs: number): void {
+        clearReplayFallback(tab);
+        tab.replayFallbackTimer = window.setTimeout(() => {
+            tab.replayFallbackTimer = 0;
+            if (tab.disposed || tab.ws !== expectedWs || tab.replaySeq !== expectedSeq) return;
+            if (tab.awaitingReplay) {
+                finishReplayAndFit(tab, expectedSeq, tab.replayHadBytes || tab.outputBytes > 0);
+            }
+        }, delayMs);
+    }
 
     function scheduleOutputSettleSync(): void {
         if (!state.api || state.remoteMode) return;
@@ -171,6 +268,7 @@ export function registerWsController(ctx: TerminalContext): void {
         tab.reconnectTimer = 0;
         window.clearTimeout(tab.stableOpenTimer);
         tab.stableOpenTimer = 0;
+        cancelPendingReplay(tab);
         tab.suspended = true;
         if (tab.ws) {
             const ws = tab.ws;
@@ -188,7 +286,14 @@ export function registerWsController(ctx: TerminalContext): void {
                 } else if (!tab.ws && !tab.connecting && !tab.reconnectTimer) {
                     void connectTabWs(tab);
                 }
-            } else if (tab.ws || tab.reconnectTimer || tab.stableOpenTimer) {
+            } else if (
+                tab.ws
+                || tab.reconnectTimer
+                || tab.stableOpenTimer
+                || tab.awaitingReplay
+                || tab.replayFallbackTimer
+                || tab.pendingRedrawOnFit
+            ) {
                 suspendTabWs(tab);
             }
         }
@@ -264,6 +369,10 @@ export function registerWsController(ctx: TerminalContext): void {
         tab.reconnectTimer = 0;
         window.clearTimeout(tab.stableOpenTimer);
         tab.stableOpenTimer = 0;
+        clearReplayFallback(tab);
+        tab.replaySeq += 1;
+        tab.awaitingReplay = true;
+        tab.replayHadBytes = false;
         tab.suspended = false;
         tab.connecting = true;
         try {
@@ -271,7 +380,10 @@ export function registerWsController(ctx: TerminalContext): void {
                 `/api/terminal/sessions/${encodeURIComponent(tab.id)}/ticket`,
                 {}
             );
-            if (tab.disposed || !shouldStreamTab(tab)) return;
+            if (tab.disposed || !shouldStreamTab(tab)) {
+                cancelPendingReplay(tab);
+                return;
+            }
             const ticket = ticketResp?.ticket;
             if (!ticket) throw new Error('未能获取终端连接凭据');
 
@@ -284,6 +396,7 @@ export function registerWsController(ctx: TerminalContext): void {
                 if (tab.disposed || tab.ws !== ws) return;
                 if (ws.readyState === WebSocket.CONNECTING) {
                     tab.ws = null;
+                    cancelPendingReplay(tab);
                     try { ws.close(); } catch { /* ignore */ }
                     if (!tab.suspended) {
                         scheduleReconnect(tab);
@@ -298,9 +411,13 @@ export function registerWsController(ctx: TerminalContext): void {
                     ws.close();
                     return;
                 }
+                const openReplaySeq = ++tab.replaySeq;
+                tab.awaitingReplay = true;
+                tab.replayHadBytes = false;
                 if (tab.hasConnectedOnce && tab.term) {
-                    // Clear before server replays 128 KiB scrollback on reconnect.
+                    // Clear and align to live PTY dimensions before server replays scrollback on reconnect.
                     tab.term.reset();
+                    alignTermToServerDims(tab, tab.session.cols, tab.session.rows);
                     tab.outputBytes = 0;
                     resetTabOutputScanner(tab);
                     tab.exitNoticeShown = false;
@@ -324,9 +441,9 @@ export function registerWsController(ctx: TerminalContext): void {
                     }
                 }, 4000);
                 flushPendingInput(tab);
-                if (state.isPageVisible && actions.isTabDisplayed(tab.id)) {
-                    actions.fitTab(tab, true, true);
-                }
+                // Defer fitTab until `ready` + `replay_done` complete so historical scrollback
+                // replays strictly at the PTY's live geometry; arm a fallback for legacy/mock servers.
+                armReplayFallback(tab, ws, openReplaySeq, REPLAY_READY_FALLBACK_MS);
             });
 
             ws.addEventListener('message', (event: MessageEvent) => {
@@ -363,29 +480,75 @@ export function registerWsController(ctx: TerminalContext): void {
                     let msg: TerminalWsIncomingMessage | null = null;
                     try { msg = JSON.parse(event.data) as TerminalWsIncomingMessage; } catch { return; }
                     if (msg?.type === 'reset') {
+                        const resetSeq = ++tab.replaySeq;
                         tab.outputBytes = 0;
                         resetTabOutputScanner(tab);
                         tab.exitNoticeShown = false;
                         tab.term?.reset();
+                        const resetDims = validSessionDims(msg.cols, msg.rows);
+                        if (resetDims) {
+                            tab.session.cols = resetDims.cols;
+                            tab.session.rows = resetDims.rows;
+                        }
+                        alignTermToServerDims(tab, msg.cols ?? tab.session.cols, msg.rows ?? tab.session.rows);
+                        const replayBytes = typeof msg.replay_bytes === 'number' && Number.isFinite(msg.replay_bytes)
+                            ? msg.replay_bytes
+                            : -1;
+                        if (replayBytes > 0) {
+                            tab.awaitingReplay = true;
+                            tab.replayHadBytes = true;
+                            armReplayFallback(tab, ws, resetSeq, replayDoneFallbackMs(replayBytes));
+                        } else {
+                            finishReplayAndFit(tab, resetSeq, false);
+                        }
                     } else if (msg?.type === 'ready' && msg.session) {
+                        const readySeq = ++tab.replaySeq;
                         tab.session = { ...tab.session, ...msg.session };
                         if (typeof msg.session.kitty_keyboard_active === 'boolean') {
                             tab.kittyKeyboardActive = msg.session.kitty_keyboard_active;
                         }
+                        alignTermToServerDims(tab, msg.session.cols, msg.session.rows);
                         actions.renderTabBar();
                         actions.renderSlotHeaders();
                         if (state.activeSessionId === tab.id) {
                             actions.renderInfoBar();
                         }
-                        if (state.isPageVisible && actions.isTabDisplayed(tab.id)) {
-                            actions.fitTab(tab, true, true);
-                            requestAnimationFrame(() => actions.fitTab(tab, true));
+                        const replayBytes = typeof msg.replay_bytes === 'number' && Number.isFinite(msg.replay_bytes)
+                            ? msg.replay_bytes
+                            : -1;
+                        if (replayBytes > 0) {
+                            tab.awaitingReplay = true;
+                            tab.replayHadBytes = true;
+                            armReplayFallback(tab, ws, readySeq, replayDoneFallbackMs(replayBytes));
+                        } else {
+                            finishReplayAndFit(tab, readySeq, false);
+                        }
+                    } else if (msg?.type === 'replay_done') {
+                        const doneSeq = tab.replaySeq;
+                        const shouldRedraw = tab.replayHadBytes || tab.outputBytes > 0;
+                        if (tab.term) {
+                            // Flush xterm's async write queue so all scrollback bytes finish parsing
+                            // at the PTY's live geometry before fitTab() resizes or nudges redraw.
+                            tab.term.write('', () => {
+                                finishReplayAndFit(tab, doneSeq, shouldRedraw);
+                            });
+                        } else {
+                            finishReplayAndFit(tab, doneSeq, shouldRedraw);
                         }
                     } else if (msg?.type === 'exit') {
                         tab.session.status = 'exited';
                         tab.session.agent_state = 'exited';
                         tab.session.exit_code = msg.code ?? null;
+                        tab.pendingRedrawOnFit = false;
                         state.prevAgentStates.set(tab.id, 'exited');
+                        if (tab.awaitingReplay) {
+                            const exitSeq = tab.replaySeq;
+                            if (tab.term) {
+                                tab.term.write('', () => finishReplayAndFit(tab, exitSeq, false));
+                            } else {
+                                finishReplayAndFit(tab, exitSeq, false);
+                            }
+                        }
                         writeExitNotice(tab, msg.code ?? null);
                         actions.renderTabBar();
                         actions.renderSlotHeaders();
@@ -407,12 +570,14 @@ export function registerWsController(ctx: TerminalContext): void {
                 tab.wsConnectTimer = 0;
                 window.clearTimeout(tab.stableOpenTimer);
                 tab.stableOpenTimer = 0;
+                cancelPendingReplay(tab);
                 if (tab.ws === ws) tab.ws = null;
                 if (tab.disposed || tab.suspended) return;
                 scheduleReconnect(tab);
             });
         } catch (err: unknown) {
             const errInfo = asApiError(err);
+            cancelPendingReplay(tab);
             if (!tab.disposed && !tab.suspended && errInfo.status !== 404 && errInfo.status !== 403) {
                 if (!state.remoteMode && (state.activeSessionId === tab.id || actions.isTabDisplayed(tab.id))) {
                     actions.setBanner('终端连接失败，正在重试：' + errorMessage(err), 'error');
@@ -424,7 +589,7 @@ export function registerWsController(ctx: TerminalContext): void {
         }
     }
 
-    function ensureTab(session: TerminalSession): TabEntry {
+    function ensureTab(session: TerminalSession, opts: { deferConnect?: boolean } = {}): TabEntry {
         const existing = state.tabs.get(session.id);
         if (existing) {
             existing.session = { ...existing.session, ...session };
@@ -434,8 +599,13 @@ export function registerWsController(ctx: TerminalContext): void {
             if (session.unread_since && (!state.isPageVisible || !actions.isTabDisplayed(session.id))) {
                 existing.unread = true;
             }
-            if (existing.session.status === 'exited' && !existing.exitNoticeShown) {
-                writeExitNotice(existing, existing.session.exit_code ?? null);
+            if (existing.session.status === 'exited') {
+                if (existing.awaitingReplay || existing.pendingRedrawOnFit || existing.replayFallbackTimer) {
+                    cancelPendingReplay(existing);
+                }
+                if (!existing.exitNoticeShown) {
+                    writeExitNotice(existing, existing.session.exit_code ?? null);
+                }
             }
             return existing;
         }
@@ -452,10 +622,13 @@ export function registerWsController(ctx: TerminalContext): void {
         const TerminalCtor = window.Terminal;
         const FitAddonCtor = window.FitAddon?.FitAddon;
         const WebLinksCtor = window.WebLinksAddon?.WebLinksAddon;
+        const initDims = resolveInitialTerminalDims(session);
 
         const term: XtermTerminal | null = TerminalCtor
             ? new TerminalCtor({
                 allowProposedApi: true,
+                cols: initDims.cols,
+                rows: initDims.rows,
                 fontFamily: TERM_FONT_FAMILY,
                 fontSize: state.currentTermFontSize,
                 lineHeight: TERM_LINE_HEIGHT,
@@ -513,6 +686,11 @@ export function registerWsController(ctx: TerminalContext): void {
             lastInnerWidth: 0,
             lastInnerHeight: 0,
             lastFontSize: 0,
+            awaitingReplay: session.status === 'running' && !state.remoteMode,
+            replayHadBytes: false,
+            pendingRedrawOnFit: false,
+            replayFallbackTimer: 0,
+            replaySeq: 0,
             kittyKeyboardActive: Boolean(session.kitty_keyboard_active),
             pinBottomUntil: 0,
             wasAtBottomBeforeGeometry: false,
@@ -809,7 +987,7 @@ export function registerWsController(ctx: TerminalContext): void {
         state.tabs.set(session.id, entry);
         if (entry.session.status === 'exited') {
             writeExitNotice(entry, entry.session.exit_code ?? null);
-        } else if (shouldStreamTab(entry)) {
+        } else if (!opts.deferConnect && shouldStreamTab(entry)) {
             void connectTabWs(entry);
         }
         return entry;
@@ -824,6 +1002,7 @@ export function registerWsController(ctx: TerminalContext): void {
         window.clearTimeout(tab.reconnectTimer);
         window.clearTimeout(tab.stableOpenTimer);
         window.clearTimeout(tab.outputLineFlushTimer);
+        cancelPendingReplay(tab);
         tab.outputLineFlushTimer = 0;
         tab.outputLineBuf = '';
         tab.imeController?.dispose();

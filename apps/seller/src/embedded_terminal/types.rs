@@ -12,6 +12,9 @@ pub(super) const WS_TICKET_TTL: Duration = Duration::from_secs(30);
 pub(super) const MAX_PENDING_TICKETS: usize = 128;
 pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 36;
+pub const REDRAW_NUDGE_DELAY: Duration = Duration::from_millis(60);
+pub(super) const REDRAW_NUDGE_COOLDOWN: Duration = Duration::from_millis(500);
+pub(super) const REDRAW_NUDGE_STATE_SUPPRESS_MS: i64 = 900;
 pub(super) const NO_PROXY_LOOPBACK: &str = "127.0.0.1,localhost,::1";
 pub(super) const KILL_GRACE_TIMEOUT: Duration = Duration::from_millis(180);
 
@@ -123,6 +126,10 @@ pub struct TerminalSessionSummary {
     pub last_line: Option<String>,
     #[serde(default)]
     pub kitty_keyboard_active: bool,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
 }
 
 #[derive(Clone, Debug)]

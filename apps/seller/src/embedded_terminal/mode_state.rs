@@ -300,6 +300,13 @@ impl TerminalModeState {
             || self.kitty_query_seen
     }
 
+    /// True when the session is currently running a full-screen or mouse-tracked TUI
+    /// (e.g. vim, htop, tmux, codex, less) that benefits from a SIGWINCH redraw nudge
+    /// on reconnect at identical dimensions. Plain bash/zsh/fish prompts stay false.
+    pub(super) fn has_tui_modes(&self) -> bool {
+        self.alt_screen || self.mouse_mode.is_some()
+    }
+
     /// Emit compact ANSI enable sequences for all currently active modes in safe order.
     pub(crate) fn mode_preamble(&self) -> Vec<u8> {
         let mut out = Vec::new();

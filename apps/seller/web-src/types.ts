@@ -290,6 +290,8 @@ export interface TerminalSessionSummary {
   last_output_at?: string;
   unread_since?: string | number | null;
   kitty_keyboard_active?: boolean;
+  cols?: number;
+  rows?: number;
   [key: string]: unknown;
 }
 

@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use portable_pty::{ChildKiller, MasterPty, PtySize};
@@ -18,7 +18,7 @@ use super::state_detect::{
 };
 use super::types::{
     TerminalError, TerminalEvent, TerminalSessionSummary, TerminalStatus, TerminalToolKind,
-    KILL_GRACE_TIMEOUT,
+    KILL_GRACE_TIMEOUT, REDRAW_NUDGE_COOLDOWN, REDRAW_NUDGE_STATE_SUPPRESS_MS,
 };
 #[cfg(unix)]
 use super::types::{kill, SIGKILL, SIGTERM};
@@ -39,6 +39,11 @@ pub(super) struct SessionMeta {
     pub(super) output_tracker: PtyOutputTracker,
     pub(super) unread_since: Option<DateTime<Utc>>,
     pub(super) active_subscribers: usize,
+    pub(super) cols: u16,
+    pub(super) rows: u16,
+    pub(super) resize_gen: u64,
+    pub(super) last_redraw_nudge_at: Option<Instant>,
+    pub(super) redraw_nudge_suppress_until: Option<DateTime<Utc>>,
 }
 
 fn compute_agent_state(
@@ -119,7 +124,31 @@ pub struct TerminalSubscription {
     session: Arc<TerminalSession>,
     pub scrollback: Vec<u8>,
     pub status: TerminalStatus,
+    pub cols: u16,
+    pub rows: u16,
+    pub truncated: bool,
     pub receiver: broadcast::Receiver<TerminalEvent>,
+}
+
+/// Snapshot returned when resyncing a lagged WebSocket subscriber.
+pub struct TerminalResyncSnapshot {
+    pub scrollback: Vec<u8>,
+    pub receiver: broadcast::Receiver<TerminalEvent>,
+    pub status: TerminalStatus,
+    pub cols: u16,
+    pub rows: u16,
+    pub truncated: bool,
+}
+
+/// Deferred restore plan for a 1-column PTY resize bounce (`cols -> bounce_cols -> cols`)
+/// that forces differential TUIs (Ink/Node, ratatui, vim) to perform a clean full redraw
+/// when a client reconnects at identical viewport dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RedrawNudgePlan {
+    pub bounce_cols: u16,
+    pub target_cols: u16,
+    pub target_rows: u16,
+    pub resize_gen: u64,
 }
 
 impl Drop for TerminalSubscription {
@@ -167,6 +196,8 @@ impl TerminalSession {
             unread_since: meta.unread_since.map(|dt| dt.to_rfc3339()),
             last_line: meta.last_line.clone(),
             kitty_keyboard_active: self.kitty_keyboard_active(),
+            cols: meta.cols,
+            rows: meta.rows,
         }
     }
 
@@ -193,13 +224,30 @@ impl TerminalSession {
     pub fn resync_scrollback(
         &self,
     ) -> (Vec<u8>, broadcast::Receiver<TerminalEvent>, TerminalStatus) {
-        let (scrollback, receiver) = {
+        let snap = self.resync_scrollback_detailed();
+        (snap.scrollback, snap.receiver, snap.status)
+    }
+
+    /// Detailed variant of [`Self::resync_scrollback`] that also reports the PTY `(cols, rows)`
+    /// and whether the scrollback ring buffer was truncated.
+    pub fn resync_scrollback_detailed(&self) -> TerminalResyncSnapshot {
+        let (scrollback, truncated, receiver) = {
             let sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
             let rx = self.events.subscribe();
-            (sb.snapshot_with_modes(), rx)
+            (sb.snapshot_with_modes(), sb.is_truncated(), rx)
         };
-        let status = self.meta.lock().unwrap_or_else(|e| e.into_inner()).status;
-        (scrollback, receiver, status)
+        let (status, cols, rows) = {
+            let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            (meta.status, meta.cols, meta.rows)
+        };
+        TerminalResyncSnapshot {
+            scrollback,
+            receiver,
+            status,
+            cols,
+            rows,
+            truncated,
+        }
     }
 
     /// Snapshot current 512 KiB scrollback buffer (raw bytes without synthetic mode preamble).
@@ -221,21 +269,24 @@ impl TerminalSession {
     /// Atomically snapshot scrollback (with active mode preamble) and subscribe to live events
     /// without losing bytes.
     pub fn subscribe(self: &Arc<Self>) -> TerminalSubscription {
-        let (scrollback, receiver) = {
+        let (scrollback, truncated, receiver) = {
             let sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
             let rx = self.events.subscribe();
-            (sb.snapshot_with_modes(), rx)
+            (sb.snapshot_with_modes(), sb.is_truncated(), rx)
         };
-        let status = {
+        let (status, cols, rows) = {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.active_subscribers += 1;
             meta.unread_since = None;
-            meta.status
+            (meta.status, meta.cols, meta.rows)
         };
         TerminalSubscription {
             session: Arc::clone(self),
             scrollback,
             status,
+            cols,
+            rows,
+            truncated,
             receiver,
         }
     }
@@ -261,6 +312,7 @@ impl TerminalSession {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.last_input_at = now;
             meta.input_after_last_output = true;
+            meta.redraw_nudge_suppress_until = None;
             meta.attention_bell = false;
             meta.acknowledged = true;
             meta.active_working_indicator = false;
@@ -289,7 +341,11 @@ impl TerminalSession {
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), TerminalError> {
         let clamped_cols = clamp_cols(cols);
         let clamped_rows = clamp_rows(rows);
+        // Lock ordering: always acquire `pty_master` before `meta` (never reversed).
         let master = self.pty_master.lock().unwrap_or_else(|e| e.into_inner());
+        if self.exited.load(Ordering::Acquire) {
+            return Ok(());
+        }
         master
             .resize(PtySize {
                 rows: clamped_rows,
@@ -297,7 +353,124 @@ impl TerminalSession {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))
+            .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))?;
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.cols = clamped_cols;
+        meta.rows = clamped_rows;
+        meta.resize_gen = meta.resize_gen.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Resize PTY and, when `allow_redraw_nudge` is true and the target dimensions match the
+    /// live PTY dimensions on an eligible TUI session with existing output, initiate a temporary
+    /// 1-column resize bounce (`cols -> cols - 1`, or `20 -> 21` at minimum width) so macOS
+    /// `TIOCSWINSZ` emits `SIGWINCH` and Node.js/Ink/ratatui TUIs observe a real column change
+    /// and perform a clean full redraw. Call [`Self::finish_redraw_nudge`] after
+    /// `REDRAW_NUDGE_DELAY` to restore the target dimensions.
+    pub fn resize_with_redraw_nudge(
+        &self,
+        cols: u16,
+        rows: u16,
+        allow_redraw_nudge: bool,
+    ) -> Result<Option<RedrawNudgePlan>, TerminalError> {
+        if !allow_redraw_nudge {
+            self.resize(cols, rows)?;
+            return Ok(None);
+        }
+
+        let clamped_cols = clamp_cols(cols);
+        let clamped_rows = clamp_rows(rows);
+
+        // Read scrollback/mode flags BEFORE taking `pty_master` / `meta` to keep lock ordering acyclic.
+        let (has_output, has_tui_modes) = {
+            let sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
+            (sb.has_output(), sb.modes.has_tui_modes())
+        };
+        let tui_eligible =
+            has_output && (self.tool_kind != TerminalToolKind::Shell || has_tui_modes);
+
+        let master = self.pty_master.lock().unwrap_or_else(|e| e.into_inner());
+        if self.exited.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let same_size = meta.cols == clamped_cols && meta.rows == clamped_rows;
+        if !same_size {
+            master
+                .resize(PtySize {
+                    rows: clamped_rows,
+                    cols: clamped_cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))?;
+            meta.cols = clamped_cols;
+            meta.rows = clamped_rows;
+            meta.resize_gen = meta.resize_gen.wrapping_add(1);
+            return Ok(None);
+        }
+
+        let now = Instant::now();
+        let cooled_down = meta
+            .last_redraw_nudge_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= REDRAW_NUDGE_COOLDOWN);
+        if !tui_eligible || !cooled_down {
+            return Ok(None);
+        }
+
+        // Prefer shrinking by 1 column so any intermediate frame emitted during the 60ms bounce
+        // is strictly narrower than the client's `clamped_cols` viewport and never wraps.
+        let bounce_cols = if clamped_cols > 20 {
+            clamped_cols - 1
+        } else {
+            clamped_cols + 1
+        };
+        master
+            .resize(PtySize {
+                rows: clamped_rows,
+                cols: bounce_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))?;
+        meta.resize_gen = meta.resize_gen.wrapping_add(1);
+        meta.last_redraw_nudge_at = Some(now);
+        meta.redraw_nudge_suppress_until =
+            Some(Utc::now() + chrono::Duration::milliseconds(REDRAW_NUDGE_STATE_SUPPRESS_MS));
+        let plan = RedrawNudgePlan {
+            bounce_cols,
+            target_cols: clamped_cols,
+            target_rows: clamped_rows,
+            resize_gen: meta.resize_gen,
+        };
+        Ok(Some(plan))
+    }
+
+    /// Complete a redraw nudge started by [`Self::resize_with_redraw_nudge`], restoring the PTY
+    /// to `plan.target_cols × plan.target_rows` ONLY if no newer resize superseded `plan.resize_gen`.
+    pub fn finish_redraw_nudge(&self, plan: RedrawNudgePlan) -> Result<bool, TerminalError> {
+        let master = self.pty_master.lock().unwrap_or_else(|e| e.into_inner());
+        if self.exited.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        if meta.resize_gen != plan.resize_gen {
+            return Ok(false);
+        }
+        master
+            .resize(PtySize {
+                rows: plan.target_rows,
+                cols: plan.target_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))?;
+        meta.cols = plan.target_cols;
+        meta.rows = plan.target_rows;
+        meta.resize_gen = meta.resize_gen.wrapping_add(1);
+        meta.redraw_nudge_suppress_until =
+            Some(Utc::now() + chrono::Duration::milliseconds(REDRAW_NUDGE_STATE_SUPPRESS_MS));
+        Ok(true)
     }
 
     /// Terminate the child process group without waiting on `pty_writer` (preventing
@@ -435,8 +608,16 @@ impl TerminalSession {
             meta.has_worked_since_ack = true;
             meta.acknowledged = false;
         }
-        let ignore_timer_burst =
-            (chunk_is_timer_only && !meta.active_working_indicator) || chunk_is_control_only;
+        let suppress_redraw_state = meta
+            .redraw_nudge_suppress_until
+            .is_some_and(|until| now <= until)
+            && !meta.command_armed
+            && !chunk_has_working
+            && !chunk_has_blocked
+            && !scan.attention_bell;
+        let ignore_timer_burst = (chunk_is_timer_only && !meta.active_working_indicator)
+            || chunk_is_control_only
+            || suppress_redraw_state;
         if scan.visible_bytes > 0 && !ignore_timer_burst {
             meta.visible_bytes_since_input =
                 meta.visible_bytes_since_input.saturating_add(scan.visible_bytes);

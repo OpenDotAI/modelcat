@@ -20,6 +20,7 @@ import {
     type PersistedWorkspaceStateV2,
     type TabEntry,
     type TerminalContext,
+    type TerminalWsOutgoingMessage,
     type WorkspaceTab,
 } from './types';
 import {
@@ -701,8 +702,14 @@ export function registerGeometry(ctx: TerminalContext): void {
         });
     }
 
-    function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
+    function fitTab(
+        tab: TabEntry | null | undefined,
+        sendResize = true,
+        forceResize = false,
+        opts: { redraw?: boolean } = {}
+    ): void {
         if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
+        if (tab.awaitingReplay) return;
         if (!state.isPageVisible || !isTabDisplayed(tab.id)) return;
         if (isGeometrySuspended()) return;
         if (tab.paneEl.offsetWidth < 40 || tab.paneEl.offsetHeight < 40) return;
@@ -710,8 +717,11 @@ export function registerGeometry(ctx: TerminalContext): void {
             const innerRect = tab.paneInnerEl.getBoundingClientRect();
             if (innerRect.width < 40 || innerRect.height < 40) return;
 
+            const shouldRedraw = Boolean(opts.redraw || tab.pendingRedrawOnFit) && tab.session.status === 'running';
+
             if (
                 !forceResize
+                && !shouldRedraw
                 && tab.lastInnerWidth > 0
                 && tab.lastInnerHeight > 0
                 && tab.lastFontSize === state.currentTermFontSize
@@ -791,11 +801,15 @@ export function registerGeometry(ctx: TerminalContext): void {
             const finalCols = tab.term.cols;
             const finalRows = tab.term.rows;
             const sizeChanged = finalCols !== tab.lastCols || finalRows !== tab.lastRows;
-            if (sendResize && finalCols > 0 && finalRows > 0 && (forceResize || sizeChanged)) {
-                if (actions.sendWsJson(tab, { type: 'resize', cols: finalCols, rows: finalRows })) {
+            if (sendResize && finalCols > 0 && finalRows > 0 && (forceResize || sizeChanged || shouldRedraw)) {
+                const payload: TerminalWsOutgoingMessage = shouldRedraw
+                    ? { type: 'resize', cols: finalCols, rows: finalRows, redraw: true }
+                    : { type: 'resize', cols: finalCols, rows: finalRows };
+                if (actions.sendWsJson(tab, payload)) {
                     tab.lastCols = finalCols;
                     tab.lastRows = finalRows;
-                } else if (state.api) {
+                    tab.pendingRedrawOnFit = false;
+                } else if (state.api && !state.remoteMode) {
                     tab.lastCols = finalCols;
                     tab.lastRows = finalRows;
                     void state.api(`/api/terminal/sessions/${encodeURIComponent(tab.id)}/resize`, {

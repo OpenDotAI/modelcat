@@ -45,6 +45,8 @@ fn sample_session(
         unread_since: unread_since.map(str::to_owned),
         last_line: last_line.map(str::to_owned),
         kitty_keyboard_active: false,
+        cols: 120,
+        rows: 36,
     }
 }
 

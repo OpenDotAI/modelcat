@@ -898,3 +898,174 @@ fn terminal_direct_input_and_ack_drive_real_pty_blocked_done_idle_lifecycle() {
             });
     });
 }
+
+#[test]
+fn terminal_ws_reconnect_sends_live_dims_replay_done_and_accepts_redraw_resize() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("modelcat-term-ws-replay", || {
+        let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = Arc::new(App::open().await.unwrap());
+                let r = router(Arc::clone(&app));
+
+                let create_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "tool": "shell",
+                                    "cwd": project_dir.display().to_string(),
+                                    "proxy_enabled": false,
+                                    "cols": 132,
+                                    "rows": 42
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(create_resp.status(), StatusCode::CREATED);
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                let sid = created["id"].as_str().unwrap().to_owned();
+                assert_eq!(created["cols"], 132);
+                assert_eq!(created["rows"], 42);
+
+                // Produce output in the session before reconnecting a fresh WS client.
+                let sess = app.embedded_terminals.get_session(&sid).unwrap();
+                sess.write_input(b"echo REPLAY_SYNC_OK_132\n").unwrap();
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+                while tokio::time::Instant::now() < deadline {
+                    if String::from_utf8_lossy(&sess.snapshot_scrollback())
+                        .contains("REPLAY_SYNC_OK_132")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+                assert!(
+                    String::from_utf8_lossy(&sess.snapshot_scrollback())
+                        .contains("REPLAY_SYNC_OK_132"),
+                    "expected REPLAY_SYNC_OK_132 in scrollback before WS reconnect"
+                );
+
+                // Start server and connect a fresh WS client (simulating Local <-> Remote return).
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv_router = r.clone();
+                let srv = tokio::spawn(async move {
+                    let _ = axum::serve(
+                        listener,
+                        srv_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await;
+                });
+
+                let ticket = app.embedded_terminals.issue_ws_ticket(&sid).unwrap();
+                let ws_url = format!("ws://{addr}/api/terminal/sessions/{sid}/ws?ticket={ticket}");
+                let mut req = ws_url.into_client_request().unwrap();
+                req.headers_mut()
+                    .insert("origin", format!("http://{addr}").parse().unwrap());
+                let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+                // Frame 1: `ready` with exact live `cols`/`rows`, `replay_bytes > 0`, `truncated: false`.
+                let f1 = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let TWsMsg::Text(ready_text) = f1 else {
+                    panic!("expected ready text frame, got {f1:?}");
+                };
+                let ready_val: Value = serde_json::from_str(&ready_text).unwrap();
+                assert_eq!(ready_val["type"], "ready");
+                assert_eq!(ready_val["session"]["cols"], 132);
+                assert_eq!(ready_val["session"]["rows"], 42);
+                let replay_bytes = ready_val["replay_bytes"].as_u64().unwrap();
+                assert!(replay_bytes > 0, "expected non-zero replay_bytes, got {ready_val}");
+                assert_eq!(ready_val["truncated"], false);
+
+                // Frame 2: Binary scrollback matching `replay_bytes`.
+                let f2 = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let TWsMsg::Binary(replay_buf) = f2 else {
+                    panic!("expected binary scrollback frame, got {f2:?}");
+                };
+                assert_eq!(replay_buf.len() as u64, replay_bytes);
+                assert!(String::from_utf8_lossy(&replay_buf).contains("REPLAY_SYNC_OK_132"));
+
+                // Frame 3: `replay_done` marker strictly after scrollback replay.
+                let f3 = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let TWsMsg::Text(done_text) = f3 else {
+                    panic!("expected replay_done text frame, got {f3:?}");
+                };
+                let done_val: Value = serde_json::from_str(&done_text).unwrap();
+                assert_eq!(done_val["type"], "replay_done");
+
+                // Client sends post-replay resize with `redraw: true` -> accepted cleanly.
+                ws.send(TWsMsg::Text(
+                    json!({ "type": "resize", "cols": 132, "rows": 42, "redraw": true })
+                        .to_string(),
+                ))
+                .await
+                .unwrap();
+                ws.send(TWsMsg::Text(
+                    json!({ "type": "input", "data": "echo AFTER_REDRAW_OK\n" }).to_string(),
+                ))
+                .await
+                .unwrap();
+
+                let mut live = Vec::new();
+                let live_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+                while tokio::time::Instant::now() < live_deadline {
+                    match tokio::time::timeout(std::time::Duration::from_millis(150), ws.next())
+                        .await
+                    {
+                        Ok(Some(Ok(TWsMsg::Binary(b)))) => {
+                            live.extend_from_slice(&b);
+                            if String::from_utf8_lossy(&live).contains("AFTER_REDRAW_OK") {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(
+                    String::from_utf8_lossy(&live).contains("AFTER_REDRAW_OK"),
+                    "expected AFTER_REDRAW_OK after redraw resize"
+                );
+
+                let _ = ws.close(None).await;
+                let _ = app.embedded_terminals.delete_session(&sid);
+                srv.abort();
+            });
+    });
+}

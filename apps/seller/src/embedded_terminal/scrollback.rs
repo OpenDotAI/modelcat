@@ -48,6 +48,14 @@ impl ScrollbackBuffer {
         }
     }
 
+    pub(super) fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(super) fn has_output(&self) -> bool {
+        self.truncated || !self.buf.is_empty()
+    }
+
     pub(super) fn push(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;

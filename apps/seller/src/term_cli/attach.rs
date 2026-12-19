@@ -67,11 +67,12 @@ pub(super) async fn attach_live(
 
     let (mut ws_write, mut ws_read) = ws_stream.split();
 
-    // Sync initial local TTY dimensions to PTY immediately.
+    // Sync initial local TTY dimensions to PTY immediately (requesting a safe redraw nudge
+    // for already-running TUI sessions if dimensions are unchanged).
     if let Some((cols, rows)) = current_tty_size() {
         let _ = ws_write
             .send(WsMessage::Text(
-                json!({ "type": "resize", "cols": cols, "rows": rows }).to_string(),
+                json!({ "type": "resize", "cols": cols, "rows": rows, "redraw": true }).to_string(),
             ))
             .await;
     }
