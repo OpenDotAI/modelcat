@@ -192,29 +192,20 @@ pub(super) fn sync_menu_bar_item(app: &tauri::AppHandle) {
 #[cfg(target_os = "macos")]
 fn build_menu_bar_item(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use tauri::tray::TrayIconBuilder;
 
     let open = MenuItem::with_id(app, MENU_BAR_OPEN_ID, "打开 ModelCat", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, MENU_BAR_QUIT_ID, "退出 ModelCat", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&open, &separator, &quit])?;
+    // Standard macOS menu bar behavior: left-click (and right-click) opens the dropdown menu.
     // Menu item clicks are delivered to the app-wide `on_menu_event` handler.
     TrayIconBuilder::with_id(MENU_BAR_TRAY_ID)
         .icon(tauri::include_image!("icons/menubar-template@2x.png"))
         .icon_as_template(true)
         .tooltip("ModelCat")
         .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                super::show_main_window(tray.app_handle());
-            }
-        })
+        .show_menu_on_left_click(true)
         .build(app)?;
     Ok(())
 }

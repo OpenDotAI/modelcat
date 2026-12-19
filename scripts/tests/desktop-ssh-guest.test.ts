@@ -88,8 +88,10 @@ interface DesktopUiSnapshot {
   dockingHidden: boolean;
   sshHostsListCalls: number;
   sshConnectCalls: number;
+  sshDisconnectCalls: number;
   externalOpenUrls: string[];
   disconnectPending: boolean;
+  connectPending: boolean;
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -282,6 +284,8 @@ interface Harness {
   emitTauriEvent(eventName: string, payload: unknown): Promise<void>;
   setHoldDisconnect(hold: boolean): Promise<void>;
   resolveDisconnect(): Promise<void>;
+  setHoldConnect(hold: boolean): Promise<void>;
+  resolveConnect(error?: string): Promise<void>;
   assertNoErrors(): void;
   cleanup(): Promise<void>;
 }
@@ -393,10 +397,14 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
           sshConnectErrorQueue: [] as string[],
           sshHostsListCalls: 0,
           sshConnectCalls: 0,
+          sshDisconnectCalls: 0,
           externalOpenUrls: [] as string[],
           holdDisconnect: false,
           disconnectPending: false,
           resolveDisconnectFn: null as (() => void) | null,
+          holdConnect: false,
+          connectPending: false,
+          resolveConnectFn: null as ((err?: string) => void) | null,
           tauriEventListeners: {} as Record<string, Array<(event: { payload: unknown }) => void>>,
         };
 
@@ -472,6 +480,31 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                   return buildSshList();
                 case 'ssh_host_connect':
                   mock.sshConnectCalls += 1;
+                  if (mock.holdConnect) {
+                    mock.connectPending = true;
+                    return new Promise((resolve, reject) => {
+                      mock.resolveConnectFn = (err?: string) => {
+                        mock.connectPending = false;
+                        mock.resolveConnectFn = null;
+                        if (err) {
+                          reject(err);
+                          return;
+                        }
+                        mock.sshConnected = true;
+                        mock.sshActiveHostId = hostDef.id;
+                        mock.sshListError = null;
+                        resolve({
+                          host_id: hostDef.id,
+                          name: hostDef.name,
+                          ssh_target: hostDef.ssh_target,
+                          origin: cfg.sshOrigin,
+                          token: mock.sshToken,
+                          remote_port: 19701,
+                          local_port: cfg.sshPort,
+                        });
+                      };
+                    });
+                  }
                   if (mock.sshConnectErrorQueue.length > 0) {
                     const nextErr = mock.sshConnectErrorQueue.shift()!;
                     throw nextErr;
@@ -492,6 +525,7 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                     local_port: cfg.sshPort,
                   };
                 case 'ssh_host_disconnect':
+                  mock.sshDisconnectCalls += 1;
                   if (mock.holdDisconnect) {
                     mock.disconnectPending = true;
                     return new Promise((resolve) => {
@@ -582,8 +616,10 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
             __TEST_TAURI__: {
               sshHostsListCalls: number;
               sshConnectCalls: number;
+              sshDisconnectCalls: number;
               externalOpenUrls: string[];
               disconnectPending: boolean;
+              connectPending: boolean;
             };
           }
         ).__TEST_TAURI__;
@@ -605,8 +641,10 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
           dockingHidden: Boolean(docking?.hidden),
           sshHostsListCalls: mock.sshHostsListCalls,
           sshConnectCalls: mock.sshConnectCalls,
+          sshDisconnectCalls: mock.sshDisconnectCalls,
           externalOpenUrls: [...mock.externalOpenUrls],
           disconnectPending: mock.disconnectPending,
+          connectPending: mock.connectPending,
         };
       });
     }
@@ -752,6 +790,24 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       await new Promise((r) => setTimeout(r, 30));
     }
 
+    async function setHoldConnect(hold: boolean): Promise<void> {
+      await page.evaluate((value) => {
+        (window as unknown as { __TEST_TAURI__: { holdConnect: boolean } }).__TEST_TAURI__.holdConnect = value;
+      }, hold);
+    }
+
+    async function resolveConnect(error?: string): Promise<void> {
+      await page.evaluate((errMsg) => {
+        const mock = (window as unknown as { __TEST_TAURI__: { resolveConnectFn: ((err?: string) => void) | null } })
+          .__TEST_TAURI__;
+        if (!mock.resolveConnectFn) {
+          throw new Error('resolveConnectFn is not pending');
+        }
+        mock.resolveConnectFn(errMsg);
+      }, error);
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
     function assertNoErrors(): void {
       assert.deepEqual(consoleErrors, [], `unexpected console.error: ${consoleErrors.join(' | ')}`);
       assert.deepEqual(pageErrors, [], `unexpected pageerror: ${pageErrors.join(' | ')}`);
@@ -782,6 +838,8 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       emitTauriEvent,
       setHoldDisconnect,
       resolveDisconnect,
+      setHoldConnect,
+      resolveConnect,
       assertNoErrors,
       cleanup,
     };
@@ -1512,6 +1570,185 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       // Another 60s must trigger 0 further automatic attempts.
       await h.page.clock.runFor(60_000);
       assert.equal((await h.snapshot()).sshConnectCalls, 6, 'exhausted state must stop automatic retries');
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 11: clicking #ssh-reconnect-retry while offline fails fast with 0 ssh_host_connect calls', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      // Drop tunnel while online -> reconnect bar appears.
+      await h.setSshListState({
+        connected: false,
+        active_host_id: 'host-macmini',
+        error: 'SSH 隧道已断开',
+      });
+      await h.page.clock.runFor(3_600);
+      const dropped = await h.snapshot();
+      assert.equal(dropped.reconnectHidden, false);
+      assert.equal(dropped.sshConnectCalls, 1);
+
+      // Go offline and click manual retry -> MUST fail fast with 0 ssh_host_connect IPC calls and zero sshBusy lock.
+      await h.setOnline(false, true);
+      await h.page.click('#ssh-reconnect-retry');
+      await new Promise((r) => setTimeout(r, 30));
+
+      const afterOfflineRetry = await h.snapshot();
+      assert.equal(afterOfflineRetry.sshConnectCalls, 1, 'offline manual retry must make 0 ssh_host_connect IPC calls');
+      assert.equal(afterOfflineRetry.switcherDisabled, false, 'offline fail-fast must not lock sshBusy');
+      assert.equal(afterOfflineRetry.reconnectRetryDisabled, false);
+      assert.equal(afterOfflineRetry.reconnectLocalDisabled, false);
+      assert.equal(afterOfflineRetry.reconnectHidden, false);
+      assert.equal(afterOfflineRetry.reconnectText, 'Mac mini：网络已断开，恢复后将自动重连');
+      assert.equal(afterOfflineRetry.switcherState, 'error');
+
+      // Advancing 30s while offline still triggers 0 connect attempts.
+      await h.page.clock.runFor(30_000);
+      assert.equal((await h.snapshot()).sshConnectCalls, 1);
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 12: clicking 切回本机 while ssh_host_connect is hung switches immediately and ignores stale resolve/reject', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      // Part A: stale ssh_host_connect resolves AFTER user clicked 切回本机 -> must not hijack UI and must reap tunnel.
+      const frameA = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(frameA);
+      await h.page.clock.runFor(1500);
+
+      await h.setSshListState({
+        connected: false,
+        active_host_id: 'host-macmini',
+        error: 'SSH 隧道已断开',
+      });
+      await h.page.clock.runFor(3_600);
+      assert.equal((await h.snapshot()).reconnectHidden, false);
+
+      await h.setHoldConnect(true);
+      await h.page.click('#ssh-reconnect-retry');
+      await h.page.waitForFunction(
+        () => (window as unknown as { __TEST_TAURI__: { connectPending: boolean } }).__TEST_TAURI__.connectPending,
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      const whileConnecting = await h.snapshot();
+      assert.equal(whileConnecting.connectPending, true);
+      assert.equal(whileConnecting.reconnectRetryDisabled, true);
+      assert.equal(whileConnecting.reconnectLocalDisabled, false, '切回本机 must remain clickable while ssh_host_connect is pending');
+
+      // Preempt in-flight connect by clicking 切回本机 immediately.
+      await h.page.click('#ssh-reconnect-local');
+      await h.page.waitForFunction(
+        () => {
+          const switcher = document.getElementById('sidebar-host-switcher');
+          const bar = document.getElementById('ssh-reconnect-bar');
+          return Boolean(
+            switcher?.dataset.mode === 'local' &&
+              switcher?.dataset.state === 'online' &&
+              bar?.hidden &&
+              document.body.hasAttribute('data-guest-visible'),
+          );
+        },
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+      await h.page.clock.runFor(2000);
+
+      const backLocalA = await h.snapshot();
+      assert.equal(backLocalA.switcherMode, 'local');
+      assert.equal(backLocalA.switcherState, 'online');
+      assert.equal(backLocalA.reconnectHidden, true);
+      assert.equal(backLocalA.guestVisible, true);
+      assert.equal(backLocalA.connectPending, true, 'local switch completed without waiting for hung ssh_host_connect');
+      const disconnectsBeforeStaleResolve = backLocalA.sshDisconnectCalls;
+
+      // Now let the stale ssh_host_connect resolve -> UI must stay on local host and reap orphaned tunnel.
+      await h.resolveConnect();
+      await h.page.clock.runFor(1000);
+
+      const afterStaleResolve = await h.snapshot();
+      assert.equal(afterStaleResolve.switcherMode, 'local', 'stale connect resolve must NOT hijack UI back to SSH');
+      assert.equal(afterStaleResolve.switcherState, 'online');
+      assert.equal(afterStaleResolve.reconnectHidden, true);
+      assert.equal(afterStaleResolve.guestVisible, true);
+      assert.ok(
+        afterStaleResolve.guestSrc.startsWith(`http://127.0.0.1:${localGuestPort}`),
+        `expected local guest origin after stale resolve, got: ${afterStaleResolve.guestSrc}`,
+      );
+      assert.equal(
+        afterStaleResolve.sshDisconnectCalls,
+        disconnectsBeforeStaleResolve + 1,
+        'stale connect resolve must invoke ssh_host_disconnect to reap orphaned tunnel',
+      );
+
+      // Part B: stale ssh_host_connect rejects AFTER user clicked 切回本机 -> must not show error or hijack UI.
+      await h.setHoldConnect(false);
+      const frameB = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(frameB);
+      await h.page.clock.runFor(1500);
+
+      await h.setSshListState({
+        connected: false,
+        active_host_id: 'host-macmini',
+        error: 'SSH 隧道已断开',
+      });
+      await h.page.clock.runFor(3_600);
+      assert.equal((await h.snapshot()).reconnectHidden, false);
+
+      await h.setHoldConnect(true);
+      await h.page.click('#ssh-reconnect-retry');
+      await h.page.waitForFunction(
+        () => (window as unknown as { __TEST_TAURI__: { connectPending: boolean } }).__TEST_TAURI__.connectPending,
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      assert.equal((await h.snapshot()).reconnectLocalDisabled, false);
+      await h.page.click('#ssh-reconnect-local');
+      await h.page.waitForFunction(
+        () => {
+          const switcher = document.getElementById('sidebar-host-switcher');
+          const bar = document.getElementById('ssh-reconnect-bar');
+          return Boolean(
+            switcher?.dataset.mode === 'local' &&
+              switcher?.dataset.state === 'online' &&
+              bar?.hidden &&
+              document.body.hasAttribute('data-guest-visible'),
+          );
+        },
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+      await h.page.clock.runFor(2000);
+
+      await h.resolveConnect('SSH 连接 macmini 超时');
+      await h.page.clock.runFor(5_000);
+
+      const afterStaleReject = await h.snapshot();
+      assert.equal(afterStaleReject.switcherMode, 'local', 'stale connect reject must NOT affect local host state');
+      assert.equal(afterStaleReject.switcherState, 'online');
+      assert.equal(afterStaleReject.reconnectHidden, true, 'stale connect reject must NOT reopen reconnect bar');
+      assert.equal(afterStaleReject.guestVisible, true);
 
       h.assertNoErrors();
     } finally {

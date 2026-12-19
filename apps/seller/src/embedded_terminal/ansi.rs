@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 
 use super::state_detect::{
-    is_attention_osc_payload, sanitize_preview_line, AnsiParseState, RECENT_TAIL_LINE_LIMIT,
-    ROLLING_TAIL_MAX_CHARS,
+    is_attention_osc_payload, is_differential_timer_tick_line, sanitize_preview_line,
+    AnsiParseState, RECENT_TAIL_LINE_LIMIT, ROLLING_TAIL_MAX_CHARS,
 };
 
 /// Stateful streaming PTY output stripper that extracts clean visible lines,
@@ -17,6 +17,7 @@ pub(super) struct PtyOutputTracker {
     current_line: String,
     cr_pending: bool,
     last_cup_row: Option<u16>,
+    last_cup_col: Option<u16>,
 }
 
 pub(super) struct ChunkScanOutcome {
@@ -87,13 +88,19 @@ impl PtyOutputTracker {
                     }
                     '\r' => {
                         self.cr_pending = true;
+                        if self.last_cup_row.is_some() {
+                            self.last_cup_col = Some(1);
+                        }
                         AnsiParseState::Ground
                     }
                     '\n' => {
                         self.cr_pending = false;
                         self.last_cup_row = None;
+                        self.last_cup_col = None;
                         if let Some(clean) = self.commit_current_line() {
-                            chunk_lines.push(clean);
+                            if current_line_touched {
+                                chunk_lines.push(clean);
+                            }
                         }
                         current_line_touched = false;
                         visible_bytes += 1;
@@ -102,6 +109,9 @@ impl PtyOutputTracker {
                     '\x08' => {
                         if !self.cr_pending && self.current_line.pop().is_some() {
                             current_line_touched = true;
+                            if let Some(col) = &mut self.last_cup_col {
+                                *col = col.saturating_sub(1).max(1);
+                            }
                         }
                         AnsiParseState::Ground
                     }
@@ -111,6 +121,9 @@ impl PtyOutputTracker {
                             self.cr_pending = false;
                         }
                         self.current_line.push(' ');
+                        if let Some(col) = &mut self.last_cup_col {
+                            *col = col.saturating_add(1);
+                        }
                         current_line_touched = true;
                         visible_bytes += 1;
                         AnsiParseState::Ground
@@ -122,6 +135,9 @@ impl PtyOutputTracker {
                             self.cr_pending = false;
                         }
                         self.push_current_char(c);
+                        if let Some(col) = &mut self.last_cup_col {
+                            *col = col.saturating_add(1);
+                        }
                         current_line_touched = true;
                         if !c.is_whitespace() {
                             visible_bytes += c.len_utf8();
@@ -288,6 +304,10 @@ impl PtyOutputTracker {
                     self.current_line.push(' ');
                     *current_line_touched = true;
                 }
+                if let Some(col) = &mut self.last_cup_col {
+                    let step = params.parse::<u16>().unwrap_or(1).max(1);
+                    *col = col.saturating_add(step);
+                }
             }
             // Erase in Line (EL): `\x1b[2K` or `\r\x1b[K` clears the active line.
             'K' => {
@@ -304,6 +324,9 @@ impl PtyOutputTracker {
             'G' => {
                 if params.is_empty() || params == "1" {
                     self.cr_pending = true;
+                    if self.last_cup_row.is_some() {
+                        self.last_cup_col = Some(1);
+                    }
                 }
             }
             // Erase in Display (ED): marks current line replaceable on full clear and records erase.
@@ -319,27 +342,56 @@ impl PtyOutputTracker {
             'B' | 'E' => {
                 self.cr_pending = false;
                 self.last_cup_row = None;
+                self.last_cup_col = None;
                 if let Some(clean) = self.commit_current_line() {
-                    chunk_lines.push(clean);
+                    if *current_line_touched {
+                        chunk_lines.push(clean);
+                    }
                 }
                 *current_line_touched = false;
             }
             // Cursor Position (CUP `row;colH` / `f`) in full-screen TUIs:
             'H' | 'f' => {
-                let row = params
-                    .split(';')
+                let mut parts = params.split(';');
+                let row = parts.next().and_then(|s| {
+                    if s.is_empty() {
+                        Some(1u16)
+                    } else {
+                        s.parse::<u16>().ok()
+                    }
+                });
+                let col = parts
                     .next()
-                    .and_then(|s| if s.is_empty() { Some(1u16) } else { s.parse::<u16>().ok() });
-                if row != self.last_cup_row {
+                    .and_then(|s| {
+                        if s.is_empty() {
+                            Some(1u16)
+                        } else {
+                            s.parse::<u16>().ok()
+                        }
+                    })
+                    .or(Some(1u16));
+                let same_row_jump = row == self.last_cup_row
+                    && col.is_some_and(|c| {
+                        self.last_cup_col.is_some_and(|cur| {
+                            c < cur || (!*current_line_touched && c > cur.saturating_add(1))
+                        })
+                    });
+                if row != self.last_cup_row || same_row_jump {
                     self.cr_pending = false;
                     if let Some(clean) = self.commit_current_line() {
-                        chunk_lines.push(clean);
+                        if *current_line_touched {
+                            chunk_lines.push(clean);
+                        }
                     }
                     *current_line_touched = false;
                     self.last_cup_row = row;
-                } else if !self.current_line.is_empty() && !self.current_line.ends_with(' ') {
-                    self.current_line.push(' ');
-                    *current_line_touched = true;
+                    self.last_cup_col = col;
+                } else {
+                    if !self.current_line.is_empty() && !self.current_line.ends_with(' ') {
+                        self.current_line.push(' ');
+                        *current_line_touched = true;
+                    }
+                    self.last_cup_col = col;
                 }
             }
             _ => {}
@@ -349,6 +401,9 @@ impl PtyOutputTracker {
     fn commit_current_line(&mut self) -> Option<String> {
         let raw = std::mem::take(&mut self.current_line);
         let clean = sanitize_preview_line(&raw)?;
+        if is_differential_timer_tick_line(&clean) {
+            return Some(clean);
+        }
         let char_len = clean.chars().count();
         self.completed_chars += char_len;
         self.completed_lines.push_back(clean.clone());

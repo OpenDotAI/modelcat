@@ -11,10 +11,10 @@ use super::ansi::PtyOutputTracker;
 use super::manager::{clamp_cols, clamp_rows};
 use super::scrollback::ScrollbackBuffer;
 use super::state_detect::{
-    is_blocked_prompt, is_terminal_protocol_report, tail_has_active_working_indicator,
-    ACTIVE_WORKING_STALL_TIMEOUT_MS, RECENT_TAIL_LINE_LIMIT,
+    is_blocked_prompt, is_differential_timer_tick_line, is_terminal_protocol_report,
+    tail_has_active_working_indicator, ACTIVE_WORKING_STALL_TIMEOUT_MS,
     AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS,
-    WORKING_SETTLE_MS, WORKING_SPLIT_FRAME_COALESCE_MS,
+    RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS, WORKING_SPLIT_FRAME_COALESCE_MS,
 };
 use super::types::{
     TerminalError, TerminalEvent, TerminalSessionSummary, TerminalStatus, TerminalToolKind,
@@ -360,19 +360,49 @@ impl TerminalSession {
     pub(super) fn record_output_at(&self, chunk: Vec<u8>, now: DateTime<Utc>) {
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         let scan = meta.output_tracker.feed(&chunk);
-        meta.last_output_at = now;
-        meta.input_after_last_output = false;
-        if scan.last_line.is_some() {
-            meta.last_line = scan.last_line;
-        }
         let chunk_has_blocked = scan
             .chunk_lines
             .iter()
             .rev()
             .take(RECENT_TAIL_LINE_LIMIT)
             .any(|l| is_blocked_prompt(l));
-        let chunk_has_working =
-            !chunk_has_blocked && tail_has_active_working_indicator(&scan.chunk_lines);
+        let chunk_is_timer_only = !chunk_has_blocked
+            && !scan.chunk_lines.is_empty()
+            && scan
+                .chunk_lines
+                .iter()
+                .all(|l| is_differential_timer_tick_line(l));
+        if !chunk_is_timer_only || meta.active_working_indicator {
+            meta.last_output_at = now;
+            meta.input_after_last_output = false;
+        }
+        if !chunk_is_timer_only {
+            let next_last_line = scan
+                .chunk_lines
+                .iter()
+                .rev()
+                .find(|l| {
+                    !is_differential_timer_tick_line(l)
+                        && !matches!(l.as_str(), ">" | "❯" | "›" | "»" | "$" | "%")
+                })
+                .or_else(|| {
+                    scan.chunk_lines
+                        .iter()
+                        .rev()
+                        .find(|l| !is_differential_timer_tick_line(l))
+                })
+                .cloned()
+                .or_else(|| {
+                    scan.last_line
+                        .filter(|l| !is_differential_timer_tick_line(l))
+                });
+            if next_last_line.is_some() {
+                meta.last_line = next_last_line;
+            }
+        }
+        let chunk_has_working = !chunk_has_blocked
+            && !chunk_is_timer_only
+            && tail_has_active_working_indicator(&scan.chunk_lines);
         let tail_has_working =
             !chunk_has_blocked && tail_has_active_working_indicator(&scan.recent_lines);
         let can_track_working = self.tool_kind != TerminalToolKind::Shell || meta.command_armed;
@@ -380,7 +410,9 @@ impl TerminalSession {
             .last_working_indicator_at
             .map(|ts| now.signed_duration_since(ts).num_milliseconds().max(0));
 
-        if can_track_working && chunk_has_working {
+        if can_track_working
+            && (chunk_has_working || (chunk_is_timer_only && meta.active_working_indicator))
+        {
             meta.active_working_indicator = true;
             meta.last_working_indicator_at = Some(now);
         } else if meta.active_working_indicator {
@@ -399,7 +431,9 @@ impl TerminalSession {
             meta.has_worked_since_ack = true;
             meta.acknowledged = false;
         }
-        if scan.visible_bytes > 0 {
+        let ignore_timer_burst =
+            chunk_is_timer_only && !meta.command_armed && !meta.active_working_indicator;
+        if scan.visible_bytes > 0 && !ignore_timer_burst {
             meta.visible_bytes_since_input =
                 meta.visible_bytes_since_input.saturating_add(scan.visible_bytes);
             let since_input_ms = now
@@ -420,7 +454,7 @@ impl TerminalSession {
                 meta.acknowledged = false;
             }
         }
-        if meta.active_subscribers == 0 && meta.unread_since.is_none() {
+        if !ignore_timer_burst && meta.active_subscribers == 0 && meta.unread_since.is_none() {
             meta.unread_since = Some(now);
         }
         drop(meta);

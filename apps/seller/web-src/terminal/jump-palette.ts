@@ -180,6 +180,9 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         dismissBtn.addEventListener('click', ev => {
             ev.stopPropagation();
             hideAttentionToast();
+            if (kind === 'done') {
+                acknowledgeSession(session.id);
+            }
         });
 
         dom.attentionToastEl.replaceChildren(mainBtn, dismissBtn);

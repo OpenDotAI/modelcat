@@ -23,6 +23,9 @@ let sshHealthPollTimer = 0;
 let sshHealthCheckInFlight = false;
 let sshDialogEditingId: string | null = null;
 let sshDialogAutoFilledName = '';
+let sshConnectSeq = 0;
+let sshConnectInFlight = false;
+let sshSwitchToLocalInFlight = false;
 
 const SSH_HEALTH_POLL_MS = 5000;
 const SSH_ONLINE_SETTLE_DELAY_MS = 500;
@@ -57,7 +60,7 @@ const sshAutoReconnect: SshAutoReconnectState = {
 };
 
 function isNavigatorOnline(): boolean {
-    return navigator.onLine !== false;
+    return typeof navigator === 'undefined' || navigator.onLine !== false;
 }
 
 export function isNonRetryableSshError(error: string): boolean {
@@ -389,7 +392,7 @@ export function renderSshHostUi(): void {
                         : '重新连接';
             }
             if (reconnectLocal) {
-                reconnectLocal.disabled = desktopState.sshBusy;
+                reconnectLocal.disabled = sshSwitchToLocalInFlight || (desktopState.sshBusy && !sshConnectInFlight);
                 reconnectLocal.textContent = '切回本机';
             }
         } else if (showSwitchError && desktopState.sshSwitchError) {
@@ -665,6 +668,35 @@ export async function connectSshHost(
     opts: { fromDialog?: boolean; auto?: boolean } = {}
 ): Promise<boolean> {
     if (desktopState.sshBusy) return false;
+    if (!opts.fromDialog && !isNavigatorOnline()) {
+        if (desktopState.activeSshHost && desktopState.activeSshHost.host_id === id) {
+            desktopState.activeSshHost = {
+                ...desktopState.activeSshHost,
+                disconnected: true,
+                loadTimedOut: false,
+                error: '当前网络已断开，网络恢复后将自动重连',
+            };
+            clearSshAutoReconnectTimer();
+            sshAutoReconnect.hostId = id;
+            sshAutoReconnect.status = 'waiting_online';
+            sshAutoReconnect.pendingOnVisible = false;
+            closeSshHostMenu();
+            cancelDocking();
+            stopSshHealthPoll();
+            render();
+            renderSshHostUi();
+        } else {
+            const targetHost = desktopState.sshHosts.find(h => h.id === id);
+            desktopState.sshSwitchError = {
+                hostId: id,
+                hostName: targetHost?.name || targetHost?.ssh_target || '目标主机',
+                message: '当前网络已断开，请恢复网络后重试',
+            };
+            closeSshHostMenu();
+            renderSshHostUi();
+        }
+        return false;
+    }
     const isAuto = Boolean(opts.auto);
     if (isAuto) {
         clearSshAutoReconnectTimer();
@@ -673,6 +705,8 @@ export async function connectSshHost(
     } else {
         cancelSshAutoReconnect();
     }
+    const mySeq = ++sshConnectSeq;
+    sshConnectInFlight = true;
     desktopState.sshBusy = true;
     desktopState.sshSwitchError = null;
     clearGuestLoadTimer();
@@ -682,6 +716,12 @@ export async function connectSshHost(
     let scheduleAfterFailure = false;
     try {
         const res = await invoke<SshConnectResult>('ssh_host_connect', { id });
+        if (mySeq !== sshConnectSeq) {
+            if (!desktopState.activeSshHost && !sshConnectInFlight) {
+                void invoke<SshHostsListResponse>('ssh_host_disconnect').catch(() => {});
+            }
+            return false;
+        }
         cancelSshAutoReconnect();
         desktopState.sshSwitchError = null;
         desktopState.activeSshHost = {
@@ -728,6 +768,9 @@ export async function connectSshHost(
         void refreshSshHosts();
         return true;
     } catch (error) {
+        if (mySeq !== sshConnectSeq) {
+            return false;
+        }
         const msg = String(error || '无法建立 SSH 隧道');
         if (opts.fromDialog) {
             throw new Error(msg);
@@ -758,37 +801,51 @@ export async function connectSshHost(
         }
         return false;
     } finally {
-        const resetAfterBusy = sshAutoReconnect.resetAttemptsAfterBusy;
-        sshAutoReconnect.resetAttemptsAfterBusy = false;
-        desktopState.sshBusy = false;
-        if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
-            cancelSshAutoReconnect();
-            startSshHealthPoll();
-        } else {
-            stopSshHealthPoll();
-            if (scheduleAfterFailure) {
-                scheduleSshAutoReconnect(
-                    resetAfterBusy
-                        ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS }
-                        : undefined
-                );
+        if (mySeq === sshConnectSeq) {
+            sshConnectInFlight = false;
+            const resetAfterBusy = sshAutoReconnect.resetAttemptsAfterBusy;
+            sshAutoReconnect.resetAttemptsAfterBusy = false;
+            desktopState.sshBusy = false;
+            if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+                cancelSshAutoReconnect();
+                startSshHealthPoll();
+            } else {
+                stopSshHealthPoll();
+                if (scheduleAfterFailure) {
+                    scheduleSshAutoReconnect(
+                        resetAfterBusy
+                            ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS }
+                            : undefined
+                    );
+                }
             }
+            renderSshHostUi();
         }
-        renderSshHostUi();
     }
 }
 
 export async function switchToLocalHost(): Promise<void> {
-    if (desktopState.sshBusy) return;
+    if (sshSwitchToLocalInFlight) return;
+    const preemptingConnect = sshConnectInFlight;
+    if (desktopState.sshBusy && !preemptingConnect) return;
+    if (preemptingConnect) {
+        sshConnectSeq += 1;
+        sshConnectInFlight = false;
+        sshAutoReconnect.resetAttemptsAfterBusy = false;
+    }
     cancelSshAutoReconnect();
     desktopState.sshSwitchError = null;
     closeSshHostMenu();
     stopSshHealthPoll();
     if (!desktopState.activeSshHost) {
+        if (preemptingConnect) {
+            desktopState.sshBusy = false;
+        }
         renderSshHostUi();
         return;
     }
 
+    sshSwitchToLocalInFlight = true;
     desktopState.sshBusy = true;
     clearGuestLoadTimer();
     stopSshHealthPoll();
@@ -796,12 +853,16 @@ export async function switchToLocalHost(): Promise<void> {
     desktopState.guestOrigin = '';
     renderSshHostUi();
     try {
-        try {
-            const list = await invoke<SshHostsListResponse>('ssh_host_disconnect');
-            desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
-            desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
-        } catch {
-            // Best-effort disconnect.
+        if (preemptingConnect) {
+            void invoke<SshHostsListResponse>('ssh_host_disconnect').catch(() => {});
+        } else {
+            try {
+                const list = await invoke<SshHostsListResponse>('ssh_host_disconnect');
+                desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
+                desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
+            } catch {
+                // Best-effort disconnect.
+            }
         }
         desktopState.activeSshHost = null;
         cancelSshAutoReconnect();
@@ -860,6 +921,7 @@ export async function switchToLocalHost(): Promise<void> {
             }
         }
     } finally {
+        sshSwitchToLocalInFlight = false;
         desktopState.sshBusy = false;
         if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
             startSshHealthPoll();

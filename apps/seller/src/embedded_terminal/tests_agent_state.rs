@@ -453,3 +453,188 @@ fn agent_state_stays_working_during_subagent_and_transitions_cleanly_on_completi
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn is_differential_timer_tick_line_matches_only_short_timer_and_spinner_fragments() {
+    for tick in [
+        "0s",
+        "4s",
+        "04s",
+        "12s",
+        "1.2s",
+        "1m04s",
+        "2m",
+        "1h",
+        "1h02m03s",
+        "1m 04s",
+        "1h 02m 03s",
+        "00:12",
+        "01:02:03",
+        "· 4s",
+        "• 1m04s",
+        "(4s)",
+        "[12s]",
+        "⠋",
+        "⠙",
+        "◐",
+        "✳",
+        "⠋ 4s",
+        "⠙ 1m04s",
+    ] {
+        assert!(
+            is_differential_timer_tick_line(tick),
+            "expected differential timer tick match for: {tick:?}"
+        );
+    }
+
+    for non_tick in [
+        "",
+        "   ",
+        "42",
+        "4",
+        "0",
+        "Done",
+        "ok",
+        ">",
+        "Generating · 4s",
+        "Working · 4s",
+        "Thought for 4s",
+        "Took 4s",
+        "4s ago",
+        "4s 5s",
+        "2ms",
+        "·",
+        "Allow? [y/n]",
+        "esc to cancel",
+        "0123456789012345s",
+    ] {
+        assert!(
+            !is_differential_timer_tick_line(non_tick),
+            "must NOT match non-timer output as differential timer tick: {non_tick:?}"
+        );
+    }
+}
+
+#[test]
+fn differential_timer_ticks_keep_working_alive_preserve_last_line_and_never_rearm_done() {
+    let dir = temp_dir("diff_timer_ticks");
+    let mgr = EmbeddedTerminalManager::new();
+    let spec = base_spec(&dir, TerminalToolKind::Agy);
+    let resolved = ResolvedPtyCommand {
+        program: "/bin/cat".into(),
+        args: vec![],
+        cwd: dir.clone(),
+        env_set: BTreeMap::new(),
+        env_remove: vec![],
+    };
+    let created = mgr.create_session_with_command(spec, resolved).unwrap();
+    let session = mgr.get_session(&created.id).unwrap();
+
+    let t0 = Utc::now();
+    // 1) Initial active working line from agy TUI.
+    session.record_output_at(b"\x1b[30;1HGenerating \xc2\xb7 0m01s".to_vec(), t0);
+    let init_sum = session.summary_at(t0 + chrono::Duration::milliseconds(200));
+    assert_eq!(init_sum.agent_state, "working");
+    assert_eq!(init_sum.last_line.as_deref(), Some("Generating · 0m01s"));
+
+    // 2) 20 sequential differential timer ticks (2s..=21s) with 1s–4s spacing AND a 5s gap!
+    let mut cursor = t0;
+    for sec in 2..=21 {
+        let gap_ms = match sec {
+            10 => 5000, // 5s gap (> WORKING_SETTLE_MS) between ticks must STILL stay working!
+            s if s % 3 == 0 => 4000,
+            s if s % 2 == 0 => 1000,
+            _ => 2000,
+        };
+        // Check right before this tick arrives (especially during the 5s gap).
+        let before_tick = session.summary_at(cursor + chrono::Duration::milliseconds(gap_ms - 50));
+        assert_eq!(
+            before_tick.agent_state, "working",
+            "must remain working before tick {sec}s (gap={gap_ms}ms)"
+        );
+        assert_eq!(
+            before_tick.last_line.as_deref(),
+            Some("Generating · 0m01s"),
+            "last_line must stay Generating · 0m01s before tick {sec}s"
+        );
+
+        cursor += chrono::Duration::milliseconds(gap_ms);
+        let chunk = format!("\x1b[30;90H{sec}s");
+        session.record_output_at(chunk.into_bytes(), cursor);
+
+        let after_tick = session.summary_at(cursor + chrono::Duration::milliseconds(500));
+        assert_eq!(
+            after_tick.agent_state, "working",
+            "differential timer tick {sec}s must keep agent_state == working"
+        );
+        assert_eq!(
+            after_tick.last_line.as_deref(),
+            Some("Generating · 0m01s"),
+            "differential timer tick {sec}s must NOT overwrite last_line"
+        );
+    }
+
+    // Even 5s after the 20th tick, active_working_indicator is still fresh -> working!
+    let after_all_ticks = session.summary_at(cursor + chrono::Duration::seconds(5));
+    assert_eq!(after_all_ticks.agent_state, "working");
+    assert_eq!(
+        after_all_ticks.last_line.as_deref(),
+        Some("Generating · 0m01s")
+    );
+
+    // 3) Real completion output + 3.6s settle transitions cleanly to "done" with meaningful last_line.
+    let t_done = cursor + chrono::Duration::seconds(6);
+    session.record_output_at(b"\x1b[31;1HDone! All changes saved.\r\n> ".to_vec(), t_done);
+    assert_eq!(
+        session
+            .summary_at(t_done + chrono::Duration::seconds(1))
+            .agent_state,
+        "working"
+    );
+    let settled = session.summary_at(t_done + chrono::Duration::milliseconds(3600));
+    assert_eq!(settled.agent_state, "done");
+    assert_eq!(
+        settled.last_line.as_deref(),
+        Some("Done! All changes saved."),
+        "completed turn must expose meaningful last_line (not bare prompt or timer)"
+    );
+
+    // Stray timer tick while already "done" must NOT flicker back to "working" or overwrite last_line.
+    let t_stray_done = t_done + chrono::Duration::seconds(5);
+    session.record_output_at(b"\x1b[30;90H4s".to_vec(), t_stray_done);
+    let still_done = session.summary_at(t_stray_done + chrono::Duration::milliseconds(100));
+    assert_eq!(still_done.agent_state, "done");
+    assert_eq!(
+        still_done.last_line.as_deref(),
+        Some("Done! All changes saved.")
+    );
+
+    // 4) After acknowledge(), 20 isolated "4s" timer ticks (>32 visible bytes total) must stay "idle"!
+    session.acknowledge();
+    let mut t_idle = t_stray_done + chrono::Duration::seconds(1);
+    assert_eq!(session.summary_at(t_idle).agent_state, "idle");
+    for i in 0..20 {
+        t_idle += chrono::Duration::seconds(1);
+        session.record_output_at(b"\x1b[30;90H4s".to_vec(), t_idle);
+        let sum = session.summary_at(t_idle + chrono::Duration::milliseconds(200));
+        assert_eq!(
+            sum.agent_state, "idle",
+            "idle session must stay idle on isolated timer tick #{i}"
+        );
+        assert_eq!(
+            sum.last_line.as_deref(),
+            Some("Done! All changes saved."),
+            "isolated timer tick #{i} must not overwrite last_line"
+        );
+    }
+    assert_eq!(
+        session
+            .summary_at(t_idle + chrono::Duration::milliseconds(3600))
+            .agent_state,
+        "idle",
+        "20 isolated timer ticks after acknowledge() must NEVER re-trigger done"
+    );
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

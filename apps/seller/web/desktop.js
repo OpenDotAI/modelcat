@@ -5012,6 +5012,9 @@
   var sshHealthCheckInFlight = false;
   var sshDialogEditingId = null;
   var sshDialogAutoFilledName = "";
+  var sshConnectSeq = 0;
+  var sshConnectInFlight = false;
+  var sshSwitchToLocalInFlight = false;
   var SSH_HEALTH_POLL_MS = 5e3;
   var SSH_ONLINE_SETTLE_DELAY_MS = 500;
   var SSH_AUTO_RECONNECT_BACKOFF_MS = [2e3, 5e3, 1e4, 2e4, 3e4];
@@ -5033,7 +5036,7 @@
     resetAttemptsAfterBusy: false
   };
   function isNavigatorOnline() {
-    return navigator.onLine !== false;
+    return typeof navigator === "undefined" || navigator.onLine !== false;
   }
   function isNonRetryableSshError(error) {
     const normalized = (error || "").trim().toLowerCase();
@@ -5328,7 +5331,7 @@
           reconnectRetry.textContent = desktopState.sshBusy ? "正在重连…" : scheduled ? "立即重连" : "重新连接";
         }
         if (reconnectLocal) {
-          reconnectLocal.disabled = desktopState.sshBusy;
+          reconnectLocal.disabled = sshSwitchToLocalInFlight || desktopState.sshBusy && !sshConnectInFlight;
           reconnectLocal.textContent = "切回本机";
         }
       } else if (showSwitchError && desktopState.sshSwitchError) {
@@ -5575,6 +5578,35 @@
   }
   async function connectSshHost(id, opts = {}) {
     if (desktopState.sshBusy) return false;
+    if (!opts.fromDialog && !isNavigatorOnline()) {
+      if (desktopState.activeSshHost && desktopState.activeSshHost.host_id === id) {
+        desktopState.activeSshHost = {
+          ...desktopState.activeSshHost,
+          disconnected: true,
+          loadTimedOut: false,
+          error: "当前网络已断开，网络恢复后将自动重连"
+        };
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.hostId = id;
+        sshAutoReconnect.status = "waiting_online";
+        sshAutoReconnect.pendingOnVisible = false;
+        closeSshHostMenu();
+        cancelDocking();
+        stopSshHealthPoll();
+        render();
+        renderSshHostUi();
+      } else {
+        const targetHost = desktopState.sshHosts.find((h) => h.id === id);
+        desktopState.sshSwitchError = {
+          hostId: id,
+          hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
+          message: "当前网络已断开，请恢复网络后重试"
+        };
+        closeSshHostMenu();
+        renderSshHostUi();
+      }
+      return false;
+    }
     const isAuto = Boolean(opts.auto);
     if (isAuto) {
       clearSshAutoReconnectTimer();
@@ -5583,6 +5615,8 @@
     } else {
       cancelSshAutoReconnect();
     }
+    const mySeq = ++sshConnectSeq;
+    sshConnectInFlight = true;
     desktopState.sshBusy = true;
     desktopState.sshSwitchError = null;
     clearGuestLoadTimer();
@@ -5592,6 +5626,13 @@
     let scheduleAfterFailure = false;
     try {
       const res = await invoke("ssh_host_connect", { id });
+      if (mySeq !== sshConnectSeq) {
+        if (!desktopState.activeSshHost && !sshConnectInFlight) {
+          void invoke("ssh_host_disconnect").catch(() => {
+          });
+        }
+        return false;
+      }
       cancelSshAutoReconnect();
       desktopState.sshSwitchError = null;
       desktopState.activeSshHost = {
@@ -5637,6 +5678,9 @@
       void refreshSshHosts();
       return true;
     } catch (error) {
+      if (mySeq !== sshConnectSeq) {
+        return false;
+      }
       const msg = String(error || "无法建立 SSH 隧道");
       if (opts.fromDialog) {
         throw new Error(msg);
@@ -5667,33 +5711,47 @@
       }
       return false;
     } finally {
-      const resetAfterBusy = sshAutoReconnect.resetAttemptsAfterBusy;
-      sshAutoReconnect.resetAttemptsAfterBusy = false;
-      desktopState.sshBusy = false;
-      if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
-        cancelSshAutoReconnect();
-        startSshHealthPoll();
-      } else {
-        stopSshHealthPoll();
-        if (scheduleAfterFailure) {
-          scheduleSshAutoReconnect(
-            resetAfterBusy ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS } : void 0
-          );
+      if (mySeq === sshConnectSeq) {
+        sshConnectInFlight = false;
+        const resetAfterBusy = sshAutoReconnect.resetAttemptsAfterBusy;
+        sshAutoReconnect.resetAttemptsAfterBusy = false;
+        desktopState.sshBusy = false;
+        if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+          cancelSshAutoReconnect();
+          startSshHealthPoll();
+        } else {
+          stopSshHealthPoll();
+          if (scheduleAfterFailure) {
+            scheduleSshAutoReconnect(
+              resetAfterBusy ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS } : void 0
+            );
+          }
         }
+        renderSshHostUi();
       }
-      renderSshHostUi();
     }
   }
   async function switchToLocalHost() {
-    if (desktopState.sshBusy) return;
+    if (sshSwitchToLocalInFlight) return;
+    const preemptingConnect = sshConnectInFlight;
+    if (desktopState.sshBusy && !preemptingConnect) return;
+    if (preemptingConnect) {
+      sshConnectSeq += 1;
+      sshConnectInFlight = false;
+      sshAutoReconnect.resetAttemptsAfterBusy = false;
+    }
     cancelSshAutoReconnect();
     desktopState.sshSwitchError = null;
     closeSshHostMenu();
     stopSshHealthPoll();
     if (!desktopState.activeSshHost) {
+      if (preemptingConnect) {
+        desktopState.sshBusy = false;
+      }
       renderSshHostUi();
       return;
     }
+    sshSwitchToLocalInFlight = true;
     desktopState.sshBusy = true;
     clearGuestLoadTimer();
     stopSshHealthPoll();
@@ -5701,11 +5759,16 @@
     desktopState.guestOrigin = "";
     renderSshHostUi();
     try {
-      try {
-        const list = await invoke("ssh_host_disconnect");
-        desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
-        desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
-      } catch {
+      if (preemptingConnect) {
+        void invoke("ssh_host_disconnect").catch(() => {
+        });
+      } else {
+        try {
+          const list = await invoke("ssh_host_disconnect");
+          desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
+          desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
+        } catch {
+        }
       }
       desktopState.activeSshHost = null;
       cancelSshAutoReconnect();
@@ -5763,6 +5826,7 @@
         }
       }
     } finally {
+      sshSwitchToLocalInFlight = false;
       desktopState.sshBusy = false;
       if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
         startSshHealthPoll();
@@ -6620,10 +6684,10 @@
     }
   }
   async function loadHostUpdateStatus(force = false) {
-    if (!window.__TAURI__?.core?.invoke || hostUpdateChecking || hostUpdateApplying) return;
+    if (!window.__TAURI__?.core?.invoke || hostUpdateChecking || hostUpdateApplying) return false;
     if (!force && hostUpdateReport && !hostUpdateReport.error) {
       renderHostUpdateReport(hostUpdateReport);
-      return;
+      return true;
     }
     hostUpdateChecking = true;
     resetHostUpdateConfirm();
@@ -6657,6 +6721,7 @@
         applyBtn.disabled = hostUpdateApplying || !hostUpdateReport?.can_apply || Boolean(hostUpdateAppliedVersion);
       }
     }
+    return succeeded;
   }
   function isHostPassiveUpdateChecked() {
     return hostPassiveUpdateChecked;
@@ -6737,8 +6802,19 @@
         }
       } catch (error) {
         hostUpdateApplying = false;
+        const errText = String(error);
+        if (errText.includes("最新版本已变更为")) {
+          if (checkBtn) checkBtn.disabled = false;
+          resetHostUpdateConfirm();
+          const refreshed = await loadHostUpdateStatus(true);
+          if (refreshed && statusLine && hostUpdateReport?.update_available && !hostUpdateReport.error) {
+            statusLine.textContent = "已发现更新版本，请再次点击「立即更新」确认安装";
+            statusLine.dataset.tone = "warn";
+          }
+          return;
+        }
         if (statusLine) {
-          statusLine.textContent = "更新失败：" + String(error);
+          statusLine.textContent = "更新失败：" + errText;
           statusLine.dataset.tone = "error";
         }
         if (checkBtn) checkBtn.disabled = false;
