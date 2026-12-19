@@ -351,3 +351,177 @@ fn allocate_local_tunnel_port_prefers_deterministic_and_falls_back_when_occupied
         assert!(fallback > 0);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn same_host_reconnect_reuses_healthy_live_tunnel_with_rotated_token_and_keeps_origin_allowed() {
+    use std::io::Write;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local_port = listener.local_addr().unwrap().port();
+    let rotated_token = "rotated-control-token-after-restart";
+    let server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req = [0u8; 2048];
+            let n = stream.read(&mut req).unwrap_or(0);
+            let text = String::from_utf8_lossy(&req[..n]);
+            let first_line = text.lines().next().unwrap_or("");
+            let (status, body) = if first_line.contains("GET /healthz ") {
+                ("200 OK", r#"{"ok":true,"name":"channel-node"}"#)
+            } else if first_line.contains("GET /api/status ") {
+                let authed = text.lines().any(|line| {
+                    line.eq_ignore_ascii_case(&format!("authorization: Bearer {rotated_token}"))
+                });
+                if authed {
+                    ("200 OK", r#"{"ok":true}"#)
+                } else {
+                    ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                }
+            } else {
+                ("404 Not Found", r#"{"error":"not_found"}"#)
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            if first_line.contains("GET /api/status ") {
+                break;
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("modelcat-ssh-reuse-{}", uuid::Uuid::new_v4()));
+    let mgr = SshTunnelManager::new(dir.join(SSH_HOSTS_FILE));
+    let child = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id() as libc::pid_t;
+    mgr.install_test_tunnel(
+        "host-macmini",
+        "macmini",
+        local_port,
+        19701,
+        "old-pre-restart-token",
+        child,
+    );
+
+    let origin = format!("http://127.0.0.1:{local_port}");
+    assert!(mgr.is_origin_allowed(&origin));
+
+    let profile = SshHostProfile {
+        id: "host-macmini".into(),
+        name: "Mac mini".into(),
+        ssh_target: "macmini".into(),
+        ssh_port: None,
+        remote_port: Some(19701),
+        remote_token: None,
+        last_connected_at: None,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let reused = rt
+        .block_on(mgr.try_reuse_or_reap_same_host_tunnel(&profile, 19701, rotated_token, &http))
+        .expect("healthy live same-host tunnel should be reused in place");
+
+    assert_eq!(reused.origin, origin);
+    assert_eq!(reused.local_port, local_port);
+    assert_eq!(reused.token, rotated_token);
+    assert!(
+        mgr.is_origin_allowed(&origin),
+        "allowed_origin must remain enabled immediately on reconnect return"
+    );
+    let (ep_origin, ep_token, is_loopback) = mgr.active_endpoint().expect("active endpoint");
+    assert_eq!(ep_origin, origin);
+    assert_eq!(ep_token, rotated_token);
+    assert!(is_loopback);
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "reused tunnel child must remain alive"
+    );
+
+    mgr.disconnect_sync();
+    assert!(!mgr.is_origin_allowed(&origin));
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn same_host_reconnect_reaps_stale_live_tunnel_when_remote_port_changes_or_health_fails() {
+    let dir = std::env::temp_dir().join(format!("modelcat-ssh-reap-{}", uuid::Uuid::new_v4()));
+    let mgr = SshTunnelManager::new(dir.join(SSH_HOSTS_FILE));
+    let child = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id() as libc::pid_t;
+    // Bind and drop an unused port so healthz fails immediately (simulating stale forward).
+    let unused_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    mgr.install_test_tunnel(
+        "host-macmini",
+        "macmini",
+        unused_port,
+        19701,
+        "old-token",
+        child,
+    );
+
+    let profile = SshHostProfile {
+        id: "host-macmini".into(),
+        name: "Mac mini".into(),
+        ssh_target: "macmini".into(),
+        ssh_port: None,
+        remote_port: Some(19701),
+        remote_token: None,
+        last_connected_at: None,
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let reused = rt.block_on(mgr.try_reuse_or_reap_same_host_tunnel(
+        &profile,
+        19701,
+        "new-token",
+        &http,
+    ));
+    assert!(
+        reused.is_none(),
+        "unhealthy same-host tunnel must not be reused"
+    );
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "stale same-host tunnel child must be killed & reaped before reclaiming deterministic port"
+    );
+    assert!(
+        !mgr.is_origin_allowed(&format!("http://127.0.0.1:{unused_port}")),
+        "stale origin must be cleared after reaping"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

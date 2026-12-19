@@ -140,6 +140,139 @@ pub(super) fn desktop_appearance(
     result.map_err(|error| format!("无法访问主题偏好：{error}"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WebviewNavigationDecision {
+    Allow,
+    OpenExternal,
+    DenySilently,
+}
+
+pub(super) fn is_loopback_or_local_host(url: &tauri::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+            }
+        };
+    }
+    let domain = trimmed.trim_end_matches('.');
+    domain.eq_ignore_ascii_case("localhost")
+        || domain.to_ascii_lowercase().ends_with(".localhost")
+}
+
+pub(super) fn has_embedded_or_desktop_param(url: &tauri::Url) -> bool {
+    url.query_pairs().any(|(key, value)| {
+        (key.eq_ignore_ascii_case("embedded") || key.eq_ignore_ascii_case("desktop"))
+            && value == "1"
+    })
+}
+
+pub(super) fn has_token_param_or_fragment(url: &tauri::Url) -> bool {
+    if url
+        .query_pairs()
+        .any(|(key, _)| key.eq_ignore_ascii_case("token"))
+    {
+        return true;
+    }
+    if let Some(fragment) = url.fragment() {
+        for part in fragment.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            let key = part.split_once('=').map(|(k, _)| k).unwrap_or(part);
+            if key.eq_ignore_ascii_case("token") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn is_internal_workspace_url(url: &tauri::Url) -> bool {
+    has_embedded_or_desktop_param(url)
+        || (is_loopback_or_local_host(url) && has_token_param_or_fragment(url))
+}
+
+pub(super) fn is_oauth_preview_fixture_url(
+    url: &tauri::Url,
+    debug_assertions: bool,
+    oauth_preview_env: bool,
+) -> bool {
+    debug_assertions
+        && oauth_preview_env
+        && url.scheme() == "http"
+        && url.host_str() == Some("claude-oauth.fixture.invalid")
+        && url.path() == "/authorize"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+pub(super) fn should_open_url_externally_with_flags(
+    url: &tauri::Url,
+    debug_assertions: bool,
+    oauth_preview_env: bool,
+) -> bool {
+    if is_loopback_or_local_host(url) {
+        return false;
+    }
+    if has_embedded_or_desktop_param(url) || has_token_param_or_fragment(url) {
+        return false;
+    }
+    if url.scheme() == "https" {
+        return true;
+    }
+    is_oauth_preview_fixture_url(url, debug_assertions, oauth_preview_env)
+}
+
+pub(super) fn should_open_url_externally(url: &tauri::Url) -> bool {
+    should_open_url_externally_with_flags(
+        url,
+        cfg!(debug_assertions),
+        std::env::var_os("MODELCAT_OAUTH_PREVIEW").is_some(),
+    )
+}
+
+pub(super) fn classify_webview_navigation(
+    target: &tauri::Url,
+    is_allowed_origin: impl FnOnce(&str) -> bool,
+    legacy_vm_port: Option<u16>,
+) -> WebviewNavigationDecision {
+    if target.as_str() == "about:blank" {
+        return WebviewNavigationDecision::Allow;
+    }
+    if target.scheme() == "tauri" && target.host_str() == Some("localhost") {
+        return WebviewNavigationDecision::Allow;
+    }
+    let origin = target.origin().ascii_serialization();
+    if is_allowed_origin(&origin) {
+        return WebviewNavigationDecision::Allow;
+    }
+    let allowed_legacy_vm = legacy_vm_port.is_some_and(|port| {
+        target.scheme() == "http"
+            && target.host_str() == Some("127.0.0.1")
+            && target.port() == Some(port)
+    });
+    if allowed_legacy_vm {
+        return WebviewNavigationDecision::Allow;
+    }
+    if should_open_url_externally(target) {
+        WebviewNavigationDecision::OpenExternal
+    } else {
+        WebviewNavigationDecision::DenySilently
+    }
+}
+
 pub(super) fn validate_external_http_url(raw: &str) -> std::result::Result<tauri::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -154,6 +287,9 @@ pub(super) fn validate_external_http_url(raw: &str) -> std::result::Result<tauri
     }
     if parsed.host_str().is_none() {
         return Err("链接缺少有效主机名".into());
+    }
+    if is_internal_workspace_url(&parsed) {
+        return Err("安全策略禁止在外部浏览器打开内部工作区或含管理令牌的链接".into());
     }
     Ok(parsed)
 }
@@ -172,16 +308,16 @@ pub(super) fn host_open_external_url(
 }
 
 pub(super) fn open_login(url: &tauri::Url) {
-    if cfg!(debug_assertions)
-        && std::env::var_os("MODELCAT_OAUTH_PREVIEW").is_some()
-        && url.scheme() == "http"
-        && url.host_str() == Some("claude-oauth.fixture.invalid")
-        && url.path() == "/authorize"
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
-    {
+    // Defense-in-depth: never hand embedded/desktop workspace URLs or loopback
+    // tokenized URLs to the system browser, and never log raw tokens/fragments.
+    if is_internal_workspace_url(url) {
+        return;
+    }
+    if is_oauth_preview_fixture_url(
+        url,
+        cfg!(debug_assertions),
+        std::env::var_os("MODELCAT_OAUTH_PREVIEW").is_some(),
+    ) {
         let Some(root) = std::env::var_os("MODELCAT_VM_DEV_DATA") else {
             return;
         };

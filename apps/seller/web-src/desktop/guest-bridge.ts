@@ -67,6 +67,8 @@ import type { GuestMessage, HostCatRelayConfig, RuntimeHealth, WorkspaceArrivalT
 const LOCAL_GUEST_LOAD_TIMEOUT_MS = 10_000;
 const SSH_GUEST_LOAD_TIMEOUT_MS = 30_000;
 
+let guestLoadSeq = 0;
+
 export const visibilityState = {
     hostWindowVisible: !document.hidden,
     hostWindowFocused: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
@@ -80,6 +82,7 @@ export function clearGuestLoadTimer(): void {
 export function loadGuest(url: string, destination: string, fromLaunch = false, sshMode = false): void {
     if (!url || !guest) return;
     clearGuestLoadTimer();
+    guestLoadSeq += 1;
     const target = new URL(url);
     if (!target.pathname.endsWith('/')) target.pathname += '/';
     desktopState.guestOrigin = target.origin;
@@ -89,6 +92,9 @@ export function loadGuest(url: string, destination: string, fromLaunch = false, 
     target.searchParams.set('page', destination);
     target.searchParams.set('theme', resolveAppearanceTheme(desktopState.savedAppearance));
     if (fromLaunch) target.searchParams.set('launch', '1');
+    // Force a fresh document navigation even when reconnecting to the same deterministic origin/page
+    // so WebKit never treats same-query + #token as a fragment-only hashchange.
+    target.searchParams.set('r', String(guestLoadSeq));
     guest.src = target.href;
     if (!isLegacyVm() || sshMode) {
         const expectedOrigin = desktopState.guestOrigin;

@@ -5424,6 +5424,8 @@
           loadTimedOut: false,
           error: msg
         };
+        cancelDocking();
+        render();
       } else {
         const targetHost = desktopState.sshHosts.find((h) => h.id === id);
         desktopState.sshSwitchError = {
@@ -8000,6 +8002,7 @@
   // desktop/guest-bridge.ts
   var LOCAL_GUEST_LOAD_TIMEOUT_MS = 1e4;
   var SSH_GUEST_LOAD_TIMEOUT_MS = 3e4;
+  var guestLoadSeq = 0;
   var visibilityState = {
     hostWindowVisible: !document.hidden,
     hostWindowFocused: typeof document.hasFocus === "function" ? document.hasFocus() : true
@@ -8011,6 +8014,7 @@
   function loadGuest(url, destination, fromLaunch = false, sshMode = false) {
     if (!url || !guest) return;
     clearGuestLoadTimer();
+    guestLoadSeq += 1;
     const target = new URL(url);
     if (!target.pathname.endsWith("/")) target.pathname += "/";
     desktopState.guestOrigin = target.origin;
@@ -8020,6 +8024,7 @@
     target.searchParams.set("page", destination);
     target.searchParams.set("theme", resolveAppearanceTheme(desktopState.savedAppearance));
     if (fromLaunch) target.searchParams.set("launch", "1");
+    target.searchParams.set("r", String(guestLoadSeq));
     guest.src = target.href;
     if (!isLegacyVm() || sshMode) {
       const expectedOrigin = desktopState.guestOrigin;
