@@ -317,6 +317,7 @@ pub fn run() -> Result<()> {
         .invoke_handler(tauri::generate_handler![
             platform_ui::desktop_appearance,
             menu_bar::desktop_menu_bar,
+            menu_bar::desktop_update_menu_bar_status,
             hide_main_window,
             host_commands::host_target_get,
             host_commands::host_target_set,
@@ -434,41 +435,46 @@ pub fn run() -> Result<()> {
             Ok(menu)
         })
         .on_menu_event(|app, event| {
-            if event.id() == menu_bar::MENU_BAR_OPEN_ID {
+            let id = event.id().as_ref();
+            if id == menu_bar::MENU_BAR_OPEN_ID {
                 show_main_window(app);
                 return;
             }
-            if event.id() == menu_bar::MENU_BAR_QUIT_ID {
+            if id == menu_bar::MENU_BAR_QUIT_ID || id == "desktop-quit" {
                 handle_desktop_quit(app);
                 return;
             }
-            if event.id() == "desktop-close" {
+            if id == "desktop-close" {
                 handle_desktop_close(app);
                 return;
             }
-            if event.id() == "desktop-quit" {
-                handle_desktop_quit(app);
-                return;
-            }
-            if event.id() == "stop-workspace" {
+            if id == "stop-workspace" {
                 handle_stop_workspace(app);
                 return;
             }
-            let page = match event.id().as_ref() {
-                "desktop-settings" => "settings",
-                "workspace-tools" => {
+            let (page, section): (&str, Option<&str>) = match id {
+                "desktop-settings" | menu_bar::MENU_BAR_SETTINGS_ID => ("settings", None),
+                menu_bar::MENU_BAR_CHECK_UPDATES_ID => ("settings", Some("check-updates")),
+                menu_bar::MENU_BAR_TERMINAL_ID => ("terminal", None),
+                menu_bar::MENU_BAR_MODELS_ID => ("models", None),
+                menu_bar::MENU_BAR_EGRESS_ID => ("egress", None),
+                "workspace-tools" | menu_bar::MENU_BAR_LAUNCHER_ID => {
                     let local_host = app.state::<Arc<LocalHostState>>().inner();
                     if local_host.is_legacy_vm() {
-                        "tools"
+                        ("tools", None)
                     } else {
-                        "local"
+                        ("local", None)
                     }
                 }
                 _ => return,
             };
             if let Some(window) = app.get_webview_window("main") {
                 if window.url().is_ok_and(|url| url.scheme() == "tauri") {
-                    let _ = window.eval(format!("window.modelcatOpenPage?.('{page}')"));
+                    let js = match section {
+                        Some(sec) => format!("window.modelcatOpenPage?.('{page}', '{sec}')"),
+                        None => format!("window.modelcatOpenPage?.('{page}')"),
+                    };
+                    let _ = window.eval(js);
                 } else {
                     let url =
                         tauri::Url::parse(&format!("tauri://localhost/vm.html?page={page}"))

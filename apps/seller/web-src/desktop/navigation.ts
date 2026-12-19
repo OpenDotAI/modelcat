@@ -94,7 +94,7 @@ export function normalizeSettingsTab(raw: unknown): SettingsTab {
     if (clean === 'shortcuts' || clean === 'shortcut' || clean === 'keybindings' || clean === 'keyboard') {
         return 'shortcuts';
     }
-    if (clean === 'update' || clean === 'software-update') {
+    if (clean === 'update' || clean === 'updates' || clean === 'check-updates' || clean === 'software-update') {
         return 'update';
     }
     return 'cat';
@@ -119,7 +119,8 @@ export function syncSettingsOfflineBar(): void {
 
 export function openSettingsTab(tab: string, options: OpenSettingsTabOptions | HTMLElement | null = {}): SettingsTab {
     const opts: OpenSettingsTabOptions = options && !(options instanceof HTMLElement) ? options : {};
-    const nextTab = normalizeSettingsTab(tab);
+    const rawClean = String(tab || '').trim().toLowerCase();
+    const nextTab = normalizeSettingsTab(rawClean);
     if (nextTab !== activeSettingsTab) {
         disarmHostCatClearKey();
         cancelShortcutRecording(true);
@@ -145,7 +146,7 @@ export function openSettingsTab(tab: string, options: OpenSettingsTabOptions | H
         renderShortcutsSettings();
     }
     if (nextTab === 'update') {
-        void loadHostUpdateStatus(false);
+        void loadHostUpdateStatus(rawClean === 'check-updates');
     }
     if (!opts.preserveScroll && stage) {
         stage.scrollTop = 0;
@@ -219,8 +220,8 @@ export function focusSettingsSection(section: string): void {
             setTargetModeEditorOpen(true);
             const panel = byId('host-runtime-panel');
             panel?.scrollIntoView({ behavior, block: 'start' });
-        } else if (clean === 'update' || clean === 'software-update') {
-            void loadHostUpdateStatus(false);
+        } else if (clean === 'update' || clean === 'updates' || clean === 'check-updates' || clean === 'software-update') {
+            void loadHostUpdateStatus(clean === 'check-updates');
             if (stage) stage.scrollTop = 0;
         } else {
             if (stage) stage.scrollTop = 0;
@@ -370,10 +371,13 @@ export async function openPage(
         syncHostCatRelayPanel(true);
     }
     if (page === 'settings') {
-        openSettingsTab(options?.section || activeSettingsTab || 'cat', { preserveScroll: Boolean(options?.section) });
+        const requestedSection = options?.section || activeSettingsTab || 'cat';
+        openSettingsTab(requestedSection, { preserveScroll: Boolean(options?.section) });
         syncHostCatRelayPanel(true);
         syncHostWorkspaceConfigPanel(true);
-        void loadHostUpdateStatus(false);
+        if (String(requestedSection).trim().toLowerCase() !== 'check-updates') {
+            void loadHostUpdateStatus(false);
+        }
     }
     if (isLegacyVm() && (page === 'account' || previous === 'account')) window.modelcatUpdateAccount?.();
     if (page === 'settings' && options?.section) {

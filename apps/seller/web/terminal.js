@@ -9552,6 +9552,9 @@
       dismissBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         hideAttentionToast();
+        if (kind === "done") {
+          acknowledgeSession(session.id);
+        }
       });
       dom.attentionToastEl.replaceChildren(mainBtn, dismissBtn);
       dom.attentionToastEl.hidden = false;

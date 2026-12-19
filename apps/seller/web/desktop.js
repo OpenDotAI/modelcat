@@ -877,6 +877,97 @@
     }
   }
 
+  // desktop/menu-bar.ts
+  var generalTitle = byId("host-general-title");
+  var menuBarRow = byId("menu-bar-row");
+  var menuBarToggle = byId("keep-in-menu-bar");
+  var menuBarError = byId("menu-bar-error");
+  var menuBarSupported = false;
+  var menuBarEgressActive = false;
+  var lastSentMenuBarStatusKey = "";
+  var menuBarTerminalCounts = {
+    count: 0,
+    blockedCount: 0,
+    workingCount: 0,
+    doneCount: 0
+  };
+  function syncMenuBarStatus() {
+    if (!menuBarSupported || !window.__TAURI__?.core?.invoke) return;
+    const ssh = desktopState.activeSshHost;
+    const running = ssh ? !ssh.disconnected : Boolean(desktopState.running && !desktopState.bootFailed && !desktopState.stopping);
+    const sshHostName = ssh ? ssh.name : null;
+    const remoteLabel = !ssh && desktopState.targetMode === "remote_vps" ? desktopState.targetInfo?.remote_label?.trim() || "远程 VPS" : null;
+    const payload = {
+      running,
+      ssh_host_name: sshHostName,
+      remote_label: remoteLabel,
+      terminal_count: menuBarTerminalCounts.count,
+      terminal_blocked_count: menuBarTerminalCounts.blockedCount,
+      terminal_working_count: menuBarTerminalCounts.workingCount,
+      terminal_done_count: menuBarTerminalCounts.doneCount,
+      egress_active: menuBarEgressActive
+    };
+    const key = JSON.stringify(payload);
+    if (key === lastSentMenuBarStatusKey) return;
+    lastSentMenuBarStatusKey = key;
+    void invoke("desktop_update_menu_bar_status", { status: payload }).catch(() => {
+    });
+  }
+  function updateMenuBarTerminalCounts(opts) {
+    menuBarTerminalCounts.count = Math.max(0, Number(opts.count || 0) || 0);
+    menuBarTerminalCounts.blockedCount = Math.max(0, Number(opts.blockedCount || 0) || 0);
+    menuBarTerminalCounts.workingCount = Math.max(0, Number(opts.workingCount || 0) || 0);
+    menuBarTerminalCounts.doneCount = Math.max(0, Number(opts.doneCount || 0) || 0);
+    syncMenuBarStatus();
+  }
+  function setMenuBarEgressActive(active) {
+    const next = Boolean(active);
+    if (menuBarEgressActive === next) return;
+    menuBarEgressActive = next;
+    syncMenuBarStatus();
+  }
+  async function updateMenuBar(enabled) {
+    if (!menuBarToggle) return;
+    menuBarToggle.disabled = true;
+    if (menuBarError) menuBarError.hidden = true;
+    let supported = true;
+    try {
+      const pref = await invoke(
+        "desktop_menu_bar",
+        typeof enabled === "boolean" ? { enabled } : {}
+      );
+      supported = Boolean(pref.supported);
+      menuBarSupported = supported;
+      if (!supported) {
+        if (menuBarRow) menuBarRow.hidden = true;
+        if (generalTitle) generalTitle.textContent = "外观";
+        return;
+      }
+      desktopState.savedKeepInMenuBar = Boolean(pref.enabled);
+      if (menuBarRow) menuBarRow.hidden = false;
+      if (generalTitle) generalTitle.textContent = "外观与窗口";
+      lastSentMenuBarStatusKey = "";
+      syncMenuBarStatus();
+    } catch (failure) {
+      if (menuBarError) {
+        menuBarError.textContent = String(failure);
+        menuBarError.hidden = false;
+      }
+    } finally {
+      if (supported) {
+        menuBarToggle.checked = desktopState.savedKeepInMenuBar;
+        menuBarToggle.disabled = false;
+      }
+    }
+  }
+  function initMenuBar() {
+    if (menuBarToggle) {
+      menuBarToggle.onchange = () => {
+        void updateMenuBar(menuBarToggle.checked);
+      };
+    }
+  }
+
   // desktop/egress.ts
   var HOST_EGRESS_POLL_INTERVAL_MS = 3e4;
   var EGRESS_AUTO_CHECK_TTL_MS = 6e4;
@@ -1150,6 +1241,7 @@
     const telemetryAction = byId("host-egress-telemetry-action");
     if (!card || !badge) return;
     egressState.profile = profile || null;
+    setMenuBarEgressActive(Boolean(egressState.profile?.ok || egressState.proxyStatus?.proxy_url));
     const egressUrl = resolveHostCatEgressUrl();
     if (!profile) {
       if (panel) panel.dataset.mode = "idle";
@@ -1437,6 +1529,7 @@
   }
   function renderHostEgressProxyStatus(proxyStatus) {
     egressState.proxyStatus = proxyStatus || null;
+    setMenuBarEgressActive(Boolean(egressState.profile?.ok || egressState.proxyStatus?.proxy_url));
     const panel = byId("host-egress-panel");
     const urlEl = byId("host-egress-proxy-url");
     const copyBtn = byId("host-egress-proxy-copy");
@@ -1571,6 +1664,7 @@
     egressState.profile = null;
     egressState.regions = null;
     egressState.proxyStatus = null;
+    setMenuBarEgressActive(false);
     stopHostEgressPoll();
     resetHostEgressProxyOffline();
     resetHostEgressPrewarmCache();
@@ -5012,6 +5106,9 @@
   var sshHealthCheckInFlight = false;
   var sshDialogEditingId = null;
   var sshDialogAutoFilledName = "";
+  var sshConnectSeq = 0;
+  var sshConnectInFlight = false;
+  var sshSwitchToLocalInFlight = false;
   var SSH_HEALTH_POLL_MS = 5e3;
   var SSH_ONLINE_SETTLE_DELAY_MS = 500;
   var SSH_AUTO_RECONNECT_BACKOFF_MS = [2e3, 5e3, 1e4, 2e4, 3e4];
@@ -5033,7 +5130,7 @@
     resetAttemptsAfterBusy: false
   };
   function isNavigatorOnline() {
-    return navigator.onLine !== false;
+    return typeof navigator === "undefined" || navigator.onLine !== false;
   }
   function isNonRetryableSshError(error) {
     const normalized = (error || "").trim().toLowerCase();
@@ -5328,7 +5425,7 @@
           reconnectRetry.textContent = desktopState.sshBusy ? "正在重连…" : scheduled ? "立即重连" : "重新连接";
         }
         if (reconnectLocal) {
-          reconnectLocal.disabled = desktopState.sshBusy;
+          reconnectLocal.disabled = sshSwitchToLocalInFlight || desktopState.sshBusy && !sshConnectInFlight;
           reconnectLocal.textContent = "切回本机";
         }
       } else if (showSwitchError && desktopState.sshSwitchError) {
@@ -5346,6 +5443,7 @@
         }
       }
     }
+    syncMenuBarStatus();
   }
   function closeSshHostMenu(restoreFocus = false) {
     if (!desktopState.sshMenuOpen) return;
@@ -5575,6 +5673,35 @@
   }
   async function connectSshHost(id, opts = {}) {
     if (desktopState.sshBusy) return false;
+    if (!opts.fromDialog && !isNavigatorOnline()) {
+      if (desktopState.activeSshHost && desktopState.activeSshHost.host_id === id) {
+        desktopState.activeSshHost = {
+          ...desktopState.activeSshHost,
+          disconnected: true,
+          loadTimedOut: false,
+          error: "当前网络已断开，网络恢复后将自动重连"
+        };
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.hostId = id;
+        sshAutoReconnect.status = "waiting_online";
+        sshAutoReconnect.pendingOnVisible = false;
+        closeSshHostMenu();
+        cancelDocking();
+        stopSshHealthPoll();
+        render();
+        renderSshHostUi();
+      } else {
+        const targetHost = desktopState.sshHosts.find((h) => h.id === id);
+        desktopState.sshSwitchError = {
+          hostId: id,
+          hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
+          message: "当前网络已断开，请恢复网络后重试"
+        };
+        closeSshHostMenu();
+        renderSshHostUi();
+      }
+      return false;
+    }
     const isAuto = Boolean(opts.auto);
     if (isAuto) {
       clearSshAutoReconnectTimer();
@@ -5583,6 +5710,8 @@
     } else {
       cancelSshAutoReconnect();
     }
+    const mySeq = ++sshConnectSeq;
+    sshConnectInFlight = true;
     desktopState.sshBusy = true;
     desktopState.sshSwitchError = null;
     clearGuestLoadTimer();
@@ -5592,6 +5721,13 @@
     let scheduleAfterFailure = false;
     try {
       const res = await invoke("ssh_host_connect", { id });
+      if (mySeq !== sshConnectSeq) {
+        if (!desktopState.activeSshHost && !sshConnectInFlight) {
+          void invoke("ssh_host_disconnect").catch(() => {
+          });
+        }
+        return false;
+      }
       cancelSshAutoReconnect();
       desktopState.sshSwitchError = null;
       desktopState.activeSshHost = {
@@ -5612,6 +5748,7 @@
       guest?.removeAttribute("src");
       resetHostNodeCaches();
       navigation.setTerminalBadge?.({ count: 0, unread: false });
+      updateMenuBarTerminalCounts({ count: 0, blockedCount: 0, workingCount: 0, doneCount: 0 });
       const targetPage = SSH_GUEST_PAGES.has(getCurrentPage()) ? getCurrentPage() : "terminal";
       setCurrentPage(targetPage);
       desktopState.verified = true;
@@ -5637,6 +5774,9 @@
       void refreshSshHosts();
       return true;
     } catch (error) {
+      if (mySeq !== sshConnectSeq) {
+        return false;
+      }
       const msg = String(error || "无法建立 SSH 隧道");
       if (opts.fromDialog) {
         throw new Error(msg);
@@ -5667,33 +5807,47 @@
       }
       return false;
     } finally {
-      const resetAfterBusy = sshAutoReconnect.resetAttemptsAfterBusy;
-      sshAutoReconnect.resetAttemptsAfterBusy = false;
-      desktopState.sshBusy = false;
-      if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
-        cancelSshAutoReconnect();
-        startSshHealthPoll();
-      } else {
-        stopSshHealthPoll();
-        if (scheduleAfterFailure) {
-          scheduleSshAutoReconnect(
-            resetAfterBusy ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS } : void 0
-          );
+      if (mySeq === sshConnectSeq) {
+        sshConnectInFlight = false;
+        const resetAfterBusy = sshAutoReconnect.resetAttemptsAfterBusy;
+        sshAutoReconnect.resetAttemptsAfterBusy = false;
+        desktopState.sshBusy = false;
+        if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+          cancelSshAutoReconnect();
+          startSshHealthPoll();
+        } else {
+          stopSshHealthPoll();
+          if (scheduleAfterFailure) {
+            scheduleSshAutoReconnect(
+              resetAfterBusy ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS } : void 0
+            );
+          }
         }
+        renderSshHostUi();
       }
-      renderSshHostUi();
     }
   }
   async function switchToLocalHost() {
-    if (desktopState.sshBusy) return;
+    if (sshSwitchToLocalInFlight) return;
+    const preemptingConnect = sshConnectInFlight;
+    if (desktopState.sshBusy && !preemptingConnect) return;
+    if (preemptingConnect) {
+      sshConnectSeq += 1;
+      sshConnectInFlight = false;
+      sshAutoReconnect.resetAttemptsAfterBusy = false;
+    }
     cancelSshAutoReconnect();
     desktopState.sshSwitchError = null;
     closeSshHostMenu();
     stopSshHealthPoll();
     if (!desktopState.activeSshHost) {
+      if (preemptingConnect) {
+        desktopState.sshBusy = false;
+      }
       renderSshHostUi();
       return;
     }
+    sshSwitchToLocalInFlight = true;
     desktopState.sshBusy = true;
     clearGuestLoadTimer();
     stopSshHealthPoll();
@@ -5701,11 +5855,16 @@
     desktopState.guestOrigin = "";
     renderSshHostUi();
     try {
-      try {
-        const list = await invoke("ssh_host_disconnect");
-        desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
-        desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
-      } catch {
+      if (preemptingConnect) {
+        void invoke("ssh_host_disconnect").catch(() => {
+        });
+      } else {
+        try {
+          const list = await invoke("ssh_host_disconnect");
+          desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
+          desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
+        } catch {
+        }
       }
       desktopState.activeSshHost = null;
       cancelSshAutoReconnect();
@@ -5716,6 +5875,7 @@
       guest?.removeAttribute("src");
       resetHostNodeCaches();
       navigation.setTerminalBadge?.({ count: 0, unread: false });
+      updateMenuBarTerminalCounts({ count: 0, blockedCount: 0, workingCount: 0, doneCount: 0 });
       if (desktopState.targetMode === "local_host") {
         try {
           const started = await invoke("host_start_local");
@@ -5763,6 +5923,7 @@
         }
       }
     } finally {
+      sshSwitchToLocalInFlight = false;
       desktopState.sshBusy = false;
       if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
         startSshHealthPoll();
@@ -6620,10 +6781,10 @@
     }
   }
   async function loadHostUpdateStatus(force = false) {
-    if (!window.__TAURI__?.core?.invoke || hostUpdateChecking || hostUpdateApplying) return;
+    if (!window.__TAURI__?.core?.invoke || hostUpdateChecking || hostUpdateApplying) return false;
     if (!force && hostUpdateReport && !hostUpdateReport.error) {
       renderHostUpdateReport(hostUpdateReport);
-      return;
+      return true;
     }
     hostUpdateChecking = true;
     resetHostUpdateConfirm();
@@ -6657,6 +6818,7 @@
         applyBtn.disabled = hostUpdateApplying || !hostUpdateReport?.can_apply || Boolean(hostUpdateAppliedVersion);
       }
     }
+    return succeeded;
   }
   function isHostPassiveUpdateChecked() {
     return hostPassiveUpdateChecked;
@@ -6737,8 +6899,19 @@
         }
       } catch (error) {
         hostUpdateApplying = false;
+        const errText = String(error);
+        if (errText.includes("最新版本已变更为")) {
+          if (checkBtn) checkBtn.disabled = false;
+          resetHostUpdateConfirm();
+          const refreshed = await loadHostUpdateStatus(true);
+          if (refreshed && statusLine && hostUpdateReport?.update_available && !hostUpdateReport.error) {
+            statusLine.textContent = "已发现更新版本，请再次点击「立即更新」确认安装";
+            statusLine.dataset.tone = "warn";
+          }
+          return;
+        }
         if (statusLine) {
-          statusLine.textContent = "更新失败：" + String(error);
+          statusLine.textContent = "更新失败：" + errText;
           statusLine.dataset.tone = "error";
         }
         if (checkBtn) checkBtn.disabled = false;
@@ -6801,7 +6974,7 @@
     if (clean === "shortcuts" || clean === "shortcut" || clean === "keybindings" || clean === "keyboard") {
       return "shortcuts";
     }
-    if (clean === "update" || clean === "software-update") {
+    if (clean === "update" || clean === "updates" || clean === "check-updates" || clean === "software-update") {
       return "update";
     }
     return "cat";
@@ -6824,7 +6997,8 @@
   }
   function openSettingsTab(tab, options = {}) {
     const opts = options && !(options instanceof HTMLElement) ? options : {};
-    const nextTab = normalizeSettingsTab(tab);
+    const rawClean = String(tab || "").trim().toLowerCase();
+    const nextTab = normalizeSettingsTab(rawClean);
     if (nextTab !== activeSettingsTab) {
       disarmHostCatClearKey();
       cancelShortcutRecording(true);
@@ -6850,7 +7024,7 @@
       renderShortcutsSettings();
     }
     if (nextTab === "update") {
-      void loadHostUpdateStatus(false);
+      void loadHostUpdateStatus(rawClean === "check-updates");
     }
     if (!opts.preserveScroll && stage) {
       stage.scrollTop = 0;
@@ -6917,8 +7091,8 @@
         setTargetModeEditorOpen(true);
         const panel = byId("host-runtime-panel");
         panel?.scrollIntoView({ behavior, block: "start" });
-      } else if (clean === "update" || clean === "software-update") {
-        void loadHostUpdateStatus(false);
+      } else if (clean === "update" || clean === "updates" || clean === "check-updates" || clean === "software-update") {
+        void loadHostUpdateStatus(clean === "check-updates");
         if (stage) stage.scrollTop = 0;
       } else {
         if (stage) stage.scrollTop = 0;
@@ -7059,10 +7233,13 @@
       syncHostCatRelayPanel(true);
     }
     if (page === "settings") {
-      openSettingsTab(options?.section || activeSettingsTab || "cat", { preserveScroll: Boolean(options?.section) });
+      const requestedSection = options?.section || activeSettingsTab || "cat";
+      openSettingsTab(requestedSection, { preserveScroll: Boolean(options?.section) });
       syncHostCatRelayPanel(true);
       syncHostWorkspaceConfigPanel(true);
-      void loadHostUpdateStatus(false);
+      if (String(requestedSection).trim().toLowerCase() !== "check-updates") {
+        void loadHostUpdateStatus(false);
+      }
     }
     if (isLegacyVm() && (page === "account" || previous === "account")) window.modelcatUpdateAccount?.();
     if (page === "settings" && options?.section) {
@@ -7488,6 +7665,7 @@
     if (stageMain) stageMain.hidden = showGuest;
     document.body.dataset.entry = !desktopState.ready ? "loading" : signIn ? "login" : desktopState.verified ? "workspace" : "settings";
     renderNavigation();
+    syncMenuBarStatus();
     const bootLoader = byId("boot-loader");
     const bootText = byId("boot-loader-text");
     if (bootLoader) {
@@ -8625,13 +8803,17 @@
         shortcutsState.terminalFontSize = clampTerminalFontSize(message.fontSize);
         saveTerminalFontSize(shortcutsState.terminalFontSize);
       } else if (desktopState.guestReady && message?.type === "terminal-badge") {
-        navigation.setTerminalBadge?.({
+        const counts = {
           count: Number(message.count || 0),
-          unread: Boolean(message.unread),
           blockedCount: Number(message.blockedCount || 0),
           doneCount: Number(message.doneCount || 0),
           workingCount: Number(message.workingCount || 0)
+        };
+        navigation.setTerminalBadge?.({
+          ...counts,
+          unread: Boolean(message.unread)
         });
+        updateMenuBarTerminalCounts(counts);
       } else if (desktopState.guestReady && message?.type === "open-external-url" && typeof message.url === "string") {
         const trimmedUrl = message.url.trim();
         if (/^https?:\/\//i.test(trimmedUrl)) {
@@ -8798,50 +8980,6 @@
         if (target instanceof HTMLInputElement) {
           void updateAppearance(target.value);
         }
-      };
-    }
-  }
-
-  // desktop/menu-bar.ts
-  var generalTitle = byId("host-general-title");
-  var menuBarRow = byId("menu-bar-row");
-  var menuBarToggle = byId("keep-in-menu-bar");
-  var menuBarError = byId("menu-bar-error");
-  async function updateMenuBar(enabled) {
-    if (!menuBarToggle) return;
-    menuBarToggle.disabled = true;
-    if (menuBarError) menuBarError.hidden = true;
-    let supported = true;
-    try {
-      const pref = await invoke(
-        "desktop_menu_bar",
-        typeof enabled === "boolean" ? { enabled } : {}
-      );
-      supported = Boolean(pref.supported);
-      if (!supported) {
-        if (menuBarRow) menuBarRow.hidden = true;
-        if (generalTitle) generalTitle.textContent = "外观";
-        return;
-      }
-      desktopState.savedKeepInMenuBar = Boolean(pref.enabled);
-      if (menuBarRow) menuBarRow.hidden = false;
-      if (generalTitle) generalTitle.textContent = "外观与窗口";
-    } catch (failure) {
-      if (menuBarError) {
-        menuBarError.textContent = String(failure);
-        menuBarError.hidden = false;
-      }
-    } finally {
-      if (supported) {
-        menuBarToggle.checked = desktopState.savedKeepInMenuBar;
-        menuBarToggle.disabled = false;
-      }
-    }
-  }
-  function initMenuBar() {
-    if (menuBarToggle) {
-      menuBarToggle.onchange = () => {
-        void updateMenuBar(menuBarToggle.checked);
       };
     }
   }

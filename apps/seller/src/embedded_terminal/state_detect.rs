@@ -283,6 +283,81 @@ fn is_duration_token(tok: &str) -> bool {
     has_seconds || segments >= 2
 }
 
+fn is_single_unit_duration(tok: &str) -> bool {
+    if is_duration_token(tok) {
+        return true;
+    }
+    // Also match bare minute/hour differential ticks like `2m` or `1h`.
+    if tok.len() >= 2 && tok.is_ascii() {
+        let (num, unit) = tok.split_at(tok.len() - 1);
+        if matches!(unit, "m" | "h")
+            && !num.is_empty()
+            && num.len() <= 4
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_standalone_spinner_glyph(ch: char) -> bool {
+    is_braille_or_wheel_spinner(ch) || matches!(ch, '✶' | '✳' | '✢' | '✽' | '✻')
+}
+
+/// Detect short TUI differential repaint fragments that only update a live elapsed timer
+/// or spinner cell (e.g. `4s`, `04s`, `12s`, `1.2s`, `1m04s`, `2m`, `1h02m03s`, `00:12`,
+/// `01:02:03`, `· 4s`, `⠋`), while rejecting real prose, bare numbers (`42`), prompts,
+/// and full status lines (`Generating · 4s`).
+pub fn is_differential_timer_tick_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 16 {
+        return false;
+    }
+    // Single spinner glyph alone (e.g. `⠋`, `⠙`, `◐`, `✳`).
+    let mut chars = trimmed.chars();
+    if let (Some(first), None) = (chars.next(), chars.next()) {
+        if is_standalone_spinner_glyph(first) {
+            return true;
+        }
+    }
+    let inner = trimmed
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '·' | '•' | '(' | ')' | '[' | ']'))
+        .trim_start_matches(|c: char| {
+            is_standalone_spinner_glyph(c) || c.is_whitespace() || matches!(c, '·' | '•')
+        })
+        .trim();
+    if inner.is_empty() {
+        return false;
+    }
+    let lower = inner.to_ascii_lowercase();
+    if is_single_unit_duration(&lower) {
+        return true;
+    }
+    // Support spaced multi-unit durations like `1m 04s` or `1h 02m 03s` (2–3 strictly decreasing units).
+    let parts: Vec<&str> = lower.split_whitespace().collect();
+    if parts.len() == 2 || parts.len() == 3 {
+        let mut last_rank = 0u8;
+        for part in &parts {
+            if !is_single_unit_duration(part) || part.contains(':') {
+                return false;
+            }
+            let rank = match part.as_bytes().last() {
+                Some(b'h') => 1,
+                Some(b'm') => 2,
+                Some(b's') => 3,
+                _ => return false,
+            };
+            if rank <= last_rank {
+                return false;
+            }
+            last_rank = rank;
+        }
+        return true;
+    }
+    false
+}
+
 fn has_elapsed_timer(lower: &str) -> bool {
     lower
         .split(|c: char| {
