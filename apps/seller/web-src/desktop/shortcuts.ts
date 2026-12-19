@@ -317,6 +317,9 @@ export function renderShortcutsSettings(): void {
 let closeShortcutSeq = 0;
 let pendingCloseShortcutId = 0;
 let pendingCloseShortcutTimer = 0;
+let lastHostCloseHandledAt = -Infinity;
+const HOST_CLOSE_SHORTCUT_DEDUP_MS = 150;
+const GUEST_CLOSE_SHORTCUT_TIMEOUT_MS = 600;
 
 export function clearPendingCloseShortcut(): void {
     if (pendingCloseShortcutTimer) {
@@ -328,6 +331,7 @@ export function clearPendingCloseShortcut(): void {
 
 export function invokeHideMainWindow(): void {
     clearPendingCloseShortcut();
+    lastHostCloseHandledAt = performance.now();
     void invoke<void>('hide_main_window').catch(() => {});
 }
 
@@ -502,7 +506,15 @@ export function initShortcuts(): void {
             setShortcutFeedback('⌘W 为内置关闭窗格快捷键，无法绑定', 'error');
             return;
         }
+        if (pendingCloseShortcutId !== 0) {
+            return;
+        }
+        const now = performance.now();
+        if (now - lastHostCloseHandledAt < HOST_CLOSE_SHORTCUT_DEDUP_MS) {
+            return;
+        }
         if (closeTopOpenHostDialog()) {
+            lastHostCloseHandledAt = now;
             return;
         }
         if (
@@ -512,13 +524,14 @@ export function initShortcuts(): void {
             && desktopState.guestOrigin
         ) {
             clearPendingCloseShortcut();
+            lastHostCloseHandledAt = now;
             const requestId = ++closeShortcutSeq;
             pendingCloseShortcutId = requestId;
             pendingCloseShortcutTimer = window.setTimeout(() => {
                 if (pendingCloseShortcutId === requestId) {
                     invokeHideMainWindow();
                 }
-            }, 250);
+            }, GUEST_CLOSE_SHORTCUT_TIMEOUT_MS);
             sendToGuest({ type: 'shortcut-close-terminal', requestId });
             return;
         }
@@ -534,6 +547,22 @@ export function initShortcuts(): void {
     });
 
     document.addEventListener('keydown', event => {
+        if (
+            !event.defaultPrevented
+            && isMacHost
+            && event.metaKey
+            && !event.ctrlKey
+            && !event.altKey
+            && !event.shiftKey
+            && (event.code === 'KeyW' || event.key.toLowerCase() === 'w')
+        ) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) {
+                window.modelcatHandleCloseShortcut?.();
+            }
+            return;
+        }
         if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
         if (shortcutsState.recordingAction) return;
         if (event.key === 'Escape' && desktopState.sshMenuOpen) {

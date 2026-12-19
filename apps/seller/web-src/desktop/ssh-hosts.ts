@@ -261,6 +261,12 @@ export function startSshHealthPoll(): void {
     }, SSH_HEALTH_POLL_MS);
 }
 
+function normalizeWebAssetsEtag(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    return trimmed ? trimmed : null;
+}
+
 export function applySshHostsList(res: SshHostsListResponse | null | undefined): void {
     if (!res) return;
     desktopState.sshHosts = Array.isArray(res.hosts) ? res.hosts : [];
@@ -285,6 +291,36 @@ export function applySshHostsList(res: SshHostsListResponse | null | undefined):
                 scheduleSshAutoReconnect();
             }
             render();
+        } else if (!desktopState.activeSshHost.disconnected) {
+            const prevEtag = normalizeWebAssetsEtag(desktopState.activeSshHost.web_assets_etag);
+            const nextEtag = normalizeWebAssetsEtag(res.web_assets_etag);
+            if (!prevEtag && nextEtag) {
+                desktopState.activeSshHost = {
+                    ...desktopState.activeSshHost,
+                    web_assets_etag: nextEtag,
+                };
+            } else if (prevEtag && nextEtag && prevEtag !== nextEtag) {
+                desktopState.activeSshHost = {
+                    ...desktopState.activeSshHost,
+                    web_assets_etag: nextEtag,
+                    loadTimedOut: false,
+                    error: '',
+                };
+                clearGuestLoadTimer();
+                desktopState.guestReady = false;
+                desktopState.guestOrigin = '';
+                if (usesGuest(getCurrentPage())) {
+                    render();
+                    loadGuest(
+                        buildSshGuestUrl(desktopState.activeSshHost),
+                        getCurrentPage(),
+                        false,
+                        true
+                    );
+                } else if (guest) {
+                    guest.src = 'about:blank';
+                }
+            }
         }
     }
     renderSshHostUi();
@@ -310,7 +346,7 @@ export async function pollSshTunnelHealthOnce(): Promise<void> {
     }
     sshHealthCheckInFlight = true;
     try {
-        const res = await invoke<SshHostsListResponse>('ssh_hosts_list');
+        const res = await invoke<SshHostsListResponse>('ssh_hosts_list', { probeAssets: true });
         applySshHostsList(res);
     } catch {
         // Ignore transient IPC error while polling.
@@ -692,6 +728,7 @@ export async function connectSshHost(
             token: res.token,
             remote_port: res.remote_port,
             local_port: res.local_port,
+            web_assets_etag: normalizeWebAssetsEtag(res.web_assets_etag),
             disconnected: false,
             loadTimedOut: false,
             error: '',

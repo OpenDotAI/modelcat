@@ -15,13 +15,70 @@ use platform_ui::{
     WebviewNavigationDecision,
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, MenuItemKind, Submenu};
 use tauri::window::Color;
 use tauri::{Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder};
 
 static VM_MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+static DESKTOP_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn modelcat_cancel_pending_fullscreen_hide();
+    fn modelcat_exit_fullscreen_then_notify(
+        ns_window_ptr: *mut std::ffi::c_void,
+        gen: u64,
+        on_complete: extern "C" fn(u64),
+    ) -> bool;
+}
+
+#[derive(Default)]
+pub(self) struct PendingFullscreenHide {
+    next_gen: AtomicU64,
+    pending_gen: Mutex<Option<u64>>,
+}
+
+impl PendingFullscreenHide {
+    pub(self) fn begin_or_reuse(&self) -> (u64, bool) {
+        let mut guard = self.pending_gen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = *guard {
+            return (existing, false);
+        }
+        let gen = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        *guard = Some(gen);
+        (gen, true)
+    }
+
+    pub(self) fn is_pending(&self) -> bool {
+        self.pending_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub(self) fn cancel(&self) -> bool {
+        let mut guard = self.pending_gen.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take().is_some()
+    }
+
+    pub(self) fn complete_if_matches(&self, gen: u64) -> bool {
+        let mut guard = self.pending_gen.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(gen) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub(self) fn is_tauri_shell_url(url: &tauri::Url) -> bool {
+    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
+}
 
 struct MainWindowVisibility {
     visible_tx: tokio::sync::watch::Sender<bool>,
@@ -86,29 +143,23 @@ fn emit_main_window_visibility(app: &tauri::AppHandle, visible: bool, focused: b
     }
 }
 
-fn hide_or_close_main_window(app: &tauri::AppHandle) {
+fn finish_hide_main_window(app: &tauri::AppHandle) {
     let keep_in_menu_bar = app
         .state::<Arc<menu_bar::MenuBarState>>()
         .keep_in_menu_bar();
     match menu_bar::close_action(keep_in_menu_bar, cfg!(target_os = "macos")) {
         menu_bar::CloseAction::HideAccessory => {
-            let app_handle = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                emit_main_window_visibility(&app_handle, false, false);
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.hide();
-                }
-                menu_bar::enter_background(&app_handle);
-            });
+            emit_main_window_visibility(app, false, false);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.hide();
+            }
+            menu_bar::enter_background(app);
         }
         menu_bar::CloseAction::HideKeepDock => {
-            let app_handle = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                emit_main_window_visibility(&app_handle, false, false);
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let _ = window.hide();
-                }
-            });
+            emit_main_window_visibility(app, false, false);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.hide();
+            }
         }
         menu_bar::CloseAction::Quit => {
             handle_desktop_quit(app);
@@ -116,23 +167,94 @@ fn hide_or_close_main_window(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(target_os = "macos")]
+extern "C" fn on_fullscreen_exit_complete(gen: u64) {
+    if let Some(app) = DESKTOP_APP_HANDLE.get() {
+        let pending = app.state::<Arc<PendingFullscreenHide>>();
+        if !pending.complete_if_matches(gen) {
+            return;
+        }
+        if app.state::<Arc<LocalHostState>>().is_exiting() {
+            return;
+        }
+        finish_hide_main_window(app);
+    }
+}
+
+fn hide_or_close_main_window(app: &tauri::AppHandle) {
+    let keep_in_menu_bar = app
+        .state::<Arc<menu_bar::MenuBarState>>()
+        .keep_in_menu_bar();
+    if matches!(
+        menu_bar::close_action(keep_in_menu_bar, cfg!(target_os = "macos")),
+        menu_bar::CloseAction::Quit
+    ) {
+        handle_desktop_quit(app);
+        return;
+    }
+
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if app_handle.state::<Arc<LocalHostState>>().is_exiting() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = DESKTOP_APP_HANDLE.set(app_handle.clone());
+            let pending = app_handle.state::<Arc<PendingFullscreenHide>>();
+            if pending.is_pending() {
+                // Fullscreen exit animation is already in flight; let its completion
+                // notification or fallback timer perform the hide without cancelling it
+                // mid-transition (AppKit clears NSWindowStyleMaskFullScreen before the
+                // Space transition finishes).
+                return;
+            }
+            if let Some(window) = app_handle.get_webview_window("main") {
+                if window.is_fullscreen().unwrap_or(false) {
+                    let (gen, started) = pending.begin_or_reuse();
+                    if !started {
+                        return;
+                    }
+                    let handed_off = window.ns_window().ok().is_some_and(|ptr| unsafe {
+                        modelcat_exit_fullscreen_then_notify(
+                            ptr,
+                            gen,
+                            on_fullscreen_exit_complete,
+                        )
+                    });
+                    if handed_off {
+                        return;
+                    }
+                    let _ = pending.complete_if_matches(gen);
+                } else {
+                    unsafe { modelcat_cancel_pending_fullscreen_hide() };
+                }
+            }
+        }
+        finish_hide_main_window(&app_handle);
+    });
+}
+
 fn handle_desktop_close(app: &tauri::AppHandle) {
-    for (label, window) in app.webview_windows() {
-        if label != "main" && window.is_focused().unwrap_or(false) {
-            let _ = window.close();
-            return;
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        for (label, window) in app_handle.webview_windows() {
+            if label != "main" && window.is_focused().unwrap_or(false) {
+                let _ = window.close();
+                return;
+            }
         }
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        if !window.is_visible().unwrap_or(false) {
-            return;
+        if let Some(window) = app_handle.get_webview_window("main") {
+            if !window.is_visible().unwrap_or(false) {
+                return;
+            }
+            if window.url().is_ok_and(|url| is_tauri_shell_url(&url)) {
+                let _ = window.eval("window.modelcatHandleCloseShortcut?.()");
+            } else {
+                hide_or_close_main_window(&app_handle);
+            }
         }
-        if window.url().is_ok_and(|url| url.scheme() == "tauri") {
-            let _ = window.eval("window.modelcatHandleCloseShortcut?.()");
-        } else {
-            hide_or_close_main_window(app);
-        }
-    }
+    });
 }
 
 #[tauri::command]
@@ -148,10 +270,10 @@ fn is_predefined_close_window(kind: &MenuItemKind<tauri::Wry>) -> bool {
     matches!(
         kind,
         MenuItemKind::Predefined(item)
-            if item
-                .text()
-                .ok()
-                .is_some_and(|text| text.replace('&', "").to_ascii_lowercase().contains("close"))
+            if item.text().ok().is_some_and(|text| {
+                let lower = text.replace('&', "").to_ascii_lowercase();
+                lower.contains("close") || lower.contains("关闭")
+            })
     )
 }
 
@@ -171,6 +293,11 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
         if app_handle.state::<Arc<LocalHostState>>().is_exiting() {
             return;
         }
+        app_handle.state::<Arc<PendingFullscreenHide>>().cancel();
+        #[cfg(target_os = "macos")]
+        unsafe {
+            modelcat_cancel_pending_fullscreen_hide();
+        }
         menu_bar::restore_foreground(&app_handle);
         if let Some(window) = app_handle.get_webview_window("main") {
             let _ = window.unminimize();
@@ -184,6 +311,11 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
 fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        app_handle.state::<Arc<PendingFullscreenHide>>().cancel();
+        #[cfg(target_os = "macos")]
+        unsafe {
+            modelcat_cancel_pending_fullscreen_hide();
+        }
         emit_main_window_visibility(&app_handle, false, false);
         for (label, window) in app_handle.webview_windows() {
             let _ = window.hide();
@@ -305,6 +437,7 @@ pub fn run() -> Result<()> {
     let updater = Arc::new(channel_node::updater::UpdaterState::new());
     let window_visibility = Arc::new(MainWindowVisibility::default());
     let menu_bar_state = Arc::new(menu_bar::MenuBarState::default());
+    let pending_fullscreen_hide = Arc::new(PendingFullscreenHide::default());
     let result = tauri::Builder::default()
         .manage(state)
         .manage(local_host)
@@ -312,6 +445,7 @@ pub fn run() -> Result<()> {
         .manage(updater)
         .manage(window_visibility)
         .manage(menu_bar_state)
+        .manage(pending_fullscreen_hide)
         .manage(crate::codex_login::CodexLogin::default())
         .manage(crate::codex_login::AuthorizationWindows::default())
         .invoke_handler(tauri::generate_handler![
@@ -467,7 +601,7 @@ pub fn run() -> Result<()> {
                 _ => return,
             };
             if let Some(window) = app.get_webview_window("main") {
-                if window.url().is_ok_and(|url| url.scheme() == "tauri") {
+                if window.url().is_ok_and(|url| is_tauri_shell_url(&url)) {
                     let _ = window.eval(format!("window.modelcatOpenPage?.('{page}')"));
                 } else {
                     let url =
@@ -554,7 +688,10 @@ pub fn run() -> Result<()> {
                 let _ = window.set_background_color(Some(canvas_color(theme)));
             }
             #[cfg(target_os = "macos")]
-            install_quit_shortcut(app.handle());
+            {
+                let _ = DESKTOP_APP_HANDLE.set(app.handle().clone());
+                install_quit_shortcut(app.handle());
+            }
             if matches!(initial_mode, TargetMode::LegacyVm) {
                 ensure_vm_monitor_started(app.handle());
             }

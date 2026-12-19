@@ -370,6 +370,39 @@ function isPreviewablePathCandidate(rawToken: string, textBefore: string): strin
     return null;
 }
 
+export function decodeLocalFileUri(rawUri: string): string | null {
+    const trimmed = String(rawUri || '').trim();
+    if (!/^file:\/\//i.test(trimmed)) return null;
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return null;
+    }
+    if (parsed.protocol !== 'file:') return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== '' && host !== 'localhost') return null;
+    if (!parsed.pathname || !parsed.pathname.startsWith('/')) return null;
+
+    let decoded: string;
+    try {
+        decoded = decodeURIComponent(parsed.pathname);
+    } catch {
+        return null;
+    }
+    if (!decoded || decoded.includes('\0') || !decoded.startsWith('/')) {
+        return null;
+    }
+    const locMatch = decoded.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
+    if (locMatch && locMatch[1]) {
+        decoded = locMatch[1];
+    }
+    const normalized = normalizePosixPath(decoded);
+    if (!normalized || normalized === '/') return null;
+    return normalized;
+}
+
 export function detectTerminalFilePaths(lineText: string): DetectedPathMatch[] {
     if (!lineText) return [];
     const scanText = lineText.length > MAX_PATH_SCAN_LINE_LEN
@@ -382,7 +415,20 @@ export function detectTerminalFilePaths(lineText: string): DetectedPathMatch[] {
     let cm: RegExpExecArray | null;
     while ((cm = chunkRe.exec(scanText)) !== null) {
         const rawToken = cm[0];
-        if (!rawToken || rawToken.includes('://') || !rawToken.includes('.')) continue;
+        if (!rawToken) continue;
+        if (/^file:\/\//i.test(rawToken)) {
+            const stripped = rawToken.replace(/[.,;:!?)\]}'"`>]+$/g, '');
+            const decoded = decodeLocalFileUri(stripped);
+            if (decoded) {
+                matches.push({
+                    index: cm.index,
+                    length: stripped.length,
+                    path: decoded,
+                });
+            }
+            continue;
+        }
+        if (rawToken.includes('://') || !rawToken.includes('.')) continue;
 
         let startOffset = 0;
         const eqIdx = rawToken.lastIndexOf('=');
@@ -542,6 +588,161 @@ function mapStringIndexToBufferPos(
     return [lineIdx, col];
 }
 
+interface XtermCoreOscCell {
+    hasExtendedAttrs?(): boolean;
+    extended?: { urlId?: number };
+    getChars?(): string;
+    getWidth?(): number;
+}
+
+interface XtermCoreOscLine {
+    readonly length?: number;
+    getTrimmedLength?(): number;
+    loadCell?(x: number, cell: XtermCoreOscCell): void;
+}
+
+interface XtermCoreOscAccess {
+    _bufferService?: {
+        buffer?: {
+            lines?: { get?(index: number): XtermCoreOscLine | undefined };
+        };
+    };
+    _oscLinkService?: {
+        getLinkData?(linkId: number): { uri?: string } | undefined;
+    };
+}
+
+interface Osc8LinkSpan {
+    startLine: number;
+    startCol: number;
+    endLine: number;
+    endCol: number;
+    urlId: number;
+    uri: string;
+}
+
+function compareBufferPos(lineA: number, colA: number, lineB: number, colB: number): number {
+    return lineA !== lineB ? lineA - lineB : colA - colB;
+}
+
+function rangesOverlap(
+    aStartLine: number,
+    aStartCol: number,
+    aEndLine: number,
+    aEndCol: number,
+    bStartLine: number,
+    bStartCol: number,
+    bEndLine: number,
+    bEndCol: number
+): boolean {
+    return (
+        compareBufferPos(aStartLine, aStartCol, bEndLine, bEndCol) <= 0
+        && compareBufferPos(bStartLine, bStartCol, aEndLine, aEndCol) <= 0
+    );
+}
+
+function collectOsc8SpansInWrappedGroup(
+    term: XtermTerminal,
+    zeroBasedLine: number
+): Osc8LinkSpan[] {
+    const active = term.buffer?.active;
+    if (!active || !active.getLine(zeroBasedLine)) return [];
+    const core = (term as unknown as { _core?: XtermCoreOscAccess })._core;
+    const rawLines = core?._bufferService?.buffer?.lines;
+    const oscLinkService = core?._oscLinkService;
+    if (!rawLines?.get || !oscLinkService?.getLinkData) return [];
+
+    let firstLine = zeroBasedLine;
+    while (firstLine > 0 && zeroBasedLine - firstLine < 32 && active.getLine(firstLine)?.isWrapped) {
+        firstLine -= 1;
+    }
+    let lastLine = zeroBasedLine;
+    while (lastLine - zeroBasedLine < 32 && active.getLine(lastLine + 1)?.isWrapped) {
+        lastLine += 1;
+    }
+
+    // Always allocate fresh CellData via the public buffer API (`active.getNullCell()`).
+    // Never call internal `rawBuf.getNullCell()` which mutates xterm's `_nullCell` singleton.
+    const cell = active.getNullCell() as unknown as XtermCoreOscCell;
+    const peekCell = active.getNullCell() as unknown as XtermCoreOscCell;
+    const spans: Osc8LinkSpan[] = [];
+    let current: {
+        urlId: number;
+        startLine: number;
+        startCol: number;
+        endLine: number;
+        endCol: number;
+    } | null = null;
+
+    const flushCurrent = (): void => {
+        if (!current) return;
+        const uri = oscLinkService.getLinkData?.(current.urlId)?.uri?.trim() || '';
+        spans.push({
+            startLine: current.startLine,
+            startCol: current.startCol,
+            endLine: current.endLine,
+            endCol: current.endCol,
+            urlId: current.urlId,
+            uri,
+        });
+        current = null;
+    };
+
+    for (let lineIdx = firstLine; lineIdx <= lastLine; lineIdx++) {
+        const pubLine = active.getLine(lineIdx);
+        const rawLine = rawLines.get(lineIdx);
+        if (!pubLine || !rawLine?.loadCell) {
+            flushCurrent();
+            continue;
+        }
+        const isWrappedToNext = lineIdx < lastLine && Boolean(active.getLine(lineIdx + 1)?.isWrapped);
+        const maxCol = isWrappedToNext
+            ? pubLine.length
+            : Math.min(pubLine.length, rawLine.getTrimmedLength?.() ?? pubLine.length);
+
+        for (let col = 0; col < maxCol; col++) {
+            rawLine.loadCell(col, cell);
+            if (isWrappedToNext && col === pubLine.length - 1 && cell.getChars?.() === '') {
+                const nextRawLine = rawLines.get(lineIdx + 1);
+                if (nextRawLine?.loadCell) {
+                    nextRawLine.loadCell(0, peekCell);
+                    if (peekCell.getWidth?.() === 2) {
+                        continue;
+                    }
+                }
+            }
+            const urlId = cell.hasExtendedAttrs?.() ? (cell.extended?.urlId ?? 0) : 0;
+            const width = cell.getWidth?.() ?? 1;
+            if (width === 0 && current && current.endLine === lineIdx && col <= current.endCol) {
+                continue;
+            }
+            if (urlId > 0) {
+                const cellEndCol = Math.min(pubLine.length - 1, col + Math.max(1, width) - 1);
+                if (current && current.urlId === urlId) {
+                    current.endLine = lineIdx;
+                    current.endCol = cellEndCol;
+                } else {
+                    flushCurrent();
+                    current = {
+                        urlId,
+                        startLine: lineIdx,
+                        startCol: col,
+                        endLine: lineIdx,
+                        endCol: cellEndCol,
+                    };
+                }
+            } else {
+                flushCurrent();
+            }
+        }
+        if (!isWrappedToNext) {
+            flushCurrent();
+        }
+    }
+    flushCurrent();
+    return spans;
+}
+
 export function createTerminalFileLinkProvider(
     term: XtermTerminal,
     onActivatePath: (path: string) => void
@@ -549,32 +750,47 @@ export function createTerminalFileLinkProvider(
     return {
         provideLinks(bufferLineNumber: number, callback: (links: XtermLink[] | undefined) => void): void {
             const zeroBasedLine = bufferLineNumber - 1;
-            const { lines, startLine } = getWindowedBufferLines(term, zeroBasedLine);
-            if (!lines.length) {
-                callback(undefined);
-                return;
-            }
-            const joined = lines.join('');
-            const found = detectTerminalFilePaths(joined);
-            if (!found.length) {
-                callback(undefined);
-                return;
-            }
             const links: XtermLink[] = [];
-            for (const item of found) {
-                const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index, true);
-                const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length, false);
-                if (sLine < 0 || sCol < 0 || eLine < 0 || eCol <= 0) continue;
+            const oscSpans = collectOsc8SpansInWrappedGroup(term, zeroBasedLine);
+            for (const span of oscSpans) {
+                if (span.startLine > zeroBasedLine || span.endLine < zeroBasedLine) continue;
+                const decodedPath = decodeLocalFileUri(span.uri);
+                if (!decodedPath) continue;
                 links.push({
                     range: {
-                        start: { x: sCol + 1, y: sLine + 1 },
-                        end: { x: eCol, y: eLine + 1 },
+                        start: { x: span.startCol + 1, y: span.startLine + 1 },
+                        end: { x: span.endCol + 1, y: span.endLine + 1 },
                     },
-                    text: item.path,
+                    text: decodedPath,
                     activate(_event: MouseEvent, text: string): void {
-                        onActivatePath(text || item.path);
+                        onActivatePath(text || decodedPath);
                     },
                 });
+            }
+
+            const { lines, startLine } = getWindowedBufferLines(term, zeroBasedLine);
+            if (lines.length) {
+                const joined = lines.join('');
+                const found = detectTerminalFilePaths(joined);
+                for (const item of found) {
+                    const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index, true);
+                    const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length, false);
+                    if (sLine < 0 || sCol < 0 || eLine < 0 || eCol <= 0) continue;
+                    const overlapsOsc = oscSpans.some(span =>
+                        rangesOverlap(sLine, sCol, eLine, eCol - 1, span.startLine, span.startCol, span.endLine, span.endCol)
+                    );
+                    if (overlapsOsc) continue;
+                    links.push({
+                        range: {
+                            start: { x: sCol + 1, y: sLine + 1 },
+                            end: { x: eCol, y: eLine + 1 },
+                        },
+                        text: item.path,
+                        activate(_event: MouseEvent, text: string): void {
+                            onActivatePath(text || item.path);
+                        },
+                    });
+                }
             }
             callback(links.length ? links : undefined);
         },

@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 static const NSTimeInterval confirmationInterval = 2.0;
 static NSTimeInterval confirmationDeadline;
@@ -188,5 +189,75 @@ void modelcat_reset_ime_context(bool cycle_responder) {
                 }
             });
         }
+    }
+}
+
+static id<NSObject> fullscreenExitObserver = nil;
+static NSTimer *fullscreenExitTimer = nil;
+static uint64_t fullscreenExitGen = 0;
+
+static void clearFullscreenHideObserver(void) {
+    if (fullscreenExitObserver) {
+        [NSNotificationCenter.defaultCenter removeObserver:fullscreenExitObserver];
+        fullscreenExitObserver = nil;
+    }
+    if (fullscreenExitTimer) {
+        [fullscreenExitTimer invalidate];
+        fullscreenExitTimer = nil;
+    }
+}
+
+void modelcat_cancel_pending_fullscreen_hide(void) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            modelcat_cancel_pending_fullscreen_hide();
+        });
+        return;
+    }
+    fullscreenExitGen = 0;
+    clearFullscreenHideObserver();
+}
+
+bool modelcat_exit_fullscreen_then_notify(
+    void *ns_window_ptr,
+    uint64_t gen,
+    void (*on_complete)(uint64_t gen)
+) {
+    if (![NSThread isMainThread] || !ns_window_ptr || !on_complete || gen == 0) {
+        return false;
+    }
+    @autoreleasepool {
+        NSWindow *win = (__bridge NSWindow *)ns_window_ptr;
+        if ((win.styleMask & NSWindowStyleMaskFullScreen) == 0) {
+            return false;
+        }
+        clearFullscreenHideObserver();
+        fullscreenExitGen = gen;
+
+        void (^finish)(void) = ^{
+            if (fullscreenExitGen != gen) {
+                return;
+            }
+            fullscreenExitGen = 0;
+            clearFullscreenHideObserver();
+            on_complete(gen);
+        };
+
+        fullscreenExitObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSWindowDidExitFullScreenNotification
+                        object:win
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification * __unused notification) {
+            finish();
+        }];
+
+        fullscreenExitTimer = [NSTimer scheduledTimerWithTimeInterval:1.5
+                                                              repeats:NO
+                                                                block:^(NSTimer * __unused timer) {
+            finish();
+        }];
+
+        [win toggleFullScreen:nil];
+        return true;
     }
 }

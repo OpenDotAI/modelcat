@@ -755,6 +755,37 @@
     }
     return null;
   }
+  function decodeLocalFileUri(rawUri) {
+    const trimmed = String(rawUri || "").trim();
+    if (!/^file:\/\//i.test(trimmed)) return null;
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "file:") return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "" && host !== "localhost") return null;
+    if (!parsed.pathname || !parsed.pathname.startsWith("/")) return null;
+    let decoded;
+    try {
+      decoded = decodeURIComponent(parsed.pathname);
+    } catch {
+      return null;
+    }
+    if (!decoded || decoded.includes("\0") || !decoded.startsWith("/")) {
+      return null;
+    }
+    const locMatch = decoded.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
+    if (locMatch && locMatch[1]) {
+      decoded = locMatch[1];
+    }
+    const normalized = normalizePosixPath(decoded);
+    if (!normalized || normalized === "/") return null;
+    return normalized;
+  }
   function detectTerminalFilePaths(lineText) {
     if (!lineText) return [];
     const scanText = lineText.length > MAX_PATH_SCAN_LINE_LEN ? lineText.slice(0, MAX_PATH_SCAN_LINE_LEN) : lineText;
@@ -763,7 +794,20 @@
     let cm;
     while ((cm = chunkRe.exec(scanText)) !== null) {
       const rawToken = cm[0];
-      if (!rawToken || rawToken.includes("://") || !rawToken.includes(".")) continue;
+      if (!rawToken) continue;
+      if (/^file:\/\//i.test(rawToken)) {
+        const stripped = rawToken.replace(/[.,;:!?)\]}'"`>]+$/g, "");
+        const decoded = decodeLocalFileUri(stripped);
+        if (decoded) {
+          matches.push({
+            index: cm.index,
+            length: stripped.length,
+            path: decoded
+          });
+        }
+        continue;
+      }
+      if (rawToken.includes("://") || !rawToken.includes(".")) continue;
       let startOffset = 0;
       const eqIdx = rawToken.lastIndexOf("=");
       if (eqIdx >= 0 && eqIdx + 1 < rawToken.length) {
@@ -899,36 +943,139 @@
     }
     return [lineIdx, col];
   }
+  function compareBufferPos(lineA, colA, lineB, colB) {
+    return lineA !== lineB ? lineA - lineB : colA - colB;
+  }
+  function rangesOverlap(aStartLine, aStartCol, aEndLine, aEndCol, bStartLine, bStartCol, bEndLine, bEndCol) {
+    return compareBufferPos(aStartLine, aStartCol, bEndLine, bEndCol) <= 0 && compareBufferPos(bStartLine, bStartCol, aEndLine, aEndCol) <= 0;
+  }
+  function collectOsc8SpansInWrappedGroup(term, zeroBasedLine) {
+    const active = term.buffer?.active;
+    if (!active || !active.getLine(zeroBasedLine)) return [];
+    const core = term._core;
+    const rawLines = core?._bufferService?.buffer?.lines;
+    const oscLinkService = core?._oscLinkService;
+    if (!rawLines?.get || !oscLinkService?.getLinkData) return [];
+    let firstLine = zeroBasedLine;
+    while (firstLine > 0 && zeroBasedLine - firstLine < 32 && active.getLine(firstLine)?.isWrapped) {
+      firstLine -= 1;
+    }
+    let lastLine = zeroBasedLine;
+    while (lastLine - zeroBasedLine < 32 && active.getLine(lastLine + 1)?.isWrapped) {
+      lastLine += 1;
+    }
+    const cell = active.getNullCell();
+    const peekCell = active.getNullCell();
+    const spans = [];
+    let current = null;
+    const flushCurrent = () => {
+      if (!current) return;
+      const uri = oscLinkService.getLinkData?.(current.urlId)?.uri?.trim() || "";
+      spans.push({
+        startLine: current.startLine,
+        startCol: current.startCol,
+        endLine: current.endLine,
+        endCol: current.endCol,
+        urlId: current.urlId,
+        uri
+      });
+      current = null;
+    };
+    for (let lineIdx = firstLine; lineIdx <= lastLine; lineIdx++) {
+      const pubLine = active.getLine(lineIdx);
+      const rawLine = rawLines.get(lineIdx);
+      if (!pubLine || !rawLine?.loadCell) {
+        flushCurrent();
+        continue;
+      }
+      const isWrappedToNext = lineIdx < lastLine && Boolean(active.getLine(lineIdx + 1)?.isWrapped);
+      const maxCol = isWrappedToNext ? pubLine.length : Math.min(pubLine.length, rawLine.getTrimmedLength?.() ?? pubLine.length);
+      for (let col = 0; col < maxCol; col++) {
+        rawLine.loadCell(col, cell);
+        if (isWrappedToNext && col === pubLine.length - 1 && cell.getChars?.() === "") {
+          const nextRawLine = rawLines.get(lineIdx + 1);
+          if (nextRawLine?.loadCell) {
+            nextRawLine.loadCell(0, peekCell);
+            if (peekCell.getWidth?.() === 2) {
+              continue;
+            }
+          }
+        }
+        const urlId = cell.hasExtendedAttrs?.() ? cell.extended?.urlId ?? 0 : 0;
+        const width = cell.getWidth?.() ?? 1;
+        if (width === 0 && current && current.endLine === lineIdx && col <= current.endCol) {
+          continue;
+        }
+        if (urlId > 0) {
+          const cellEndCol = Math.min(pubLine.length - 1, col + Math.max(1, width) - 1);
+          if (current && current.urlId === urlId) {
+            current.endLine = lineIdx;
+            current.endCol = cellEndCol;
+          } else {
+            flushCurrent();
+            current = {
+              urlId,
+              startLine: lineIdx,
+              startCol: col,
+              endLine: lineIdx,
+              endCol: cellEndCol
+            };
+          }
+        } else {
+          flushCurrent();
+        }
+      }
+      if (!isWrappedToNext) {
+        flushCurrent();
+      }
+    }
+    flushCurrent();
+    return spans;
+  }
   function createTerminalFileLinkProvider(term, onActivatePath) {
     return {
       provideLinks(bufferLineNumber, callback) {
         const zeroBasedLine = bufferLineNumber - 1;
-        const { lines, startLine } = getWindowedBufferLines(term, zeroBasedLine);
-        if (!lines.length) {
-          callback(void 0);
-          return;
-        }
-        const joined = lines.join("");
-        const found = detectTerminalFilePaths(joined);
-        if (!found.length) {
-          callback(void 0);
-          return;
-        }
         const links = [];
-        for (const item of found) {
-          const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index, true);
-          const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length, false);
-          if (sLine < 0 || sCol < 0 || eLine < 0 || eCol <= 0) continue;
+        const oscSpans = collectOsc8SpansInWrappedGroup(term, zeroBasedLine);
+        for (const span of oscSpans) {
+          if (span.startLine > zeroBasedLine || span.endLine < zeroBasedLine) continue;
+          const decodedPath = decodeLocalFileUri(span.uri);
+          if (!decodedPath) continue;
           links.push({
             range: {
-              start: { x: sCol + 1, y: sLine + 1 },
-              end: { x: eCol, y: eLine + 1 }
+              start: { x: span.startCol + 1, y: span.startLine + 1 },
+              end: { x: span.endCol + 1, y: span.endLine + 1 }
             },
-            text: item.path,
+            text: decodedPath,
             activate(_event, text) {
-              onActivatePath(text || item.path);
+              onActivatePath(text || decodedPath);
             }
           });
+        }
+        const { lines, startLine } = getWindowedBufferLines(term, zeroBasedLine);
+        if (lines.length) {
+          const joined = lines.join("");
+          const found = detectTerminalFilePaths(joined);
+          for (const item of found) {
+            const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index, true);
+            const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length, false);
+            if (sLine < 0 || sCol < 0 || eLine < 0 || eCol <= 0) continue;
+            const overlapsOsc = oscSpans.some(
+              (span) => rangesOverlap(sLine, sCol, eLine, eCol - 1, span.startLine, span.startCol, span.endLine, span.endCol)
+            );
+            if (overlapsOsc) continue;
+            links.push({
+              range: {
+                start: { x: sCol + 1, y: sLine + 1 },
+                end: { x: eCol, y: eLine + 1 }
+              },
+              text: item.path,
+              activate(_event, text) {
+                onActivatePath(text || item.path);
+              }
+            });
+          }
         }
         callback(links.length ? links : void 0);
       }
@@ -6003,8 +6150,14 @@
       const urlId = cellData.hasExtendedAttrs?.() ? cellData.extended?.urlId : 0;
       if (urlId) {
         const uri = core?._oscLinkService?.getLinkData?.(urlId)?.uri?.trim();
-        if (uri && /^https?:\/\//i.test(uri)) {
-          return { kind: "url", target: uri };
+        if (uri) {
+          if (/^https?:\/\//i.test(uri)) {
+            return { kind: "url", target: uri };
+          }
+          if (/^file:/i.test(uri)) {
+            const localPath = decodeLocalFileUri(uri);
+            return localPath ? { kind: "file", target: localPath } : null;
+          }
         }
       }
     }
@@ -6587,6 +6740,19 @@
             }
           }
           if (ev.type !== "keydown") return true;
+          const key = ev.key.toLowerCase();
+          if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && (ev.code === "KeyW" || key === "w")) {
+            if (ev.repeat) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              return false;
+            }
+            if (actions.closeTopOpenGuestDialog() || actions.closeTransientOverlay() || actions.closeFocusedSession()) {
+              ev.preventDefault();
+              ev.stopPropagation();
+            }
+            return false;
+          }
           if (ev.isComposing || ev.keyCode === 229) return true;
           if (ev.key === "Enter" && ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
             ev.preventDefault();
@@ -6595,20 +6761,7 @@
             sendTerminalInputChunk(entry, useCsiU ? "\x1B[13;2u" : "\x1B\r");
             return false;
           }
-          const key = ev.key.toLowerCase();
           if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
-            if (key === "w") {
-              if (ev.repeat) {
-                ev.preventDefault();
-                ev.stopPropagation();
-                return false;
-              }
-              if (actions.closeTopOpenGuestDialog() || actions.closeTransientOverlay() || actions.closeFocusedSession()) {
-                ev.preventDefault();
-                ev.stopPropagation();
-              }
-              return false;
-            }
             if (key === "c" && term.hasSelection()) {
               const sel = term.getSelection();
               if (sel && navigator.clipboard?.writeText) {
@@ -10862,7 +11015,7 @@
       closingSessionIds: /* @__PURE__ */ new Set(),
       closingWorkspaceIds: /* @__PURE__ */ new Set(),
       hasSyncedFromServer: false,
-      lastCloseShortcutAt: 0,
+      lastCloseShortcutAt: -Infinity,
       sessionListSeq: 0,
       creatingShell: false,
       remoteMode: false,
@@ -11348,8 +11501,22 @@
         }
         return;
       }
-      if (ev.isComposing || ev.keyCode === 229) return;
       const lowerKey = ev.key.toLowerCase();
+      if (!ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && (ev.code === "KeyW" || lowerKey === "w")) {
+        if (ev.repeat) {
+          if (document.querySelector("dialog[open]") || state.previewController?.isLightboxOpen() || state.jumpPaletteOpen || state.quickLaunchOpen || state.isPageVisible && state.sessionsOrder.length > 0) {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+          return;
+        }
+        if (actions.closeTopOpenGuestDialog() || actions.closeTransientOverlay() || actions.closeFocusedSession()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        return;
+      }
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (state.jumpPaletteOpen && !ev.defaultPrevented && !ev.metaKey && !ev.altKey) {
         if (ev.key === "ArrowDown" || ev.ctrlKey && lowerKey === "n") {
           ev.preventDefault();
@@ -11424,20 +11591,6 @@
             return;
           }
         }
-      }
-      if (!ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && lowerKey === "w") {
-        if (ev.repeat) {
-          if (document.querySelector("dialog[open]") || state.previewController?.isLightboxOpen() || state.jumpPaletteOpen || state.quickLaunchOpen || state.isPageVisible && state.sessionsOrder.length > 0) {
-            ev.preventDefault();
-            ev.stopPropagation();
-          }
-          return;
-        }
-        if (actions.closeTopOpenGuestDialog() || actions.closeTransientOverlay() || actions.closeFocusedSession()) {
-          ev.preventDefault();
-          ev.stopPropagation();
-        }
-        return;
       }
       if (ev.defaultPrevented || state.remoteMode || document.querySelector("dialog[open]")) {
         return;
@@ -11645,6 +11798,10 @@
         actions.syncTabStreams();
       },
       attachSession: actions.attachSession,
+      closeTopOpenGuestDialog: actions.closeTopOpenGuestDialog,
+      wasCloseShortcutRecentlyHandled() {
+        return performance.now() - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS;
+      },
       closeFocusedSession: actions.closeFocusedSession,
       closeTransientOverlay: actions.closeTransientOverlay,
       openJumpPalette: () => actions.openJumpPalette(),
@@ -11663,6 +11820,9 @@
       estimateSize: (targetSlotIndex) => actions.estimateSize(typeof targetSlotIndex === "number" ? targetSlotIndex : void 0),
       applyTheme: applyThemeToAll,
       sync: actions.syncSessionsFromServer,
+      isVisible() {
+        return state.isPageVisible;
+      },
       onShow() {
         state.isPageVisible = true;
         actions.syncPolling();

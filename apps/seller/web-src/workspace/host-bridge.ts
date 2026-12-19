@@ -108,8 +108,14 @@ export function initHostBridge(): void {
                 !workspaceState.hostWindowHidden && Boolean(message.blurred);
             syncWorkspaceHiddenState(!workspaceState.hostWindowHidden);
         } else if (message?.type === 'arrival-complete') {
+            const wasRouteHidden = workspaceState.workspaceRouteHidden;
             workspaceState.workspaceRouteHidden = false;
             syncWorkspaceHiddenState(false);
+            if (wasRouteHidden) {
+                if (workspaceState.currentPage === 'models') window.modelcatConnections?.onShow?.();
+                if (workspaceState.currentPage === 'local') window.modelcatLauncher?.onShow?.();
+                if (workspaceState.currentPage === 'terminal') window.modelcatTerminal?.onShow?.();
+            }
             document.body.removeAttribute('data-workspace-arriving');
             parent.postMessage({ type: 'arrival-visible' }, '*');
             if (message.focus && workspaceState.currentPage === 'overview') {
@@ -133,20 +139,34 @@ export function initHostBridge(): void {
             window.modelcatTerminal?.onHide?.();
         } else if (message?.type === 'shortcut-close-terminal') {
             let handled = false;
-            const openDialogs = Array.from(document.querySelectorAll<HTMLDialogElement>('dialog[open]'));
-            const topDialog = openDialogs.at(-1);
-            if (topDialog) {
-                const cancelEv = new Event('cancel', { cancelable: true });
-                if (topDialog.dispatchEvent(cancelEv) && topDialog.open) {
-                    topDialog.close();
-                }
+            if (window.modelcatTerminal?.closeTopOpenGuestDialog?.()) {
                 handled = true;
             } else {
-                handled = Boolean(
-                    window.modelcatTerminal?.closeTransientOverlay?.() ||
-                        (workspaceState.currentPage === 'terminal' &&
-                            window.modelcatTerminal?.closeFocusedSession?.())
-                );
+                const openDialogs = Array.from(document.querySelectorAll<HTMLDialogElement>('dialog[open]'));
+                const topDialog = openDialogs.at(-1);
+                if (topDialog) {
+                    const cancelEv = new Event('cancel', { cancelable: true });
+                    if (topDialog.dispatchEvent(cancelEv) && topDialog.open) {
+                        topDialog.close();
+                    }
+                    handled = true;
+                } else if (window.modelcatTerminal?.wasCloseShortcutRecentlyHandled?.()) {
+                    handled = true;
+                } else {
+                    if (
+                        workspaceState.currentPage === 'terminal' &&
+                        !workspaceState.workspaceRouteHidden &&
+                        window.modelcatTerminal?.isVisible?.() === false
+                    ) {
+                        window.modelcatTerminal.onShow();
+                    }
+                    handled = Boolean(
+                        window.modelcatTerminal?.closeTransientOverlay?.() ||
+                            (workspaceState.currentPage === 'terminal' &&
+                                !workspaceState.workspaceRouteHidden &&
+                                window.modelcatTerminal?.closeFocusedSession?.())
+                    );
+                }
             }
             parent.postMessage(
                 {
@@ -250,6 +270,7 @@ export function initHostBridge(): void {
             }
         } else if (message?.type === 'page') {
             const navigation = window.modelcatNavigation;
+            const wasRouteHidden = workspaceState.workspaceRouteHidden;
             const wasHidden = workspaceState.workspaceHidden;
             workspaceState.workspaceRouteHidden = false;
             syncWorkspaceHiddenState(false);
@@ -260,19 +281,26 @@ export function initHostBridge(): void {
             if (destination?.id === 'overview' || (destination && !destination.host)) {
                 const samePage = destination.id === workspaceState.currentPage;
                 showPage(destination.id, false, true);
-                if (wasHidden && samePage) {
-                    if (destination.id === 'models') window.modelcatConnections?.onShow?.();
-                    if (destination.id === 'local') {
+                if (samePage) {
+                    const needsReshow = wasRouteHidden || wasHidden;
+                    if (needsReshow && destination.id === 'models') {
+                        window.modelcatConnections?.onShow?.();
+                    }
+                    if (needsReshow && destination.id === 'local') {
                         window.modelcatLauncher?.onShow?.();
                     }
-                    if (destination.id === 'terminal') {
+                    if (
+                        destination.id === 'terminal' &&
+                        (needsReshow || window.modelcatTerminal?.isVisible?.() === false)
+                    ) {
                         window.modelcatTerminal?.onShow?.();
                     }
                     if (
-                        destination.id === 'overview' ||
-                        destination.id === 'models' ||
-                        destination.id === 'local' ||
-                        destination.id === 'requests'
+                        needsReshow &&
+                        (destination.id === 'overview' ||
+                            destination.id === 'models' ||
+                            destination.id === 'local' ||
+                            destination.id === 'requests')
                     ) {
                         void refreshActivity();
                     }

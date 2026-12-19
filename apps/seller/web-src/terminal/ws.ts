@@ -550,6 +550,34 @@ export function registerWsController(ctx: TerminalContext): void {
                     }
                 }
                 if (ev.type !== 'keydown') return true;
+                const key = ev.key.toLowerCase();
+
+                // Match Cmd+W via physical code or key BEFORE the IME composing/229 bailout:
+                // on macOS, Command+W is never text composition input, and Chinese IMEs can
+                // report keyCode=229 or non-ASCII ev.key while Cmd is held.
+                if (
+                    ev.metaKey
+                    && !ev.ctrlKey
+                    && !ev.altKey
+                    && !ev.shiftKey
+                    && (ev.code === 'KeyW' || key === 'w')
+                ) {
+                    if (ev.repeat) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        return false;
+                    }
+                    if (
+                        actions.closeTopOpenGuestDialog()
+                        || actions.closeTransientOverlay()
+                        || actions.closeFocusedSession()
+                    ) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                    }
+                    return false;
+                }
+
                 if (ev.isComposing || ev.keyCode === 229) return true;
 
                 if (ev.key === 'Enter' && ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
@@ -560,25 +588,7 @@ export function registerWsController(ctx: TerminalContext): void {
                     return false;
                 }
 
-                const key = ev.key.toLowerCase();
-
                 if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
-                    if (key === 'w') {
-                        if (ev.repeat) {
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                            return false;
-                        }
-                        if (
-                            actions.closeTopOpenGuestDialog()
-                            || actions.closeTransientOverlay()
-                            || actions.closeFocusedSession()
-                        ) {
-                            ev.preventDefault();
-                            ev.stopPropagation();
-                        }
-                        return false;
-                    }
                     if (key === 'c' && term.hasSelection()) {
                         const sel = term.getSelection();
                         if (sel && navigator.clipboard?.writeText) {

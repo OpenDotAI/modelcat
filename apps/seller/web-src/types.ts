@@ -390,6 +390,8 @@ export interface ModelcatTerminal {
   configure(call: ApiCallFn, toast?: NotifyFn, opts?: TerminalCallbacks): void;
   setRemoteMode(isRemote: boolean): void;
   attachSession(session: TerminalSessionSummary, targetSlotIndex?: number | null): void;
+  closeTopOpenGuestDialog?(): boolean;
+  wasCloseShortcutRecentlyHandled?(): boolean;
   closeFocusedSession?(): boolean;
   closeTransientOverlay?(): boolean;
   openJumpPalette?(): void;
@@ -403,6 +405,7 @@ export interface ModelcatTerminal {
   estimateSize?(targetSlotIndex?: number | null): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
+  isVisible?(): boolean;
   onShow(): void;
   onHide(): void;
 }

@@ -5223,6 +5223,11 @@
       void pollSshTunnelHealthOnce();
     }, SSH_HEALTH_POLL_MS);
   }
+  function normalizeWebAssetsEtag(raw) {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    return trimmed ? trimmed : null;
+  }
   function applySshHostsList(res) {
     if (!res) return;
     desktopState.sshHosts = Array.isArray(res.hosts) ? res.hosts : [];
@@ -5247,6 +5252,36 @@
           scheduleSshAutoReconnect();
         }
         render();
+      } else if (!desktopState.activeSshHost.disconnected) {
+        const prevEtag = normalizeWebAssetsEtag(desktopState.activeSshHost.web_assets_etag);
+        const nextEtag = normalizeWebAssetsEtag(res.web_assets_etag);
+        if (!prevEtag && nextEtag) {
+          desktopState.activeSshHost = {
+            ...desktopState.activeSshHost,
+            web_assets_etag: nextEtag
+          };
+        } else if (prevEtag && nextEtag && prevEtag !== nextEtag) {
+          desktopState.activeSshHost = {
+            ...desktopState.activeSshHost,
+            web_assets_etag: nextEtag,
+            loadTimedOut: false,
+            error: ""
+          };
+          clearGuestLoadTimer();
+          desktopState.guestReady = false;
+          desktopState.guestOrigin = "";
+          if (usesGuest(getCurrentPage())) {
+            render();
+            loadGuest(
+              buildSshGuestUrl(desktopState.activeSshHost),
+              getCurrentPage(),
+              false,
+              true
+            );
+          } else if (guest) {
+            guest.src = "about:blank";
+          }
+        }
       }
     }
     renderSshHostUi();
@@ -5270,7 +5305,7 @@
     }
     sshHealthCheckInFlight = true;
     try {
-      const res = await invoke("ssh_hosts_list");
+      const res = await invoke("ssh_hosts_list", { probeAssets: true });
       applySshHostsList(res);
     } catch {
     } finally {
@@ -5602,6 +5637,7 @@
         token: res.token,
         remote_port: res.remote_port,
         local_port: res.local_port,
+        web_assets_etag: normalizeWebAssetsEtag(res.web_assets_etag),
         disconnected: false,
         loadTimedOut: false,
         error: ""
@@ -6161,6 +6197,9 @@
   var closeShortcutSeq = 0;
   var pendingCloseShortcutId = 0;
   var pendingCloseShortcutTimer = 0;
+  var lastHostCloseHandledAt = -Infinity;
+  var HOST_CLOSE_SHORTCUT_DEDUP_MS = 150;
+  var GUEST_CLOSE_SHORTCUT_TIMEOUT_MS = 600;
   function clearPendingCloseShortcut() {
     if (pendingCloseShortcutTimer) {
       clearTimeout(pendingCloseShortcutTimer);
@@ -6170,6 +6209,7 @@
   }
   function invokeHideMainWindow() {
     clearPendingCloseShortcut();
+    lastHostCloseHandledAt = performance.now();
     void invoke("hide_main_window").catch(() => {
     });
   }
@@ -6326,18 +6366,27 @@
         setShortcutFeedback("⌘W 为内置关闭窗格快捷键，无法绑定", "error");
         return;
       }
+      if (pendingCloseShortcutId !== 0) {
+        return;
+      }
+      const now = performance.now();
+      if (now - lastHostCloseHandledAt < HOST_CLOSE_SHORTCUT_DEDUP_MS) {
+        return;
+      }
       if (closeTopOpenHostDialog()) {
+        lastHostCloseHandledAt = now;
         return;
       }
       if (usesGuest(getCurrentPage()) && desktopState.guestReady && guest?.contentWindow && desktopState.guestOrigin) {
         clearPendingCloseShortcut();
+        lastHostCloseHandledAt = now;
         const requestId = ++closeShortcutSeq;
         pendingCloseShortcutId = requestId;
         pendingCloseShortcutTimer = window.setTimeout(() => {
           if (pendingCloseShortcutId === requestId) {
             invokeHideMainWindow();
           }
-        }, 250);
+        }, GUEST_CLOSE_SHORTCUT_TIMEOUT_MS);
         sendToGuest({ type: "shortcut-close-terminal", requestId });
         return;
       }
@@ -6351,6 +6400,14 @@
       sendTerminalEgressDefaultToGuest();
     });
     document.addEventListener("keydown", (event) => {
+      if (!event.defaultPrevented && isMacHost && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && (event.code === "KeyW" || event.key.toLowerCase() === "w")) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) {
+          window.modelcatHandleCloseShortcut?.();
+        }
+        return;
+      }
       if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       if (shortcutsState.recordingAction) return;
       if (event.key === "Escape" && desktopState.sshMenuOpen) {
