@@ -9,13 +9,23 @@ use std::{
     io::Read,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+    },
     time::{Duration, Instant},
 };
 
 const MAX_STDERR_BYTES: usize = 8192;
 const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(6);
 const TUNNEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const HEALTHZ_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+static HEALTHZ_PROBE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+struct HealthzCheck {
+    web_assets_etag: Option<String>,
+}
 
 pub(super) struct ChildKillGuard {
     child: Option<Child>,
@@ -45,12 +55,14 @@ impl Drop for ChildKillGuard {
 }
 
 struct ActiveTunnel {
+    tunnel_gen: u64,
     host_id: String,
     ssh_target: String,
     local_port: u16,
     remote_port: u16,
     origin: String,
     token: String,
+    web_assets_etag: Option<String>,
     child: Child,
     stderr_buf: Arc<Mutex<String>>,
     disconnected: bool,
@@ -106,6 +118,7 @@ pub struct SshTunnelManager {
     config_path: RwLock<PathBuf>,
     allowed_origin: RwLock<Option<String>>,
     active: Mutex<Option<ActiveTunnel>>,
+    next_tunnel_gen: AtomicU64,
     connect_lock: tokio::sync::Mutex<()>,
 }
 
@@ -160,15 +173,31 @@ fn loopback_http_client(timeout: Duration) -> Result<reqwest::Client> {
         .build()?)
 }
 
-async fn check_forwarded_healthz(http: &reqwest::Client, origin: &str) -> bool {
-    if let Ok(resp) = http.get(format!("{origin}/healthz")).send().await {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                return val["ok"] == true || val["name"] == "channel-node";
-            }
-        }
+fn shared_healthz_probe_client() -> Result<reqwest::Client> {
+    if let Some(client) = HEALTHZ_PROBE_CLIENT.get() {
+        return Ok(client.clone());
     }
-    false
+    let built = loopback_http_client(HEALTHZ_PROBE_TIMEOUT)?;
+    let _ = HEALTHZ_PROBE_CLIENT.set(built.clone());
+    Ok(HEALTHZ_PROBE_CLIENT.get().cloned().unwrap_or(built))
+}
+
+async fn check_forwarded_healthz(http: &reqwest::Client, origin: &str) -> Option<HealthzCheck> {
+    let resp = http.get(format!("{origin}/healthz")).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<serde_json::Value>().await.ok()?;
+    if val["ok"] == true || val["name"] == "channel-node" {
+        let web_assets_etag = val
+            .get("web_assets_etag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Some(HealthzCheck { web_assets_etag });
+    }
+    None
 }
 
 async fn verify_forwarded_auth(
@@ -206,6 +235,7 @@ impl SshTunnelManager {
             config_path: RwLock::new(config_path),
             allowed_origin: RwLock::new(None),
             active: Mutex::new(None),
+            next_tunnel_gen: AtomicU64::new(1),
             connect_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -257,6 +287,7 @@ impl SshTunnelManager {
                 connected: false,
                 origin: None,
                 local_port: None,
+                web_assets_etag: None,
                 error: None,
             };
         };
@@ -269,12 +300,44 @@ impl SshTunnelManager {
             connected: alive,
             origin: alive.then(|| tunnel.origin.clone()),
             local_port: alive.then_some(tunnel.local_port),
+            web_assets_etag: if alive {
+                tunnel.web_assets_etag.clone()
+            } else {
+                None
+            },
             error: if alive {
                 None
             } else {
                 tunnel.last_error.clone()
             },
         }
+    }
+
+    pub async fn probe_active_web_assets_etag(&self) -> Option<String> {
+        let target = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let tunnel = guard.as_mut()?;
+            if !tunnel.poll_liveness() {
+                self.set_allowed_origin(None);
+                return None;
+            }
+            (tunnel.tunnel_gen, tunnel.host_id.clone(), tunnel.origin.clone())
+        };
+        let http = shared_healthz_probe_client().ok()?;
+        let check = check_forwarded_healthz(&http, &target.2).await?;
+        let etag = check.web_assets_etag?;
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tunnel) = guard.as_mut() {
+            if tunnel.tunnel_gen == target.0
+                && tunnel.host_id == target.1
+                && tunnel.origin == target.2
+                && !tunnel.disconnected
+            {
+                tunnel.web_assets_etag = Some(etag.clone());
+                return Some(etag);
+            }
+        }
+        None
     }
 
     pub fn list_response(&self) -> SshHostsListResponse {
@@ -307,6 +370,7 @@ impl SshTunnelManager {
             active_host_id: st.active_host_id,
             active_origin: st.origin,
             connected: st.connected,
+            web_assets_etag: st.web_assets_etag,
             error: st.error,
             ssh_aliases: parse_ssh_config_aliases(),
         }
@@ -321,6 +385,7 @@ impl SshTunnelManager {
             active_host_id: list.active_host_id,
             active_origin: list.active_origin,
             connected: list.connected,
+            web_assets_etag: list.web_assets_etag,
             error: list.error,
             ssh_aliases: list.ssh_aliases,
         })
@@ -407,33 +472,41 @@ impl SshTunnelManager {
 
         let (existing_origin, existing_local_port, existing_remote_port) = existing_live?;
 
-        if existing_remote_port == remote_port
-            && check_forwarded_healthz(http, &existing_origin).await
-            && verify_forwarded_auth(http, &existing_origin, token)
+        let healthz = if existing_remote_port == remote_port {
+            check_forwarded_healthz(http, &existing_origin).await
+        } else {
+            None
+        };
+        if let Some(healthz) = healthz {
+            if verify_forwarded_auth(http, &existing_origin, token)
                 .await
                 .is_ok()
-        {
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.as_mut() {
-                if existing.host_id == profile.id
-                    && existing.local_port == existing_local_port
-                    && existing.remote_port == existing_remote_port
-                    && existing.poll_liveness()
-                {
-                    existing.token = token.to_owned();
-                    existing.disconnected = false;
-                    existing.last_error = None;
-                    let origin = existing.origin.clone();
-                    self.set_allowed_origin(Some(origin.clone()));
-                    return Some(SshConnectResult {
-                        host_id: profile.id.clone(),
-                        name: profile.name.clone(),
-                        ssh_target: profile.ssh_target.clone(),
-                        origin,
-                        token: token.to_owned(),
-                        remote_port,
-                        local_port: existing_local_port,
-                    });
+            {
+                let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.as_mut() {
+                    if existing.host_id == profile.id
+                        && existing.local_port == existing_local_port
+                        && existing.remote_port == existing_remote_port
+                        && existing.poll_liveness()
+                    {
+                        existing.tunnel_gen = self.next_tunnel_gen.fetch_add(1, Ordering::SeqCst);
+                        existing.token = token.to_owned();
+                        existing.web_assets_etag = healthz.web_assets_etag.clone();
+                        existing.disconnected = false;
+                        existing.last_error = None;
+                        let origin = existing.origin.clone();
+                        self.set_allowed_origin(Some(origin.clone()));
+                        return Some(SshConnectResult {
+                            host_id: profile.id.clone(),
+                            name: profile.name.clone(),
+                            ssh_target: profile.ssh_target.clone(),
+                            origin,
+                            token: token.to_owned(),
+                            remote_port,
+                            local_port: existing_local_port,
+                            web_assets_etag: healthz.web_assets_etag,
+                        });
+                    }
                 }
             }
         }
@@ -469,13 +542,16 @@ impl SshTunnelManager {
         child: Child,
     ) {
         let origin = format!("http://127.0.0.1:{local_port}");
+        let tunnel_gen = self.next_tunnel_gen.fetch_add(1, Ordering::SeqCst);
         self.commit_active_tunnel(ActiveTunnel {
+            tunnel_gen,
             host_id: host_id.to_owned(),
             ssh_target: ssh_target.to_owned(),
             local_port,
             remote_port,
             origin,
             token: token.to_owned(),
+            web_assets_etag: None,
             child,
             stderr_buf: Arc::new(Mutex::new(String::new())),
             disconnected: false,
@@ -564,7 +640,7 @@ impl SshTunnelManager {
         let stderr_buf = spawn_stderr_drain(child_guard.as_mut().and_then(|c| c.stderr.take()));
         let origin = format!("http://127.0.0.1:{local_port}");
         let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
-        let mut healthy = false;
+        let mut healthz: Option<HealthzCheck> = None;
 
         while Instant::now() < deadline {
             if let Some(Ok(Some(exit_status))) = child_guard.as_mut().map(Child::try_wait) {
@@ -579,14 +655,14 @@ impl SshTunnelManager {
                     format_ssh_stderr_error(&profile.ssh_target, &stderr_text, exit_status.code())
                 );
             }
-            if check_forwarded_healthz(&http, &origin).await {
-                healthy = true;
+            if let Some(check) = check_forwarded_healthz(&http, &origin).await {
+                healthz = Some(check);
                 break;
             }
             tokio::time::sleep(TUNNEL_POLL_INTERVAL).await;
         }
 
-        if !healthy {
+        let Some(healthz) = healthz else {
             let stderr_text = stderr_buf
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -601,7 +677,7 @@ impl SshTunnelManager {
                 "SSH 隧道已建立，但未能在 6 秒内连通远端 ModelCat（127.0.0.1:{}）",
                 probe.port
             );
-        }
+        };
 
         // Verify the control token against the forwarded endpoint before committing.
         verify_forwarded_auth(&http, &origin, &probe.token).await?;
@@ -611,13 +687,17 @@ impl SshTunnelManager {
         let child = child_guard
             .take()
             .ok_or_else(|| anyhow!("SSH 隧道进程状态异常"))?;
+        let web_assets_etag = healthz.web_assets_etag;
+        let tunnel_gen = self.next_tunnel_gen.fetch_add(1, Ordering::SeqCst);
         let new_tunnel = ActiveTunnel {
+            tunnel_gen,
             host_id: profile.id.clone(),
             ssh_target: profile.ssh_target.clone(),
             local_port,
             remote_port: probe.port,
             origin: origin.clone(),
             token: probe.token.clone(),
+            web_assets_etag: web_assets_etag.clone(),
             child,
             stderr_buf,
             disconnected: false,
@@ -633,6 +713,7 @@ impl SshTunnelManager {
             token: probe.token,
             remote_port: probe.port,
             local_port,
+            web_assets_etag,
         })
     }
 }

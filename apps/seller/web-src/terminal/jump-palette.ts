@@ -28,7 +28,20 @@ export function registerJumpPalette(ctx: TerminalContext): void {
             dom.attentionToastEl.hidden = true;
             dom.attentionToastEl.replaceChildren();
             delete dom.attentionToastEl.dataset.tone;
+            delete dom.attentionToastEl.dataset.sessionId;
         }
+    }
+
+    function dismissAttentionToastIfDisplayed(): void {
+        const toastSid = state.attentionToastSessionId;
+        if (!toastSid || !dom.attentionToastEl || dom.attentionToastEl.hidden) return;
+        if (!state.isPageVisible || !actions.isWindowVisible()) return;
+        if (!actions.isTabDisplayed(toastSid)) return;
+        const tone = dom.attentionToastEl.dataset.tone;
+        if (tone === 'blocked' && state.activeSessionId !== toastSid) {
+            return;
+        }
+        hideAttentionToast();
     }
 
     function acknowledgeSession(sessionId: string): void {
@@ -64,6 +77,8 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                     })
                     .catch(() => {});
             }
+        } else if (state.attentionToastSessionId === sessionId) {
+            dismissAttentionToastIfDisplayed();
         }
         if (mutated) {
             actions.renderSlotHeaders();
@@ -120,6 +135,18 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         }
 
         if (!dom.attentionToastEl) return;
+        // Never render an in-app "click to jump" toast on top of the exact terminal tab that is
+        // already displayed (even when the window was hidden and only OS Notification should fire).
+        const alreadyDisplayed = state.isPageVisible && actions.isTabDisplayed(session.id);
+        if (
+            alreadyDisplayed
+            && (kind === 'done' || state.activeSessionId === session.id)
+        ) {
+            if (state.attentionToastSessionId === session.id) {
+                hideAttentionToast();
+            }
+            return;
+        }
         window.clearTimeout(state.attentionToastTimer);
         state.attentionToastSessionId = session.id;
         dom.attentionToastEl.dataset.tone = kind;
@@ -180,6 +207,9 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         dismissBtn.addEventListener('click', ev => {
             ev.stopPropagation();
             hideAttentionToast();
+            if (kind === 'done') {
+                acknowledgeSession(session.id);
+            }
         });
 
         dom.attentionToastEl.replaceChildren(mainBtn, dismissBtn);
@@ -601,6 +631,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
     });
 
     actions.hideAttentionToast = hideAttentionToast;
+    actions.dismissAttentionToastIfDisplayed = dismissAttentionToastIfDisplayed;
     actions.showAttentionToast = showAttentionToast;
     actions.acknowledgeSession = acknowledgeSession;
     actions.jumpToSession = jumpToSession;

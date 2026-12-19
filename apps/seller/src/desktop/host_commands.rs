@@ -122,9 +122,13 @@ pub(super) async fn host_stop_local(
 pub(super) async fn ssh_hosts_list(
     window: tauri::WebviewWindow,
     ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
+    probe_assets: Option<bool>,
 ) -> std::result::Result<SshHostsListResponse, String> {
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口管理 SSH 主机".into());
+    }
+    if probe_assets.unwrap_or(false) {
+        let _ = ssh_tunnel.probe_active_web_assets_etag().await;
     }
     Ok(ssh_tunnel.list_response())
 }

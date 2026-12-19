@@ -349,6 +349,7 @@ export interface SshHostsListResponse {
     active_host_id: string | null;
     active_origin: string | null;
     connected: boolean;
+    web_assets_etag?: string | null;
     error?: string | null;
     ssh_aliases: string[];
 }
@@ -375,6 +376,7 @@ export interface SshConnectResult {
     token: string;
     remote_port: number;
     local_port: number;
+    web_assets_etag?: string | null;
 }
 
 export interface ActiveSshHostState {
@@ -385,6 +387,7 @@ export interface ActiveSshHostState {
     token: string;
     remote_port: number;
     local_port: number;
+    web_assets_etag?: string | null;
     disconnected: boolean;
     loadTimedOut?: boolean;
     error: string;

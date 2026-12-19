@@ -23,6 +23,65 @@ fn gunzip(bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn healthz_and_status_expose_deterministic_web_assets_etag() {
+    crate::testenv::with_temp_data_dir("control-web-assets-etag", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = App::open_for_mode(false).await.unwrap();
+                let r = router(Arc::clone(&app));
+
+                let expected = super::assets::web_assets_etag();
+                assert_eq!(expected.len(), 16);
+                assert!(expected.chars().all(|c| c.is_ascii_hexdigit()));
+                assert_eq!(expected, super::assets::web_assets_etag());
+
+                let healthz_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/healthz")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(healthz_resp.status(), StatusCode::OK);
+                let healthz_body = axum::body::to_bytes(healthz_resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let healthz_json: serde_json::Value =
+                    serde_json::from_slice(&healthz_body).unwrap();
+                assert_eq!(healthz_json["ok"], true);
+                assert_eq!(healthz_json["web_assets_etag"], expected);
+
+                let status_resp = r
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/status")
+                            .header(
+                                header::AUTHORIZATION,
+                                format!("Bearer {}", app.token),
+                            )
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(status_resp.status(), StatusCode::OK);
+                let status_body = axum::body::to_bytes(status_resp.into_body(), 4 << 20)
+                    .await
+                    .unwrap();
+                let status_json: serde_json::Value =
+                    serde_json::from_slice(&status_body).unwrap();
+                assert_eq!(status_json["web_assets_etag"], expected);
+            });
+    });
+}
+
+#[test]
 fn accepts_gzip_respects_qvalues_and_wildcards() {
     let check = |vals: &[&str]| -> bool {
         let mut h = HeaderMap::new();

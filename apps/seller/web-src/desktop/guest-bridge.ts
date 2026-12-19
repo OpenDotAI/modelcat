@@ -66,6 +66,7 @@ import {
     stopSshHealthPoll,
     switchToLocalHost,
 } from './ssh-hosts';
+import { updateMenuBarTerminalCounts } from './menu-bar';
 import type { GuestMessage, HostCatRelayConfig, RuntimeHealth, WorkspaceArrivalTarget } from './types';
 
 const LOCAL_GUEST_LOAD_TIMEOUT_MS = 10_000;
@@ -494,13 +495,17 @@ export function initGuestBridge(): void {
             shortcutsState.terminalFontSize = clampTerminalFontSize(message.fontSize);
             saveTerminalFontSize(shortcutsState.terminalFontSize);
         } else if (desktopState.guestReady && message?.type === 'terminal-badge') {
-            navigation.setTerminalBadge?.({
+            const counts = {
                 count: Number(message.count || 0),
-                unread: Boolean(message.unread),
                 blockedCount: Number(message.blockedCount || 0),
                 doneCount: Number(message.doneCount || 0),
                 workingCount: Number(message.workingCount || 0),
+            };
+            navigation.setTerminalBadge?.({
+                ...counts,
+                unread: Boolean(message.unread),
             });
+            updateMenuBarTerminalCounts(counts);
         } else if (desktopState.guestReady && message?.type === 'open-external-url' && typeof message.url === 'string') {
             const trimmedUrl = message.url.trim();
             if (/^https?:\/\//i.test(trimmedUrl)) {

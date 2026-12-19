@@ -577,6 +577,7 @@ export interface TerminalActions {
 
     // Jump palette & Attention toast
     hideAttentionToast: () => void;
+    dismissAttentionToastIfDisplayed: () => void;
     showAttentionToast: (session: TerminalSession, kind: 'blocked' | 'done') => void;
     acknowledgeSession: (sessionId: string) => void;
     jumpToSession: (sessionId: string) => void;

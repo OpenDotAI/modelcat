@@ -1,5 +1,5 @@
 import type { XtermTerminal } from '../types';
-import { detectTerminalFilePaths } from './preview/index';
+import { decodeLocalFileUri, detectTerminalFilePaths } from './preview/index';
 
 interface XtermCoreBufferCell {
     hasExtendedAttrs?(): boolean;
@@ -198,8 +198,14 @@ export function resolveTerminalLinkAtPointer(
         const urlId = cellData.hasExtendedAttrs?.() ? cellData.extended?.urlId : 0;
         if (urlId) {
             const uri = core?._oscLinkService?.getLinkData?.(urlId)?.uri?.trim();
-            if (uri && /^https?:\/\//i.test(uri)) {
-                return { kind: 'url', target: uri };
+            if (uri) {
+                if (/^https?:\/\//i.test(uri)) {
+                    return { kind: 'url', target: uri };
+                }
+                if (/^file:/i.test(uri)) {
+                    const localPath = decodeLocalFileUri(uri);
+                    return localPath ? { kind: 'file', target: localPath } : null;
+                }
             }
         }
     }

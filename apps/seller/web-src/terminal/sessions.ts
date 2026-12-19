@@ -110,6 +110,8 @@ export function registerSessions(ctx: TerminalContext): void {
     function handleVisibilityChange(): void {
         if (document.hidden || !isWindowVisible()) {
             actions.finishStuckTerminalSelection();
+        } else {
+            actions.dismissAttentionToastIfDisplayed();
         }
         syncPolling();
         actions.syncTabStreams();
@@ -144,7 +146,7 @@ export function registerSessions(ctx: TerminalContext): void {
             }
             const seen = new Set<string>();
             const nextOrder: string[] = [];
-            let toastCandidate: { session: TerminalSession; kind: 'blocked' | 'done' } | null = null;
+            let toastCandidate: { session: TerminalSession; kind: 'blocked' | 'done'; inApp: boolean } | null = null;
             for (const s of list) {
                 if (!s?.id) continue;
                 seen.add(s.id);
@@ -155,20 +157,26 @@ export function registerSessions(ctx: TerminalContext): void {
                 state.prevAgentStates.set(s.id, nextState);
 
                 if (state.hasSeededInitialAgentStates && prevState !== nextState) {
-                    const isFocusedByUser = state.isPageVisible
+                    const isDisplayedOnPage = state.isPageVisible && actions.isTabDisplayed(s.id);
+                    const isFocusedByUser = isDisplayedOnPage
                         && isWindowVisible()
-                        && actions.isTabDisplayed(s.id)
                         && state.activeSessionId === s.id;
                     if (nextState === 'blocked' && !isFocusedByUser) {
-                        toastCandidate = { session: s, kind: 'blocked' };
+                        const inApp = !isDisplayedOnPage || state.activeSessionId !== s.id;
+                        if (!toastCandidate || toastCandidate.kind !== 'blocked' || (inApp && !toastCandidate.inApp)) {
+                            toastCandidate = { session: s, kind: 'blocked', inApp };
+                        }
                     } else if (
                         nextState === 'done'
                         && prevState !== undefined
                         && (s.tool_kind === 'agy' || s.tool_kind === 'codex' || s.tool_kind === 'claude')
-                        && (!state.isPageVisible || !actions.isTabDisplayed(s.id) || !isWindowVisible())
+                        && (!isDisplayedOnPage || !isWindowVisible())
                         && toastCandidate?.kind !== 'blocked'
                     ) {
-                        toastCandidate = { session: s, kind: 'done' };
+                        const inApp = !isDisplayedOnPage;
+                        if (!toastCandidate || (inApp && !toastCandidate.inApp)) {
+                            toastCandidate = { session: s, kind: 'done', inApp };
+                        }
                     }
                 }
                 if (
@@ -983,6 +991,9 @@ export function registerSessions(ctx: TerminalContext): void {
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('modelcat-visibility', handleVisibilityChange);
+    window.addEventListener('focus', () => {
+        actions.dismissAttentionToastIfDisplayed();
+    });
 
     actions.syncSessionsFromServer = syncSessionsFromServer;
     actions.createShellSession = createShellSession;

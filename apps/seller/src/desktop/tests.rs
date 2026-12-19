@@ -1,11 +1,13 @@
 use super::menu_bar::{
-    close_action, load_window_behavior, save_window_behavior, CloseAction, MenuBarState,
-    WindowBehavior, WINDOW_BEHAVIOR_FILE,
+    close_action, format_egress_menu_label, format_runtime_status_label,
+    format_terminal_menu_label, load_window_behavior, save_window_behavior, CloseAction,
+    MenuBarState, MenuBarStatusSnapshot, WindowBehavior, WINDOW_BEHAVIOR_FILE,
 };
 use super::platform_ui::{
     classify_webview_navigation, is_internal_workspace_url, should_open_url_externally_with_flags,
     validate_external_http_url, WebviewNavigationDecision,
 };
+use super::{is_tauri_shell_url, PendingFullscreenHide};
 
 fn unique_test_dir(label: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("modelcat-desktop-{label}-{}", uuid::Uuid::new_v4()))
@@ -216,4 +218,123 @@ fn close_action_matches_platform_and_menu_bar_preference() {
     assert_eq!(close_action(false, true), CloseAction::HideKeepDock);
     assert_eq!(close_action(true, false), CloseAction::Quit);
     assert_eq!(close_action(false, false), CloseAction::Quit);
+}
+
+#[test]
+fn format_runtime_status_label_covers_local_ssh_remote_and_stopped_states() {
+    assert_eq!(format_runtime_status_label(false, None, None), "未启动");
+    assert_eq!(
+        format_runtime_status_label(true, None, None),
+        "运行中（本机）"
+    );
+    assert_eq!(
+        format_runtime_status_label(true, None, Some("   ")),
+        "运行中（本机）"
+    );
+    assert_eq!(
+        format_runtime_status_label(true, None, Some("东京 VPS")),
+        "运行中（东京 VPS）"
+    );
+    assert_eq!(
+        format_runtime_status_label(true, Some("Mac mini"), None),
+        "运行中（SSH: Mac mini）"
+    );
+    assert_eq!(
+        format_runtime_status_label(false, Some("Mac mini"), None),
+        "已断开（SSH: Mac mini）"
+    );
+    // SSH host takes precedence over local/remote label when active.
+    assert_eq!(
+        format_runtime_status_label(true, Some("  BuildBox  "), Some("东京 VPS")),
+        "运行中（SSH: BuildBox）"
+    );
+}
+
+#[test]
+fn format_terminal_menu_label_prioritizes_blocked_then_working_then_done_then_count() {
+    assert_eq!(format_terminal_menu_label(0, 0, 0, 0), "打开终端");
+    assert_eq!(format_terminal_menu_label(3, 0, 0, 0), "打开终端（3）");
+    assert_eq!(
+        format_terminal_menu_label(3, 0, 0, 2),
+        "打开终端（2 已完成）"
+    );
+    assert_eq!(
+        format_terminal_menu_label(3, 0, 1, 2),
+        "打开终端（1 运行中）"
+    );
+    assert_eq!(
+        format_terminal_menu_label(3, 2, 1, 1),
+        "打开终端（2 待确认）"
+    );
+    assert_eq!(
+        format_terminal_menu_label(0, 1, 0, 0),
+        "打开终端（1 待确认）"
+    );
+}
+
+#[test]
+fn format_egress_menu_label_and_snapshot_dedup_behave_cleanly() {
+    assert_eq!(format_egress_menu_label(false), "固定出口");
+    assert_eq!(format_egress_menu_label(true), "固定出口（已开启）");
+
+    let state = MenuBarState::default();
+    let initial = MenuBarStatusSnapshot::default();
+    assert!(!state.update_status_snapshot(initial));
+
+    let running = MenuBarStatusSnapshot {
+        running: true,
+        terminal_count: 2,
+        terminal_working_count: 1,
+        egress_active: true,
+        ..MenuBarStatusSnapshot::default()
+    };
+    assert!(state.update_status_snapshot(running.clone()));
+    assert!(!state.update_status_snapshot(running.clone()));
+    assert_eq!(state.status_snapshot(), running);
+}
+
+#[test]
+fn is_tauri_shell_url_matches_macos_and_windows_shell_origins() {
+    let url = |s: &str| tauri::Url::parse(s).unwrap();
+    assert!(is_tauri_shell_url(&url("tauri://localhost/vm.html")));
+    assert!(is_tauri_shell_url(&url("tauri://localhost/vm.html?page=terminal")));
+    assert!(is_tauri_shell_url(&url("http://tauri.localhost/vm.html")));
+    assert!(is_tauri_shell_url(&url("https://tauri.localhost/vm.html")));
+    assert!(!is_tauri_shell_url(&url("http://127.0.0.1:19701/")));
+    assert!(!is_tauri_shell_url(&url("https://example.com/")));
+}
+
+#[test]
+fn pending_fullscreen_hide_deduplicates_completes_and_cancels_cleanly() {
+    let state = PendingFullscreenHide::default();
+
+    // First begin allocates generation 1 and marks started=true.
+    assert!(!state.is_pending());
+    let (gen1, started1) = state.begin_or_reuse();
+    assert_eq!(gen1, 1);
+    assert!(started1);
+    assert!(state.is_pending());
+
+    // Rapid second Cmd+W while exit animation is still running reuses gen1 without re-toggling.
+    let (gen1_again, started_again) = state.begin_or_reuse();
+    assert_eq!(gen1_again, gen1);
+    assert!(!started_again);
+    assert!(state.is_pending());
+
+    // Mismatched generation does not complete or clear pending state.
+    assert!(!state.complete_if_matches(gen1 + 1));
+    assert!(state.is_pending());
+
+    // Exact generation completes once and clears pending state.
+    assert!(state.complete_if_matches(gen1));
+    assert!(!state.is_pending());
+    assert!(!state.complete_if_matches(gen1));
+
+    // Cancellation (e.g. show_main_window during animation) invalidates late callbacks.
+    let (gen2, started2) = state.begin_or_reuse();
+    assert_eq!(gen2, 2);
+    assert!(started2);
+    assert!(state.cancel());
+    assert!(!state.cancel());
+    assert!(!state.complete_if_matches(gen2));
 }

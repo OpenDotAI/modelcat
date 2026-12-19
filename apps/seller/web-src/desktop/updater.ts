@@ -237,11 +237,11 @@ export function renderHostUpdateReport(report: HostUpdateReport | null): void {
     }
 }
 
-export async function loadHostUpdateStatus(force = false): Promise<void> {
-    if (!window.__TAURI__?.core?.invoke || hostUpdateChecking || hostUpdateApplying) return;
+export async function loadHostUpdateStatus(force = false): Promise<boolean> {
+    if (!window.__TAURI__?.core?.invoke || hostUpdateChecking || hostUpdateApplying) return false;
     if (!force && hostUpdateReport && !hostUpdateReport.error) {
         renderHostUpdateReport(hostUpdateReport);
-        return;
+        return true;
     }
     hostUpdateChecking = true;
     resetHostUpdateConfirm();
@@ -275,6 +275,7 @@ export async function loadHostUpdateStatus(force = false): Promise<void> {
             applyBtn.disabled = hostUpdateApplying || !hostUpdateReport?.can_apply || Boolean(hostUpdateAppliedVersion);
         }
     }
+    return succeeded;
 }
 
 export function isHostPassiveUpdateChecked(): boolean {
@@ -365,8 +366,19 @@ export function initUpdater(): void {
             }
         } catch (error) {
             hostUpdateApplying = false;
+            const errText = String(error);
+            if (errText.includes('最新版本已变更为')) {
+                if (checkBtn) checkBtn.disabled = false;
+                resetHostUpdateConfirm();
+                const refreshed = await loadHostUpdateStatus(true);
+                if (refreshed && statusLine && hostUpdateReport?.update_available && !hostUpdateReport.error) {
+                    statusLine.textContent = '已发现更新版本，请再次点击「立即更新」确认安装';
+                    statusLine.dataset.tone = 'warn';
+                }
+                return;
+            }
             if (statusLine) {
-                statusLine.textContent = '更新失败：' + String(error);
+                statusLine.textContent = '更新失败：' + errText;
                 statusLine.dataset.tone = 'error';
             }
             if (checkBtn) checkBtn.disabled = false;

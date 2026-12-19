@@ -486,6 +486,7 @@ export function registerGrid(ctx: TerminalContext): void {
             actions.renderInfoBar();
             actions.scrollActiveTabIntoView();
             actions.emitBadgeUpdate();
+            actions.dismissAttentionToastIfDisplayed();
             if (focus && state.isPageVisible && !state.quickLaunchOpen && !state.jumpPaletteOpen) {
                 if (state.activeSessionId) {
                     actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
@@ -509,6 +510,7 @@ export function registerGrid(ctx: TerminalContext): void {
         syncActiveFromFocusedSlot();
         actions.persistLayout();
         commitLayoutAndRefresh(focus, opts.forceResize ?? false);
+        actions.dismissAttentionToastIfDisplayed();
     }
 
     function reorderWorkspaces(
@@ -542,6 +544,7 @@ export function registerGrid(ctx: TerminalContext): void {
         }
 
         reconcileStageLayout();
+        actions.dismissAttentionToastIfDisplayed();
         actions.renderTabBar();
         actions.renderInfoBar();
         actions.renderEmptyState();
