@@ -77,6 +77,7 @@ interface DesktopUiSnapshot {
   guestSrc: string;
   reconnectHidden: boolean;
   reconnectText: string;
+  reconnectRetryText: string;
   reconnectRetryDisabled: boolean;
   reconnectLocalDisabled: boolean;
   switcherMode: string;
@@ -276,6 +277,9 @@ interface Harness {
   releaseSshWorkspaceReady(frame: PlaywrightFrame): Promise<void>;
   setSshListState(state: { connected: boolean; active_host_id: string | null; error: string | null }): Promise<void>;
   setNextSshToken(token: string): Promise<void>;
+  setSshConnectBehavior(behavior: { stickyError?: string | null; queuedErrors?: string[] }): Promise<void>;
+  setOnline(online: boolean, dispatchEvent?: boolean): Promise<void>;
+  emitTauriEvent(eventName: string, payload: unknown): Promise<void>;
   setHoldDisconnect(hold: boolean): Promise<void>;
   resolveDisconnect(): Promise<void>;
   assertNoErrors(): void;
@@ -380,17 +384,26 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
         };
 
         const mock = {
+          online: true,
           sshConnected: false,
           sshActiveHostId: null as string | null,
           sshListError: null as string | null,
           sshToken: 'ssh-test-token',
+          sshConnectStickyError: null as string | null,
+          sshConnectErrorQueue: [] as string[],
           sshHostsListCalls: 0,
           sshConnectCalls: 0,
           externalOpenUrls: [] as string[],
           holdDisconnect: false,
           disconnectPending: false,
           resolveDisconnectFn: null as (() => void) | null,
+          tauriEventListeners: {} as Record<string, Array<(event: { payload: unknown }) => void>>,
         };
+
+        Object.defineProperty(window.navigator, 'onLine', {
+          configurable: true,
+          get: () => mock.online,
+        });
 
         window.open = ((url?: string | URL) => {
           mock.externalOpenUrls.push(String(url ?? ''));
@@ -428,7 +441,18 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
         (window as unknown as Record<string, unknown>).__TEST_TAURI__ = mock;
         (window as unknown as Record<string, unknown>).__TAURI__ = {
           event: {
-            listen: async () => () => {},
+            listen: async (eventName: string, handler: (event: { payload: unknown }) => void) => {
+              if (!mock.tauriEventListeners[eventName]) {
+                mock.tauriEventListeners[eventName] = [];
+              }
+              mock.tauriEventListeners[eventName].push(handler);
+              return () => {
+                const list = mock.tauriEventListeners[eventName];
+                if (!list) return;
+                const idx = list.indexOf(handler);
+                if (idx >= 0) list.splice(idx, 1);
+              };
+            },
           },
           core: {
             invoke: async (cmd: string, args?: Record<string, unknown>) => {
@@ -448,6 +472,13 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                   return buildSshList();
                 case 'ssh_host_connect':
                   mock.sshConnectCalls += 1;
+                  if (mock.sshConnectErrorQueue.length > 0) {
+                    const nextErr = mock.sshConnectErrorQueue.shift()!;
+                    throw nextErr;
+                  }
+                  if (mock.sshConnectStickyError) {
+                    throw mock.sshConnectStickyError;
+                  }
                   mock.sshConnected = true;
                   mock.sshActiveHostId = hostDef.id;
                   mock.sshListError = null;
@@ -563,6 +594,7 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
           guestSrc: guest?.getAttribute('src') || '',
           reconnectHidden: Boolean(bar?.hidden),
           reconnectText: (barText?.textContent || '').trim(),
+          reconnectRetryText: (retryBtn?.textContent || '').trim(),
           reconnectRetryDisabled: Boolean(retryBtn?.disabled),
           reconnectLocalDisabled: Boolean(localBtn?.disabled),
           switcherMode: switcher?.dataset.mode || '',
@@ -646,6 +678,62 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       }, token);
     }
 
+    async function setSshConnectBehavior(behavior: {
+      stickyError?: string | null;
+      queuedErrors?: string[];
+    }): Promise<void> {
+      await page.evaluate((next) => {
+        const mock = (
+          window as unknown as {
+            __TEST_TAURI__: {
+              sshConnectStickyError: string | null;
+              sshConnectErrorQueue: string[];
+            };
+          }
+        ).__TEST_TAURI__;
+        if (next.stickyError !== undefined) {
+          mock.sshConnectStickyError = next.stickyError;
+        }
+        if (next.queuedErrors !== undefined) {
+          mock.sshConnectErrorQueue = [...next.queuedErrors];
+        }
+      }, behavior);
+    }
+
+    async function setOnline(online: boolean, dispatchEvent = true): Promise<void> {
+      await page.evaluate(
+        ({ nextOnline, shouldDispatch }) => {
+          const mock = (window as unknown as { __TEST_TAURI__: { online: boolean } }).__TEST_TAURI__;
+          mock.online = nextOnline;
+          if (shouldDispatch) {
+            window.dispatchEvent(new Event(nextOnline ? 'online' : 'offline'));
+          }
+        },
+        { nextOnline: online, shouldDispatch: dispatchEvent },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    async function emitTauriEvent(eventName: string, payload: unknown): Promise<void> {
+      await page.evaluate(
+        ({ name, data }) => {
+          const mock = (
+            window as unknown as {
+              __TEST_TAURI__: {
+                tauriEventListeners: Record<string, Array<(event: { payload: unknown }) => void>>;
+              };
+            }
+          ).__TEST_TAURI__;
+          const listeners = mock.tauriEventListeners[name] || [];
+          for (const listener of listeners) {
+            listener({ payload: data });
+          }
+        },
+        { name: eventName, data: payload },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
     async function setHoldDisconnect(hold: boolean): Promise<void> {
       await page.evaluate((value) => {
         (window as unknown as { __TEST_TAURI__: { holdDisconnect: boolean } }).__TEST_TAURI__.holdDisconnect = value;
@@ -689,6 +777,9 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       releaseSshWorkspaceReady,
       setSshListState,
       setNextSshToken,
+      setSshConnectBehavior,
+      setOnline,
+      emitTauriEvent,
       setHoldDisconnect,
       resolveDisconnect,
       assertNoErrors,
@@ -816,7 +907,8 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
     try {
       const sshFrame = await h.connectMacMini();
 
-      // Simulate genuine SSH tunnel death picked up by the 5s health poll.
+      // Simulate genuine SSH tunnel death picked up by the 5s health poll (and tunnel remains unreachable).
+      await h.setSshConnectBehavior({ stickyError: 'SSH 隧道已断开' });
       await h.setSshListState({
         connected: false,
         active_host_id: null,
@@ -1057,6 +1149,369 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
         [],
         `reconnect must NEVER invoke external browser opens: ${reconnectedSnap.externalOpenUrls.join(', ')}`,
       );
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 6: offline tunnel drop waits for network recovery, then window online auto-reconnects', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      await h.setNextSshToken('ssh-token-before-offline');
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      const initialSnap = await h.snapshot();
+      assert.equal(initialSnap.guestVisible, true);
+      assert.equal(initialSnap.sshConnectCalls, 1);
+
+      // Go offline before the tunnel drop is reported by the 5s health poll.
+      await h.setOnline(false, true);
+      await h.setSshListState({
+        connected: false,
+        active_host_id: 'host-macmini',
+        error: 'SSH 隧道已断开',
+      });
+      await h.page.clock.runFor(5_000);
+      await h.page.waitForFunction(
+        () => {
+          const bar = document.getElementById('ssh-reconnect-bar');
+          return Boolean(bar && !bar.hidden);
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      const offlineSnap = await h.snapshot();
+      assert.equal(offlineSnap.reconnectHidden, false);
+      assert.equal(offlineSnap.reconnectText, 'Mac mini：网络已断开，恢复后将自动重连');
+      assert.equal(offlineSnap.switcherState, 'error');
+      assert.equal(offlineSnap.sshConnectCalls, 1);
+
+      // Advancing clock 30s while offline must trigger ZERO auto-reconnect attempts.
+      await h.page.clock.runFor(30_000);
+      const stillOffline = await h.snapshot();
+      assert.equal(stillOffline.sshConnectCalls, 1, 'offline state must not hammer ssh_host_connect');
+      assert.equal(stillOffline.reconnectText, 'Mac mini：网络已断开，恢复后将自动重连');
+
+      // Network recovers -> window online triggers automatic reconnect after 500ms settle delay.
+      await h.setNextSshToken('ssh-token-after-online');
+      await h.setOnline(true, true);
+      await h.page.clock.runFor(600);
+      await h.page.waitForFunction(
+        () => {
+          const mock = (window as unknown as { __TEST_TAURI__: { sshConnectCalls: number } }).__TEST_TAURI__;
+          return mock.sshConnectCalls === 2;
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      let reloadedFrame: PlaywrightFrame | undefined;
+      const frameDeadline = Date.now() + 5000;
+      while (Date.now() < frameDeadline) {
+        reloadedFrame = h.page.frames().find((f) => f.url().startsWith(`http://127.0.0.1:${sshGuestPort}`));
+        if (reloadedFrame) {
+          const tok = await reloadedFrame
+            .evaluate(() => (window as unknown as { __guestToken?: string }).__guestToken || '')
+            .catch(() => '');
+          if (tok === 'ssh-token-after-online') break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(reloadedFrame, 'expected reloaded SSH guest iframe after online auto-reconnect');
+      await h.releaseSshWorkspaceReady(reloadedFrame);
+      await h.page.clock.runFor(2000);
+
+      const recoveredSnap = await h.snapshot();
+      assert.equal(recoveredSnap.sshConnectCalls, 2);
+      assert.equal(recoveredSnap.switcherMode, 'ssh');
+      assert.equal(recoveredSnap.switcherState, 'online');
+      assert.equal(recoveredSnap.reconnectHidden, true);
+      assert.equal(recoveredSnap.guestVisible, true);
+      assert.equal(recoveredSnap.guestCssVisibility, 'visible');
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 7: transient failure backs off exponentially (2s -> 5s) and succeeds on retry 2', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      // First automatic retry fails with a transient timeout error; second retry succeeds.
+      await h.setSshConnectBehavior({
+        queuedErrors: ['SSH 连接 macmini 超时，请检查网络连通性或主机地址'],
+      });
+      await h.setNextSshToken('ssh-token-retry-2');
+      await h.setSshListState({
+        connected: false,
+        active_host_id: 'host-macmini',
+        error: 'SSH 隧道已断开',
+      });
+
+      // Health poll fires at t=5000ms (3500ms from now) -> marks disconnected and schedules retry 1 at +2000ms (t=7000ms).
+      await h.page.clock.runFor(3_600);
+      const afterDrop = await h.snapshot();
+      assert.equal(afterDrop.reconnectHidden, false);
+      assert.equal(afterDrop.reconnectText, 'Mac mini：SSH 隧道已断开（将自动重连…）');
+      assert.equal(afterDrop.reconnectRetryText, '立即重连');
+      assert.equal(afterDrop.sshConnectCalls, 1);
+
+      // At t=6800ms (1800ms after disconnect), retry 1 must not have fired yet.
+      await h.page.clock.runFor(1_700);
+      assert.equal((await h.snapshot()).sshConnectCalls, 1, 'retry 1 must wait for 2s initial backoff');
+
+      // Advance past t=7000ms -> retry 1 fires and rejects with transient timeout error, scheduling retry 2 at +5000ms.
+      await h.page.clock.runFor(400);
+      await h.page.waitForFunction(
+        () => {
+          const mock = (window as unknown as { __TEST_TAURI__: { sshConnectCalls: number } }).__TEST_TAURI__;
+          return mock.sshConnectCalls === 2;
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      const afterRetry1 = await h.snapshot();
+      assert.equal(afterRetry1.sshConnectCalls, 2);
+      assert.equal(afterRetry1.reconnectHidden, false);
+      assert.equal(
+        afterRetry1.reconnectText,
+        'Mac mini：SSH 连接 macmini 超时，请检查网络连通性或主机地址（将自动重连…）',
+      );
+      assert.equal(afterRetry1.reconnectRetryText, '立即重连');
+      assert.equal(afterRetry1.switcherState, 'error');
+
+      // 4.5s later (< 5s backoff), retry 2 must NOT have fired yet.
+      await h.page.clock.runFor(4_500);
+      assert.equal((await h.snapshot()).sshConnectCalls, 2, 'retry 2 must wait for 5s exponential backoff');
+
+      // Advance past 5s backoff -> retry 2 fires and succeeds!
+      await h.page.clock.runFor(700);
+      await h.page.waitForFunction(
+        () => {
+          const mock = (window as unknown as { __TEST_TAURI__: { sshConnectCalls: number } }).__TEST_TAURI__;
+          return mock.sshConnectCalls === 3;
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      let reloadedFrame: PlaywrightFrame | undefined;
+      const frameDeadline = Date.now() + 5000;
+      while (Date.now() < frameDeadline) {
+        reloadedFrame = h.page.frames().find((f) => f.url().startsWith(`http://127.0.0.1:${sshGuestPort}`));
+        if (reloadedFrame) {
+          const tok = await reloadedFrame
+            .evaluate(() => (window as unknown as { __guestToken?: string }).__guestToken || '')
+            .catch(() => '');
+          if (tok === 'ssh-token-retry-2') break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(reloadedFrame, 'expected reloaded SSH guest iframe after retry 2');
+      await h.releaseSshWorkspaceReady(reloadedFrame);
+      await h.page.clock.runFor(2000);
+
+      const recoveredSnap = await h.snapshot();
+      assert.equal(recoveredSnap.sshConnectCalls, 3);
+      assert.equal(recoveredSnap.switcherMode, 'ssh');
+      assert.equal(recoveredSnap.switcherState, 'online');
+      assert.equal(recoveredSnap.reconnectHidden, true);
+      assert.equal(recoveredSnap.guestVisible, true);
+      assert.equal(recoveredSnap.guestCssVisibility, 'visible');
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 8: permanent auth error stops further automatic retries', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      const authError =
+        'SSH 认证失败，请确认已为 macmini 配置免密公钥或 ssh-agent（可在终端先测试 ssh macmini）';
+      await h.setSshConnectBehavior({ stickyError: authError });
+      await h.setSshListState({
+        connected: false,
+        active_host_id: 'host-macmini',
+        error: 'SSH 隧道已断开',
+      });
+
+      // Health poll triggers disconnect at t=5000ms, retry 1 fires at t=7000ms and fails with auth error.
+      await h.page.clock.runFor(6_000);
+      await h.page.waitForFunction(
+        () => {
+          const mock = (window as unknown as { __TEST_TAURI__: { sshConnectCalls: number } }).__TEST_TAURI__;
+          return mock.sshConnectCalls === 2;
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      const afterAuthFailure = await h.snapshot();
+      assert.equal(afterAuthFailure.sshConnectCalls, 2);
+      assert.equal(afterAuthFailure.reconnectHidden, false);
+      assert.equal(afterAuthFailure.reconnectText, `Mac mini：${authError}`);
+      assert.doesNotMatch(afterAuthFailure.reconnectText, /将自动重连/);
+      assert.equal(afterAuthFailure.reconnectRetryText, '重新连接');
+      assert.equal(afterAuthFailure.switcherState, 'error');
+
+      // Advancing clock 60s and even firing online must trigger ZERO further auto-reconnect attempts.
+      await h.page.clock.runFor(60_000);
+      await h.setOnline(true, true);
+      await h.page.clock.runFor(5_000);
+      const afterWait = await h.snapshot();
+      assert.equal(afterWait.sshConnectCalls, 2, 'permanent auth error must never auto-retry again');
+      assert.equal(afterWait.reconnectText, `Mac mini：${authError}`);
+      assert.equal(afterWait.reconnectRetryText, '重新连接');
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 9: manual 切回本机 cancels pending auto-reconnect timer with zero stray connects', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      await h.setSshListState({
+        connected: false,
+        active_host_id: 'host-macmini',
+        error: 'SSH 隧道已断开',
+      });
+
+      // Health poll detects tunnel drop at t=5000ms and schedules 2s backoff timer (for t=7000ms).
+      await h.page.clock.runFor(3_600);
+      const pendingSnap = await h.snapshot();
+      assert.equal(pendingSnap.reconnectHidden, false);
+      assert.equal(pendingSnap.reconnectText, 'Mac mini：SSH 隧道已断开（将自动重连…）');
+      assert.equal(pendingSnap.sshConnectCalls, 1);
+
+      // User clicks 切回本机 before the 2s timer fires.
+      await h.page.click('#ssh-reconnect-local');
+      await h.page.waitForFunction(
+        () => {
+          const switcher = document.getElementById('sidebar-host-switcher');
+          const bar = document.getElementById('ssh-reconnect-bar');
+          return Boolean(
+            switcher?.dataset.mode === 'local' &&
+              switcher?.dataset.state === 'online' &&
+              bar?.hidden &&
+              document.body.hasAttribute('data-guest-visible'),
+          );
+        },
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+      await h.page.clock.runFor(2000);
+
+      const backLocal = await h.snapshot();
+      assert.equal(backLocal.switcherMode, 'local');
+      assert.equal(backLocal.switcherState, 'online');
+      assert.equal(backLocal.reconnectHidden, true);
+      assert.equal(backLocal.guestVisible, true);
+      assert.equal(backLocal.sshConnectCalls, 1);
+      const listCallsAtLocal = backLocal.sshHostsListCalls;
+
+      // Advance clock 60s -> ZERO stray ssh_host_connect or ssh_hosts_list calls.
+      await h.page.clock.runFor(60_000);
+      const after60s = await h.snapshot();
+      assert.equal(after60s.sshConnectCalls, 1, 'pending auto-reconnect timer must be cancelled on 切回本机');
+      assert.equal(after60s.sshHostsListCalls, listCallsAtLocal);
+      assert.equal(after60s.switcherMode, 'local');
+      assert.equal(after60s.switcherState, 'online');
+      assert.equal(after60s.guestVisible, true);
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 10: hidden window pauses auto-reconnect, wake triggers immediate retry, and 5 failures exhaust cleanly', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      await h.setSshConnectBehavior({ stickyError: 'SSH 连接被拒绝（macmini），请确认远端已开启 SSH 服务且端口正确' });
+      await h.setSshListState({
+        connected: false,
+        active_host_id: 'host-macmini',
+        error: 'SSH 隧道已断开',
+      });
+
+      // Health poll detects drop at t=5000ms and schedules 2s backoff timer.
+      await h.page.clock.runFor(3_600);
+      assert.equal((await h.snapshot()).sshConnectCalls, 1);
+
+      // Hide window (menu bar / lid sleep): pauses auto-reconnect timer so 60s hidden makes 0 attempts.
+      await h.emitTauriEvent('desktop-window-visibility', { visible: false, focused: false });
+      await h.page.clock.runFor(60_000);
+      assert.equal((await h.snapshot()).sshConnectCalls, 1, 'hidden window must pause auto-reconnect retries');
+
+      // Wake / reopen window -> immediately triggers retry 1 (attempt 0 -> 1).
+      await h.emitTauriEvent('desktop-window-visibility', { visible: true, focused: true });
+      await h.page.waitForFunction(
+        () => {
+          const mock = (window as unknown as { __TEST_TAURI__: { sshConnectCalls: number } }).__TEST_TAURI__;
+          return mock.sshConnectCalls === 2;
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      // Remaining 4 backoff attempts: 5s + 10s + 20s + 30s = 65s -> total 5 auto attempts (sshConnectCalls: 1 + 5 = 6).
+      await h.page.clock.runFor(66_000);
+      const exhaustedSnap = await h.snapshot();
+      assert.equal(exhaustedSnap.sshConnectCalls, 6, 'expected exact 5 automatic retry attempts before exhaustion');
+      assert.equal(exhaustedSnap.reconnectHidden, false);
+      assert.match(exhaustedSnap.reconnectText, /自动重连未成功，请点击重新连接/);
+      assert.equal(exhaustedSnap.reconnectRetryText, '重新连接');
+
+      // Another 60s must trigger 0 further automatic attempts.
+      await h.page.clock.runFor(60_000);
+      assert.equal((await h.snapshot()).sshConnectCalls, 6, 'exhausted state must stop automatic retries');
 
       h.assertNoErrors();
     } finally {

@@ -10,6 +10,7 @@ import { syncHostWorkspaceConfigPanel } from './workspace-config';
 import { resetHostNodeCaches } from './index';
 import type {
     HostTargetView,
+    SshAutoReconnectStatus,
     SshConnectResult,
     SshHostSaveInput,
     SshHostSaveResponse,
@@ -24,7 +25,222 @@ let sshDialogEditingId: string | null = null;
 let sshDialogAutoFilledName = '';
 
 const SSH_HEALTH_POLL_MS = 5000;
+const SSH_ONLINE_SETTLE_DELAY_MS = 500;
+const SSH_AUTO_RECONNECT_BACKOFF_MS = [2000, 5000, 10000, 20000, 30000] as const;
 const SSH_GUEST_PAGES = new Set(['overview', 'requests', 'models', 'local', 'terminal']);
+
+const NON_RETRYABLE_SSH_ERROR_PATTERNS = [
+    '认证失败',
+    'permission denied',
+    'authentication failed',
+    'publickey',
+    '指纹校验失败',
+    'host key verification failed',
+] as const;
+
+interface SshAutoReconnectState {
+    timer: number;
+    hostId: string | null;
+    attempts: number;
+    status: SshAutoReconnectStatus;
+    pendingOnVisible: boolean;
+    resetAttemptsAfterBusy: boolean;
+}
+
+const sshAutoReconnect: SshAutoReconnectState = {
+    timer: 0,
+    hostId: null,
+    attempts: 0,
+    status: 'idle',
+    pendingOnVisible: false,
+    resetAttemptsAfterBusy: false,
+};
+
+function isNavigatorOnline(): boolean {
+    return navigator.onLine !== false;
+}
+
+export function isNonRetryableSshError(error: string): boolean {
+    const normalized = (error || '').trim().toLowerCase();
+    if (!normalized) return false;
+    return NON_RETRYABLE_SSH_ERROR_PATTERNS.some(pattern => normalized.includes(pattern));
+}
+
+function clearSshAutoReconnectTimer(): void {
+    clearTimeout(sshAutoReconnect.timer);
+    sshAutoReconnect.timer = 0;
+}
+
+export function cancelSshAutoReconnect(): void {
+    clearSshAutoReconnectTimer();
+    sshAutoReconnect.hostId = null;
+    sshAutoReconnect.attempts = 0;
+    sshAutoReconnect.status = 'idle';
+    sshAutoReconnect.pendingOnVisible = false;
+    sshAutoReconnect.resetAttemptsAfterBusy = false;
+}
+
+function scheduleSshAutoReconnect(opts: { resetAttempts?: boolean; delayMs?: number } = {}): void {
+    const active = desktopState.activeSshHost;
+    if (!active || !active.disconnected) {
+        cancelSshAutoReconnect();
+        return;
+    }
+    if (desktopState.sshBusy) {
+        clearSshAutoReconnectTimer();
+        return;
+    }
+    if (sshAutoReconnect.hostId !== active.host_id || opts.resetAttempts) {
+        sshAutoReconnect.hostId = active.host_id;
+        sshAutoReconnect.attempts = 0;
+        sshAutoReconnect.pendingOnVisible = false;
+    }
+    if (isNonRetryableSshError(active.error)) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'non_retryable';
+        sshAutoReconnect.pendingOnVisible = false;
+        return;
+    }
+    if (!isNavigatorOnline()) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'waiting_online';
+        sshAutoReconnect.pendingOnVisible = false;
+        return;
+    }
+    if (sshAutoReconnect.attempts >= SSH_AUTO_RECONNECT_BACKOFF_MS.length) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'exhausted';
+        sshAutoReconnect.pendingOnVisible = false;
+        return;
+    }
+    if (!isHostVisible()) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'paused_hidden';
+        sshAutoReconnect.pendingOnVisible = true;
+        return;
+    }
+    clearSshAutoReconnectTimer();
+    const delayMs = opts.delayMs ?? SSH_AUTO_RECONNECT_BACKOFF_MS[sshAutoReconnect.attempts];
+    const expectedHostId = active.host_id;
+    sshAutoReconnect.status = 'scheduled';
+    sshAutoReconnect.pendingOnVisible = false;
+    sshAutoReconnect.timer = window.setTimeout(() => {
+        sshAutoReconnect.timer = 0;
+        void runSshAutoReconnectAttempt(expectedHostId);
+    }, delayMs);
+}
+
+async function runSshAutoReconnectAttempt(expectedHostId: string): Promise<void> {
+    const active = desktopState.activeSshHost;
+    if (!active || !active.disconnected || active.host_id !== expectedHostId) {
+        cancelSshAutoReconnect();
+        renderSshHostUi();
+        return;
+    }
+    if (desktopState.sshBusy) return;
+    if (isNonRetryableSshError(active.error)) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'non_retryable';
+        renderSshHostUi();
+        return;
+    }
+    if (!isNavigatorOnline()) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'waiting_online';
+        renderSshHostUi();
+        return;
+    }
+    if (!isHostVisible()) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'paused_hidden';
+        sshAutoReconnect.pendingOnVisible = true;
+        renderSshHostUi();
+        return;
+    }
+    if (sshAutoReconnect.attempts >= SSH_AUTO_RECONNECT_BACKOFF_MS.length) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'exhausted';
+        renderSshHostUi();
+        return;
+    }
+    await connectSshHost(expectedHostId, { auto: true });
+}
+
+export function onSshInvoluntaryDisconnect(): void {
+    scheduleSshAutoReconnect({ resetAttempts: true });
+}
+
+export function pauseSshAutoReconnectForHidden(): void {
+    const active = desktopState.activeSshHost;
+    if (!active || !active.disconnected) return;
+    if (sshAutoReconnect.status === 'scheduled') {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'paused_hidden';
+        sshAutoReconnect.pendingOnVisible = true;
+        renderSshHostUi();
+    }
+}
+
+export function resumeSshAutoReconnectOnVisible(): void {
+    const active = desktopState.activeSshHost;
+    if (!active || !active.disconnected) return;
+    if (desktopState.sshBusy) {
+        sshAutoReconnect.resetAttemptsAfterBusy = true;
+        return;
+    }
+    if (isNonRetryableSshError(active.error)) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'non_retryable';
+        renderSshHostUi();
+        return;
+    }
+    if (!isNavigatorOnline()) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'waiting_online';
+        renderSshHostUi();
+        return;
+    }
+    clearSshAutoReconnectTimer();
+    sshAutoReconnect.hostId = active.host_id;
+    sshAutoReconnect.attempts = 0;
+    sshAutoReconnect.pendingOnVisible = false;
+    void runSshAutoReconnectAttempt(active.host_id);
+}
+
+function handleSshNetworkOnline(): void {
+    const active = desktopState.activeSshHost;
+    if (!active) return;
+    if (desktopState.sshBusy) {
+        sshAutoReconnect.resetAttemptsAfterBusy = true;
+        return;
+    }
+    if (!active.disconnected) {
+        if (isHostVisible()) {
+            void pollSshTunnelHealthOnce();
+        }
+        return;
+    }
+    if (isNonRetryableSshError(active.error)) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'non_retryable';
+        renderSshHostUi();
+        return;
+    }
+    if (!isNavigatorOnline()) return;
+    scheduleSshAutoReconnect({ resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS });
+    renderSshHostUi();
+}
+
+function handleSshNetworkOffline(): void {
+    const active = desktopState.activeSshHost;
+    if (!active || !active.disconnected) return;
+    clearSshAutoReconnectTimer();
+    sshAutoReconnect.pendingOnVisible = false;
+    if (!isNonRetryableSshError(active.error)) {
+        sshAutoReconnect.status = 'waiting_online';
+    }
+    renderSshHostUi();
+}
 
 export function clearSshDeleteArm(): void {
     clearTimeout(sshDeleteArmTimer);
@@ -52,15 +268,22 @@ export function applySshHostsList(res: SshHostsListResponse | null | undefined):
     if (desktopState.activeSshHost && !desktopState.sshBusy) {
         const stillMatches = res.active_host_id === desktopState.activeSshHost.host_id;
         if (!stillMatches || !res.connected) {
+            const wasAlreadyDisconnected = desktopState.activeSshHost.disconnected;
+            const nextError = (res.error && res.error.trim()) ? res.error.trim() : 'SSH 隧道已断开';
             desktopState.activeSshHost = {
                 ...desktopState.activeSshHost,
                 disconnected: true,
                 loadTimedOut: false,
-                error: (res.error && res.error.trim()) ? res.error.trim() : 'SSH 隧道已断开',
+                error: nextError,
             };
             clearGuestLoadTimer();
             cancelDocking();
             stopSshHealthPoll();
+            if (!wasAlreadyDisconnected) {
+                onSshInvoluntaryDisconnect();
+            } else if (isNonRetryableSshError(nextError)) {
+                scheduleSshAutoReconnect();
+            }
             render();
         }
     }
@@ -138,14 +361,32 @@ export function renderSshHostUi(): void {
         const showBar = showDisconnected || showSwitchError;
         reconnectBar.hidden = !showBar;
         if (showDisconnected && desktopState.activeSshHost) {
+            const active = desktopState.activeSshHost;
+            const baseError = active.error.trim() || 'SSH 隧道已断开';
+            const nonRetryable = isNonRetryableSshError(baseError);
+            const waitingOnline = !nonRetryable && (!isNavigatorOnline() || sshAutoReconnect.status === 'waiting_online');
+            const scheduled = !nonRetryable && !waitingOnline && (sshAutoReconnect.status === 'scheduled' || sshAutoReconnect.status === 'paused_hidden');
+            const exhausted = !nonRetryable && !waitingOnline && sshAutoReconnect.status === 'exhausted';
             if (reconnectText) {
-                reconnectText.textContent = desktopState.activeSshHost.error
-                    ? `${desktopState.activeSshHost.name}：${desktopState.activeSshHost.error}`
-                    : `SSH 隧道已断开（${desktopState.activeSshHost.name}）`;
+                if (waitingOnline) {
+                    reconnectText.textContent = `${active.name}：网络已断开，恢复后将自动重连`;
+                } else if (exhausted) {
+                    reconnectText.textContent = `${active.name}：${baseError}（自动重连未成功，请点击重新连接）`;
+                } else if (scheduled) {
+                    reconnectText.textContent = `${active.name}：${baseError}（将自动重连…）`;
+                } else {
+                    reconnectText.textContent = active.error
+                        ? `${active.name}：${active.error}`
+                        : `SSH 隧道已断开（${active.name}）`;
+                }
             }
             if (reconnectRetry) {
                 reconnectRetry.disabled = desktopState.sshBusy;
-                reconnectRetry.textContent = desktopState.sshBusy ? '正在重连…' : '重新连接';
+                reconnectRetry.textContent = desktopState.sshBusy
+                    ? '正在重连…'
+                    : scheduled
+                        ? '立即重连'
+                        : '重新连接';
             }
             if (reconnectLocal) {
                 reconnectLocal.disabled = desktopState.sshBusy;
@@ -421,17 +662,27 @@ export function openSshHostDialog(): void {
 
 export async function connectSshHost(
     id: string,
-    opts: { fromDialog?: boolean } = {}
+    opts: { fromDialog?: boolean; auto?: boolean } = {}
 ): Promise<boolean> {
     if (desktopState.sshBusy) return false;
+    const isAuto = Boolean(opts.auto);
+    if (isAuto) {
+        clearSshAutoReconnectTimer();
+        sshAutoReconnect.status = 'idle';
+        sshAutoReconnect.pendingOnVisible = false;
+    } else {
+        cancelSshAutoReconnect();
+    }
     desktopState.sshBusy = true;
     desktopState.sshSwitchError = null;
     clearGuestLoadTimer();
     stopSshHealthPoll();
     closeSshHostMenu();
     renderSshHostUi();
+    let scheduleAfterFailure = false;
     try {
         const res = await invoke<SshConnectResult>('ssh_host_connect', { id });
+        cancelSshAutoReconnect();
         desktopState.sshSwitchError = null;
         desktopState.activeSshHost = {
             host_id: res.host_id,
@@ -488,6 +739,13 @@ export async function connectSshHost(
                 loadTimedOut: false,
                 error: msg,
             };
+            sshAutoReconnect.hostId = id;
+            if (isAuto) {
+                sshAutoReconnect.attempts += 1;
+            } else {
+                sshAutoReconnect.attempts = 0;
+            }
+            scheduleAfterFailure = true;
             cancelDocking();
             render();
         } else {
@@ -498,14 +756,23 @@ export async function connectSshHost(
                 message: msg,
             };
         }
-        renderSshHostUi();
         return false;
     } finally {
+        const resetAfterBusy = sshAutoReconnect.resetAttemptsAfterBusy;
+        sshAutoReconnect.resetAttemptsAfterBusy = false;
         desktopState.sshBusy = false;
         if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+            cancelSshAutoReconnect();
             startSshHealthPoll();
         } else {
             stopSshHealthPoll();
+            if (scheduleAfterFailure) {
+                scheduleSshAutoReconnect(
+                    resetAfterBusy
+                        ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS }
+                        : undefined
+                );
+            }
         }
         renderSshHostUi();
     }
@@ -513,6 +780,7 @@ export async function connectSshHost(
 
 export async function switchToLocalHost(): Promise<void> {
     if (desktopState.sshBusy) return;
+    cancelSshAutoReconnect();
     desktopState.sshSwitchError = null;
     closeSshHostMenu();
     stopSshHealthPoll();
@@ -536,6 +804,7 @@ export async function switchToLocalHost(): Promise<void> {
             // Best-effort disconnect.
         }
         desktopState.activeSshHost = null;
+        cancelSshAutoReconnect();
         clearGuestLoadTimer();
         stopSshHealthPoll();
         desktopState.guestReady = false;
@@ -604,6 +873,9 @@ export async function switchToLocalHost(): Promise<void> {
 export async function deleteSshHost(id: string): Promise<void> {
     if (desktopState.sshBusy) return;
     const wasActive = desktopState.activeSshHost?.host_id === id;
+    if (wasActive) {
+        cancelSshAutoReconnect();
+    }
     if (desktopState.sshSwitchError?.hostId === id) {
         desktopState.sshSwitchError = null;
     }
@@ -637,6 +909,9 @@ export async function deleteSshHost(id: string): Promise<void> {
 }
 
 export function initSshHosts(): void {
+    window.addEventListener('online', handleSshNetworkOnline);
+    window.addEventListener('offline', handleSshNetworkOffline);
+
     byId('sidebar-host-switcher')?.addEventListener('click', event => {
         event.stopPropagation();
         if (desktopState.sshMenuOpen) closeSshHostMenu();

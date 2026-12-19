@@ -5013,7 +5013,200 @@
   var sshDialogEditingId = null;
   var sshDialogAutoFilledName = "";
   var SSH_HEALTH_POLL_MS = 5e3;
+  var SSH_ONLINE_SETTLE_DELAY_MS = 500;
+  var SSH_AUTO_RECONNECT_BACKOFF_MS = [2e3, 5e3, 1e4, 2e4, 3e4];
   var SSH_GUEST_PAGES = /* @__PURE__ */ new Set(["overview", "requests", "models", "local", "terminal"]);
+  var NON_RETRYABLE_SSH_ERROR_PATTERNS = [
+    "认证失败",
+    "permission denied",
+    "authentication failed",
+    "publickey",
+    "指纹校验失败",
+    "host key verification failed"
+  ];
+  var sshAutoReconnect = {
+    timer: 0,
+    hostId: null,
+    attempts: 0,
+    status: "idle",
+    pendingOnVisible: false,
+    resetAttemptsAfterBusy: false
+  };
+  function isNavigatorOnline() {
+    return navigator.onLine !== false;
+  }
+  function isNonRetryableSshError(error) {
+    const normalized = (error || "").trim().toLowerCase();
+    if (!normalized) return false;
+    return NON_RETRYABLE_SSH_ERROR_PATTERNS.some((pattern) => normalized.includes(pattern));
+  }
+  function clearSshAutoReconnectTimer() {
+    clearTimeout(sshAutoReconnect.timer);
+    sshAutoReconnect.timer = 0;
+  }
+  function cancelSshAutoReconnect() {
+    clearSshAutoReconnectTimer();
+    sshAutoReconnect.hostId = null;
+    sshAutoReconnect.attempts = 0;
+    sshAutoReconnect.status = "idle";
+    sshAutoReconnect.pendingOnVisible = false;
+    sshAutoReconnect.resetAttemptsAfterBusy = false;
+  }
+  function scheduleSshAutoReconnect(opts = {}) {
+    const active = desktopState.activeSshHost;
+    if (!active || !active.disconnected) {
+      cancelSshAutoReconnect();
+      return;
+    }
+    if (desktopState.sshBusy) {
+      clearSshAutoReconnectTimer();
+      return;
+    }
+    if (sshAutoReconnect.hostId !== active.host_id || opts.resetAttempts) {
+      sshAutoReconnect.hostId = active.host_id;
+      sshAutoReconnect.attempts = 0;
+      sshAutoReconnect.pendingOnVisible = false;
+    }
+    if (isNonRetryableSshError(active.error)) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "non_retryable";
+      sshAutoReconnect.pendingOnVisible = false;
+      return;
+    }
+    if (!isNavigatorOnline()) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "waiting_online";
+      sshAutoReconnect.pendingOnVisible = false;
+      return;
+    }
+    if (sshAutoReconnect.attempts >= SSH_AUTO_RECONNECT_BACKOFF_MS.length) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "exhausted";
+      sshAutoReconnect.pendingOnVisible = false;
+      return;
+    }
+    if (!isHostVisible()) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "paused_hidden";
+      sshAutoReconnect.pendingOnVisible = true;
+      return;
+    }
+    clearSshAutoReconnectTimer();
+    const delayMs = opts.delayMs ?? SSH_AUTO_RECONNECT_BACKOFF_MS[sshAutoReconnect.attempts];
+    const expectedHostId = active.host_id;
+    sshAutoReconnect.status = "scheduled";
+    sshAutoReconnect.pendingOnVisible = false;
+    sshAutoReconnect.timer = window.setTimeout(() => {
+      sshAutoReconnect.timer = 0;
+      void runSshAutoReconnectAttempt(expectedHostId);
+    }, delayMs);
+  }
+  async function runSshAutoReconnectAttempt(expectedHostId) {
+    const active = desktopState.activeSshHost;
+    if (!active || !active.disconnected || active.host_id !== expectedHostId) {
+      cancelSshAutoReconnect();
+      renderSshHostUi();
+      return;
+    }
+    if (desktopState.sshBusy) return;
+    if (isNonRetryableSshError(active.error)) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "non_retryable";
+      renderSshHostUi();
+      return;
+    }
+    if (!isNavigatorOnline()) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "waiting_online";
+      renderSshHostUi();
+      return;
+    }
+    if (!isHostVisible()) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "paused_hidden";
+      sshAutoReconnect.pendingOnVisible = true;
+      renderSshHostUi();
+      return;
+    }
+    if (sshAutoReconnect.attempts >= SSH_AUTO_RECONNECT_BACKOFF_MS.length) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "exhausted";
+      renderSshHostUi();
+      return;
+    }
+    await connectSshHost(expectedHostId, { auto: true });
+  }
+  function onSshInvoluntaryDisconnect() {
+    scheduleSshAutoReconnect({ resetAttempts: true });
+  }
+  function pauseSshAutoReconnectForHidden() {
+    const active = desktopState.activeSshHost;
+    if (!active || !active.disconnected) return;
+    if (sshAutoReconnect.status === "scheduled") {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "paused_hidden";
+      sshAutoReconnect.pendingOnVisible = true;
+      renderSshHostUi();
+    }
+  }
+  function resumeSshAutoReconnectOnVisible() {
+    const active = desktopState.activeSshHost;
+    if (!active || !active.disconnected) return;
+    if (desktopState.sshBusy) {
+      sshAutoReconnect.resetAttemptsAfterBusy = true;
+      return;
+    }
+    if (isNonRetryableSshError(active.error)) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "non_retryable";
+      renderSshHostUi();
+      return;
+    }
+    if (!isNavigatorOnline()) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "waiting_online";
+      renderSshHostUi();
+      return;
+    }
+    clearSshAutoReconnectTimer();
+    sshAutoReconnect.hostId = active.host_id;
+    sshAutoReconnect.attempts = 0;
+    sshAutoReconnect.pendingOnVisible = false;
+    void runSshAutoReconnectAttempt(active.host_id);
+  }
+  function handleSshNetworkOnline() {
+    const active = desktopState.activeSshHost;
+    if (!active) return;
+    if (desktopState.sshBusy) {
+      sshAutoReconnect.resetAttemptsAfterBusy = true;
+      return;
+    }
+    if (!active.disconnected) {
+      if (isHostVisible()) {
+        void pollSshTunnelHealthOnce();
+      }
+      return;
+    }
+    if (isNonRetryableSshError(active.error)) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "non_retryable";
+      renderSshHostUi();
+      return;
+    }
+    if (!isNavigatorOnline()) return;
+    scheduleSshAutoReconnect({ resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS });
+    renderSshHostUi();
+  }
+  function handleSshNetworkOffline() {
+    const active = desktopState.activeSshHost;
+    if (!active || !active.disconnected) return;
+    clearSshAutoReconnectTimer();
+    sshAutoReconnect.pendingOnVisible = false;
+    if (!isNonRetryableSshError(active.error)) {
+      sshAutoReconnect.status = "waiting_online";
+    }
+    renderSshHostUi();
+  }
   function clearSshDeleteArm() {
     clearTimeout(sshDeleteArmTimer);
     sshDeleteArmTimer = 0;
@@ -5037,15 +5230,22 @@
     if (desktopState.activeSshHost && !desktopState.sshBusy) {
       const stillMatches = res.active_host_id === desktopState.activeSshHost.host_id;
       if (!stillMatches || !res.connected) {
+        const wasAlreadyDisconnected = desktopState.activeSshHost.disconnected;
+        const nextError = res.error && res.error.trim() ? res.error.trim() : "SSH 隧道已断开";
         desktopState.activeSshHost = {
           ...desktopState.activeSshHost,
           disconnected: true,
           loadTimedOut: false,
-          error: res.error && res.error.trim() ? res.error.trim() : "SSH 隧道已断开"
+          error: nextError
         };
         clearGuestLoadTimer();
         cancelDocking();
         stopSshHealthPoll();
+        if (!wasAlreadyDisconnected) {
+          onSshInvoluntaryDisconnect();
+        } else if (isNonRetryableSshError(nextError)) {
+          scheduleSshAutoReconnect();
+        }
         render();
       }
     }
@@ -5106,12 +5306,26 @@
       const showBar = showDisconnected || showSwitchError;
       reconnectBar.hidden = !showBar;
       if (showDisconnected && desktopState.activeSshHost) {
+        const active = desktopState.activeSshHost;
+        const baseError = active.error.trim() || "SSH 隧道已断开";
+        const nonRetryable = isNonRetryableSshError(baseError);
+        const waitingOnline = !nonRetryable && (!isNavigatorOnline() || sshAutoReconnect.status === "waiting_online");
+        const scheduled = !nonRetryable && !waitingOnline && (sshAutoReconnect.status === "scheduled" || sshAutoReconnect.status === "paused_hidden");
+        const exhausted = !nonRetryable && !waitingOnline && sshAutoReconnect.status === "exhausted";
         if (reconnectText) {
-          reconnectText.textContent = desktopState.activeSshHost.error ? `${desktopState.activeSshHost.name}：${desktopState.activeSshHost.error}` : `SSH 隧道已断开（${desktopState.activeSshHost.name}）`;
+          if (waitingOnline) {
+            reconnectText.textContent = `${active.name}：网络已断开，恢复后将自动重连`;
+          } else if (exhausted) {
+            reconnectText.textContent = `${active.name}：${baseError}（自动重连未成功，请点击重新连接）`;
+          } else if (scheduled) {
+            reconnectText.textContent = `${active.name}：${baseError}（将自动重连…）`;
+          } else {
+            reconnectText.textContent = active.error ? `${active.name}：${active.error}` : `SSH 隧道已断开（${active.name}）`;
+          }
         }
         if (reconnectRetry) {
           reconnectRetry.disabled = desktopState.sshBusy;
-          reconnectRetry.textContent = desktopState.sshBusy ? "正在重连…" : "重新连接";
+          reconnectRetry.textContent = desktopState.sshBusy ? "正在重连…" : scheduled ? "立即重连" : "重新连接";
         }
         if (reconnectLocal) {
           reconnectLocal.disabled = desktopState.sshBusy;
@@ -5361,14 +5575,24 @@
   }
   async function connectSshHost(id, opts = {}) {
     if (desktopState.sshBusy) return false;
+    const isAuto = Boolean(opts.auto);
+    if (isAuto) {
+      clearSshAutoReconnectTimer();
+      sshAutoReconnect.status = "idle";
+      sshAutoReconnect.pendingOnVisible = false;
+    } else {
+      cancelSshAutoReconnect();
+    }
     desktopState.sshBusy = true;
     desktopState.sshSwitchError = null;
     clearGuestLoadTimer();
     stopSshHealthPoll();
     closeSshHostMenu();
     renderSshHostUi();
+    let scheduleAfterFailure = false;
     try {
       const res = await invoke("ssh_host_connect", { id });
+      cancelSshAutoReconnect();
       desktopState.sshSwitchError = null;
       desktopState.activeSshHost = {
         host_id: res.host_id,
@@ -5424,6 +5648,13 @@
           loadTimedOut: false,
           error: msg
         };
+        sshAutoReconnect.hostId = id;
+        if (isAuto) {
+          sshAutoReconnect.attempts += 1;
+        } else {
+          sshAutoReconnect.attempts = 0;
+        }
+        scheduleAfterFailure = true;
         cancelDocking();
         render();
       } else {
@@ -5434,20 +5665,28 @@
           message: msg
         };
       }
-      renderSshHostUi();
       return false;
     } finally {
+      const resetAfterBusy = sshAutoReconnect.resetAttemptsAfterBusy;
+      sshAutoReconnect.resetAttemptsAfterBusy = false;
       desktopState.sshBusy = false;
       if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+        cancelSshAutoReconnect();
         startSshHealthPoll();
       } else {
         stopSshHealthPoll();
+        if (scheduleAfterFailure) {
+          scheduleSshAutoReconnect(
+            resetAfterBusy ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS } : void 0
+          );
+        }
       }
       renderSshHostUi();
     }
   }
   async function switchToLocalHost() {
     if (desktopState.sshBusy) return;
+    cancelSshAutoReconnect();
     desktopState.sshSwitchError = null;
     closeSshHostMenu();
     stopSshHealthPoll();
@@ -5469,6 +5708,7 @@
       } catch {
       }
       desktopState.activeSshHost = null;
+      cancelSshAutoReconnect();
       clearGuestLoadTimer();
       stopSshHealthPoll();
       desktopState.guestReady = false;
@@ -5535,6 +5775,9 @@
   async function deleteSshHost(id) {
     if (desktopState.sshBusy) return;
     const wasActive = desktopState.activeSshHost?.host_id === id;
+    if (wasActive) {
+      cancelSshAutoReconnect();
+    }
     if (desktopState.sshSwitchError?.hostId === id) {
       desktopState.sshSwitchError = null;
     }
@@ -5567,6 +5810,8 @@
     }
   }
   function initSshHosts() {
+    window.addEventListener("online", handleSshNetworkOnline);
+    window.addEventListener("offline", handleSshNetworkOffline);
     byId("sidebar-host-switcher")?.addEventListener("click", (event) => {
       event.stopPropagation();
       if (desktopState.sshMenuOpen) closeSshHostMenu();
@@ -7177,6 +7422,7 @@
         desktopState.guestOrigin = "";
         guest?.removeAttribute("src");
         desktopState.activeSshHost = null;
+        cancelSshAutoReconnect();
         stopSshHealthPoll();
         desktopState.targetMode = view.mode;
         desktopState.targetInfo = view;
@@ -8040,6 +8286,8 @@
                 error: "SSH 远端页面响应超时，请重新连接或切回本机。"
               };
               cancelDocking();
+              stopSshHealthPoll();
+              onSshInvoluntaryDisconnect();
               renderSshHostUi();
               render();
             }
@@ -8156,6 +8404,7 @@
       skipWorkspaceArrival();
       stopHostEgressPoll();
       stopSshHealthPoll();
+      pauseSshAutoReconnectForHidden();
       clearHostEgressProxyWarmupTimer();
       clearHostRemoteConnectPoll();
       clearHostCatAccountRetry(false);
@@ -8163,9 +8412,13 @@
     } else if (!wasVisible) {
       window.vmMonitor?.setVisible(isLegacyVm() && desktopState.verified && desktopState.running && !desktopState.stopping && getCurrentPage() === "tools");
       syncHostEgressPoll();
-      if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
-        void pollSshTunnelHealthOnce();
-        startSshHealthPoll();
+      if (desktopState.activeSshHost) {
+        if (desktopState.activeSshHost.disconnected) {
+          resumeSshAutoReconnectOnVisible();
+        } else {
+          void pollSshTunnelHealthOnce();
+          startSshHealthPoll();
+        }
       }
       if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
       if (getCurrentPage() === "remote" && isHostCatRelayOnline() && remoteAccessState.localBridge?.bound && !remoteAccessState.localBridge.private_bridge_paused) {
@@ -8289,6 +8542,7 @@
             loadTimedOut: false,
             error: ""
           };
+          cancelSshAutoReconnect();
           renderSshHostUi();
           startSshHealthPoll();
           void pollSshTunnelHealthOnce();

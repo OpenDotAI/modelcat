@@ -4,7 +4,7 @@ import { beginDocking } from './docking';
 import { loadGuest } from './guest-bridge';
 import { render } from './lifecycle';
 import { savePage, setCurrentPage } from './navigation';
-import { stopSshHealthPoll } from './ssh-hosts';
+import { cancelSshAutoReconnect, stopSshHealthPoll } from './ssh-hosts';
 import { resetHostNodeCaches } from './index';
 import type { ActiveSshHostState, HostTargetSetMode, HostTargetView } from './types';
 
@@ -289,6 +289,7 @@ export function initHostTarget(): void {
             desktopState.guestOrigin = '';
             guest?.removeAttribute('src');
             desktopState.activeSshHost = null;
+            cancelSshAutoReconnect();
             stopSshHealthPoll();
             desktopState.targetMode = view.mode;
             desktopState.targetInfo = view;
