@@ -1,4 +1,4 @@
-import type { TerminalAgentState, XtermFitAddon, XtermTerminal } from '../types';
+import type { TerminalAgentState, XtermDisposable, XtermFitAddon, XtermTerminal } from '../types';
 import {
     matchPaneDirectionShortcut,
     matchShortcutAction,
@@ -35,6 +35,10 @@ const GATEKEEPER_HINT_ANSI =
     '\r\n\x1b[33m提示：进程可能被 macOS 安全机制（Gatekeeper）拦截。若系统弹窗提示「无法验证开发者」，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在系统终端先运行一次确认放行后再重试。\x1b[0m\r\n';
 
 const KITTY_KEYBOARD_ENABLE_RE = /\x1b\[(?:>[1-9]\d*u|\?u|>4;[12]m)/;
+const SCROLL_BOTTOM_ICON_SVG =
+    '<svg class="term-scroll-bottom-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">' +
+    '<path d="M8 3.25v9.5m0 0-3.75-3.75M8 12.75l3.75-3.75"/>' +
+    '</svg>';
 const REPLAY_READY_FALLBACK_MS = 1500;
 const REPLAY_DONE_FALLBACK_MS = 3000;
 const REPLAY_DONE_FALLBACK_MAX_MS = 12000;
@@ -121,6 +125,8 @@ export function registerWsController(ctx: TerminalContext): void {
                     }
                 }
             });
+        } else {
+            actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
         }
     }
 
@@ -183,9 +189,14 @@ export function registerWsController(ctx: TerminalContext): void {
         if (tab.exitNoticeShown || !tab.term) return;
         tab.exitNoticeShown = true;
         const codeLabel = exitCode == null ? '未知' : String(exitCode);
-        tab.term.write(`\r\n\x1b[90m[进程已退出 退出码 ${codeLabel}]\x1b[0m\r\n`);
+        const onNoticeWritten = (): void => {
+            if (!tab.disposed) actions.syncScrollToBottomButton(tab);
+        };
         if (isLikelyGatekeeperKill(tab, exitCode)) {
-            tab.term.write(GATEKEEPER_HINT_ANSI);
+            tab.term.write(`\r\n\x1b[90m[进程已退出 退出码 ${codeLabel}]\x1b[0m\r\n`);
+            tab.term.write(GATEKEEPER_HINT_ANSI, onNoticeWritten);
+        } else {
+            tab.term.write(`\r\n\x1b[90m[进程已退出 退出码 ${codeLabel}]\x1b[0m\r\n`, onNoticeWritten);
         }
     }
 
@@ -417,6 +428,7 @@ export function registerWsController(ctx: TerminalContext): void {
                 if (tab.hasConnectedOnce && tab.term) {
                     // Clear and align to live PTY dimensions before server replays scrollback on reconnect.
                     tab.term.reset();
+                    actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
                     alignTermToServerDims(tab, tab.session.cols, tab.session.rows);
                     tab.outputBytes = 0;
                     resetTabOutputScanner(tab);
@@ -460,10 +472,40 @@ export function registerWsController(ctx: TerminalContext): void {
                             }
                             feedTabOutputForArtifacts(tab, decoded);
                         }
+                        const beforeBuf = tab.term?.buffer?.active;
+                        const beforeBaseY = beforeBuf?.baseY ?? 0;
+                        const beforeViewportY = beforeBuf?.viewportY ?? 0;
+                        const wasNotAtBottomBeforeWrite = Boolean(
+                            tab.term
+                            && !tab.awaitingReplay
+                            && tab.pinBottomUntil <= performance.now()
+                            && beforeBuf
+                            && beforeBuf.type !== 'alternate'
+                            && beforeBaseY > beforeViewportY
+                        );
+                        const hasVisibleOutput = Boolean(decoded && stripAnsiForPathScan(decoded).trim().length > 0);
                         tab.term?.write(bytes, () => {
-                            if (!tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
+                            if (tab.disposed || !tab.term) return;
+                            if (tab.pinBottomUntil > performance.now()) {
                                 actions.pinTabToBottom(tab);
                             }
+                            const afterBuf = tab.term.buffer?.active;
+                            const isNormalAfter = afterBuf?.type !== 'alternate';
+                            const scrolledUpAfter = Boolean(
+                                afterBuf
+                                && isNormalAfter
+                                && !actions.isTerminalAtBottom(tab.term, 2)
+                            );
+                            if (
+                                wasNotAtBottomBeforeWrite
+                                && scrolledUpAfter
+                                && !tab.awaitingReplay
+                                && tab.pinBottomUntil <= performance.now()
+                                && (hasVisibleOutput || (afterBuf ? afterBuf.baseY > beforeBaseY : false))
+                            ) {
+                                tab.scrollToBottomHasNewOutput = true;
+                            }
+                            actions.syncScrollToBottomButton(tab);
                         });
                         if (!state.isPageVisible || !actions.isWindowVisible() || !actions.isTabDisplayed(tab.id)) {
                             if (!tab.unread) {
@@ -485,6 +527,7 @@ export function registerWsController(ctx: TerminalContext): void {
                         resetTabOutputScanner(tab);
                         tab.exitNoticeShown = false;
                         tab.term?.reset();
+                        actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
                         const resetDims = validSessionDims(msg.cols, msg.rows);
                         if (resetDims) {
                             tab.session.cols = resetDims.cols;
@@ -616,7 +659,26 @@ export function registerWsController(ctx: TerminalContext): void {
         paneEl.hidden = true;
         const paneInnerEl = document.createElement('div');
         paneInnerEl.className = 'term-pane-inner';
-        paneEl.append(paneInnerEl);
+        const scrollToBottomBtn = document.createElement('button');
+        scrollToBottomBtn.type = 'button';
+        scrollToBottomBtn.className = 'term-scroll-bottom-btn';
+        scrollToBottomBtn.dataset.visible = 'false';
+        scrollToBottomBtn.dataset.newOutput = 'false';
+        scrollToBottomBtn.setAttribute('aria-label', '回到底部');
+        scrollToBottomBtn.title = '回到底部';
+        scrollToBottomBtn.hidden = true;
+        const scrollToBottomDotEl = document.createElement('span');
+        scrollToBottomDotEl.className = 'term-scroll-bottom-dot';
+        scrollToBottomDotEl.setAttribute('aria-hidden', 'true');
+        const scrollToBottomIconWrap = document.createElement('span');
+        scrollToBottomIconWrap.className = 'term-scroll-bottom-icon-wrap';
+        scrollToBottomIconWrap.setAttribute('aria-hidden', 'true');
+        scrollToBottomIconWrap.innerHTML = SCROLL_BOTTOM_ICON_SVG;
+        const scrollToBottomLabelEl = document.createElement('span');
+        scrollToBottomLabelEl.className = 'term-scroll-bottom-label';
+        scrollToBottomLabelEl.textContent = '回到底部';
+        scrollToBottomBtn.append(scrollToBottomDotEl, scrollToBottomIconWrap, scrollToBottomLabelEl);
+        paneEl.append(paneInnerEl, scrollToBottomBtn);
         dom.parkingEl.append(paneEl);
 
         const TerminalCtor = window.Terminal;
@@ -665,6 +727,11 @@ export function registerWsController(ctx: TerminalContext): void {
             session: { ...session },
             paneEl,
             paneInnerEl,
+            scrollToBottomBtn,
+            scrollToBottomLabelEl,
+            scrollToBottomVisible: false,
+            scrollToBottomHasNewOutput: false,
+            scrollToBottomRenderedNewOutput: false,
             term,
             fitAddon,
             ws: null,
@@ -707,14 +774,37 @@ export function registerWsController(ctx: TerminalContext): void {
         if (term) {
             const tabListenersAbort = new AbortController();
             const tabSignal = tabListenersAbort.signal;
-            const osc52Disposable = registerOsc52ClipboardHandler(
-                term,
-                () => !entry.disposed && state.isPageVisible && actions.isWindowVisible() && actions.isTabDisplayed(entry.id)
+            const disposables: Array<XtermDisposable | undefined> = [];
+            disposables.push(
+                registerOsc52ClipboardHandler(
+                    term,
+                    () => !entry.disposed && state.isPageVisible && actions.isWindowVisible() && actions.isTabDisplayed(entry.id)
+                )
             );
             entry.cleanupListeners = () => {
                 tabListenersAbort.abort();
-                try { osc52Disposable?.dispose(); } catch { /* ignore */ }
+                for (const disposable of disposables) {
+                    try { disposable?.dispose(); } catch { /* ignore */ }
+                }
             };
+
+            scrollToBottomBtn.addEventListener('mousedown', ev => {
+                ev.preventDefault();
+                ev.stopPropagation();
+            }, { signal: tabSignal });
+
+            scrollToBottomBtn.addEventListener('click', ev => {
+                ev.stopPropagation();
+                if (entry.disposed || !entry.term) return;
+                const slotIdx = state.slotSessionIds.indexOf(entry.id);
+                if (slotIdx >= 0 && (slotIdx !== state.focusedSlotIndex || state.activeSessionId !== entry.id)) {
+                    actions.focusSlot(slotIdx, false);
+                }
+                actions.acknowledgeSession(entry.id);
+                entry.savedScrollTop = null;
+                actions.pinTabToBottom(entry);
+                actions.focusTerminalEntry(entry);
+            }, { signal: tabSignal });
 
             // Smooth Shift+Enter, Cmd+C / Cmd+V / Cmd+W / Cmd+1..9, and customizable shortcuts while preserving IME & Ctrl+key codes.
             term.attachCustomKeyEventHandler?.(ev => {
@@ -906,10 +996,22 @@ export function registerWsController(ctx: TerminalContext): void {
                 }
             };
 
-            term.onScroll?.(enforceBottomPinIfNeeded);
+            const handleScrollTransition = (): void => {
+                enforceBottomPinIfNeeded();
+                actions.syncScrollToBottomButton(entry);
+            };
+
+            disposables.push(term.onScroll?.(handleScrollTransition));
+            disposables.push(term.onLineFeed?.(() => {
+                actions.syncScrollToBottomButton(entry);
+            }));
+            disposables.push(term.buffer?.onBufferChange?.(() => {
+                actions.syncScrollToBottomButton(entry);
+            }));
             // xterm.js Viewport._handleScroll updates ydisp with suppressScrollEvent:true,
-            // bypassing term.onScroll during drawer/splitter resizes; listen directly on .xterm-viewport.
-            viewportEl?.addEventListener('scroll', enforceBottomPinIfNeeded, { passive: true, signal: tabSignal });
+            // bypassing term.onScroll during drawer/splitter resizes and user wheel/scrollbar scrolling;
+            // listen directly on .xterm-viewport.
+            viewportEl?.addEventListener('scroll', handleScrollTransition, { passive: true, signal: tabSignal });
 
             attachMouseTrackingLinkHandler({
                 term,

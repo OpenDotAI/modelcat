@@ -157,6 +157,7 @@ export function registerGrid(ctx: TerminalContext): void {
                     const tab = state.tabs.get(singleId);
                     if (tab) {
                         mountTabPaneIntoSlot(tab, singleNode.bodyEl);
+                        actions.syncScrollToBottomButton(tab);
                         singleNode.mountedSessionId = singleId;
                         singleNode.emptyEl.hidden = true;
                     } else {
@@ -207,6 +208,7 @@ export function registerGrid(ctx: TerminalContext): void {
                 const tab = state.tabs.get(targetId);
                 if (tab) {
                     mountTabPaneIntoSlot(tab, node.bodyEl);
+                    actions.syncScrollToBottomButton(tab);
                     node.mountedSessionId = targetId;
                 }
             } else {

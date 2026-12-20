@@ -5752,7 +5752,7 @@
       const targetId = getFocusedSessionIdForPreview();
       const tab = targetId ? state.tabs.get(targetId) : null;
       if (!tab || tab.disposed) return;
-      tab.term?.scrollToBottom();
+      pinTabToBottom(tab);
     }
     function estimateCharCell() {
       const fallback = {
@@ -5865,6 +5865,36 @@
         }
       }
     }
+    function syncScrollToBottomButton(tab, opts = {}) {
+      if (!tab || tab.disposed) return;
+      if (opts.clearNewOutput) {
+        tab.scrollToBottomHasNewOutput = false;
+      }
+      const buf = tab.term?.buffer?.active;
+      const isAlternate = buf?.type === "alternate";
+      const atBottom = !buf || isTerminalAtBottom(tab.term, 2);
+      if (!isAlternate && atBottom) {
+        tab.scrollToBottomHasNewOutput = false;
+      }
+      const shouldShow = Boolean(tab.term && !isAlternate && !atBottom);
+      const hasNewOutput = shouldShow && tab.scrollToBottomHasNewOutput;
+      if (tab.scrollToBottomVisible === shouldShow && tab.scrollToBottomRenderedNewOutput === hasNewOutput) {
+        return;
+      }
+      tab.scrollToBottomVisible = shouldShow;
+      tab.scrollToBottomRenderedNewOutput = hasNewOutput;
+      const btn = tab.scrollToBottomBtn;
+      btn.hidden = !shouldShow;
+      btn.dataset.visible = String(shouldShow);
+      btn.dataset.newOutput = String(hasNewOutput);
+      const labelText = hasNewOutput ? "有新输出" : "回到底部";
+      if (tab.scrollToBottomLabelEl.textContent !== labelText) {
+        tab.scrollToBottomLabelEl.textContent = labelText;
+      }
+      const ariaLabel = hasNewOutput ? "有新输出，点击回到底部" : "回到底部";
+      btn.setAttribute("aria-label", ariaLabel);
+      btn.title = ariaLabel;
+    }
     function pinTabToBottom(tab) {
       if (!tab || tab.disposed || !tab.term) return;
       tab.term.scrollToBottom();
@@ -5875,6 +5905,7 @@
           viewportEl.scrollTop = maxScrollTop;
         }
       }
+      syncScrollToBottomButton(tab, { clearNewOutput: true });
     }
     function applyPostGeometryPinAndFit(forceResize, forceFocusedBottom = false) {
       if (!state.isPageVisible) return;
@@ -5916,11 +5947,21 @@
           }
         }
       };
+      const syncDisplayedScrollButtons = () => {
+        for (const sid of displayedSessionIds()) {
+          const tab = state.tabs.get(sid);
+          if (tab && !tab.disposed) {
+            syncScrollToBottomButton(tab);
+          }
+        }
+      };
       pinDisplayed();
       restoreSavedScroll();
+      syncDisplayedScrollButtons();
       requestAnimationFrame(() => {
         pinDisplayed();
         restoreSavedScroll();
+        syncDisplayedScrollButtons();
       });
     }
     function fitTab(tab, sendResize = true, forceResize = false, opts = {}) {
@@ -5934,6 +5975,7 @@
         if (innerRect.width < 40 || innerRect.height < 40) return;
         const shouldRedraw = Boolean(opts.redraw || tab.pendingRedrawOnFit) && tab.session.status === "running";
         if (!forceResize && !shouldRedraw && tab.lastInnerWidth > 0 && tab.lastInnerHeight > 0 && tab.lastFontSize === state.currentTermFontSize && Math.abs(innerRect.width - tab.lastInnerWidth) < 1 && Math.abs(innerRect.height - tab.lastInnerHeight) < 1 && tab.lastCols === tab.term.cols && tab.lastRows === tab.term.rows) {
+          syncScrollToBottomButton(tab);
           return;
         }
         const proposed = tab.fitAddon.proposeDimensions();
@@ -6010,6 +6052,7 @@
             });
           }
         }
+        syncScrollToBottomButton(tab);
       } catch {
       }
     }
@@ -6055,6 +6098,7 @@
     actions.isGeometrySuspended = isGeometrySuspended;
     actions.captureDisplayedBottomState = captureDisplayedBottomState;
     actions.pinTabToBottom = pinTabToBottom;
+    actions.syncScrollToBottomButton = syncScrollToBottomButton;
     actions.applyPostGeometryPinAndFit = applyPostGeometryPinAndFit;
     actions.fitTab = fitTab;
     actions.fitVisibleTabs = fitVisibleTabs;
@@ -6731,6 +6775,7 @@
   // terminal/ws.ts
   var GATEKEEPER_HINT_ANSI = "\r\n\x1B[33m提示：进程可能被 macOS 安全机制（Gatekeeper）拦截。若系统弹窗提示「无法验证开发者」，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在系统终端先运行一次确认放行后再重试。\x1B[0m\r\n";
   var KITTY_KEYBOARD_ENABLE_RE = /\x1b\[(?:>[1-9]\d*u|\?u|>4;[12]m)/;
+  var SCROLL_BOTTOM_ICON_SVG = '<svg class="term-scroll-bottom-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3.25v9.5m0 0-3.75-3.75M8 12.75l3.75-3.75"/></svg>';
   var REPLAY_READY_FALLBACK_MS = 1500;
   var REPLAY_DONE_FALLBACK_MS = 3e3;
   var REPLAY_DONE_FALLBACK_MAX_MS = 12e3;
@@ -6805,6 +6850,8 @@
             }
           }
         });
+      } else {
+        actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
       }
     }
     function armReplayFallback(tab, expectedWs, expectedSeq, delayMs) {
@@ -6861,11 +6908,18 @@
       if (tab.exitNoticeShown || !tab.term) return;
       tab.exitNoticeShown = true;
       const codeLabel = exitCode == null ? "未知" : String(exitCode);
-      tab.term.write(`\r
+      const onNoticeWritten = () => {
+        if (!tab.disposed) actions.syncScrollToBottomButton(tab);
+      };
+      if (isLikelyGatekeeperKill(tab, exitCode)) {
+        tab.term.write(`\r
 \x1B[90m[进程已退出 退出码 ${codeLabel}]\x1B[0m\r
 `);
-      if (isLikelyGatekeeperKill(tab, exitCode)) {
-        tab.term.write(GATEKEEPER_HINT_ANSI);
+        tab.term.write(GATEKEEPER_HINT_ANSI, onNoticeWritten);
+      } else {
+        tab.term.write(`\r
+\x1B[90m[进程已退出 退出码 ${codeLabel}]\x1B[0m\r
+`, onNoticeWritten);
       }
     }
     function sendTerminalInputChunk(entry, chunk) {
@@ -7077,6 +7131,7 @@
           tab.replayHadBytes = false;
           if (tab.hasConnectedOnce && tab.term) {
             tab.term.reset();
+            actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
             alignTermToServerDims(tab, tab.session.cols, tab.session.rows);
             tab.outputBytes = 0;
             resetTabOutputScanner(tab);
@@ -7112,10 +7167,27 @@
                 }
                 feedTabOutputForArtifacts(tab, decoded);
               }
+              const beforeBuf = tab.term?.buffer?.active;
+              const beforeBaseY = beforeBuf?.baseY ?? 0;
+              const beforeViewportY = beforeBuf?.viewportY ?? 0;
+              const wasNotAtBottomBeforeWrite = Boolean(
+                tab.term && !tab.awaitingReplay && tab.pinBottomUntil <= performance.now() && beforeBuf && beforeBuf.type !== "alternate" && beforeBaseY > beforeViewportY
+              );
+              const hasVisibleOutput = Boolean(decoded && stripAnsiForPathScan(decoded).trim().length > 0);
               tab.term?.write(bytes, () => {
-                if (!tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
+                if (tab.disposed || !tab.term) return;
+                if (tab.pinBottomUntil > performance.now()) {
                   actions.pinTabToBottom(tab);
                 }
+                const afterBuf = tab.term.buffer?.active;
+                const isNormalAfter = afterBuf?.type !== "alternate";
+                const scrolledUpAfter = Boolean(
+                  afterBuf && isNormalAfter && !actions.isTerminalAtBottom(tab.term, 2)
+                );
+                if (wasNotAtBottomBeforeWrite && scrolledUpAfter && !tab.awaitingReplay && tab.pinBottomUntil <= performance.now() && (hasVisibleOutput || (afterBuf ? afterBuf.baseY > beforeBaseY : false))) {
+                  tab.scrollToBottomHasNewOutput = true;
+                }
+                actions.syncScrollToBottomButton(tab);
               });
               if (!state.isPageVisible || !actions.isWindowVisible() || !actions.isTabDisplayed(tab.id)) {
                 if (!tab.unread) {
@@ -7141,6 +7213,7 @@
               resetTabOutputScanner(tab);
               tab.exitNoticeShown = false;
               tab.term?.reset();
+              actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
               const resetDims = validSessionDims(msg.cols, msg.rows);
               if (resetDims) {
                 tab.session.cols = resetDims.cols;
@@ -7263,7 +7336,26 @@
       paneEl.hidden = true;
       const paneInnerEl = document.createElement("div");
       paneInnerEl.className = "term-pane-inner";
-      paneEl.append(paneInnerEl);
+      const scrollToBottomBtn = document.createElement("button");
+      scrollToBottomBtn.type = "button";
+      scrollToBottomBtn.className = "term-scroll-bottom-btn";
+      scrollToBottomBtn.dataset.visible = "false";
+      scrollToBottomBtn.dataset.newOutput = "false";
+      scrollToBottomBtn.setAttribute("aria-label", "回到底部");
+      scrollToBottomBtn.title = "回到底部";
+      scrollToBottomBtn.hidden = true;
+      const scrollToBottomDotEl = document.createElement("span");
+      scrollToBottomDotEl.className = "term-scroll-bottom-dot";
+      scrollToBottomDotEl.setAttribute("aria-hidden", "true");
+      const scrollToBottomIconWrap = document.createElement("span");
+      scrollToBottomIconWrap.className = "term-scroll-bottom-icon-wrap";
+      scrollToBottomIconWrap.setAttribute("aria-hidden", "true");
+      scrollToBottomIconWrap.innerHTML = SCROLL_BOTTOM_ICON_SVG;
+      const scrollToBottomLabelEl = document.createElement("span");
+      scrollToBottomLabelEl.className = "term-scroll-bottom-label";
+      scrollToBottomLabelEl.textContent = "回到底部";
+      scrollToBottomBtn.append(scrollToBottomDotEl, scrollToBottomIconWrap, scrollToBottomLabelEl);
+      paneEl.append(paneInnerEl, scrollToBottomBtn);
       dom.parkingEl.append(paneEl);
       const TerminalCtor = window.Terminal;
       const FitAddonCtor = window.FitAddon?.FitAddon;
@@ -7306,6 +7398,11 @@
         session: { ...session },
         paneEl,
         paneInnerEl,
+        scrollToBottomBtn,
+        scrollToBottomLabelEl,
+        scrollToBottomVisible: false,
+        scrollToBottomHasNewOutput: false,
+        scrollToBottomRenderedNewOutput: false,
         term,
         fitAddon,
         ws: null,
@@ -7347,17 +7444,38 @@
       if (term) {
         const tabListenersAbort = new AbortController();
         const tabSignal = tabListenersAbort.signal;
-        const osc52Disposable = registerOsc52ClipboardHandler(
-          term,
-          () => !entry.disposed && state.isPageVisible && actions.isWindowVisible() && actions.isTabDisplayed(entry.id)
+        const disposables = [];
+        disposables.push(
+          registerOsc52ClipboardHandler(
+            term,
+            () => !entry.disposed && state.isPageVisible && actions.isWindowVisible() && actions.isTabDisplayed(entry.id)
+          )
         );
         entry.cleanupListeners = () => {
           tabListenersAbort.abort();
-          try {
-            osc52Disposable?.dispose();
-          } catch {
+          for (const disposable of disposables) {
+            try {
+              disposable?.dispose();
+            } catch {
+            }
           }
         };
+        scrollToBottomBtn.addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }, { signal: tabSignal });
+        scrollToBottomBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (entry.disposed || !entry.term) return;
+          const slotIdx = state.slotSessionIds.indexOf(entry.id);
+          if (slotIdx >= 0 && (slotIdx !== state.focusedSlotIndex || state.activeSessionId !== entry.id)) {
+            actions.focusSlot(slotIdx, false);
+          }
+          actions.acknowledgeSession(entry.id);
+          entry.savedScrollTop = null;
+          actions.pinTabToBottom(entry);
+          actions.focusTerminalEntry(entry);
+        }, { signal: tabSignal });
         term.attachCustomKeyEventHandler?.((ev) => {
           if (ev.type === "keydown" && ev.metaKey && ev.altKey && ev.shiftKey && !ev.ctrlKey && ev.code === "KeyI") {
             ev.preventDefault();
@@ -7496,8 +7614,18 @@
             }
           }
         };
-        term.onScroll?.(enforceBottomPinIfNeeded);
-        viewportEl?.addEventListener("scroll", enforceBottomPinIfNeeded, { passive: true, signal: tabSignal });
+        const handleScrollTransition = () => {
+          enforceBottomPinIfNeeded();
+          actions.syncScrollToBottomButton(entry);
+        };
+        disposables.push(term.onScroll?.(handleScrollTransition));
+        disposables.push(term.onLineFeed?.(() => {
+          actions.syncScrollToBottomButton(entry);
+        }));
+        disposables.push(term.buffer?.onBufferChange?.(() => {
+          actions.syncScrollToBottomButton(entry);
+        }));
+        viewportEl?.addEventListener("scroll", handleScrollTransition, { passive: true, signal: tabSignal });
         attachMouseTrackingLinkHandler({
           term,
           paneInnerEl,
@@ -8022,6 +8150,7 @@
       actions.focusSlot(node.index, true);
       const tab = state.tabs.get(sid);
       tab?.term?.clear();
+      actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
       actions.focusTerminalEntry(tab);
     });
     closeBtnSlot.addEventListener("click", (ev) => {
@@ -8597,6 +8726,7 @@
             const tab = state.tabs.get(singleId);
             if (tab) {
               mountTabPaneIntoSlot(tab, singleNode.bodyEl);
+              actions.syncScrollToBottomButton(tab);
               singleNode.mountedSessionId = singleId;
               singleNode.emptyEl.hidden = true;
             } else {
@@ -8641,6 +8771,7 @@
           const tab = state.tabs.get(targetId);
           if (tab) {
             mountTabPaneIntoSlot(tab, node.bodyEl);
+            actions.syncScrollToBottomButton(tab);
             node.mountedSessionId = targetId;
           }
         } else {
@@ -12082,6 +12213,7 @@
           const targetId = opts.sourceSessionId || (actions.isMultiPane() ? state.slotSessionIds[state.zoomedSlotIndex !== null ? state.zoomedSlotIndex : state.focusedSlotIndex] ?? state.activeSessionId : state.activeSessionId ?? state.slotSessionIds[0] ?? null);
           const tab = targetId ? state.tabs.get(targetId) : null;
           tab?.term?.clear();
+          actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
           return;
         }
         case "toggle_zoom": {
@@ -12365,6 +12497,7 @@
     dom.clearBtn?.addEventListener("click", () => {
       const tab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
       tab?.term?.clear();
+      actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
       focusTerminalEntry(tab);
     });
     dom.closeBtn?.addEventListener("click", () => {

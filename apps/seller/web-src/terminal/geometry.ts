@@ -494,7 +494,7 @@ export function registerGeometry(ctx: TerminalContext): void {
         const targetId = getFocusedSessionIdForPreview();
         const tab = targetId ? state.tabs.get(targetId) : null;
         if (!tab || tab.disposed) return;
-        tab.term?.scrollToBottom();
+        pinTabToBottom(tab);
     }
 
     function estimateCharCell(): { width: number; height: number } {
@@ -638,6 +638,45 @@ export function registerGeometry(ctx: TerminalContext): void {
         }
     }
 
+    function syncScrollToBottomButton(
+        tab: TabEntry | null | undefined,
+        opts: { clearNewOutput?: boolean } = {}
+    ): void {
+        if (!tab || tab.disposed) return;
+        if (opts.clearNewOutput) {
+            tab.scrollToBottomHasNewOutput = false;
+        }
+        const buf = tab.term?.buffer?.active;
+        const isAlternate = buf?.type === 'alternate';
+        const atBottom = !buf || isTerminalAtBottom(tab.term, 2);
+        if (!isAlternate && atBottom) {
+            tab.scrollToBottomHasNewOutput = false;
+        }
+        const shouldShow = Boolean(tab.term && !isAlternate && !atBottom);
+        const hasNewOutput = shouldShow && tab.scrollToBottomHasNewOutput;
+
+        if (
+            tab.scrollToBottomVisible === shouldShow
+            && tab.scrollToBottomRenderedNewOutput === hasNewOutput
+        ) {
+            return;
+        }
+
+        tab.scrollToBottomVisible = shouldShow;
+        tab.scrollToBottomRenderedNewOutput = hasNewOutput;
+        const btn = tab.scrollToBottomBtn;
+        btn.hidden = !shouldShow;
+        btn.dataset.visible = String(shouldShow);
+        btn.dataset.newOutput = String(hasNewOutput);
+        const labelText = hasNewOutput ? '有新输出' : '回到底部';
+        if (tab.scrollToBottomLabelEl.textContent !== labelText) {
+            tab.scrollToBottomLabelEl.textContent = labelText;
+        }
+        const ariaLabel = hasNewOutput ? '有新输出，点击回到底部' : '回到底部';
+        btn.setAttribute('aria-label', ariaLabel);
+        btn.title = ariaLabel;
+    }
+
     function pinTabToBottom(tab: TabEntry | null | undefined): void {
         if (!tab || tab.disposed || !tab.term) return;
         tab.term.scrollToBottom();
@@ -648,6 +687,7 @@ export function registerGeometry(ctx: TerminalContext): void {
                 viewportEl.scrollTop = maxScrollTop;
             }
         }
+        syncScrollToBottomButton(tab, { clearNewOutput: true });
     }
 
     function applyPostGeometryPinAndFit(forceResize: boolean, forceFocusedBottom = false): void {
@@ -694,11 +734,21 @@ export function registerGeometry(ctx: TerminalContext): void {
                 }
             }
         };
+        const syncDisplayedScrollButtons = (): void => {
+            for (const sid of displayedSessionIds()) {
+                const tab = state.tabs.get(sid);
+                if (tab && !tab.disposed) {
+                    syncScrollToBottomButton(tab);
+                }
+            }
+        };
         pinDisplayed();
         restoreSavedScroll();
+        syncDisplayedScrollButtons();
         requestAnimationFrame(() => {
             pinDisplayed();
             restoreSavedScroll();
+            syncDisplayedScrollButtons();
         });
     }
 
@@ -730,6 +780,7 @@ export function registerGeometry(ctx: TerminalContext): void {
                 && tab.lastCols === tab.term.cols
                 && tab.lastRows === tab.term.rows
             ) {
+                syncScrollToBottomButton(tab);
                 return;
             }
 
@@ -823,6 +874,7 @@ export function registerGeometry(ctx: TerminalContext): void {
                     });
                 }
             }
+            syncScrollToBottomButton(tab);
         } catch {
             // Layout not ready yet
         }
@@ -873,6 +925,7 @@ export function registerGeometry(ctx: TerminalContext): void {
     actions.isGeometrySuspended = isGeometrySuspended;
     actions.captureDisplayedBottomState = captureDisplayedBottomState;
     actions.pinTabToBottom = pinTabToBottom;
+    actions.syncScrollToBottomButton = syncScrollToBottomButton;
     actions.applyPostGeometryPinAndFit = applyPostGeometryPinAndFit;
     actions.fitTab = fitTab;
     actions.fitVisibleTabs = fitVisibleTabs;

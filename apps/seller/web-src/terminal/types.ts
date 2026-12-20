@@ -133,6 +133,11 @@ export interface TabEntry {
     session: TerminalSession;
     paneEl: HTMLDivElement;
     paneInnerEl: HTMLDivElement;
+    scrollToBottomBtn: HTMLButtonElement;
+    scrollToBottomLabelEl: HTMLSpanElement;
+    scrollToBottomVisible: boolean;
+    scrollToBottomHasNewOutput: boolean;
+    scrollToBottomRenderedNewOutput: boolean;
     term: XtermTerminal | null;
     fitAddon: XtermFitAddon | null;
     ws: WebSocket | null;
@@ -504,6 +509,10 @@ export interface TerminalActions {
     isGeometrySuspended: () => boolean;
     captureDisplayedBottomState: (forceFocusedBottom?: boolean) => void;
     pinTabToBottom: (tab: TabEntry | null | undefined) => void;
+    syncScrollToBottomButton: (
+        tab: TabEntry | null | undefined,
+        opts?: { clearNewOutput?: boolean }
+    ) => void;
     applyPostGeometryPinAndFit: (forceResize: boolean, forceFocusedBottom?: boolean) => void;
     fitTab: (
         tab: TabEntry | null | undefined,

@@ -243,6 +243,7 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
         actions.focusSlot(node.index, true);
         const tab = state.tabs.get(sid);
         tab?.term?.clear();
+        actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
         actions.focusTerminalEntry(tab);
     });
 

@@ -466,11 +466,13 @@ export interface XtermBufferLine {
 
 export interface XtermBuffer {
   readonly active: {
+    readonly type?: 'normal' | 'alternate';
     readonly baseY: number;
     readonly viewportY: number;
     getLine(y: number): XtermBufferLine | undefined;
     getNullCell(): XtermBufferCell;
   };
+  onBufferChange?(listener: (buffer: XtermBuffer['active']) => void): XtermDisposable;
 }
 
 export interface XtermBufferPoint {
@@ -555,6 +557,7 @@ export interface XtermTerminal {
   onData(listener: (data: string) => void): XtermDisposable;
   onResize(listener: (size: { cols: number; rows: number }) => void): XtermDisposable;
   onScroll?(listener: (viewportY: number) => void): XtermDisposable;
+  onLineFeed?(listener: () => void): XtermDisposable;
   onTitleChange?(listener: (title: string) => void): XtermDisposable;
   attachCustomKeyEventHandler?(handler: (event: KeyboardEvent) => boolean): void;
   registerLinkProvider?(linkProvider: XtermLinkProvider): XtermDisposable;

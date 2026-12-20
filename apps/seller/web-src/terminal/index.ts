@@ -580,6 +580,7 @@ export function initTerminal(): void {
                         : (state.activeSessionId ?? state.slotSessionIds[0] ?? null));
                 const tab = targetId ? state.tabs.get(targetId) : null;
                 tab?.term?.clear();
+                actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
                 return;
             }
             case 'toggle_zoom': {
@@ -955,6 +956,7 @@ export function initTerminal(): void {
     dom.clearBtn?.addEventListener('click', () => {
         const tab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
         tab?.term?.clear();
+        actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
         focusTerminalEntry(tab);
     });
     dom.closeBtn?.addEventListener('click', () => {
