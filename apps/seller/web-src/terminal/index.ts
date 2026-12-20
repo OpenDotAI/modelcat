@@ -1141,6 +1141,32 @@ export function initTerminal(): void {
                 actions.applyPostGeometryPinAndFit(forceResize, pinBottom);
                 actions.scheduleNativeLayoutSync({ immediate: true });
             },
+            isNativeRendererActive: () => actions.isNativeRendererActive(),
+            showNativePastePeek: payload => {
+                if (!actions.isNativeRendererActive()) return false;
+                const slotIdx = payload.sessionId ? state.slotSessionIds.indexOf(payload.sessionId) : -1;
+                return actions.sendNativeTerminalAction({
+                    slotId: slotIdx >= 0 ? `slot-${slotIdx}` : (actions.getFocusedNativeSlotId() ?? undefined),
+                    sessionId: payload.sessionId ?? undefined,
+                    action: 'show_paste_peek',
+                    pastePeek: {
+                        peekId: payload.peekId,
+                        imageBase64: payload.imageBase64,
+                        title: payload.title,
+                        meta: payload.meta,
+                        isDark: payload.isDark,
+                    },
+                });
+            },
+            dismissNativePastePeek: sessionId => {
+                if (!actions.isNativeRendererActive()) return;
+                const slotIdx = sessionId ? state.slotSessionIds.indexOf(sessionId) : -1;
+                actions.sendNativeTerminalAction({
+                    slotId: slotIdx >= 0 ? `slot-${slotIdx}` : (actions.getFocusedNativeSlotId() ?? undefined),
+                    sessionId: sessionId ?? undefined,
+                    action: 'dismiss_paste_peek',
+                });
+            },
         });
     }
 

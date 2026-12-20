@@ -214,6 +214,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             theme: isDarkThemeActive() ? 'dark' : 'light',
             fontSize: state.currentTermFontSize,
             slots: collectVisibleNativeSlots(),
+            activeSessionIds: [...state.sessionsOrder],
         };
         const key = JSON.stringify(payload);
         if (!force && key === lastSentSyncKey) return;
@@ -521,6 +522,19 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                     }
                     state.notify('远端主机无法直接读取本机临时图片路径，请拖入图片上传');
                 }
+                return;
+            }
+            case 'paste_peek_action': {
+                const action = typeof ev.action === 'string' ? ev.action.trim().toLowerCase() : '';
+                if (!action) return;
+                const rawSessionId = typeof ev.sessionId === 'string'
+                    ? ev.sessionId
+                    : (typeof ev.session_id === 'string' ? ev.session_id : null);
+                const rawPeekId = ev.peekId ?? ev.peek_id;
+                const peekId = typeof rawPeekId === 'number' && Number.isFinite(rawPeekId)
+                    ? rawPeekId
+                    : undefined;
+                state.previewController?.handleNativePastePeekAction?.(action, rawSessionId, peekId);
                 return;
             }
             case 'session_activity': {

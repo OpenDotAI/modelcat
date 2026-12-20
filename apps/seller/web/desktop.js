@@ -8579,12 +8579,24 @@
     }
     const theme = rec.theme === "light" || rec.theme === "dark" ? rec.theme : resolveAppearanceTheme(desktopState.savedAppearance);
     const fontSize = typeof rec.fontSize === "number" && Number.isFinite(rec.fontSize) ? rec.fontSize : shortcutsState.terminalFontSize;
+    let activeSessionIds;
+    if (Array.isArray(rec.activeSessionIds)) {
+      const seen = /* @__PURE__ */ new Set();
+      activeSessionIds = [];
+      for (const item of rec.activeSessionIds) {
+        if (typeof item === "string" && item && !seen.has(item)) {
+          seen.add(item);
+          activeSessionIds.push(item);
+        }
+      }
+    }
     return {
       enabled: rec.enabled !== false,
       overlayBlocked: Boolean(rec.overlayBlocked),
       theme,
       fontSize,
-      slots
+      slots,
+      ...activeSessionIds !== void 0 ? { activeSessionIds } : {}
     };
   }
   function dispatchSyncPayload(payload, force = false) {
@@ -8609,7 +8621,8 @@
       controlToken,
       theme: parsed.theme,
       fontSize: parsed.fontSize,
-      slots: translateSlotsToDesktopViewport(parsed.slots)
+      slots: translateSlotsToDesktopViewport(parsed.slots),
+      ...parsed.activeSessionIds !== void 0 ? { activeSessionIds: parsed.activeSessionIds } : {}
     };
     dispatchSyncPayload(payload);
   }
@@ -8638,7 +8651,8 @@
       controlToken,
       theme: lastGuestSync.theme,
       fontSize: lastGuestSync.fontSize,
-      slots: translateSlotsToDesktopViewport(lastGuestSync.slots)
+      slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
+      ...lastGuestSync.activeSessionIds !== void 0 ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}
     }, !overlayBlocked);
   }
   function handleGuestNativeTerminalFocus(slotId) {

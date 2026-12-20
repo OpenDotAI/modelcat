@@ -528,5 +528,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             detail.abortDetailLoad();
         },
         handleClipboardImageFile: (file: File) => detail.handleClipboardImageFile(file),
+        handleNativePastePeekAction: (action: string, sessionId?: string | null, peekId?: number) =>
+            pastePeek.handleNativePastePeekAction(action, sessionId, peekId),
     };
 }

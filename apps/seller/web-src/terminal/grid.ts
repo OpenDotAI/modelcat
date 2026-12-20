@@ -240,6 +240,7 @@ export function registerGrid(ctx: TerminalContext): void {
 
     function assignSessionToSlot(slotIdx: number, sessionId: string, focusTerm = true): void {
         if (!state.tabs.has(sessionId)) return;
+        actions.captureDisplayedBottomState(false);
         actions.syncActiveWorkspaceFromState();
         const count = actions.slotCount();
         const target = clampNumber(slotIdx, 0, Math.max(0, count - 1));

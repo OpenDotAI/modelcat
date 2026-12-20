@@ -104,6 +104,15 @@ export interface NativeTerminalSyncPayload {
     theme: 'dark' | 'light';
     fontSize: number;
     slots: NativeTerminalSlotRect[];
+    activeSessionIds?: string[];
+}
+
+export interface NativePastePeekPayload {
+    peekId: number;
+    imageBase64: string;
+    title: string;
+    meta: string;
+    isDark: boolean;
 }
 
 export type NativeTerminalActionKind =
@@ -113,7 +122,9 @@ export type NativeTerminalActionKind =
     | 'zoom_reset'
     | 'find'
     | 'scroll_to_bottom'
-    | 'input';
+    | 'input'
+    | 'show_paste_peek'
+    | 'dismiss_paste_peek';
 
 export interface NativeTerminalActionPayload {
     slotId?: string;
@@ -121,6 +132,7 @@ export interface NativeTerminalActionPayload {
     action: NativeTerminalActionKind;
     fontSize?: number;
     data?: string;
+    pastePeek?: NativePastePeekPayload;
 }
 
 export interface TerminalWsOutgoingMessage {

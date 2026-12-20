@@ -589,11 +589,17 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
 }
 
 export function parkTabPane(ctx: TerminalContext, tab: TabEntry): void {
-    const { dom } = ctx;
+    const { dom, actions } = ctx;
     if (tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== dom.parkingEl) {
-        const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
-        if (viewportEl) {
-            tab.savedScrollTop = viewportEl.scrollTop;
+        const atBottom = actions.isTerminalAtBottom(tab.term, 2);
+        tab.wasAtBottomBeforeGeometry = atBottom;
+        if (atBottom) {
+            tab.savedScrollTop = null;
+        } else {
+            const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+            if (viewportEl) {
+                tab.savedScrollTop = viewportEl.scrollTop;
+            }
         }
     }
     if (tab.paneEl.parentElement !== dom.parkingEl) {
@@ -604,15 +610,50 @@ export function parkTabPane(ctx: TerminalContext, tab: TabEntry): void {
 
 export function mountTabPaneIntoSlot(tab: TabEntry, bodyEl: HTMLElement): void {
     const wasHidden = tab.paneEl.hidden || tab.paneEl.parentElement !== bodyEl;
+    // If reparenting an already-visible pane directly between slots (e.g. swapSlots or
+    // assignSessionToSlot), capture its live scroll position before DOM reparenting resets scrollTop.
+    if (
+        tab.paneEl.isConnected
+        && !tab.paneEl.hidden
+        && tab.paneEl.parentElement !== null
+        && tab.paneEl.parentElement !== bodyEl
+    ) {
+        const buf = tab.term?.buffer?.active;
+        const atBottom = !buf || (buf.baseY - buf.viewportY) <= 2;
+        tab.wasAtBottomBeforeGeometry = atBottom;
+        if (atBottom) {
+            tab.savedScrollTop = null;
+        } else {
+            const prevViewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+            if (prevViewportEl) {
+                tab.savedScrollTop = prevViewportEl.scrollTop;
+            }
+        }
+    }
     if (tab.paneEl.parentElement !== bodyEl) {
         bodyEl.append(tab.paneEl);
     }
     tab.paneEl.hidden = false;
-    if (wasHidden && !tab.wasAtBottomBeforeGeometry && tab.savedScrollTop !== null && tab.pinBottomUntil <= performance.now()) {
+    if (wasHidden) {
+        const core = (tab.term as unknown as {
+            _core?: { viewport?: { syncScrollArea?: (immediate?: boolean) => void } };
+        })?._core;
+        core?.viewport?.syncScrollArea?.(true);
         const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
-        if (viewportEl) {
+        const buf = tab.term?.buffer?.active;
+        const termAtBottom = !buf || (buf.baseY - buf.viewportY) <= 2;
+        const shouldBeAtBottom = tab.wasAtBottomBeforeGeometry
+            || tab.pinBottomUntil > performance.now()
+            || (tab.savedScrollTop === null && termAtBottom);
+        if (shouldBeAtBottom) {
+            tab.term?.scrollToBottom();
+            if (viewportEl) {
+                viewportEl.scrollTop = viewportEl.scrollHeight;
+            }
+        } else if (viewportEl && tab.savedScrollTop !== null) {
             viewportEl.scrollTop = tab.savedScrollTop;
         }
+        core?.viewport?.syncScrollArea?.(true);
     }
 }
 
@@ -729,6 +770,7 @@ export function swapSlots(ctx: TerminalContext, indexA: number, indexB: number):
     if (indexA < 0 || indexB < 0 || indexA >= state.slotSessionIds.length || indexB >= state.slotSessionIds.length) {
         return;
     }
+    actions.captureDisplayedBottomState(false);
     const temp = state.slotSessionIds[indexA];
     state.slotSessionIds[indexA] = state.slotSessionIds[indexB];
     state.slotSessionIds[indexB] = temp;

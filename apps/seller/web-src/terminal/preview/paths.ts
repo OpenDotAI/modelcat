@@ -108,6 +108,16 @@ export interface TerminalPreviewHost {
     scrollFocusedToBottom: () => void;
     onDrawerGeometryStart: (pinBottom?: boolean) => void;
     onDrawerGeometryChange: (forceResize: boolean, pinBottom?: boolean) => void;
+    isNativeRendererActive?: () => boolean;
+    showNativePastePeek?: (payload: {
+        peekId: number;
+        sessionId: string | null;
+        imageBase64: string;
+        title: string;
+        meta: string;
+        isDark: boolean;
+    }) => boolean;
+    dismissNativePastePeek?: (sessionId?: string | null) => void;
 }
 
 export interface TerminalPreviewController {
@@ -126,6 +136,7 @@ export interface TerminalPreviewController {
     syncHasSessions: (hasSessions: boolean) => void;
     onWorkspaceHide: () => void;
     handleClipboardImageFile: (file: File) => Promise<void>;
+    handleNativePastePeekAction?: (action: string, sessionId?: string | null, peekId?: number) => void;
 }
 
 export interface DetectedPathMatch {
@@ -844,9 +855,16 @@ export function createTerminalFileLinkProvider(
 export function hasImageExtension(nameOrPath: string): boolean {
     const trimmed = nameOrPath.trim().replace(/^['"]|['"]$/g, '');
     if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) return false;
-    const withoutQuery = trimmed.split(/[?#]/, 1)[0] || '';
-    const ext = extensionOf(withoutQuery);
+    const isUrl = /^(?:https?|file):\/\//i.test(trimmed);
+    const candidate = isUrl ? (trimmed.split(/[?#]/, 1)[0] || '') : trimmed;
+    const ext = extensionOf(candidate);
     return Boolean(ext && IMAGE_EXTENSIONS.has(ext));
+}
+
+export function isSingleHttpUrl(raw: string): boolean {
+    const trimmed = raw.trim();
+    if (!trimmed || /\s/.test(trimmed)) return false;
+    return /^https?:\/\/[^\s]+$/i.test(trimmed);
 }
 
 export function isNonImageFileEntry(file: File): boolean {
@@ -920,7 +938,9 @@ export function extractClipboardImageFile(clipboardData: DataTransfer | null): F
     if (plainText) {
         // Guard against macOS Finder non-image file copies (e.g. notes.pdf, archive.zip, README.md)
         // and rich-text copies where the OS synthesizes a file-icon PNG alongside text/plain.
-        if (!hasImageExtension(plainText)) {
+        // Allow image filenames (Finder image copies) and single http(s):// image URLs
+        // (browser/chat Copy Image populating both image/* and the source URL).
+        if (!hasImageExtension(plainText) && !isSingleHttpUrl(plainText)) {
             return null;
         }
         if (imageFile.name && !hasImageExtension(imageFile.name)) {

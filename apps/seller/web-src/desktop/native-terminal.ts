@@ -27,6 +27,7 @@ export interface NativeTerminalSyncPayload {
     theme: 'dark' | 'light';
     fontSize: number;
     slots: NativeTerminalSlotRect[];
+    activeSessionIds?: string[];
 }
 
 export interface GuestNativeTerminalSyncData {
@@ -35,6 +36,7 @@ export interface GuestNativeTerminalSyncData {
     theme: 'dark' | 'light';
     fontSize: number;
     slots: NativeTerminalSlotRect[];
+    activeSessionIds?: string[];
 }
 
 const NATIVE_RENDERER_STORAGE_KEY = 'modelcat_terminal_renderer_v1';
@@ -194,12 +196,24 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
     const fontSize = typeof rec.fontSize === 'number' && Number.isFinite(rec.fontSize)
         ? rec.fontSize
         : shortcutsState.terminalFontSize;
+    let activeSessionIds: string[] | undefined;
+    if (Array.isArray(rec.activeSessionIds)) {
+        const seen = new Set<string>();
+        activeSessionIds = [];
+        for (const item of rec.activeSessionIds) {
+            if (typeof item === 'string' && item && !seen.has(item)) {
+                seen.add(item);
+                activeSessionIds.push(item);
+            }
+        }
+    }
     return {
         enabled: rec.enabled !== false,
         overlayBlocked: Boolean(rec.overlayBlocked),
         theme,
         fontSize,
         slots,
+        ...(activeSessionIds !== undefined ? { activeSessionIds } : {}),
     };
 }
 
@@ -226,6 +240,7 @@ export function handleGuestNativeTerminalSync(rawPayload: unknown): void {
         theme: parsed.theme,
         fontSize: parsed.fontSize,
         slots: translateSlotsToDesktopViewport(parsed.slots),
+        ...(parsed.activeSessionIds !== undefined ? { activeSessionIds: parsed.activeSessionIds } : {}),
     };
     dispatchSyncPayload(payload);
 }
@@ -256,6 +271,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         theme: lastGuestSync.theme,
         fontSize: lastGuestSync.fontSize,
         slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
+        ...(lastGuestSync.activeSessionIds !== undefined ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}),
     }, !overlayBlocked);
 }
 

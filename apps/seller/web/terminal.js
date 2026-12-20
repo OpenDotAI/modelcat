@@ -1121,9 +1121,15 @@
   function hasImageExtension(nameOrPath) {
     const trimmed = nameOrPath.trim().replace(/^['"]|['"]$/g, "");
     if (!trimmed || trimmed.includes("\n") || trimmed.includes("\r")) return false;
-    const withoutQuery = trimmed.split(/[?#]/, 1)[0] || "";
-    const ext = extensionOf(withoutQuery);
+    const isUrl = /^(?:https?|file):\/\//i.test(trimmed);
+    const candidate = isUrl ? trimmed.split(/[?#]/, 1)[0] || "" : trimmed;
+    const ext = extensionOf(candidate);
     return Boolean(ext && IMAGE_EXTENSIONS.has(ext));
+  }
+  function isSingleHttpUrl(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed || /\s/.test(trimmed)) return false;
+    return /^https?:\/\/[^\s]+$/i.test(trimmed);
   }
   function isNonImageFileEntry(file) {
     const type = (file.type || "").trim().toLowerCase();
@@ -1189,7 +1195,7 @@
     if (!imageFile) return null;
     const plainText = (clipboardData.getData("text/plain") || "").trim();
     if (plainText) {
-      if (!hasImageExtension(plainText)) {
+      if (!hasImageExtension(plainText) && !isSingleHttpUrl(plainText)) {
         return null;
       }
       if (imageFile.name && !hasImageExtension(imageFile.name)) {
@@ -3046,23 +3052,11 @@
         sessionId
       );
     }
-    async function handleClipboardImageFile(file) {
+    const MAX_CLIPBOARD_UPLOAD_QUEUE = 8;
+    const clipboardUploadQueue = [];
+    async function processClipboardImageUpload(file, targetSessionId, targetSessionCwd) {
       const api = host.getApi();
       if (!api || host.isRemoteMode() || !host.hasSessions()) return;
-      if (uploadingImage) return;
-      if (file.size <= 0) {
-        host.notify("剪贴板图片内容为空", "error");
-        deps.refocusTerminalIfAppropriate();
-        return;
-      }
-      if (file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
-        host.notify("图片超过 15 MiB 限制，无法粘贴保存", "error");
-        deps.refocusTerminalIfAppropriate();
-        return;
-      }
-      uploadingImage = true;
-      const targetSessionId = host.getFocusedSessionId();
-      const targetSessionCwd = host.getFocusedSessionCwd();
       deps.refocusTerminalIfAppropriate();
       try {
         const rawMime = (file.type || "").trim().toLowerCase();
@@ -3080,6 +3074,11 @@
               size: finalSize,
               previewBlob: file
             });
+          }
+          const stillFocusedOnTarget = !targetSessionId || host.getFocusedSessionId() === targetSessionId;
+          if (!stillFocusedOnTarget) {
+            host.notify("截图已保存至原会话产物栏");
+            return;
           }
           host.insertInputToFocused(`${escaped} `);
           host.scrollFocusedToBottom();
@@ -3103,6 +3102,49 @@
         }
       } catch (err) {
         host.notify(`保存截图失败：${errorMessageOf(err)}`, "error");
+      }
+    }
+    async function handleClipboardImageFile(file) {
+      const api = host.getApi();
+      if (!api || host.isRemoteMode() || !host.hasSessions()) return;
+      if (file.size <= 0) {
+        host.notify("剪贴板图片内容为空", "error");
+        deps.refocusTerminalIfAppropriate();
+        return;
+      }
+      if (file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+        host.notify("图片超过 15 MiB 限制，无法粘贴保存", "error");
+        deps.refocusTerminalIfAppropriate();
+        return;
+      }
+      const originSessionId = host.getFocusedSessionId();
+      const originSessionCwd = host.getFocusedSessionCwd();
+      if (uploadingImage) {
+        if (clipboardUploadQueue.length >= MAX_CLIPBOARD_UPLOAD_QUEUE) {
+          host.notify("待上传图片队列已满，请稍后再粘贴", "error");
+          deps.refocusTerminalIfAppropriate();
+          return;
+        }
+        return new Promise((resolve) => {
+          clipboardUploadQueue.push({
+            file,
+            sessionId: originSessionId,
+            sessionCwd: originSessionCwd,
+            resolve
+          });
+        });
+      }
+      uploadingImage = true;
+      try {
+        await processClipboardImageUpload(file, originSessionId, originSessionCwd);
+        while (clipboardUploadQueue.length > 0) {
+          const next = clipboardUploadQueue.shift();
+          try {
+            await processClipboardImageUpload(next.file, next.sessionId, next.sessionCwd);
+          } finally {
+            next.resolve();
+          }
+        }
       } finally {
         uploadingImage = false;
         deps.refocusTerminalIfAppropriate();
@@ -3131,9 +3173,424 @@
     };
   }
 
+  // terminal/types.ts
+  var LAYOUT_PRESETS = [
+    { id: "1x1", label: "单屏", cols: 1, rows: 1, dimText: "1×1" },
+    { id: "1x2", label: "左右双屏", cols: 2, rows: 1, dimText: "1×2" },
+    { id: "2x1", label: "上下双屏", cols: 1, rows: 2, dimText: "2×1" },
+    { id: "2x2", label: "四宫格", cols: 2, rows: 2, dimText: "2×2" },
+    { id: "2x3", label: "六宫格", cols: 3, rows: 2, dimText: "2×3" },
+    { id: "3x3", label: "九宫格", cols: 3, rows: 3, dimText: "3×3" }
+  ];
+  var LAYOUT_PRESET_MAP = {
+    "1x1": LAYOUT_PRESETS[0],
+    "1x2": LAYOUT_PRESETS[1],
+    "2x1": LAYOUT_PRESETS[2],
+    "2x2": LAYOUT_PRESETS[3],
+    "2x3": LAYOUT_PRESETS[4],
+    "3x3": LAYOUT_PRESETS[5]
+  };
+  var SLOT_ICONS = {
+    collapse: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 4v16M15 9l-3 3 3 3"/></svg>',
+    chevronRight: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6"/></svg>',
+    chevronLeft: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m15 6-6 6 6 6"/></svg>',
+    chevronDown: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg>',
+    chevronUp: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 15 6-6 6 6"/></svg>',
+    expand: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6m0-6-7 7M4 14v6h6m-6 0 7-7"/></svg>',
+    restore: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 10h-6V4m0 6 7-7M4 14h6v6m0-6-7 7"/></svg>',
+    restart: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 9a8 8 0 1 1 1 8M5 4v5h5"/><path d="m11 9 5 3-5 3V9Z"/></svg>',
+    clear: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M7 12h10M10 17h4"/></svg>',
+    close: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+    plus: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>',
+    play: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7L8 5Z"/></svg>',
+    check: '<svg class="term-layout-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12 4 4L19 6"/></svg>'
+  };
+  var STORAGE_TERMINAL_DEFAULT_PROXY_KEY = "modelcat.terminal.defaultProxy";
+  var LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = "modelcat.launcher.useFixedEgress";
+  var LEGACY_STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
+  var STORAGE_LAYOUT_KEY = "modelcat.terminal.layout.v1";
+  var TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
+  var TERM_LINE_HEIGHT = 1.28;
+  var TERM_PANE_PAD_X = 32;
+  var TERM_PANE_PAD_Y = 20;
+  var TERM_MULTIPANE_PAD_X = 20;
+  var TERM_MULTIPANE_PAD_Y = 12;
+  var TERM_SLOT_HEAD_HEIGHT = 26;
+  var TERM_CHROME_HEIGHT = 64;
+  var MIN_PANE_WIDTH_PX = 140;
+  var MIN_PANE_HEIGHT_PX = 100;
+  var MIN_COL_WEIGHT = 0.14;
+  var MIN_ROW_WEIGHT = 0.15;
+  var TERM_SLOT_DRAG_MIME = "application/x-modelcat-term-slot";
+  var TERM_WORKSPACE_TAB_DRAG_MIME = "application/x-modelcat-term-workspace-tab";
+  var CLOSE_SHORTCUT_DEDUP_MS = 150;
+  var PIN_BOTTOM_WINDOW_MS = 1200;
+  var WS_CONNECT_TIMEOUT_MS = 6e3;
+
+  // terminal/utils.ts
+  function isLayoutPresetId(value) {
+    return typeof value === "string" && Object.prototype.hasOwnProperty.call(LAYOUT_PRESET_MAP, value);
+  }
+  function smallestPresetForSessionCount(occupiedCount, current) {
+    if (occupiedCount <= 1) return "1x1";
+    if (occupiedCount <= 2) return current === "2x1" ? "2x1" : "1x2";
+    if (occupiedCount <= 4) return "2x2";
+    if (occupiedCount <= 6) return "2x3";
+    return "3x3";
+  }
+  function equalWeights(count) {
+    const safeCount = Math.max(1, Math.floor(count));
+    const unit = 1 / safeCount;
+    return Array.from({ length: safeCount }, () => unit);
+  }
+  function normalizeWeights(raw, count, minWeight) {
+    const safeCount = Math.max(1, Math.floor(count));
+    if (safeCount === 1) return [1];
+    if (!Array.isArray(raw) || raw.length !== safeCount) {
+      return equalWeights(safeCount);
+    }
+    const nums = raw.map((v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : NaN);
+    if (nums.some((v) => !Number.isFinite(v))) {
+      return equalWeights(safeCount);
+    }
+    const sum = nums.reduce((acc, v) => acc + v, 0);
+    if (!Number.isFinite(sum) || sum <= 0) {
+      return equalWeights(safeCount);
+    }
+    const normalized = nums.map((v) => v / sum);
+    const maxMin = Math.min(minWeight, 1 / (safeCount + 0.5));
+    const clamped = normalized.map((v) => Math.max(maxMin, v));
+    const clampedSum = clamped.reduce((acc, v) => acc + v, 0);
+    if (!Number.isFinite(clampedSum) || clampedSum <= 0) {
+      return equalWeights(safeCount);
+    }
+    return clamped.map((v) => v / clampedSum);
+  }
+  function clampNumber(value, min, max) {
+    if (max < min) return min;
+    return Math.min(max, Math.max(min, value));
+  }
+  function presetGridSvg(cols, rows) {
+    const x = 2;
+    const y = 2.5;
+    const w = 14;
+    const h = 13;
+    const lines = [];
+    for (let c = 1; c < cols; c++) {
+      const lx = (x + w * c / cols).toFixed(2);
+      lines.push(`<line x1="${lx}" y1="${y}" x2="${lx}" y2="${y + h}"/>`);
+    }
+    for (let r = 1; r < rows; r++) {
+      const ly = (y + h * r / rows).toFixed(2);
+      lines.push(`<line x1="${x}" y1="${ly}" x2="${x + w}" y2="${ly}"/>`);
+    }
+    return `<svg class="term-layout-glyph" viewBox="0 0 18 18" aria-hidden="true" focusable="false"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="2"/>` + lines.join("") + "</svg>";
+  }
+  function asApiError(err) {
+    if (err && typeof err === "object") {
+      return err;
+    }
+    return { message: String(err) };
+  }
+  function errorMessage(err) {
+    const info = asApiError(err);
+    return info.message || String(err);
+  }
+  var colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  function getColorSchemeMediaQuery() {
+    return colorSchemeQuery;
+  }
+  function isDarkThemeActive() {
+    const explicit = document.documentElement.dataset.theme;
+    if (explicit === "dark") return true;
+    if (explicit === "light") return false;
+    return colorSchemeQuery.matches;
+  }
+  function xtermTheme() {
+    if (isDarkThemeActive()) {
+      return {
+        background: "#141618",
+        foreground: "#e7e9eb",
+        cursor: "#efede8",
+        cursorAccent: "#141618",
+        selectionBackground: "rgba(137, 174, 222, 0.30)",
+        black: "#24272b",
+        red: "#f08b82",
+        green: "#7bca9c",
+        yellow: "#e4bc72",
+        blue: "#89add2",
+        magenta: "#cfa2e6",
+        cyan: "#7ac7d1",
+        white: "#d9d8d4",
+        brightBlack: "#767b82",
+        brightRed: "#f5a8a1",
+        brightGreen: "#99d9b4",
+        brightYellow: "#edd093",
+        brightBlue: "#a8c6e6",
+        brightMagenta: "#dfbcef",
+        brightCyan: "#9ad8e0",
+        brightWhite: "#f5f4f1"
+      };
+    }
+    return {
+      background: "#f8f9fa",
+      foreground: "#23272c",
+      cursor: "#292825",
+      cursorAccent: "#f8f9fa",
+      selectionBackground: "rgba(52, 93, 145, 0.20)",
+      black: "#23272c",
+      red: "#ae3933",
+      green: "#286947",
+      yellow: "#86580e",
+      blue: "#285c99",
+      magenta: "#7a457e",
+      cyan: "#216773",
+      white: "#d6d4ce",
+      brightBlack: "#606772",
+      brightRed: "#c64b44",
+      brightGreen: "#338058",
+      brightYellow: "#9f6b17",
+      brightBlue: "#3970b2",
+      brightMagenta: "#935898",
+      brightCyan: "#2c808e",
+      brightWhite: "#ffffff"
+    };
+  }
+  function toolBadgeText(toolKind) {
+    if (toolKind === "codex") return "Codex";
+    if (toolKind === "claude") return "Claude";
+    if (toolKind === "agy") return "Antigravity";
+    return "Shell";
+  }
+  function pathBasename(dir) {
+    const clean = String(dir || "").replace(/\/+$/, "");
+    if (!clean) return "/";
+    const parts = clean.split("/");
+    return parts[parts.length - 1] || clean;
+  }
+  function shortenHomePath(dir) {
+    const raw = String(dir || "").trim();
+    if (!raw) return "—";
+    const replaced = raw.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
+    return replaced || raw;
+  }
+  function effectiveAgentState(s) {
+    const statusLower = String(s.status || "").trim().toLowerCase();
+    const rawState = String(s.agent_state || "").trim().toLowerCase();
+    if (statusLower === "exited" || rawState === "exited") return "exited";
+    if (rawState === "blocked") return "blocked";
+    if (rawState === "working") return "working";
+    if (rawState === "done") return "done";
+    if (rawState === "idle") return "idle";
+    return s.unread_since ? "done" : "idle";
+  }
+  function agentStateLabel(state) {
+    switch (state) {
+      case "blocked":
+        return "待确认";
+      case "working":
+        return "运行中";
+      case "done":
+        return "已完成";
+      case "exited":
+        return "已退出";
+      case "idle":
+      default:
+        return "空闲";
+    }
+  }
+  function agentStatePillText(state) {
+    switch (state) {
+      case "blocked":
+        return "待确认";
+      case "done":
+        return "已完成";
+      case "working":
+        return "运行中";
+      case "exited":
+        return "已退出";
+      case "idle":
+      default:
+        return "";
+    }
+  }
+  function agentStatePriority(state) {
+    switch (state) {
+      case "blocked":
+        return 0;
+      case "done":
+        return 1;
+      case "working":
+        return 2;
+      case "idle":
+        return 3;
+      case "exited":
+      default:
+        return 4;
+    }
+  }
+  function formatProxyBadge(s, _compact = false) {
+    if (s.proxy_enabled) {
+      const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : "";
+      const text = region ? `${region} 分流` : "固定出口";
+      const title = "当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为本机直连并重启";
+      return { text, mode: "proxy", title };
+    }
+    return {
+      text: "本机直连",
+      mode: "direct",
+      title: "当前会话为本机直连，点击可切换为代理分流并重启"
+    };
+  }
+  function isTerminalProtocolReport(chunk) {
+    if (!chunk || chunk.charCodeAt(0) !== 27) return false;
+    if (chunk === "\x1B[I" || chunk === "\x1B[O" || chunk === "\x1B[0n") return true;
+    if (/^\x1b\[<\d+;\d+;\d+[Mm]$/.test(chunk)) return true;
+    if (/^\x1b\[[?>]?\d+(?:;\d+)*[Rc]$/.test(chunk)) return true;
+    if (/^\x1b\[\??\d+(?:;\d+)*\$y$/.test(chunk)) return true;
+    if (/^\x1b\](?:4|10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\)$/.test(chunk)) return true;
+    return false;
+  }
+  function wsUrlForSession(id, ticket) {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const basePath = window.MODELCAT_BASE_PATH || "";
+    return `${proto}//${location.host}${basePath}/api/terminal/sessions/${encodeURIComponent(id)}/ws?ticket=${encodeURIComponent(ticket)}`;
+  }
+  var utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+  function utf8ByteLength(str) {
+    return utf8Encoder ? utf8Encoder.encode(str).length : str.length;
+  }
+  function readTerminalDefaultProxyPref() {
+    try {
+      const raw = (localStorage.getItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY) || "").trim().toLowerCase();
+      if (raw === "1" || raw === "true") return true;
+      if (raw === "0" || raw === "false") return false;
+      const legacyUse = (localStorage.getItem(LEGACY_STORAGE_USE_FIXED_EGRESS_KEY) || "").trim().toLowerCase();
+      if (legacyUse === "1" || legacyUse === "true") return true;
+      if (legacyUse === "0" || legacyUse === "false") return false;
+      const legacyEmb = (localStorage.getItem(LEGACY_STORAGE_EMBEDDED_PROXY_KEY) || "").trim().toLowerCase();
+      return legacyEmb === "1" || legacyEmb === "true";
+    } catch {
+      return false;
+    }
+  }
+  function writeTerminalDefaultProxyPref(enabled) {
+    try {
+      localStorage.setItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY, enabled ? "1" : "0");
+    } catch {
+    }
+  }
+  function isProxyStatusAvailable(status) {
+    if (!status) return false;
+    const available = Boolean(status.available || status.ready);
+    const reason = String(status.egress_reason || "").trim().toLowerCase();
+    const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
+    return available && !hasPolicyBlock;
+  }
+  function isProxyStatusRunning(status) {
+    if (!status) return false;
+    const reason = String(status.egress_reason || "").trim().toLowerCase();
+    const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
+    return status.running === true && !hasPolicyBlock;
+  }
+  function isProxyUnavailableError(err) {
+    const info = asApiError(err);
+    return info.code === "proxy_unavailable" || Boolean(info.egress_reason);
+  }
+  function parseOutputTimestampMs(s) {
+    if (!s.last_output_at) return 0;
+    const parsed = Date.parse(s.last_output_at);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  function isNonXtermEditableElement(el) {
+    if (!el) return false;
+    if (el.closest(".xterm")) return false;
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+      return true;
+    }
+    return Boolean(el instanceof HTMLElement && el.isContentEditable);
+  }
+  function sessionPollSignature(s) {
+    return [
+      s.id,
+      s.status ?? "",
+      s.agent_state ?? "",
+      s.last_line ?? "",
+      s.exit_code ?? "",
+      s.title ?? "",
+      s.unread_since ?? "",
+      s.last_output_at ?? "",
+      s.kitty_keyboard_active ? "1" : "0",
+      s.proxy_enabled ? "1" : "0",
+      s.proxy_region ?? "",
+      s.proxy_tier ?? ""
+    ].join("");
+  }
+
   // terminal/preview/paste-peek.ts
   var PASTE_PEEK_AUTO_DISMISS_MS = 7e3;
   var PASTE_PEEK_LEAVE_GRACE_MS = 2500;
+  var NATIVE_PEEK_DIM_PROBE_TIMEOUT_MS = 160;
+  function blobToBase64(blob) {
+    if (typeof FileReader !== "undefined") {
+      return new Promise((resolve) => {
+        try {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = typeof reader.result === "string" ? reader.result : "";
+            const commaIdx = result.indexOf(",");
+            resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+          };
+          reader.onerror = () => resolve("");
+          reader.readAsDataURL(blob);
+        } catch {
+          resolve("");
+        }
+      });
+    }
+    if (typeof blob.arrayBuffer === "function") {
+      return blob.arrayBuffer().then((buf) => {
+        const bytes = new Uint8Array(buf);
+        let binary = "";
+        const chunkSize = 32768;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+        }
+        return btoa(binary);
+      }).catch(() => "");
+    }
+    return Promise.resolve("");
+  }
+  function probeImageDimensions(blob) {
+    if (typeof Image === "undefined" || typeof URL?.createObjectURL !== "function") {
+      return Promise.resolve({ width: 0, height: 0 });
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let objUrl = "";
+      try {
+        objUrl = URL.createObjectURL(blob);
+      } catch {
+        resolve({ width: 0, height: 0 });
+        return;
+      }
+      const img = new Image();
+      const finish = (width, height) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        try {
+          URL.revokeObjectURL(objUrl);
+        } catch {
+        }
+        resolve({ width, height });
+      };
+      const timer = window.setTimeout(() => finish(0, 0), NATIVE_PEEK_DIM_PROBE_TIMEOUT_MS);
+      img.onload = () => finish(img.naturalWidth || 0, img.naturalHeight || 0);
+      img.onerror = () => finish(0, 0);
+      img.src = objUrl;
+    });
+  }
   function createPastePeekController(deps) {
     const {
       host,
@@ -3149,6 +3606,9 @@
     let peekTimer = 0;
     let peekHovered = false;
     let peekFocused = false;
+    let nativePeekActive = false;
+    let nativePeekSeq = 0;
+    let nativePeekState = null;
     let standaloneLightboxUrl = null;
     let standaloneLightboxPath = "";
     let standaloneLightboxSessionId = null;
@@ -3184,7 +3644,14 @@
       clearPeekTimer();
       peekHovered = false;
       peekFocused = false;
+      const prevSessionId = nativePeekState?.sessionId ?? peekSessionId;
       peekSessionId = null;
+      nativePeekSeq += 1;
+      if (nativePeekActive) {
+        nativePeekActive = false;
+        nativePeekState = null;
+        host.dismissNativePastePeek?.(prevSessionId);
+      }
       if (peekEl) {
         peekEl.remove();
         peekEl = null;
@@ -3196,6 +3663,45 @@
         }
       }
       peekObjectUrl = null;
+    }
+    function handleNativePastePeekAction(action, actionSessionId, actionPeekId) {
+      const current = nativePeekState;
+      if (!current) return;
+      if (typeof actionPeekId === "number" && actionPeekId > 0 && actionPeekId !== current.peekId) {
+        return;
+      }
+      if (actionSessionId && current.sessionId && actionSessionId !== current.sessionId) {
+        return;
+      }
+      const normalized = action.trim().toLowerCase();
+      if (normalized !== "fullscreen" && normalized !== "drawer" && normalized !== "dismiss") {
+        return;
+      }
+      nativePeekSeq += 1;
+      nativePeekActive = false;
+      nativePeekState = null;
+      peekSessionId = null;
+      if (normalized === "fullscreen") {
+        revokeStandaloneLightboxUrl();
+        const lbUrl = URL.createObjectURL(current.blob);
+        standaloneLightboxUrl = lbUrl;
+        standaloneLightboxPath = current.saved.path;
+        standaloneLightboxSessionId = current.sessionId;
+        lightbox.open(lbUrl, current.displayName, current.width, current.height);
+        if (!lightbox.isOpen()) {
+          revokeStandaloneLightboxUrl();
+        }
+        return;
+      }
+      if (normalized === "drawer") {
+        showLocalImagePreview(current.saved, current.blob, {
+          sessionId: current.sessionId,
+          pinBottom: true
+        });
+        refocusTerminalIfAppropriate();
+        return;
+      }
+      refocusTerminalIfAppropriate();
     }
     function schedulePeekDismiss(delayMs) {
       clearPeekTimer();
@@ -3219,6 +3725,59 @@
       dismissPastePeek();
       const displayName = saved.name || basenameOf(saved.path);
       const finalSize = Number.isFinite(saved.size) && saved.size > 0 ? saved.size : blob.size;
+      if (host.isNativeRendererActive?.() && host.showNativePastePeek) {
+        const seq = ++nativePeekSeq;
+        const nextState = {
+          peekId: seq,
+          saved,
+          blob,
+          displayName,
+          sessionId,
+          width: 0,
+          height: 0
+        };
+        nativePeekActive = true;
+        nativePeekState = nextState;
+        peekSessionId = sessionId;
+        void Promise.all([blobToBase64(blob), probeImageDimensions(blob)]).then(([imageBase64, dims]) => {
+          if (seq !== nativePeekSeq || !nativePeekActive || nativePeekState !== nextState || !host.isPageVisible() || host.isRemoteMode() || !host.hasSessions() || !host.isNativeRendererActive?.()) {
+            return;
+          }
+          if (!imageBase64) {
+            nativePeekActive = false;
+            nativePeekState = null;
+            peekSessionId = null;
+            return;
+          }
+          if (dims.width > 0 && dims.height > 0) {
+            nextState.width = dims.width;
+            nextState.height = dims.height;
+            updateArtifactDimensions(sessionId, saved.path, dims.width, dims.height);
+          }
+          const metaParts = [];
+          if (dims.width > 0 && dims.height > 0) {
+            metaParts.push(`${dims.width} × ${dims.height}`);
+          }
+          if (finalSize > 0) {
+            metaParts.push(formatFileSize(finalSize));
+          }
+          const meta = metaParts.length > 0 ? metaParts.join("  ") : "剪贴板图片";
+          const sent = host.showNativePastePeek?.({
+            peekId: seq,
+            sessionId,
+            imageBase64,
+            title: displayName,
+            meta,
+            isDark: isDarkThemeActive()
+          });
+          if (!sent) {
+            nativePeekActive = false;
+            nativePeekState = null;
+            peekSessionId = null;
+          }
+        });
+        return;
+      }
       const objUrl = URL.createObjectURL(blob);
       peekObjectUrl = objUrl;
       peekSessionId = sessionId;
@@ -3352,6 +3911,7 @@
     return {
       showPastePeek,
       dismissPastePeek,
+      handleNativePastePeekAction,
       getPeekSessionId: () => peekSessionId,
       getStandaloneLightboxPath: () => standaloneLightboxPath,
       getStandaloneLightboxSessionId: () => standaloneLightboxSessionId,
@@ -4536,7 +5096,8 @@
         artifacts.abortBrowserLoad();
         detail.abortDetailLoad();
       },
-      handleClipboardImageFile: (file) => detail.handleClipboardImageFile(file)
+      handleClipboardImageFile: (file) => detail.handleClipboardImageFile(file),
+      handleNativePastePeekAction: (action, sessionId, peekId) => pastePeek.handleNativePastePeekAction(action, sessionId, peekId)
     };
   }
 
@@ -5238,360 +5799,6 @@
         }
       }
     };
-  }
-
-  // terminal/types.ts
-  var LAYOUT_PRESETS = [
-    { id: "1x1", label: "单屏", cols: 1, rows: 1, dimText: "1×1" },
-    { id: "1x2", label: "左右双屏", cols: 2, rows: 1, dimText: "1×2" },
-    { id: "2x1", label: "上下双屏", cols: 1, rows: 2, dimText: "2×1" },
-    { id: "2x2", label: "四宫格", cols: 2, rows: 2, dimText: "2×2" },
-    { id: "2x3", label: "六宫格", cols: 3, rows: 2, dimText: "2×3" },
-    { id: "3x3", label: "九宫格", cols: 3, rows: 3, dimText: "3×3" }
-  ];
-  var LAYOUT_PRESET_MAP = {
-    "1x1": LAYOUT_PRESETS[0],
-    "1x2": LAYOUT_PRESETS[1],
-    "2x1": LAYOUT_PRESETS[2],
-    "2x2": LAYOUT_PRESETS[3],
-    "2x3": LAYOUT_PRESETS[4],
-    "3x3": LAYOUT_PRESETS[5]
-  };
-  var SLOT_ICONS = {
-    collapse: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 4v16M15 9l-3 3 3 3"/></svg>',
-    chevronRight: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6"/></svg>',
-    chevronLeft: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m15 6-6 6 6 6"/></svg>',
-    chevronDown: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg>',
-    chevronUp: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 15 6-6 6 6"/></svg>',
-    expand: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6m0-6-7 7M4 14v6h6m-6 0 7-7"/></svg>',
-    restore: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 10h-6V4m0 6 7-7M4 14h6v6m0-6-7 7"/></svg>',
-    restart: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 9a8 8 0 1 1 1 8M5 4v5h5"/><path d="m11 9 5 3-5 3V9Z"/></svg>',
-    clear: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M7 12h10M10 17h4"/></svg>',
-    close: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6 6 18"/></svg>',
-    plus: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>',
-    play: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7L8 5Z"/></svg>',
-    check: '<svg class="term-layout-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12 4 4L19 6"/></svg>'
-  };
-  var STORAGE_TERMINAL_DEFAULT_PROXY_KEY = "modelcat.terminal.defaultProxy";
-  var LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = "modelcat.launcher.useFixedEgress";
-  var LEGACY_STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
-  var STORAGE_LAYOUT_KEY = "modelcat.terminal.layout.v1";
-  var TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
-  var TERM_LINE_HEIGHT = 1.28;
-  var TERM_PANE_PAD_X = 32;
-  var TERM_PANE_PAD_Y = 20;
-  var TERM_MULTIPANE_PAD_X = 20;
-  var TERM_MULTIPANE_PAD_Y = 12;
-  var TERM_SLOT_HEAD_HEIGHT = 26;
-  var TERM_CHROME_HEIGHT = 64;
-  var MIN_PANE_WIDTH_PX = 140;
-  var MIN_PANE_HEIGHT_PX = 100;
-  var MIN_COL_WEIGHT = 0.14;
-  var MIN_ROW_WEIGHT = 0.15;
-  var TERM_SLOT_DRAG_MIME = "application/x-modelcat-term-slot";
-  var TERM_WORKSPACE_TAB_DRAG_MIME = "application/x-modelcat-term-workspace-tab";
-  var CLOSE_SHORTCUT_DEDUP_MS = 150;
-  var PIN_BOTTOM_WINDOW_MS = 1200;
-  var WS_CONNECT_TIMEOUT_MS = 6e3;
-
-  // terminal/utils.ts
-  function isLayoutPresetId(value) {
-    return typeof value === "string" && Object.prototype.hasOwnProperty.call(LAYOUT_PRESET_MAP, value);
-  }
-  function smallestPresetForSessionCount(occupiedCount, current) {
-    if (occupiedCount <= 1) return "1x1";
-    if (occupiedCount <= 2) return current === "2x1" ? "2x1" : "1x2";
-    if (occupiedCount <= 4) return "2x2";
-    if (occupiedCount <= 6) return "2x3";
-    return "3x3";
-  }
-  function equalWeights(count) {
-    const safeCount = Math.max(1, Math.floor(count));
-    const unit = 1 / safeCount;
-    return Array.from({ length: safeCount }, () => unit);
-  }
-  function normalizeWeights(raw, count, minWeight) {
-    const safeCount = Math.max(1, Math.floor(count));
-    if (safeCount === 1) return [1];
-    if (!Array.isArray(raw) || raw.length !== safeCount) {
-      return equalWeights(safeCount);
-    }
-    const nums = raw.map((v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : NaN);
-    if (nums.some((v) => !Number.isFinite(v))) {
-      return equalWeights(safeCount);
-    }
-    const sum = nums.reduce((acc, v) => acc + v, 0);
-    if (!Number.isFinite(sum) || sum <= 0) {
-      return equalWeights(safeCount);
-    }
-    const normalized = nums.map((v) => v / sum);
-    const maxMin = Math.min(minWeight, 1 / (safeCount + 0.5));
-    const clamped = normalized.map((v) => Math.max(maxMin, v));
-    const clampedSum = clamped.reduce((acc, v) => acc + v, 0);
-    if (!Number.isFinite(clampedSum) || clampedSum <= 0) {
-      return equalWeights(safeCount);
-    }
-    return clamped.map((v) => v / clampedSum);
-  }
-  function clampNumber(value, min, max) {
-    if (max < min) return min;
-    return Math.min(max, Math.max(min, value));
-  }
-  function presetGridSvg(cols, rows) {
-    const x = 2;
-    const y = 2.5;
-    const w = 14;
-    const h = 13;
-    const lines = [];
-    for (let c = 1; c < cols; c++) {
-      const lx = (x + w * c / cols).toFixed(2);
-      lines.push(`<line x1="${lx}" y1="${y}" x2="${lx}" y2="${y + h}"/>`);
-    }
-    for (let r = 1; r < rows; r++) {
-      const ly = (y + h * r / rows).toFixed(2);
-      lines.push(`<line x1="${x}" y1="${ly}" x2="${x + w}" y2="${ly}"/>`);
-    }
-    return `<svg class="term-layout-glyph" viewBox="0 0 18 18" aria-hidden="true" focusable="false"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="2"/>` + lines.join("") + "</svg>";
-  }
-  function asApiError(err) {
-    if (err && typeof err === "object") {
-      return err;
-    }
-    return { message: String(err) };
-  }
-  function errorMessage(err) {
-    const info = asApiError(err);
-    return info.message || String(err);
-  }
-  var colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
-  function getColorSchemeMediaQuery() {
-    return colorSchemeQuery;
-  }
-  function isDarkThemeActive() {
-    const explicit = document.documentElement.dataset.theme;
-    if (explicit === "dark") return true;
-    if (explicit === "light") return false;
-    return colorSchemeQuery.matches;
-  }
-  function xtermTheme() {
-    if (isDarkThemeActive()) {
-      return {
-        background: "#141618",
-        foreground: "#e7e9eb",
-        cursor: "#efede8",
-        cursorAccent: "#141618",
-        selectionBackground: "rgba(137, 174, 222, 0.30)",
-        black: "#24272b",
-        red: "#f08b82",
-        green: "#7bca9c",
-        yellow: "#e4bc72",
-        blue: "#89add2",
-        magenta: "#cfa2e6",
-        cyan: "#7ac7d1",
-        white: "#d9d8d4",
-        brightBlack: "#767b82",
-        brightRed: "#f5a8a1",
-        brightGreen: "#99d9b4",
-        brightYellow: "#edd093",
-        brightBlue: "#a8c6e6",
-        brightMagenta: "#dfbcef",
-        brightCyan: "#9ad8e0",
-        brightWhite: "#f5f4f1"
-      };
-    }
-    return {
-      background: "#f8f9fa",
-      foreground: "#23272c",
-      cursor: "#292825",
-      cursorAccent: "#f8f9fa",
-      selectionBackground: "rgba(52, 93, 145, 0.20)",
-      black: "#23272c",
-      red: "#ae3933",
-      green: "#286947",
-      yellow: "#86580e",
-      blue: "#285c99",
-      magenta: "#7a457e",
-      cyan: "#216773",
-      white: "#d6d4ce",
-      brightBlack: "#606772",
-      brightRed: "#c64b44",
-      brightGreen: "#338058",
-      brightYellow: "#9f6b17",
-      brightBlue: "#3970b2",
-      brightMagenta: "#935898",
-      brightCyan: "#2c808e",
-      brightWhite: "#ffffff"
-    };
-  }
-  function toolBadgeText(toolKind) {
-    if (toolKind === "codex") return "Codex";
-    if (toolKind === "claude") return "Claude";
-    if (toolKind === "agy") return "Antigravity";
-    return "Shell";
-  }
-  function pathBasename(dir) {
-    const clean = String(dir || "").replace(/\/+$/, "");
-    if (!clean) return "/";
-    const parts = clean.split("/");
-    return parts[parts.length - 1] || clean;
-  }
-  function shortenHomePath(dir) {
-    const raw = String(dir || "").trim();
-    if (!raw) return "—";
-    const replaced = raw.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
-    return replaced || raw;
-  }
-  function effectiveAgentState(s) {
-    const statusLower = String(s.status || "").trim().toLowerCase();
-    const rawState = String(s.agent_state || "").trim().toLowerCase();
-    if (statusLower === "exited" || rawState === "exited") return "exited";
-    if (rawState === "blocked") return "blocked";
-    if (rawState === "working") return "working";
-    if (rawState === "done") return "done";
-    if (rawState === "idle") return "idle";
-    return s.unread_since ? "done" : "idle";
-  }
-  function agentStateLabel(state) {
-    switch (state) {
-      case "blocked":
-        return "待确认";
-      case "working":
-        return "运行中";
-      case "done":
-        return "已完成";
-      case "exited":
-        return "已退出";
-      case "idle":
-      default:
-        return "空闲";
-    }
-  }
-  function agentStatePillText(state) {
-    switch (state) {
-      case "blocked":
-        return "待确认";
-      case "done":
-        return "已完成";
-      case "working":
-        return "运行中";
-      case "exited":
-        return "已退出";
-      case "idle":
-      default:
-        return "";
-    }
-  }
-  function agentStatePriority(state) {
-    switch (state) {
-      case "blocked":
-        return 0;
-      case "done":
-        return 1;
-      case "working":
-        return 2;
-      case "idle":
-        return 3;
-      case "exited":
-      default:
-        return 4;
-    }
-  }
-  function formatProxyBadge(s, _compact = false) {
-    if (s.proxy_enabled) {
-      const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : "";
-      const text = region ? `${region} 分流` : "固定出口";
-      const title = "当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为本机直连并重启";
-      return { text, mode: "proxy", title };
-    }
-    return {
-      text: "本机直连",
-      mode: "direct",
-      title: "当前会话为本机直连，点击可切换为代理分流并重启"
-    };
-  }
-  function isTerminalProtocolReport(chunk) {
-    if (!chunk || chunk.charCodeAt(0) !== 27) return false;
-    if (chunk === "\x1B[I" || chunk === "\x1B[O" || chunk === "\x1B[0n") return true;
-    if (/^\x1b\[<\d+;\d+;\d+[Mm]$/.test(chunk)) return true;
-    if (/^\x1b\[[?>]?\d+(?:;\d+)*[Rc]$/.test(chunk)) return true;
-    if (/^\x1b\[\??\d+(?:;\d+)*\$y$/.test(chunk)) return true;
-    if (/^\x1b\](?:4|10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\)$/.test(chunk)) return true;
-    return false;
-  }
-  function wsUrlForSession(id, ticket) {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const basePath = window.MODELCAT_BASE_PATH || "";
-    return `${proto}//${location.host}${basePath}/api/terminal/sessions/${encodeURIComponent(id)}/ws?ticket=${encodeURIComponent(ticket)}`;
-  }
-  var utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
-  function utf8ByteLength(str) {
-    return utf8Encoder ? utf8Encoder.encode(str).length : str.length;
-  }
-  function readTerminalDefaultProxyPref() {
-    try {
-      const raw = (localStorage.getItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY) || "").trim().toLowerCase();
-      if (raw === "1" || raw === "true") return true;
-      if (raw === "0" || raw === "false") return false;
-      const legacyUse = (localStorage.getItem(LEGACY_STORAGE_USE_FIXED_EGRESS_KEY) || "").trim().toLowerCase();
-      if (legacyUse === "1" || legacyUse === "true") return true;
-      if (legacyUse === "0" || legacyUse === "false") return false;
-      const legacyEmb = (localStorage.getItem(LEGACY_STORAGE_EMBEDDED_PROXY_KEY) || "").trim().toLowerCase();
-      return legacyEmb === "1" || legacyEmb === "true";
-    } catch {
-      return false;
-    }
-  }
-  function writeTerminalDefaultProxyPref(enabled) {
-    try {
-      localStorage.setItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY, enabled ? "1" : "0");
-    } catch {
-    }
-  }
-  function isProxyStatusAvailable(status) {
-    if (!status) return false;
-    const available = Boolean(status.available || status.ready);
-    const reason = String(status.egress_reason || "").trim().toLowerCase();
-    const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
-    return available && !hasPolicyBlock;
-  }
-  function isProxyStatusRunning(status) {
-    if (!status) return false;
-    const reason = String(status.egress_reason || "").trim().toLowerCase();
-    const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
-    return status.running === true && !hasPolicyBlock;
-  }
-  function isProxyUnavailableError(err) {
-    const info = asApiError(err);
-    return info.code === "proxy_unavailable" || Boolean(info.egress_reason);
-  }
-  function parseOutputTimestampMs(s) {
-    if (!s.last_output_at) return 0;
-    const parsed = Date.parse(s.last_output_at);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  function isNonXtermEditableElement(el) {
-    if (!el) return false;
-    if (el.closest(".xterm")) return false;
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
-      return true;
-    }
-    return Boolean(el instanceof HTMLElement && el.isContentEditable);
-  }
-  function sessionPollSignature(s) {
-    return [
-      s.id,
-      s.status ?? "",
-      s.agent_state ?? "",
-      s.last_line ?? "",
-      s.exit_code ?? "",
-      s.title ?? "",
-      s.unread_since ?? "",
-      s.last_output_at ?? "",
-      s.kitty_keyboard_active ? "1" : "0",
-      s.proxy_enabled ? "1" : "0",
-      s.proxy_region ?? "",
-      s.proxy_tier ?? ""
-    ].join("");
   }
 
   // terminal/geometry.ts
@@ -6770,7 +6977,8 @@
         overlayBlocked,
         theme: isDarkThemeActive() ? "dark" : "light",
         fontSize: state.currentTermFontSize,
-        slots: collectVisibleNativeSlots()
+        slots: collectVisibleNativeSlots(),
+        activeSessionIds: [...state.sessionsOrder]
       };
       const key = JSON.stringify(payload);
       if (!force && key === lastSentSyncKey) return;
@@ -7038,6 +7246,15 @@
             }
             state.notify("远端主机无法直接读取本机临时图片路径，请拖入图片上传");
           }
+          return;
+        }
+        case "paste_peek_action": {
+          const action = typeof ev.action === "string" ? ev.action.trim().toLowerCase() : "";
+          if (!action) return;
+          const rawSessionId = typeof ev.sessionId === "string" ? ev.sessionId : typeof ev.session_id === "string" ? ev.session_id : null;
+          const rawPeekId = ev.peekId ?? ev.peek_id;
+          const peekId = typeof rawPeekId === "number" && Number.isFinite(rawPeekId) ? rawPeekId : void 0;
+          state.previewController?.handleNativePastePeekAction?.(action, rawSessionId, peekId);
           return;
         }
         case "session_activity": {
@@ -9261,11 +9478,17 @@
     }
   }
   function parkTabPane(ctx, tab) {
-    const { dom } = ctx;
+    const { dom, actions } = ctx;
     if (tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== dom.parkingEl) {
-      const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
-      if (viewportEl) {
-        tab.savedScrollTop = viewportEl.scrollTop;
+      const atBottom = actions.isTerminalAtBottom(tab.term, 2);
+      tab.wasAtBottomBeforeGeometry = atBottom;
+      if (atBottom) {
+        tab.savedScrollTop = null;
+      } else {
+        const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
+        if (viewportEl) {
+          tab.savedScrollTop = viewportEl.scrollTop;
+        }
       }
     }
     if (tab.paneEl.parentElement !== dom.parkingEl) {
@@ -9275,15 +9498,39 @@
   }
   function mountTabPaneIntoSlot(tab, bodyEl) {
     const wasHidden = tab.paneEl.hidden || tab.paneEl.parentElement !== bodyEl;
+    if (tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== null && tab.paneEl.parentElement !== bodyEl) {
+      const buf = tab.term?.buffer?.active;
+      const atBottom = !buf || buf.baseY - buf.viewportY <= 2;
+      tab.wasAtBottomBeforeGeometry = atBottom;
+      if (atBottom) {
+        tab.savedScrollTop = null;
+      } else {
+        const prevViewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
+        if (prevViewportEl) {
+          tab.savedScrollTop = prevViewportEl.scrollTop;
+        }
+      }
+    }
     if (tab.paneEl.parentElement !== bodyEl) {
       bodyEl.append(tab.paneEl);
     }
     tab.paneEl.hidden = false;
-    if (wasHidden && !tab.wasAtBottomBeforeGeometry && tab.savedScrollTop !== null && tab.pinBottomUntil <= performance.now()) {
+    if (wasHidden) {
+      const core = tab.term?._core;
+      core?.viewport?.syncScrollArea?.(true);
       const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
-      if (viewportEl) {
+      const buf = tab.term?.buffer?.active;
+      const termAtBottom = !buf || buf.baseY - buf.viewportY <= 2;
+      const shouldBeAtBottom = tab.wasAtBottomBeforeGeometry || tab.pinBottomUntil > performance.now() || tab.savedScrollTop === null && termAtBottom;
+      if (shouldBeAtBottom) {
+        tab.term?.scrollToBottom();
+        if (viewportEl) {
+          viewportEl.scrollTop = viewportEl.scrollHeight;
+        }
+      } else if (viewportEl && tab.savedScrollTop !== null) {
         viewportEl.scrollTop = tab.savedScrollTop;
       }
+      core?.viewport?.syncScrollArea?.(true);
     }
   }
   function collapseSlot(ctx, slotIdx) {
@@ -9393,6 +9640,7 @@
     if (indexA < 0 || indexB < 0 || indexA >= state.slotSessionIds.length || indexB >= state.slotSessionIds.length) {
       return;
     }
+    actions.captureDisplayedBottomState(false);
     const temp = state.slotSessionIds[indexA];
     state.slotSessionIds[indexA] = state.slotSessionIds[indexB];
     state.slotSessionIds[indexB] = temp;
@@ -9626,6 +9874,7 @@
     }
     function assignSessionToSlot(slotIdx, sessionId, focusTerm = true) {
       if (!state.tabs.has(sessionId)) return;
+      actions.captureDisplayedBottomState(false);
       actions.syncActiveWorkspaceFromState();
       const count = actions.slotCount();
       const target = clampNumber(slotIdx, 0, Math.max(0, count - 1));
@@ -13545,6 +13794,32 @@
           if (!state.isPageVisible) return;
           actions.applyPostGeometryPinAndFit(forceResize, pinBottom);
           actions.scheduleNativeLayoutSync({ immediate: true });
+        },
+        isNativeRendererActive: () => actions.isNativeRendererActive(),
+        showNativePastePeek: (payload) => {
+          if (!actions.isNativeRendererActive()) return false;
+          const slotIdx = payload.sessionId ? state.slotSessionIds.indexOf(payload.sessionId) : -1;
+          return actions.sendNativeTerminalAction({
+            slotId: slotIdx >= 0 ? `slot-${slotIdx}` : actions.getFocusedNativeSlotId() ?? void 0,
+            sessionId: payload.sessionId ?? void 0,
+            action: "show_paste_peek",
+            pastePeek: {
+              peekId: payload.peekId,
+              imageBase64: payload.imageBase64,
+              title: payload.title,
+              meta: payload.meta,
+              isDark: payload.isDark
+            }
+          });
+        },
+        dismissNativePastePeek: (sessionId) => {
+          if (!actions.isNativeRendererActive()) return;
+          const slotIdx = sessionId ? state.slotSessionIds.indexOf(sessionId) : -1;
+          actions.sendNativeTerminalAction({
+            slotId: slotIdx >= 0 ? `slot-${slotIdx}` : actions.getFocusedNativeSlotId() ?? void 0,
+            sessionId: sessionId ?? void 0,
+            action: "dismiss_paste_peek"
+          });
         }
       });
     }
