@@ -290,6 +290,8 @@ export interface TerminalSessionSummary {
   last_output_at?: string;
   unread_since?: string | number | null;
   kitty_keyboard_active?: boolean;
+  cols?: number;
+  rows?: number;
   [key: string]: unknown;
 }
 
@@ -406,6 +408,11 @@ export interface ModelcatTerminal {
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
   isVisible?(): boolean;
+  isNativeRendererActive?(): boolean;
+  setNativeTerminalCapability?(supported: boolean, rendererPref?: 'native' | 'web'): void;
+  setNativeRendererPreference?(pref: 'native' | 'web', opts?: { notifyHost?: boolean }): void;
+  handleNativeTerminalEvent?(event: unknown): void;
+  syncNativeLayout?(opts?: { immediate?: boolean; force?: boolean }): void;
   onShow(): void;
   onHide(): void;
 }
@@ -464,11 +471,13 @@ export interface XtermBufferLine {
 
 export interface XtermBuffer {
   readonly active: {
+    readonly type?: 'normal' | 'alternate';
     readonly baseY: number;
     readonly viewportY: number;
     getLine(y: number): XtermBufferLine | undefined;
     getNullCell(): XtermBufferCell;
   };
+  onBufferChange?(listener: (buffer: XtermBuffer['active']) => void): XtermDisposable;
 }
 
 export interface XtermBufferPoint {
@@ -553,6 +562,7 @@ export interface XtermTerminal {
   onData(listener: (data: string) => void): XtermDisposable;
   onResize(listener: (size: { cols: number; rows: number }) => void): XtermDisposable;
   onScroll?(listener: (viewportY: number) => void): XtermDisposable;
+  onLineFeed?(listener: () => void): XtermDisposable;
   onTitleChange?(listener: (title: string) => void): XtermDisposable;
   attachCustomKeyEventHandler?(handler: (event: KeyboardEvent) => boolean): void;
   registerLinkProvider?(linkProvider: XtermLinkProvider): XtermDisposable;

@@ -1,6 +1,6 @@
 [package]
 name = "modelcat"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 
 [lib]
@@ -20,6 +20,7 @@ tauri-build = { version = "2", optional = true }
 [dependencies]
 asale-client-core = { path = "../../vendor/asale/core" }
 asale-protocol = { path = "../../vendor/asale/protocol" }
+alacritty_terminal = "0.26"
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["ws"] }

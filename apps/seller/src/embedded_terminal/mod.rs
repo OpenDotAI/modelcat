@@ -31,10 +31,12 @@ mod manager;
 mod mode_state;
 mod proxy;
 mod pty_command;
+#[cfg_attr(not(test), allow(dead_code))]
 mod scrollback;
 mod session;
 mod state_detect;
 mod types;
+pub(crate) mod vt_screen;
 
 #[cfg(test)]
 mod tests_agent_state;
@@ -50,7 +52,7 @@ pub use pty_command::{resolve_pty_command, CliToolStatus};
 pub(crate) use pty_command::{detect_cli_tools, detect_codex_supports_no_daemon};
 #[cfg(test)]
 use pty_command::resolve_pty_command_with_path;
-pub use session::{TerminalSession, TerminalSubscription};
+pub use session::{RedrawNudgePlan, TerminalSession, TerminalSubscription, REDRAW_NUDGE_DELAY};
 pub use state_detect::{
     is_active_working_line, is_blocked_prompt, is_differential_timer_tick_line,
     is_midline_differential_timer_fragment, sanitize_preview_line,
@@ -60,3 +62,4 @@ pub use types::{
     TerminalProxyStatus, TerminalSessionSummary, TerminalStatus, TerminalToolKind, DEFAULT_COLS,
     DEFAULT_ROWS, MAX_TERMINAL_SESSIONS, SCROLLBACK_CAPACITY_BYTES,
 };
+pub use vt_screen::SERVER_VT_SCROLLBACK_LINES;

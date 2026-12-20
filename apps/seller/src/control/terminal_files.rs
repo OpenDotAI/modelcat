@@ -15,6 +15,8 @@ const TERMINAL_FILES_MAX_LIMIT: usize = 500;
 const TERMINAL_FILES_STAT_MAX_PATHS: usize = 32;
 const TERMINAL_FILES_STAT_MAX_PATH_LEN: usize = 4096;
 const TERMINAL_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+pub(super) const TERMINAL_DOWNLOAD_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const TERMINAL_DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 pub(super) const TERMINAL_TEXT_MAX_BYTES: usize = 512 * 1024;
 
 #[derive(serde::Deserialize, Default)]
@@ -197,7 +199,7 @@ pub(super) fn open_regular_preview_file_nofollow(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(libc::O_NOFOLLOW);
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = open_opts.open(path).map_err(|err| {
         #[cfg(unix)]
@@ -290,6 +292,114 @@ pub(super) fn percent_encode_header_value(input: &str) -> String {
         }
     }
     out
+}
+
+const MAX_DOWNLOAD_FILENAME_BYTES: usize = 220;
+
+fn truncate_utf8_to_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+pub(super) fn sanitize_download_filename(raw: &str) -> String {
+    // Strip path separators by taking the last non-empty segment, then remove control chars.
+    let base = raw
+        .rsplit(|c| c == '/' || c == '\\')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "download".to_owned();
+    }
+    if trimmed.len() <= MAX_DOWNLOAD_FILENAME_BYTES {
+        return trimmed.to_owned();
+    }
+    // Preserve extension while truncating stem cleanly on UTF-8 byte boundary so NAME_MAX (255) is respected.
+    if let Some(dot) = trimmed.rfind('.') {
+        if dot > 0 && dot + 1 < trimmed.len() {
+            let ext = &trimmed[dot..];
+            if ext.len() <= 32 {
+                let stem_budget = MAX_DOWNLOAD_FILENAME_BYTES.saturating_sub(ext.len());
+                let stem = truncate_utf8_to_bytes(&trimmed[..dot], stem_budget).trim_end();
+                if !stem.is_empty() && stem != "." && stem != ".." {
+                    return format!("{stem}{ext}");
+                }
+            }
+        }
+    }
+    let fallback = truncate_utf8_to_bytes(trimmed, MAX_DOWNLOAD_FILENAME_BYTES).trim();
+    if fallback.is_empty() || fallback == "." || fallback == ".." {
+        "download".to_owned()
+    } else {
+        fallback.to_owned()
+    }
+}
+
+pub(super) fn build_download_content_disposition(raw_filename: &str) -> String {
+    let clean = sanitize_download_filename(raw_filename);
+
+    let (stem, ext) = match clean.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (clean.as_str(), None),
+    };
+    let stem_has_ascii_alnum = stem.chars().any(|c| c.is_ascii_alphanumeric());
+    let ascii_fallback = if stem_has_ascii_alnum {
+        let mapped: String = clean
+            .chars()
+            .map(|c| {
+                if c.is_ascii()
+                    && !c.is_ascii_control()
+                    && !matches!(c, '"' | '\\' | '/' | ';' | '%')
+                {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let trimmed = mapped.trim().trim_matches('.');
+        if trimmed.is_empty() {
+            "download".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    } else if let Some(ext_raw) = ext {
+        let safe_ext: String = ext_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(16)
+            .collect();
+        if safe_ext.is_empty() {
+            "download".to_owned()
+        } else {
+            format!("download.{safe_ext}")
+        }
+    } else {
+        "download".to_owned()
+    };
+
+    let mut encoded = String::with_capacity(clean.len());
+    for &b in clean.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            encoded.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(encoded, "%{:02X}", b);
+        }
+    }
+
+    format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 fn truncate_utf8_boundary(buf: &[u8]) -> &[u8] {
@@ -721,4 +831,127 @@ pub(super) async fn terminal_file_content(
         )
             .into_response(),
     }
+}
+
+pub(super) async fn terminal_file_download(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+    Query(query): Query<TerminalFileContentQuery>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
+        return resp;
+    }
+    let raw_path = query.path.trim().to_owned();
+    if raw_path.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "缺少文件路径参数" })),
+        )
+            .into_response();
+    }
+    if raw_path.len() > TERMINAL_FILES_STAT_MAX_PATH_LEN || raw_path.chars().any(char::is_control) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "文件路径包含非法字符或超出长度限制" })),
+        )
+            .into_response();
+    }
+    let raw_cwd = query.cwd.unwrap_or_default();
+    if raw_cwd.len() > TERMINAL_FILES_STAT_MAX_PATH_LEN || raw_cwd.chars().any(char::is_control) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "工作目录参数包含非法字符或超出长度限制" })),
+        )
+            .into_response();
+    }
+    let data_dir = app.data_dir_path();
+
+    let open_res = tokio::task::spawn_blocking(
+        move || -> Result<(std::fs::File, u64, String), (StatusCode, String)> {
+            let home = preview_home_dir();
+            let expanded = expand_tilde_path(&raw_path, home.as_deref());
+            let candidate = if expanded.is_relative() && !raw_cwd.trim().is_empty() {
+                expand_tilde_path(&raw_cwd, home.as_deref()).join(expanded)
+            } else {
+                expanded
+            };
+            let canonical = std::fs::canonicalize(&candidate).map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "文件不存在".to_owned()),
+                std::io::ErrorKind::PermissionDenied => {
+                    (StatusCode::FORBIDDEN, "无权访问该文件".to_owned())
+                }
+                _ => (StatusCode::BAD_REQUEST, format!("无法解析文件路径：{err}")),
+            })?;
+            if is_forbidden_preview_path(&canonical, &data_dir) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "安全策略禁止下载此敏感文件".to_owned(),
+                ));
+            }
+            let (file, meta) = open_regular_preview_file_nofollow(&canonical)?;
+            let size = meta.len();
+            if size > TERMINAL_DOWNLOAD_MAX_BYTES {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "文件大小超过 2 GiB 下载限制".to_owned(),
+                ));
+            }
+            let name = canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "download".to_owned());
+            Ok((file, size, name))
+        },
+    )
+    .await;
+
+    let (std_file, size, name) = match open_res {
+        Ok(Ok(ok)) => ok,
+        Ok(Err((status, msg))) => return (status, Json(json!({ "error": msg }))).into_response(),
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("准备下载文件任务失败：{err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let async_file = tokio::fs::File::from_std(std_file);
+    let stream = futures_util::stream::try_unfold(
+        (async_file, size),
+        |(mut file, remaining)| async move {
+            use tokio::io::AsyncReadExt;
+            if remaining == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let chunk_cap = remaining.min(TERMINAL_DOWNLOAD_CHUNK_BYTES as u64) as usize;
+            let mut buf = vec![0u8; chunk_cap];
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "source file truncated during download stream",
+                ));
+            }
+            buf.truncate(n);
+            let next_remaining = remaining.saturating_sub(n as u64);
+            Ok(Some((axum::body::Bytes::from(buf), (file, next_remaining))))
+        },
+    );
+
+    let disposition = build_download_content_disposition(&name);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "application/octet-stream",
+        )
+        .header(axum::http::header::CONTENT_LENGTH, size.to_string())
+        .header(axum::http::header::CONTENT_DISPOSITION, disposition)
+        .header(axum::http::header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

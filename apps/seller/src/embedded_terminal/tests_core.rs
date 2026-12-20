@@ -878,3 +878,251 @@ fn scrollback_snapshot_with_modes_strips_osc52_while_preserving_visual_and_utf8_
         "before mid link \x1b]8;;https://example.com\x07click\x1b]8;;\x07 丝52;c;not-osc \x1b[31mred\x1b[0m after\nTAIL"
     );
 }
+
+#[test]
+fn vt_screen_snapshot_eliminates_1mib_differential_ink_smear_and_roundtrips_sgr_cursor_cjk_alt_screen() {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line};
+    use alacritty_terminal::term::TermMode;
+
+    use super::vt_screen::VtScreen;
+
+    fn assert_visible_grids_equal(a: &VtScreen, b: &VtScreen, label: &str) {
+        let ga = a.term().grid();
+        let gb = b.term().grid();
+        assert_eq!(ga.screen_lines(), gb.screen_lines(), "{label}: screen_lines");
+        assert_eq!(ga.columns(), gb.columns(), "{label}: columns");
+        assert_eq!(ga.cursor.point, gb.cursor.point, "{label}: cursor point");
+        for r in 0..ga.screen_lines() {
+            for c in 0..ga.columns() {
+                let ca = &ga[Line(r as i32)][Column(c)];
+                let cb = &gb[Line(r as i32)][Column(c)];
+                assert_eq!(ca.c, cb.c, "{label}: char mismatch at ({r},{c})");
+                assert_eq!(ca.fg, cb.fg, "{label}: fg mismatch at ({r},{c})");
+                assert_eq!(ca.bg, cb.bg, "{label}: bg mismatch at ({r},{c})");
+                assert_eq!(ca.flags, cb.flags, "{label}: flags mismatch at ({r},{c})");
+                assert_eq!(
+                    ca.underline_color(),
+                    cb.underline_color(),
+                    "{label}: underline_color mismatch at ({r},{c})"
+                );
+                assert_eq!(
+                    ca.zerowidth(),
+                    cb.zerowidth(),
+                    "{label}: zerowidth mismatch at ({r},{c})"
+                );
+                assert_eq!(
+                    ca.hyperlink().map(|h| h.uri().to_owned()),
+                    cb.hyperlink().map(|h| h.uri().to_owned()),
+                    "{label}: hyperlink mismatch at ({r},{c})"
+                );
+            }
+        }
+    }
+
+    // 1) >1 MiB of differential Ink redraws produces a tiny, exact snapshot with ZERO stacked
+    //    `Reading file... 40s / 52s / 59s` history smearing!
+    let mut ink = VtScreen::new(120, 36);
+    ink.feed_bytes(b"\x1b[1;1HModelCat Ink Header\x1b[10;1HReading file src/main.rs ... 0s\x1b[36;1HFooter bar");
+    let mut total_fed = 0usize;
+    for sec in 1..=16_000u32 {
+        let frame = format!(
+            "\x1b[?2026h\x1b[10;1H\x1b[2K\x1b[38;2;120;200;255mReading file src/main.rs ... {sec}s\x1b[0m\x1b[?2026l"
+        );
+        total_fed += frame.len();
+        ink.feed_bytes(frame.as_bytes());
+    }
+    assert!(
+        total_fed > 1024 * 1024,
+        "test must feed >1 MiB of differential redraws, fed {total_fed}"
+    );
+    let ink_snap = ink.serialize_ansi_snapshot();
+    assert!(
+        ink_snap.len() < 16 * 1024,
+        "VT snapshot after >1 MiB differential redraws must stay compact, got {} bytes",
+        ink_snap.len()
+    );
+    let ink_text = String::from_utf8_lossy(&ink_snap);
+    assert!(ink_text.contains("Reading file src/main.rs ... 16000s"));
+    assert!(!ink_text.contains("... 40s"), "must not stack stale 40s frame");
+    assert!(!ink_text.contains("... 52s"), "must not stack stale 52s frame");
+    assert!(!ink_text.contains("... 59s"), "must not stack stale 59s frame");
+
+    let mut ink_replay = VtScreen::new(120, 36);
+    ink_replay.feed_bytes(&ink_snap);
+    assert_visible_grids_equal(&ink, &ink_replay, "ink_1mib");
+
+    // 2) Full SGR (16-color, 256-color, TrueColor RGB, bold/dim/italic/undercurl/underline-color/
+    //    inverse/strikethrough), wide CJK & Emoji, combining chars, OSC 8 hyperlink, soft-wrap
+    //    WRAPLINE, scrollback history, active modes, exact cursor position, and ZERO OSC 52 leak!
+    let mut rich = VtScreen::new(40, 8);
+    for i in 0..12 {
+        rich.feed_bytes(format!("hist-line-{i:02}\r\n").as_bytes());
+    }
+    // Historical OSC 52 must NEVER appear in the serialized snapshot.
+    rich.feed_bytes(b"\x1b]52;c;c2VjcmV0X2NsaXBib2FyZA==\x07");
+    rich.feed_bytes(
+        concat!(
+            "\x1b[1;31;44mBOLD_RED_BG_BLUE\x1b[0m ",
+            "\x1b[2;3;4:3;58;2;255;0;128mDIM_IT_CURL\x1b[0m\r\n",
+            "\x1b[38;5;208;48;5;236;7;9mIDX_256_INV_STRIKE\x1b[0m ",
+            "\x1b[38;2;12;34;56;48;2;200;210;220mRGB\x1b[0m\r\n",
+            "中文测试🚀 e\u{0301} ",
+            "\x1b]8;;https://modelcat.dev/docs\x07Docs\x1b]8;;\x07\r\n",
+            // 52 chars > 40 cols -> soft-wraps with WRAPLINE across two rows
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP\r\n",
+            // Active terminal modes + hidden cursor at exact row 4, col 15
+            "\x1b[?1h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[?2004h\x1b[>4;2m\x1b[>1u\x1b[?25l\x1b[4;15H"
+        )
+        .as_bytes(),
+    );
+    let rich_snap = rich.serialize_ansi_snapshot();
+    let rich_snap_str = String::from_utf8(rich_snap.clone()).expect("snapshot must be valid UTF-8");
+    assert!(
+        !rich_snap_str.contains("]52;") && !rich_snap_str.contains("c2VjcmV0"),
+        "serialized VT snapshot must NEVER emit historical OSC 52"
+    );
+
+    let mut rich_replay = VtScreen::new(40, 8);
+    rich_replay.feed_bytes(&rich_snap);
+    assert_visible_grids_equal(&rich, &rich_replay, "rich_normal_screen");
+    assert_eq!(
+        rich.term().grid().history_size(),
+        rich_replay.term().grid().history_size(),
+        "scrollback history depth must round-trip"
+    );
+    assert_eq!(
+        rich.visible_logical_lines(),
+        rich_replay.visible_logical_lines(),
+        "WRAPLINE logical lines must round-trip"
+    );
+    let replay_mode = *rich_replay.term().mode();
+    assert!(!replay_mode.contains(TermMode::ALT_SCREEN));
+    assert!(!replay_mode.contains(TermMode::SHOW_CURSOR));
+    assert!(replay_mode.contains(TermMode::APP_CURSOR));
+    assert!(replay_mode.contains(TermMode::MOUSE_MOTION));
+    assert!(replay_mode.contains(TermMode::FOCUS_IN_OUT));
+    assert!(replay_mode.contains(TermMode::SGR_MOUSE));
+    assert!(replay_mode.contains(TermMode::BRACKETED_PASTE));
+    assert!(rich_replay.kitty_keyboard_active());
+
+    // 3) Alternate screen (`?1049h`) snapshot preserves exact alt grid, cursor, visibility & modes!
+    let mut alt = VtScreen::new(80, 24);
+    alt.feed_bytes(b"NORMAL_BEFORE_ALT\r\n");
+    alt.feed_bytes(
+        b"\x1b[?1049h\x1b[?2004h\x1b[>1u\x1b[2J\x1b[1;1H\x1b[1;38;2;80;250;123mALT_HEADER\x1b[0m\x1b[12;34H\x1b[48;5;24mCELL\x1b[0m\x1b[12;34H\x1b[?25l",
+    );
+    let alt_snap = alt.serialize_ansi_snapshot();
+    assert!(
+        alt_snap.starts_with(b"\x1b[?1049h\x1b[?2004h\x1b[>1u"),
+        "alt-screen snapshot must start with active mode preamble"
+    );
+    let mut alt_replay = VtScreen::new(80, 24);
+    alt_replay.feed_bytes(&alt_snap);
+    assert!(alt_replay.term().mode().contains(TermMode::ALT_SCREEN));
+    assert!(!alt_replay.term().mode().contains(TermMode::SHOW_CURSOR));
+    assert_visible_grids_equal(&alt, &alt_replay, "alt_screen");
+    assert!(
+        !String::from_utf8_lossy(&alt_snap).contains("NORMAL_BEFORE_ALT"),
+        "alt-screen snapshot must not leak normal-screen lines into alt buffer"
+    );
+
+    // 4) TerminalSession tracks live cols/rows in lockstep with resize().
+    let dir = temp_dir("vt-resize-summary");
+    let mgr = EmbeddedTerminalManager::new();
+    let mut spec = base_spec(&dir, TerminalToolKind::Shell);
+    spec.cols = 96;
+    spec.rows = 28;
+    let created = mgr
+        .create_session_with_command(
+            spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(created.cols, 96);
+    assert_eq!(created.rows, 28);
+    let session = mgr.get_session(&created.id).unwrap();
+    session.resize(140, 44).unwrap();
+    let resized = session.summary();
+    assert_eq!(resized.cols, 140);
+    assert_eq!(resized.rows, 44);
+
+    // 5) Same-size redraw nudge performs a guarded 1-col bounce (120 -> 119 -> 120) and
+    //    suppresses spurious idle->working/unread churn for 900ms.
+    let mut agy_spec = base_spec(&dir, TerminalToolKind::Agy);
+    agy_spec.cols = 120;
+    agy_spec.rows = 36;
+    let agy_created = mgr
+        .create_session_with_command(
+            agy_spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let agy_session = mgr.get_session(&agy_created.id).unwrap();
+    // Before any output has arrived, redraw nudge is skipped (brand-new session).
+    assert!(
+        agy_session
+            .resize_with_redraw_nudge(120, 36, true)
+            .unwrap()
+            .is_none(),
+        "brand-new session with no output must skip redraw nudge"
+    );
+    let t0 = chrono::Utc::now();
+    agy_session.record_output_at(b"Ready\r\n> ".to_vec(), t0);
+    agy_session.acknowledge();
+
+    let plan = agy_session
+        .resize_with_redraw_nudge(120, 36, true)
+        .unwrap()
+        .expect("running AI TUI with output at same size must schedule 1-col bounce");
+    assert_eq!(plan.bounce_cols, 119);
+    assert_eq!(plan.target_cols, 120);
+    assert_eq!(plan.target_rows, 36);
+    // Cooldown prevents an immediate second bounce.
+    assert!(
+        agy_session
+            .resize_with_redraw_nudge(120, 36, true)
+            .unwrap()
+            .is_none(),
+        "redraw nudge cooldown must block immediate second bounce"
+    );
+    assert!(
+        agy_session.finish_redraw_nudge(plan).unwrap(),
+        "finish_redraw_nudge must restore target cols when resize_gen matches"
+    );
+    // Re-applying an already-finished (stale) plan must be a safe no-op.
+    assert!(
+        !agy_session.finish_redraw_nudge(plan).unwrap(),
+        "stale RedrawNudgePlan must be ignored"
+    );
+
+    let now = chrono::Utc::now();
+    agy_session.record_output_at(
+        b"\x1b[2J\x1b[HWelcome back to the idle workspace header.\r\n> ".to_vec(),
+        now + chrono::Duration::milliseconds(100),
+    );
+    let after_nudge = agy_session.summary_at(now + chrono::Duration::milliseconds(200));
+    assert_eq!(
+        after_nudge.agent_state, "idle",
+        "idle TUI redraw within 900ms of redraw nudge must not flip to working/done"
+    );
+    assert!(
+        after_nudge.unread_since.is_none(),
+        "idle TUI redraw within 900ms of redraw nudge must not mark unread"
+    );
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}

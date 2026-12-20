@@ -94,6 +94,7 @@ export function registerTabBar(ctx: TerminalContext): void {
         }
         state.previewController?.syncHasSessions(hasSessions);
         actions.syncPolling();
+        actions.scheduleNativeLayoutSync();
     }
 
     function clearWorkspaceTabDragCues(): void {
@@ -484,11 +485,22 @@ export function registerTabBar(ctx: TerminalContext): void {
         if (state.layoutResetBtn) {
             state.layoutResetBtn.disabled = !actions.hasCustomWeights();
         }
+        const nativeSupported = actions.isNativeTerminalSupported();
+        const activeRenderer = actions.getNativeRendererPreference();
+        if (state.rendererMenuSepEl) state.rendererMenuSepEl.hidden = !nativeSupported;
+        if (state.rendererMenuHeadingEl) state.rendererMenuHeadingEl.hidden = !nativeSupported;
+        for (const [mode, btn] of state.rendererOptionButtons.entries()) {
+            btn.hidden = !nativeSupported;
+            const selected = mode === activeRenderer;
+            btn.setAttribute('aria-checked', String(selected));
+            btn.dataset.selected = String(selected);
+        }
     }
 
     function buildLayoutMenu(): void {
         if (!dom.layoutMenuEl) return;
         state.layoutOptionButtons.clear();
+        state.rendererOptionButtons.clear();
         const frag = document.createDocumentFragment();
 
         for (const preset of LAYOUT_PRESETS) {
@@ -529,6 +541,46 @@ export function registerTabBar(ctx: TerminalContext): void {
         state.layoutResetBtn = resetBtn;
         frag.append(resetBtn);
 
+        const rendererSep = document.createElement('div');
+        rendererSep.id = 'term-renderer-menu-sep';
+        rendererSep.className = 'term-layout-menu-sep';
+        rendererSep.setAttribute('role', 'separator');
+        rendererSep.hidden = true;
+        state.rendererMenuSepEl = rendererSep;
+        frag.append(rendererSep);
+
+        const rendererHeading = document.createElement('div');
+        rendererHeading.id = 'term-renderer-menu-heading';
+        rendererHeading.className = 'term-layout-menu-heading';
+        rendererHeading.textContent = '终端渲染引擎';
+        rendererHeading.hidden = true;
+        state.rendererMenuHeadingEl = rendererHeading;
+        frag.append(rendererHeading);
+
+        const rendererChoices: ReadonlyArray<{ id: 'native' | 'web'; label: string }> = [
+            { id: 'native', label: '原生高性能（推荐）' },
+            { id: 'web', label: '网页兼容模式' },
+        ];
+        for (const choice of rendererChoices) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.id = `term-renderer-opt-${choice.id}`;
+            btn.className = 'term-layout-option term-renderer-option';
+            btn.setAttribute('role', 'menuitemradio');
+            btn.setAttribute('aria-checked', 'false');
+            btn.dataset.nativeRendererOption = choice.id;
+            btn.hidden = true;
+            btn.innerHTML =
+                `<span class="term-layout-option-label">${choice.label}</span>` +
+                `<span class="term-layout-option-check" aria-hidden="true">${SLOT_ICONS.check}</span>`;
+            btn.addEventListener('click', () => {
+                actions.setNativeRendererPreference(choice.id, { notifyHost: true });
+                closeLayoutMenu(false);
+            });
+            state.rendererOptionButtons.set(choice.id, btn);
+            frag.append(btn);
+        }
+
         dom.layoutMenuEl.replaceChildren(frag);
         renderLayoutMenuState();
     }
@@ -536,6 +588,7 @@ export function registerTabBar(ctx: TerminalContext): void {
     function openLayoutMenu(): void {
         if (!dom.layoutMenuEl || !dom.layoutBtn) return;
         state.layoutMenuOpen = true;
+        actions.scheduleNativeLayoutSync({ immediate: true });
         renderLayoutMenuState();
         dom.layoutMenuEl.hidden = false;
         dom.layoutBtn.setAttribute('aria-expanded', 'true');
@@ -549,6 +602,7 @@ export function registerTabBar(ctx: TerminalContext): void {
             dom.layoutBtn.setAttribute('aria-expanded', 'false');
             if (restoreFocus) dom.layoutBtn.focus();
         }
+        actions.scheduleNativeLayoutSync({ immediate: true });
     }
 
     dom.layoutBtn?.addEventListener('click', ev => {

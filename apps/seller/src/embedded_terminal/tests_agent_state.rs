@@ -321,7 +321,9 @@ fn agent_state_stays_working_during_subagent_and_transitions_cleanly_on_completi
     let dir = temp_dir("subagent_working");
     let mgr = EmbeddedTerminalManager::new();
     let spawn_agy = || {
-        let spec = base_spec(&dir, TerminalToolKind::Agy);
+        let mut spec = base_spec(&dir, TerminalToolKind::Agy);
+    spec.cols = 120;
+    spec.rows = 36;
         let resolved = ResolvedPtyCommand {
             program: "/bin/cat".into(),
             args: vec![],
@@ -365,7 +367,8 @@ fn agent_state_stays_working_during_subagent_and_transitions_cleanly_on_completi
     );
     assert_eq!(
         sum2.last_line.as_deref(),
-        Some("Gemini 4 Neon · medium ~/proj")
+        Some("Running command..."),
+        "last_line should skip TUI footer chrome and cancel hint to show real status"
     );
 
     // Also verify bare "Running command...\r\nesc to cancel" where `last_line` IS "esc to cancel".
@@ -518,7 +521,9 @@ fn is_differential_timer_tick_line_matches_only_short_timer_and_spinner_fragment
 fn differential_timer_ticks_keep_working_alive_preserve_last_line_and_never_rearm_done() {
     let dir = temp_dir("diff_timer_ticks");
     let mgr = EmbeddedTerminalManager::new();
-    let spec = base_spec(&dir, TerminalToolKind::Agy);
+    let mut spec = base_spec(&dir, TerminalToolKind::Agy);
+    spec.cols = 120;
+    spec.rows = 36;
     let resolved = ResolvedPtyCommand {
         program: "/bin/cat".into(),
         args: vec![],
@@ -721,7 +726,9 @@ fn midline_bare_digit_differential_ticks_never_overwrite_last_line_or_false_trig
     let dir = temp_dir("midline_bare_digit_ticks");
     let mgr = EmbeddedTerminalManager::new();
     let spawn_session = |kind: TerminalToolKind| {
-        let spec = base_spec(&dir, kind);
+        let mut spec = base_spec(&dir, kind);
+        spec.cols = 120;
+        spec.rows = 36;
         let resolved = ResolvedPtyCommand {
             program: "/bin/cat".into(),
             args: vec![],
@@ -814,7 +821,7 @@ fn midline_bare_digit_differential_ticks_never_overwrite_last_line_or_false_trig
 
     // 3) Real completion output transitions cleanly to "done" with meaningful last_line.
     let t_done = cursor + chrono::Duration::seconds(6);
-    session.record_output_at(b"\x1b[31;1HDone! All checks passed.\r\n> ".to_vec(), t_done);
+    session.record_output_at(b"\x1b[31;1H\x1b[2KDone! All checks passed.\r\n> ".to_vec(), t_done);
     let settled = session.summary_at(t_done + chrono::Duration::milliseconds(3600));
     assert_eq!(settled.agent_state, "done");
     assert_eq!(
@@ -995,4 +1002,427 @@ fn midline_bare_digit_differential_ticks_never_overwrite_last_line_or_false_trig
     mgr.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agy_wide_subagent_rows_midline_timer_patches_and_live_agents_footer_state_detection() {
+    // 1) Unit checks for wide >120-char `● Agent(...)` rows and `· N subagent(s) · /agents` footer.
+    let wide_agent_row = "● Agent(self: Track 1 Server-Side alacritty_terminal VT Screen Engine & Snapshot Serializer) · Gemini 4 Neon (High) · Running cargo test --workspace · 5m0s";
+    assert!(wide_agent_row.chars().count() > 120);
+    assert!(
+        is_active_working_line(wide_agent_row),
+        "wide >120-char agy Agent(...) row must match as active working"
+    );
+    for active in [
+        "● Agent(research: Codebase Explorer) ... · 5m11s",
+        "· 1 subagent · /agents",
+        "· 2 subagents · /agents",
+        "? for shortcuts · Gemini 4 Neon · high · 1 subagent · /agents",
+        "Gemini 4 Neon · high · 3 subagents · /agents",
+    ] {
+        assert!(
+            is_active_working_line(active),
+            "expected active working match for: {active:?}"
+        );
+    }
+    for inactive in [
+        "· 0 subagents · /agents",
+        "? for shortcuts · Gemini 4 Neon · high · 0 subagents · /agents",
+        "● Spawned 1 subagent (ctrl+o to expand)",
+        "● Spawned 2 subagents (ctrl+o to expand)",
+        "● Agent(self: Track 1 Server-Side VT) · completed in 5m12s",
+        "● Agent(self: Track 1 Server-Side VT) · finished",
+        "● Agent(self: Track 1 Server-Side VT) · failed",
+        "? for shortcuts · Gemini 4 Neon · high · /agents",
+    ] {
+        assert!(
+            !is_active_working_line(inactive),
+            "must NOT match inactive/zero/spawned line as active working: {inactive:?}"
+        );
+    }
+
+    // 2) Full VT screen-row simulation of a >5-minute agy subagent run with mid-line
+    //    `... · 5m11` differential patches!
+    let dir = temp_dir("agy_vt_subagent_5min");
+    let mgr = EmbeddedTerminalManager::new();
+    let mut spec = base_spec(&dir, TerminalToolKind::Agy);
+    spec.cols = 160;
+    spec.rows = 40;
+    let created = mgr
+        .create_session_with_command(
+            spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let session = mgr.get_session(&created.id).unwrap();
+
+    let t0 = Utc::now();
+    // Row 34: wide >120-char active subagent status line ending in `... · 5m10s`
+    // Row 36: border
+    // Row 37: bare input prompt `> `
+    // Row 38: border
+    // Row 39: live footer `? for shortcuts · Gemini 4 Neon · high · 1 subagent · /agents`
+    let prefix = "● Agent(self: Track 1 Server-Side alacritty_terminal VT Screen Engine) · Gemini 4 Neon (High) · Running cargo test ";
+    let initial_row = format!("{prefix}... · 5m10s");
+    assert!(initial_row.chars().count() > 120);
+    let patch_col = prefix.chars().count() + 1; // 1-indexed column of `... · 5m10s`
+    let initial_frame = format!(
+        "\x1b[34;1H\x1b[2K{initial_row}\
+         \x1b[36;1H────────────────────────────────────────────────────────────\
+         \x1b[37;1H> \
+         \x1b[38;1H────────────────────────────────────────────────────────────\
+         \x1b[39;1H? for shortcuts · Gemini 4 Neon · high · 1 subagent · /agents"
+    );
+    session.record_output_at(initial_frame.into_bytes(), t0);
+
+    let s_init = session.summary_at(t0 + chrono::Duration::milliseconds(200));
+    assert_eq!(s_init.agent_state, "working");
+    let initial_last_line = s_init.last_line.clone().unwrap();
+    assert!(
+        initial_last_line.starts_with("● Agent(self: Track 1"),
+        "last_line must skip TUI footer chrome and show real agent row, got: {initial_last_line:?}"
+    );
+
+    // Send 30+ mid-line differential timer patches (including `... · 5m11` through `6m02`,
+    // matching real Ink mid-line patches where the trailing `s` is untouched!).
+    let mut cursor = t0;
+    let patches = [
+        ("5m11", 1000i64),
+        ("5m12", 1000),
+        ("5m17", 5000), // > WORKING_SETTLE_MS gap!
+        ("5m18", 1000),
+        ("5m25", 4500),
+        ("5m59", 2000),
+        ("6m00", 1000),
+        ("6m01", 1000),
+        ("6m06", 5000),
+    ];
+    for (timer_head, gap_ms) in patches {
+        let before = session.summary_at(cursor + chrono::Duration::milliseconds(gap_ms - 50));
+        assert_eq!(
+            before.agent_state, "working",
+            "must stay working across gap before patch {timer_head}"
+        );
+        assert_eq!(
+            before.last_line.as_deref(),
+            Some(initial_last_line.as_str()),
+            "last_line must remain intact before patch {timer_head}"
+        );
+
+        cursor += chrono::Duration::milliseconds(gap_ms);
+        // Mid-line patch overwriting `... · 5m10` (leaving existing `s` in place on the VT grid!).
+        let patch = format!("\x1b[34;{patch_col}H... · {timer_head}");
+        session.record_output_at(patch.into_bytes(), cursor);
+
+        let after = session.summary_at(cursor + chrono::Duration::milliseconds(300));
+        assert_eq!(
+            after.agent_state, "working",
+            "mid-line patch `... · {timer_head}` must stay working"
+        );
+        assert_eq!(
+            after.last_line.as_deref(),
+            Some(initial_last_line.as_str()),
+            "mid-line patch `... · {timer_head}` must NEVER overwrite last_line"
+        );
+    }
+
+    // Even 5s after the last patch, screen still shows active subagent -> stays working!
+    assert_eq!(
+        session
+            .summary_at(cursor + chrono::Duration::seconds(5))
+            .agent_state,
+        "working"
+    );
+
+    // Subagent finishes: screen updates with completed summary, final answer, and idle footer
+    // (no active subagents, plus bare ellipsis fragment & footer chrome below).
+    let t_finish = cursor + chrono::Duration::seconds(6);
+    let finish_frame = concat!(
+        "\x1b[34;1H\x1b[2K● Agent(self: Track 1 Server-Side VT) · completed in 6m07s",
+        "\x1b[35;1H\x1b[2KAll 42 tests passed! Ready for review.",
+        "\x1b[37;1H\x1b[2K> ",
+        "\x1b[39;1H\x1b[2K? for shortcuts · Gemini 4 Neon · high · 0 subagents · /agents"
+    );
+    session.record_output_at(finish_frame.as_bytes().to_vec(), t_finish);
+    assert_eq!(
+        session
+            .summary_at(t_finish + chrono::Duration::seconds(1))
+            .agent_state,
+        "working"
+    );
+    let settled = session.summary_at(t_finish + chrono::Duration::milliseconds(3700));
+    assert_eq!(
+        settled.agent_state, "done",
+        "completed subagent with 0 subagents footer must transition cleanly to done"
+    );
+    assert_eq!(
+        settled.last_line.as_deref(),
+        Some("All 42 tests passed! Ready for review."),
+        "Toast summary last_line must skip footer chrome and bare prompt"
+    );
+
+    // Historical `● Spawned 1 subagent (ctrl+o to expand)` must NOT falsely pin working!
+    let s_spawned = mgr
+        .create_session_with_command(
+            {
+                let mut sp = base_spec(&dir, TerminalToolKind::Agy);
+                sp.cols = 120;
+                sp.rows = 36;
+                sp
+            },
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let sess_spawned = mgr.get_session(&s_spawned.id).unwrap();
+    let t_sp = Utc::now();
+    sess_spawned.record_output_at(
+        "● Spawned 1 subagent (ctrl+o to expand)\r\nSummary written.\r\n> \r\n? for shortcuts · Gemini 4 Neon · high · /agents"
+            .as_bytes()
+            .to_vec(),
+        t_sp,
+    );
+    let sp_done = sess_spawned.summary_at(t_sp + chrono::Duration::milliseconds(3700));
+    assert_eq!(sp_done.agent_state, "done");
+    assert_eq!(sp_done.last_line.as_deref(), Some("Summary written."));
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_sync_2026_frames_kitty_query_reply_and_multiline_blocked_prompts_behave_cleanly() {
+    let dir = temp_dir("sync2026");
+    let mgr = EmbeddedTerminalManager::new();
+
+    // 1) Kitty keyboard query reply `\x1b[?0u` is recognized as a protocol report.
+    assert!(super::state_detect::is_terminal_protocol_report(b"\x1b[?0u"));
+    assert!(super::state_detect::is_terminal_protocol_report(b"\x1b[?15u"));
+    assert!(!super::state_detect::is_terminal_protocol_report(b"hello"));
+
+    // 2) Split `?2026h ... ?2026l` synchronized update across two PTY chunks must NOT be
+    //    misclassified as control-only when the closing `?2026l` chunk has 0 visible bytes.
+    let mut spec = base_spec(&dir, TerminalToolKind::Claude);
+    spec.cols = 100;
+    spec.rows = 30;
+    let created = mgr
+        .create_session_with_command(
+            spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let session = mgr.get_session(&created.id).unwrap();
+    let t0 = Utc::now();
+    session.record_output_at(
+        b"\x1b[?2026h\x1b[2J\x1b[HFinished refactoring the Metal glyph atlas.\r\n".to_vec(),
+        t0,
+    );
+    session.record_output_at(b"\x1b[?2026l".to_vec(), t0 + chrono::Duration::milliseconds(20));
+
+    let working = session.summary_at(t0 + chrono::Duration::milliseconds(200));
+    assert_eq!(
+        working.agent_state, "working",
+        "split ?2026h/?2026l frame must record substantive output as working"
+    );
+    let done = session.summary_at(t0 + chrono::Duration::milliseconds(3700));
+    assert_eq!(
+        done.agent_state, "done",
+        "split ?2026h/?2026l frame must transition cleanly to done"
+    );
+    assert_eq!(
+        done.last_line.as_deref(),
+        Some("Finished refactoring the Metal glyph atlas.")
+    );
+
+    // Kitty `\x1b[?0u` protocol reply must NOT acknowledge or clear `done`!
+    session.write_input(b"\x1b[?0u").unwrap();
+    let after_kitty = session.summary_at(t0 + chrono::Duration::milliseconds(3800));
+    assert_eq!(
+        after_kitty.agent_state, "done",
+        "Kitty ? u protocol reply must not clear done state"
+    );
+
+    // 3) Multi-line approval dialog with trailing option rows must still classify as `blocked`.
+    let t_blk = t0 + chrono::Duration::seconds(5);
+    session.record_output_at(
+        "\x1b[2J\x1b[HDo you want to run `rm -rf build`? [y/N]\r\n❯ 1. Yes\r\n  2. No\r\n"
+            .as_bytes()
+            .to_vec(),
+        t_blk,
+    );
+    let blk = session.summary_at(t_blk + chrono::Duration::milliseconds(500));
+    assert_eq!(
+        blk.agent_state, "blocked",
+        "multi-line approval prompt followed by option rows must classify as blocked"
+    );
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agy_ellipsis_timer_fragments_truncated_footer_and_preview_chrome_edge_cases() {
+    // 1) Truncated narrow viewport footer (`1 subagent · /ag…`) & ellipsis midline timer fragments.
+    assert!(is_active_working_line("1 subagent · /ag…"));
+    assert!(is_active_working_line("2 subagents · /agent…"));
+    assert!(!is_active_working_line("0 subagents · /ag…"));
+    for frag in [
+        "... · 5m11",
+        "… · 5m11s",
+        "... · 1m04",
+        "... 5m11",
+        "… 5m11",
+        ".. · 5m11",
+        ". · 5m11",
+        "... · 1m 04s",
+        "... · 1h02m03s",
+        "...",
+        "…",
+    ] {
+        assert!(
+            is_midline_differential_timer_fragment(frag),
+            "expected ellipsis midline timer fragment match for {frag:?}"
+        );
+    }
+    for non_frag in ["... done", "... failed", "../foo", "..3", "100KB"] {
+        assert!(
+            !is_midline_differential_timer_fragment(non_frag),
+            "must NOT treat {non_frag:?} as midline timer fragment"
+        );
+    }
+
+    let dir = temp_dir("agy_f15d092_edges");
+    let mgr = EmbeddedTerminalManager::new();
+    let spawn_agy = || {
+        let mut spec = base_spec(&dir, TerminalToolKind::Agy);
+        spec.cols = 180;
+        spec.rows = 36;
+        let created = mgr
+            .create_session_with_command(
+                spec,
+                ResolvedPtyCommand {
+                    program: "/bin/cat".into(),
+                    args: vec![],
+                    cwd: dir.clone(),
+                    env_set: BTreeMap::new(),
+                    env_remove: vec![],
+                },
+            )
+            .unwrap();
+        mgr.get_session(&created.id).unwrap()
+    };
+
+    let t0 = Utc::now();
+
+    // 2) Stray `... · 5m11` after acknowledge() on an idle session must stay idle & keep last_line.
+    let s_idle = spawn_agy();
+    s_idle.record_output_at(
+        b"All 6 feature pages are implemented with theme-aware charts.\r\n> ".to_vec(),
+        t0,
+    );
+    s_idle.acknowledge();
+    let mut t_idle = t0 + chrono::Duration::seconds(5);
+    assert_eq!(s_idle.summary_at(t_idle).agent_state, "idle");
+    for i in 0..5 {
+        t_idle += chrono::Duration::seconds(1);
+        s_idle.record_output_at(
+            format!("\x1b[28;168H... · 5m{:02}\x1b[30;3H", 11 + i).into_bytes(),
+            t_idle,
+        );
+        let sum = s_idle.summary_at(t_idle + chrono::Duration::milliseconds(300));
+        assert_eq!(sum.agent_state, "idle", "stray ellipsis tick #{i} must stay idle");
+        assert_eq!(
+            sum.last_line.as_deref(),
+            Some("All 6 feature pages are implemented with theme-aware charts.")
+        );
+    }
+
+    // 3) Blocked prompt followed by TUI footer (single-chunk and split-chunk) or containing ` · `.
+    let s_blk_footer = spawn_agy();
+    s_blk_footer.record_output_at(
+        b"Allow running bash? [y/N]\r\n? for shortcuts   Gemini 4 Neon \xc2\xb7 high".to_vec(),
+        t0,
+    );
+    let bf_sum = s_blk_footer.summary_at(t0 + chrono::Duration::milliseconds(450));
+    assert_eq!(bf_sum.agent_state, "blocked");
+    assert_eq!(bf_sum.last_line.as_deref(), Some("Allow running bash? [y/N]"));
+
+    let s_blk_split = spawn_agy();
+    s_blk_split.record_output_at(b"Allow running bash? [y/N]".to_vec(), t0);
+    s_blk_split.record_output_at(
+        "\x1b[30;1H\x1b[2K? for shortcuts   Gemini 4 Neon · high"
+            .as_bytes()
+            .to_vec(),
+        t0 + chrono::Duration::milliseconds(100),
+    );
+    let bs_sum = s_blk_split.summary_at(t0 + chrono::Duration::milliseconds(600));
+    assert_eq!(bs_sum.agent_state, "blocked");
+    assert_eq!(bs_sum.last_line.as_deref(), Some("Allow running bash? [y/N]"));
+
+    let s_blk_dot = spawn_agy();
+    s_blk_dot.record_output_at(b"Enter to confirm \xc2\xb7 Esc to cancel".to_vec(), t0);
+    let bd_sum = s_blk_dot.summary_at(t0 + chrono::Duration::milliseconds(450));
+    assert_eq!(bd_sum.agent_state, "blocked");
+    assert_eq!(bd_sum.last_line.as_deref(), Some("Enter to confirm · Esc to cancel"));
+
+    // 4) Completed `● Agent(...) finished · 5m0s` must stop active-working scan (not skipped as chrome).
+    let s_agent_done = spawn_agy();
+    s_agent_done.record_output_at(
+        "Generating · 0m12s\r\n● Agent(self: Audit) finished · 5m0s\r\n"
+            .as_bytes()
+            .to_vec(),
+        t0,
+    );
+    assert_eq!(
+        s_agent_done
+            .summary_at(t0 + chrono::Duration::milliseconds(3700))
+            .agent_state,
+        "done",
+        "completed Agent row with middle dot must not be skipped as chrome"
+    );
+
+    // 5) Substantive shell paths, git diff --stat pipes, and prose mentioning `tokens`
+    //    must update last_line rather than being dropped as TUI chrome.
+    let s_sub = spawn_agy();
+    s_sub.record_output_at(b"Initial line\r\n".to_vec(), t0);
+    for (idx, expected) in [
+        "/Users/creek/proj",
+        "session.rs | 10 +-",
+        "- Updated OAuth refresh tokens",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ts = t0 + chrono::Duration::seconds((idx as i64) + 1);
+        s_sub.record_output_at(format!("\r\n{expected}\r\n> ").into_bytes(), ts);
+        assert_eq!(
+            s_sub
+                .summary_at(ts + chrono::Duration::milliseconds(400))
+                .last_line
+                .as_deref(),
+            Some(expected),
+            "substantive output must update last_line: {expected:?}"
+        );
+    }
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

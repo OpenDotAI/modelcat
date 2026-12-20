@@ -1,0 +1,375 @@
+import { resolveAppearanceTheme } from './appearance';
+import { byId, guest, invoke } from './dom';
+import { getDockingState } from './docking';
+import { isHostVisible, sendToGuest } from './guest-bridge';
+import { getCurrentPage } from './navigation';
+import { shortcutsState } from './shortcuts';
+import { desktopState, usesGuest } from './state';
+
+export type TerminalRendererPreference = 'native' | 'web';
+
+export interface NativeTerminalSlotRect {
+    slotId: string;
+    sessionId: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    focused: boolean;
+    visible: boolean;
+}
+
+export interface NativeTerminalSyncPayload {
+    enabled: boolean;
+    overlayBlocked: boolean;
+    controlBaseUrl: string;
+    controlToken: string;
+    theme: 'dark' | 'light';
+    fontSize: number;
+    slots: NativeTerminalSlotRect[];
+}
+
+export interface GuestNativeTerminalSyncData {
+    enabled: boolean;
+    overlayBlocked: boolean;
+    theme: 'dark' | 'light';
+    fontSize: number;
+    slots: NativeTerminalSlotRect[];
+}
+
+const NATIVE_RENDERER_STORAGE_KEY = 'modelcat_terminal_renderer_v1';
+
+let nativeTerminalSupported = false;
+let hostRendererPref: TerminalRendererPreference = 'native';
+let lastGuestSync: GuestNativeTerminalSyncData | null = null;
+let lastSentSyncKey = '';
+let hostOverlayObserver: MutationObserver | null = null;
+let hostGuestResizeObserver: ResizeObserver | null = null;
+
+function roundCoord(value: number): number {
+    if (!Number.isFinite(value)) return 0;
+    return Math.round(value * 100) / 100;
+}
+
+function normalizeRendererPref(raw: unknown): TerminalRendererPreference | null {
+    if (raw === 'native' || raw === 'web') return raw;
+    return null;
+}
+
+function readStoredRendererPref(): TerminalRendererPreference {
+    try {
+        const stored = localStorage.getItem(NATIVE_RENDERER_STORAGE_KEY);
+        if (stored === 'web') return 'web';
+        if (stored === 'native') return 'native';
+    } catch {
+        // Ignore storage errors
+    }
+    return 'native';
+}
+
+function writeStoredRendererPref(pref: TerminalRendererPreference): void {
+    try {
+        localStorage.setItem(NATIVE_RENDERER_STORAGE_KEY, pref);
+    } catch {
+        // Ignore storage errors
+    }
+}
+
+export function isNativeTerminalSupported(): boolean {
+    return nativeTerminalSupported;
+}
+
+export function getHostTerminalRendererPref(): TerminalRendererPreference {
+    return nativeTerminalSupported ? hostRendererPref : 'web';
+}
+
+export function isHostNativeTerminalActive(): boolean {
+    return nativeTerminalSupported && hostRendererPref === 'native';
+}
+
+export function syncHostTerminalRendererUi(): void {
+    const row = byId('native-terminal-renderer-row');
+    const fieldset = byId<HTMLFieldSetElement>('native-terminal-renderer');
+    if (row) {
+        row.hidden = !nativeTerminalSupported;
+    }
+    if (fieldset) {
+        fieldset.disabled = !nativeTerminalSupported;
+        const radio = fieldset.querySelector<HTMLInputElement>(
+            `input[name="native-terminal-renderer"][value="${hostRendererPref}"]`
+        );
+        if (radio) radio.checked = true;
+    }
+}
+
+export function sendNativeTerminalCapabilityToGuest(): void {
+    if (!desktopState.guestReady) return;
+    sendToGuest({
+        type: 'native-terminal-capability',
+        supported: nativeTerminalSupported,
+        renderer: nativeTerminalSupported ? hostRendererPref : 'web',
+    });
+}
+
+export function computeHostOverlayBlocked(guestBlocked = false): boolean {
+    return Boolean(
+        guestBlocked
+        || !desktopState.guestReady
+        || getCurrentPage() !== 'terminal'
+        || !usesGuest(getCurrentPage())
+        || !isHostVisible()
+        || desktopState.sshMenuOpen
+        || Boolean(document.querySelector('dialog[open]'))
+        || getDockingState() !== 'idle'
+        || Boolean(desktopState.workspaceArrival)
+        || desktopState.sshBusy
+        || desktopState.stopping
+        || Boolean(desktopState.activeSshHost?.disconnected)
+    );
+}
+
+function resolveActiveControlTarget(): { controlBaseUrl: string; controlToken: string } {
+    if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+        return {
+            controlBaseUrl: desktopState.activeSshHost.origin || '',
+            controlToken: desktopState.activeSshHost.token || '',
+        };
+    }
+    return {
+        controlBaseUrl: desktopState.targetInfo?.active_url || desktopState.guestOrigin || '',
+        controlToken: desktopState.targetInfo?.token || '',
+    };
+}
+
+function translateSlotsToDesktopViewport(
+    slots: readonly NativeTerminalSlotRect[]
+): NativeTerminalSlotRect[] {
+    const guestRect = guest?.getBoundingClientRect();
+    const offsetX = guestRect && Number.isFinite(guestRect.left) ? guestRect.left : 0;
+    const offsetY = guestRect && Number.isFinite(guestRect.top) ? guestRect.top : 0;
+    const translated: NativeTerminalSlotRect[] = [];
+    for (const slot of slots) {
+        const width = roundCoord(Math.max(0, Number(slot.width) || 0));
+        const height = roundCoord(Math.max(0, Number(slot.height) || 0));
+        if (width < 4 || height < 4) continue;
+        translated.push({
+            slotId: String(slot.slotId || ''),
+            sessionId: String(slot.sessionId || ''),
+            x: roundCoord(Math.max(0, (Number(slot.x) || 0) + offsetX)),
+            y: roundCoord(Math.max(0, (Number(slot.y) || 0) + offsetY)),
+            width,
+            height,
+            focused: Boolean(slot.focused),
+            visible: slot.visible !== false,
+        });
+    }
+    return translated;
+}
+
+function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const rec = raw as Record<string, unknown>;
+    const rawSlots = Array.isArray(rec.slots) ? rec.slots : [];
+    const slots: NativeTerminalSlotRect[] = [];
+    for (const item of rawSlots) {
+        if (!item || typeof item !== 'object') continue;
+        const s = item as Record<string, unknown>;
+        const slotId = typeof s.slotId === 'string' ? s.slotId : '';
+        const sessionId = typeof s.sessionId === 'string' ? s.sessionId : '';
+        if (!slotId || !sessionId) continue;
+        slots.push({
+            slotId,
+            sessionId,
+            x: Number(s.x) || 0,
+            y: Number(s.y) || 0,
+            width: Number(s.width) || 0,
+            height: Number(s.height) || 0,
+            focused: Boolean(s.focused),
+            visible: s.visible !== false,
+        });
+    }
+    const theme = rec.theme === 'light' || rec.theme === 'dark'
+        ? rec.theme
+        : resolveAppearanceTheme(desktopState.savedAppearance);
+    const fontSize = typeof rec.fontSize === 'number' && Number.isFinite(rec.fontSize)
+        ? rec.fontSize
+        : shortcutsState.terminalFontSize;
+    return {
+        enabled: rec.enabled !== false,
+        overlayBlocked: Boolean(rec.overlayBlocked),
+        theme,
+        fontSize,
+        slots,
+    };
+}
+
+function dispatchSyncPayload(payload: NativeTerminalSyncPayload, force = false): void {
+    if (!nativeTerminalSupported) return;
+    const key = JSON.stringify(payload);
+    if (!force && key === lastSentSyncKey) return;
+    lastSentSyncKey = key;
+    void invoke('host_native_terminal_sync_layout', { payload }).catch(() => {});
+}
+
+export function handleGuestNativeTerminalSync(rawPayload: unknown): void {
+    const parsed = parseGuestSyncData(rawPayload);
+    if (!parsed) return;
+    lastGuestSync = parsed;
+    if (!nativeTerminalSupported) return;
+    const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
+    const overlayBlocked = computeHostOverlayBlocked(parsed.overlayBlocked);
+    const payload: NativeTerminalSyncPayload = {
+        enabled: parsed.enabled && hostRendererPref === 'native',
+        overlayBlocked,
+        controlBaseUrl,
+        controlToken,
+        theme: parsed.theme,
+        fontSize: parsed.fontSize,
+        slots: translateSlotsToDesktopViewport(parsed.slots),
+    };
+    dispatchSyncPayload(payload);
+}
+
+export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
+    if (!nativeTerminalSupported) return;
+    const overlayBlocked = forceBlock || computeHostOverlayBlocked(Boolean(lastGuestSync?.overlayBlocked));
+    if (!lastGuestSync) {
+        if (!overlayBlocked) return;
+        const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
+        dispatchSyncPayload({
+            enabled: hostRendererPref === 'native',
+            overlayBlocked: true,
+            controlBaseUrl,
+            controlToken,
+            theme: resolveAppearanceTheme(desktopState.savedAppearance),
+            fontSize: shortcutsState.terminalFontSize,
+            slots: [],
+        });
+        return;
+    }
+    const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
+    dispatchSyncPayload({
+        enabled: lastGuestSync.enabled && hostRendererPref === 'native',
+        overlayBlocked,
+        controlBaseUrl,
+        controlToken,
+        theme: lastGuestSync.theme,
+        fontSize: lastGuestSync.fontSize,
+        slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
+    }, !overlayBlocked);
+}
+
+export function handleGuestNativeTerminalFocus(slotId: string): void {
+    if (!nativeTerminalSupported || !slotId) return;
+    if (computeHostOverlayBlocked(false)) return;
+    void invoke('host_native_terminal_focus', { slotId }).catch(() => {});
+}
+
+export function handleGuestNativeTerminalAction(payload: unknown): void {
+    if (!nativeTerminalSupported || !payload || typeof payload !== 'object') return;
+    void invoke('host_native_terminal_action', { payload }).catch(() => {});
+}
+
+export function detachAllNativeTerminals(): void {
+    lastGuestSync = null;
+    lastSentSyncKey = '';
+    if (!nativeTerminalSupported) return;
+    void invoke('host_native_terminal_detach_all').catch(() => {});
+}
+
+export function setHostTerminalRendererPref(
+    rawPref: unknown,
+    opts: { notifyGuest?: boolean } = {}
+): void {
+    const next = normalizeRendererPref(rawPref);
+    if (!next) return;
+    const changed = next !== hostRendererPref;
+    hostRendererPref = next;
+    writeStoredRendererPref(next);
+    syncHostTerminalRendererUi();
+    if (next === 'web') {
+        detachAllNativeTerminals();
+    }
+    if (opts.notifyGuest !== false && desktopState.guestReady && (changed || next === 'web')) {
+        sendToGuest({
+            type: 'native-terminal-renderer',
+            renderer: next,
+        });
+    }
+}
+
+export function forwardNativeTerminalEventToGuest(payload: unknown): void {
+    if (!desktopState.guestReady || !payload || typeof payload !== 'object') return;
+    sendToGuest({
+        type: 'native-terminal-event',
+        event: payload,
+    });
+}
+
+export async function probeNativeTerminalSupport(): Promise<boolean> {
+    if (!window.__TAURI__?.core?.invoke) {
+        nativeTerminalSupported = false;
+        syncHostTerminalRendererUi();
+        return false;
+    }
+    try {
+        nativeTerminalSupported = Boolean(await invoke<boolean>('host_native_terminal_supported'));
+    } catch {
+        nativeTerminalSupported = false;
+    }
+    syncHostTerminalRendererUi();
+    if (desktopState.guestReady) {
+        sendNativeTerminalCapabilityToGuest();
+    }
+    return nativeTerminalSupported;
+}
+
+export function initNativeTerminalHost(): void {
+    hostRendererPref = readStoredRendererPref();
+    syncHostTerminalRendererUi();
+
+    const fieldset = byId<HTMLFieldSetElement>('native-terminal-renderer');
+    if (fieldset) {
+        fieldset.addEventListener('change', event => {
+            const target = event.target;
+            if (target instanceof HTMLInputElement && target.checked) {
+                setHostTerminalRendererPref(target.value, { notifyGuest: true });
+            }
+        });
+    }
+
+    if (typeof MutationObserver === 'function' && document.body && !hostOverlayObserver) {
+        hostOverlayObserver = new MutationObserver(records => {
+            for (const record of records) {
+                if (
+                    record.target instanceof HTMLDialogElement
+                    || (record.target instanceof HTMLElement
+                        && (record.target.id === 'ssh-reconnect-bar' || record.target.id === 'return-bar'))
+                ) {
+                    syncHostNativeTerminalOverlayState();
+                    break;
+                }
+            }
+        });
+        hostOverlayObserver.observe(document.body, {
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['open', 'hidden'],
+        });
+    }
+
+    if (typeof ResizeObserver === 'function' && guest && !hostGuestResizeObserver) {
+        hostGuestResizeObserver = new ResizeObserver(() => {
+            if (nativeTerminalSupported && lastGuestSync) {
+                syncHostNativeTerminalOverlayState();
+            }
+        });
+        hostGuestResizeObserver.observe(guest);
+    }
+
+    window.addEventListener('resize', () => {
+        if (nativeTerminalSupported && lastGuestSync) {
+            syncHostNativeTerminalOverlayState();
+        }
+    });
+}

@@ -440,6 +440,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
             actions.closeJumpPalette(false);
         }
         state.quickLaunchOpen = true;
+        actions.scheduleNativeLayoutSync({ immediate: true });
         state.qlLastRecentSig = '';
         closeQlModelPicker(false);
 
@@ -473,6 +474,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         state.qlUnsubscribe = null;
         state.qlLastState = null;
         if (dom.qlOverlayEl) dom.qlOverlayEl.hidden = true;
+        actions.scheduleNativeLayoutSync({ immediate: true });
 
         const returnFocusTo = state.quickLaunchTriggerEl;
         state.quickLaunchTriggerEl = null;

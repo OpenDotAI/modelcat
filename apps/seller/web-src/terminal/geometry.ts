@@ -20,6 +20,7 @@ import {
     type PersistedWorkspaceStateV2,
     type TabEntry,
     type TerminalContext,
+    type TerminalWsOutgoingMessage,
     type WorkspaceTab,
 } from './types';
 import {
@@ -493,7 +494,15 @@ export function registerGeometry(ctx: TerminalContext): void {
         const targetId = getFocusedSessionIdForPreview();
         const tab = targetId ? state.tabs.get(targetId) : null;
         if (!tab || tab.disposed) return;
-        tab.term?.scrollToBottom();
+        if (actions.isNativeRendererActive()) {
+            actions.sendNativeTerminalAction({
+                slotId: actions.getFocusedNativeSlotId() ?? undefined,
+                sessionId: tab.id,
+                action: 'scroll_to_bottom',
+            });
+            return;
+        }
+        pinTabToBottom(tab);
     }
 
     function estimateCharCell(): { width: number; height: number } {
@@ -637,6 +646,46 @@ export function registerGeometry(ctx: TerminalContext): void {
         }
     }
 
+    function syncScrollToBottomButton(
+        tab: TabEntry | null | undefined,
+        opts: { clearNewOutput?: boolean } = {}
+    ): void {
+        if (!tab || tab.disposed) return;
+        if (opts.clearNewOutput) {
+            tab.scrollToBottomHasNewOutput = false;
+        }
+        const nativeActive = actions.isNativeRendererActive();
+        const buf = tab.term?.buffer?.active;
+        const isAlternate = buf?.type === 'alternate';
+        const atBottom = !buf || isTerminalAtBottom(tab.term, 2);
+        if (nativeActive || (!isAlternate && atBottom)) {
+            tab.scrollToBottomHasNewOutput = false;
+        }
+        const shouldShow = Boolean(!nativeActive && tab.term && !isAlternate && !atBottom);
+        const hasNewOutput = shouldShow && tab.scrollToBottomHasNewOutput;
+
+        if (
+            tab.scrollToBottomVisible === shouldShow
+            && tab.scrollToBottomRenderedNewOutput === hasNewOutput
+        ) {
+            return;
+        }
+
+        tab.scrollToBottomVisible = shouldShow;
+        tab.scrollToBottomRenderedNewOutput = hasNewOutput;
+        const btn = tab.scrollToBottomBtn;
+        btn.hidden = !shouldShow;
+        btn.dataset.visible = String(shouldShow);
+        btn.dataset.newOutput = String(hasNewOutput);
+        const labelText = hasNewOutput ? '有新输出' : '回到底部';
+        if (tab.scrollToBottomLabelEl.textContent !== labelText) {
+            tab.scrollToBottomLabelEl.textContent = labelText;
+        }
+        const ariaLabel = hasNewOutput ? '有新输出，点击回到底部' : '回到底部';
+        btn.setAttribute('aria-label', ariaLabel);
+        btn.title = ariaLabel;
+    }
+
     function pinTabToBottom(tab: TabEntry | null | undefined): void {
         if (!tab || tab.disposed || !tab.term) return;
         tab.term.scrollToBottom();
@@ -647,10 +696,15 @@ export function registerGeometry(ctx: TerminalContext): void {
                 viewportEl.scrollTop = maxScrollTop;
             }
         }
+        syncScrollToBottomButton(tab, { clearNewOutput: true });
     }
 
     function applyPostGeometryPinAndFit(forceResize: boolean, forceFocusedBottom = false): void {
         if (!state.isPageVisible) return;
+        if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync({ immediate: true });
+            return;
+        }
         const focusedId = getFocusedSessionIdForPreview();
         const now = performance.now();
         const restoreScrollList: Array<{ tab: TabEntry; scrollTop: number }> = [];
@@ -693,16 +747,36 @@ export function registerGeometry(ctx: TerminalContext): void {
                 }
             }
         };
+        const syncDisplayedScrollButtons = (): void => {
+            for (const sid of displayedSessionIds()) {
+                const tab = state.tabs.get(sid);
+                if (tab && !tab.disposed) {
+                    syncScrollToBottomButton(tab);
+                }
+            }
+        };
         pinDisplayed();
         restoreSavedScroll();
+        syncDisplayedScrollButtons();
         requestAnimationFrame(() => {
             pinDisplayed();
             restoreSavedScroll();
+            syncDisplayedScrollButtons();
         });
     }
 
-    function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
+    function fitTab(
+        tab: TabEntry | null | undefined,
+        sendResize = true,
+        forceResize = false,
+        opts: { redraw?: boolean } = {}
+    ): void {
+        if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync();
+            return;
+        }
         if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
+        if (tab.awaitingReplay) return;
         if (!state.isPageVisible || !isTabDisplayed(tab.id)) return;
         if (isGeometrySuspended()) return;
         if (tab.paneEl.offsetWidth < 40 || tab.paneEl.offsetHeight < 40) return;
@@ -710,8 +784,11 @@ export function registerGeometry(ctx: TerminalContext): void {
             const innerRect = tab.paneInnerEl.getBoundingClientRect();
             if (innerRect.width < 40 || innerRect.height < 40) return;
 
+            const shouldRedraw = Boolean(opts.redraw || tab.pendingRedrawOnFit) && tab.session.status === 'running';
+
             if (
                 !forceResize
+                && !shouldRedraw
                 && tab.lastInnerWidth > 0
                 && tab.lastInnerHeight > 0
                 && tab.lastFontSize === state.currentTermFontSize
@@ -720,6 +797,7 @@ export function registerGeometry(ctx: TerminalContext): void {
                 && tab.lastCols === tab.term.cols
                 && tab.lastRows === tab.term.rows
             ) {
+                syncScrollToBottomButton(tab);
                 return;
             }
 
@@ -791,11 +869,15 @@ export function registerGeometry(ctx: TerminalContext): void {
             const finalCols = tab.term.cols;
             const finalRows = tab.term.rows;
             const sizeChanged = finalCols !== tab.lastCols || finalRows !== tab.lastRows;
-            if (sendResize && finalCols > 0 && finalRows > 0 && (forceResize || sizeChanged)) {
-                if (actions.sendWsJson(tab, { type: 'resize', cols: finalCols, rows: finalRows })) {
+            if (sendResize && finalCols > 0 && finalRows > 0 && (forceResize || sizeChanged || shouldRedraw)) {
+                const payload: TerminalWsOutgoingMessage = shouldRedraw
+                    ? { type: 'resize', cols: finalCols, rows: finalRows, redraw: true }
+                    : { type: 'resize', cols: finalCols, rows: finalRows };
+                if (actions.sendWsJson(tab, payload)) {
                     tab.lastCols = finalCols;
                     tab.lastRows = finalRows;
-                } else if (state.api) {
+                    tab.pendingRedrawOnFit = false;
+                } else if (state.api && !state.remoteMode) {
                     tab.lastCols = finalCols;
                     tab.lastRows = finalRows;
                     void state.api(`/api/terminal/sessions/${encodeURIComponent(tab.id)}/resize`, {
@@ -809,12 +891,17 @@ export function registerGeometry(ctx: TerminalContext): void {
                     });
                 }
             }
+            syncScrollToBottomButton(tab);
         } catch {
             // Layout not ready yet
         }
     }
 
     function fitVisibleTabs(forceResize = false, sendResize = true): void {
+        if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync();
+            return;
+        }
         if (!state.isPageVisible || isGeometrySuspended()) return;
         for (const sid of displayedSessionIds()) {
             const tab = state.tabs.get(sid);
@@ -823,6 +910,10 @@ export function registerGeometry(ctx: TerminalContext): void {
     }
 
     function scheduleFitVisible(): void {
+        if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync();
+            return;
+        }
         if (isGeometrySuspended()) return;
         window.clearTimeout(state.resizeDebounceTimer);
         state.resizeDebounceTimer = window.setTimeout(() => {
@@ -859,6 +950,7 @@ export function registerGeometry(ctx: TerminalContext): void {
     actions.isGeometrySuspended = isGeometrySuspended;
     actions.captureDisplayedBottomState = captureDisplayedBottomState;
     actions.pinTabToBottom = pinTabToBottom;
+    actions.syncScrollToBottomButton = syncScrollToBottomButton;
     actions.applyPostGeometryPinAndFit = applyPostGeometryPinAndFit;
     actions.fitTab = fitTab;
     actions.fitVisibleTabs = fitVisibleTabs;

@@ -28,11 +28,13 @@ import type { ImageLightboxController } from './lightbox';
 export interface PreviewDetailDom {
     backBtn: HTMLButtonElement | null;
     filenameEl: HTMLSpanElement | null;
+    downloadBtn: HTMLButtonElement | null;
     insertBtn: HTMLButtonElement | null;
     copyBtn: HTMLButtonElement | null;
     subbarEl: HTMLDivElement | null;
     metaEl: HTMLSpanElement | null;
     modeActionsEl: HTMLDivElement | null;
+    downloadStatusEl: HTMLDivElement | null;
     contentEl: HTMLDivElement | null;
 }
 
@@ -85,8 +87,37 @@ export interface PreviewDetailController {
     ) => void;
     handleClipboardImageFile: (file: File) => Promise<void>;
     returnToBrowser: () => void;
+    downloadCurrentFile: () => Promise<void>;
     insertCurrentPath: () => void;
     copyCurrentPath: () => Promise<void>;
+}
+
+interface DesktopDownloadResultMessage {
+    ok: boolean;
+    savedPath?: string;
+    fileName?: string;
+    bytesWritten?: number;
+    error?: string;
+}
+
+const ALLOWED_DOWNLOAD_HOST_ORIGINS = new Set([
+    'tauri://localhost',
+    'http://tauri.localhost',
+    'https://tauri.localhost',
+    'null',
+]);
+
+const DESKTOP_DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000;
+
+function isDesktopGuestContext(): boolean {
+    if (!window.parent || window.parent === window) return false;
+    try {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('desktop') === '1' || params.get('embedded') === '1') return true;
+    } catch {
+        // Ignore URL parsing errors
+    }
+    return document.body.classList.contains('embedded');
 }
 
 export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewDetailController {
@@ -94,19 +125,30 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
     const {
         backBtn,
         filenameEl,
+        downloadBtn,
         insertBtn,
         copyBtn,
         subbarEl,
         metaEl,
         modeActionsEl,
+        downloadStatusEl,
         contentEl,
     } = dom;
 
     const sessionObjectUrls = new Map<string, Set<string>>();
+    const pendingDesktopDownloads = new Map<
+        string,
+        {
+            resolve: (result: DesktopDownloadResultMessage) => void;
+            reject: (error: Error) => void;
+            timer: number;
+        }
+    >();
 
     let detailReturnTab: PreviewBrowserTab = 'artifacts';
     let currentFilePath = '';
     let currentFileName = '';
+    let currentFileCwd: string | null = null;
     let currentDetailSessionId: string | null = null;
     let activeImageObjectUrl: string | null = null;
     let activeImageSessionId: string | null = null;
@@ -116,6 +158,113 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
     let detailAbort: AbortController | null = null;
     let copyResetTimer = 0;
     let uploadingImage = false;
+    let downloadingPath: string | null = null;
+    let downloadAllowed = false;
+    let downloadReqSeq = 0;
+    let binaryDownloadBtn: HTMLButtonElement | null = null;
+
+    window.addEventListener('message', event => {
+        if (pendingDesktopDownloads.size === 0) return;
+        const isEmbeddedFrame = window.self !== window.top;
+        if (isEmbeddedFrame) {
+            if (event.source !== window.parent) return;
+        } else if (event.source !== window && event.source !== window.parent) {
+            return;
+        }
+        const originAllowed = ALLOWED_DOWNLOAD_HOST_ORIGINS.has(event.origin)
+            || event.origin === window.location.origin;
+        if (!originAllowed) return;
+        const msg = event.data as Record<string, unknown> | null | undefined;
+        if (!msg || typeof msg !== 'object' || msg.type !== 'download-terminal-file-result') return;
+        const reqId = msg.requestId !== undefined && msg.requestId !== null ? String(msg.requestId) : '';
+        if (!reqId) return;
+        const pending = pendingDesktopDownloads.get(reqId);
+        if (!pending) return;
+        pendingDesktopDownloads.delete(reqId);
+        window.clearTimeout(pending.timer);
+        if (msg.ok) {
+            pending.resolve({
+                ok: true,
+                savedPath: typeof msg.savedPath === 'string' ? msg.savedPath : '',
+                fileName: typeof msg.fileName === 'string' ? msg.fileName : '',
+                bytesWritten: typeof msg.bytesWritten === 'number' ? msg.bytesWritten : 0,
+            });
+        } else {
+            pending.reject(new Error(typeof msg.error === 'string' && msg.error ? msg.error : '下载文件失败'));
+        }
+    });
+
+    function syncDownloadButtons(): void {
+        const isAnyDownloading = downloadingPath !== null;
+        const isCurrentDownloading = isAnyDownloading && downloadingPath === currentFilePath;
+        const disabled = !currentFilePath || !downloadAllowed || isAnyDownloading;
+        const busyOtherTitle = isAnyDownloading && !isCurrentDownloading ? '已有文件正在下载，请稍候' : '下载文件到本地';
+        if (downloadBtn) {
+            downloadBtn.disabled = disabled;
+            downloadBtn.textContent = isCurrentDownloading ? '下载中…' : '下载';
+            downloadBtn.title = busyOtherTitle;
+            downloadBtn.setAttribute('aria-busy', String(isCurrentDownloading));
+        }
+        if (binaryDownloadBtn && binaryDownloadBtn.isConnected) {
+            binaryDownloadBtn.disabled = disabled;
+            binaryDownloadBtn.textContent = isCurrentDownloading ? '下载中…' : '下载到本地';
+            binaryDownloadBtn.title = busyOtherTitle;
+            binaryDownloadBtn.setAttribute('aria-busy', String(isCurrentDownloading));
+        }
+    }
+
+    function clearDownloadStatus(): void {
+        if (!downloadStatusEl) return;
+        downloadStatusEl.hidden = true;
+        delete downloadStatusEl.dataset.tone;
+        downloadStatusEl.replaceChildren();
+    }
+
+    function showDownloadStatus(opts: {
+        tone: 'ok' | 'error';
+        text: string;
+        title?: string;
+        revealPath?: string;
+    }): void {
+        if (!downloadStatusEl) return;
+        downloadStatusEl.replaceChildren();
+        downloadStatusEl.dataset.tone = opts.tone;
+
+        const textSpan = document.createElement('span');
+        textSpan.className = 'term-preview-download-status-text';
+        textSpan.textContent = opts.text;
+        if (opts.title) textSpan.title = opts.title;
+
+        const controls = document.createElement('div');
+        controls.className = 'term-preview-download-status-actions';
+
+        if (opts.revealPath) {
+            const revealBtn = document.createElement('button');
+            revealBtn.type = 'button';
+            revealBtn.className = 'quiet-button term-preview-reveal-btn';
+            revealBtn.dataset.previewAction = 'reveal-in-finder';
+            revealBtn.textContent = '在访达中显示';
+            const targetPath = opts.revealPath;
+            revealBtn.addEventListener('click', () => {
+                if (window.parent && window.parent !== window) {
+                    window.parent.postMessage({ type: 'reveal-local-file', path: targetPath }, '*');
+                }
+            });
+            controls.append(revealBtn);
+        }
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'quiet-button term-preview-status-dismiss';
+        dismissBtn.setAttribute('aria-label', '关闭下载提示');
+        dismissBtn.title = '关闭提示';
+        dismissBtn.textContent = '×';
+        dismissBtn.addEventListener('click', () => clearDownloadStatus());
+        controls.append(dismissBtn);
+
+        downloadStatusEl.append(textSpan, controls);
+        downloadStatusEl.hidden = false;
+    }
 
     function registerSessionObjectUrl(sessionId: string | null, url: string): void {
         if (!sessionId) return;
@@ -174,9 +323,10 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         delete contentEl.dataset.panning;
     }
 
-    function setDetailHeader(filePath: string, fileName: string): void {
+    function setDetailHeader(filePath: string, fileName: string, allowDownload = Boolean(filePath)): void {
         currentFilePath = filePath;
         currentFileName = fileName || basenameOf(filePath);
+        downloadAllowed = Boolean(filePath) && allowDownload;
         if (filenameEl) {
             filenameEl.textContent = currentFileName;
             filenameEl.title = isClipboardImagePath(filePath) ? currentFileName : filePath;
@@ -186,6 +336,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         }
         if (insertBtn) insertBtn.disabled = !filePath;
         if (copyBtn) copyBtn.disabled = !filePath;
+        syncDownloadButtons();
     }
 
     function setMetaItems(items: string[]): void {
@@ -207,7 +358,10 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         detailSeq += 1;
         revokeActiveImageUrl();
         currentDetailSessionId = null;
-        setDetailHeader('', '');
+        currentFileCwd = null;
+        binaryDownloadBtn = null;
+        clearDownloadStatus();
+        setDetailHeader('', '', false);
         setContentMode(null);
         if (contentEl) contentEl.replaceChildren();
         if (modeActionsEl) modeActionsEl.replaceChildren();
@@ -400,7 +554,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
     function renderBinaryPreview(data: TerminalFileJsonResponse): void {
         if (!contentEl || !modeActionsEl || !subbarEl) return;
         setContentMode(null);
-        setDetailHeader(data.path, data.name);
+        setDetailHeader(data.path, data.name, true);
         modeActionsEl.replaceChildren();
         setMetaItems(['二进制文件', formatFileSize(data.size)]);
         subbarEl.hidden = false;
@@ -424,6 +578,15 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         const actions = document.createElement('div');
         actions.className = 'term-preview-binary-actions';
 
+        const downloadAction = document.createElement('button');
+        downloadAction.type = 'button';
+        downloadAction.className = 'quiet-button term-preview-action-btn term-preview-download-primary-btn';
+        downloadAction.dataset.previewAction = 'download';
+        downloadAction.textContent = downloadingPath === data.path ? '下载中…' : '下载到本地';
+        downloadAction.disabled = downloadingPath !== null;
+        downloadAction.addEventListener('click', () => void downloadCurrentFile());
+        binaryDownloadBtn = downloadAction;
+
         const insertAction = document.createElement('button');
         insertAction.type = 'button';
         insertAction.className = 'quiet-button term-preview-action-btn';
@@ -436,9 +599,10 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         copyAction.textContent = '复制路径';
         copyAction.addEventListener('click', () => void copyCurrentPath());
 
-        actions.append(insertAction, copyAction);
+        actions.append(downloadAction, insertAction, copyAction);
         card.append(iconWrap, title, desc, actions);
         contentEl.replaceChildren(card);
+        syncDownloadButtons();
     }
 
     async function loadFilePreview(
@@ -473,7 +637,11 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         const seq = ++detailSeq;
 
         setContentMode(null);
-        setDetailHeader(rawPath, basenameOf(rawPath));
+        binaryDownloadBtn = null;
+        clearDownloadStatus();
+        const cwd = baseCwd ?? host.getFocusedSessionCwd() ?? deps.getCurrentDir();
+        currentFileCwd = cwd || null;
+        setDetailHeader(rawPath, basenameOf(rawPath), false);
         if (modeActionsEl) modeActionsEl.replaceChildren();
         if (subbarEl) subbarEl.hidden = true;
         if (contentEl) {
@@ -485,7 +653,6 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
 
         const qs = new URLSearchParams();
         qs.set('path', rawPath);
-        const cwd = baseCwd ?? host.getFocusedSessionCwd() ?? deps.getCurrentDir();
         if (cwd) qs.set('cwd', cwd);
 
         try {
@@ -562,6 +729,13 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             }
         } catch (err: unknown) {
             if (seq !== detailSeq || isAbortError(err)) return;
+            const errStatus = typeof err === 'object' && err !== null && 'status' in err
+                ? Number((err as { status?: unknown }).status)
+                : 0;
+            // If preview failed only because an image exceeded the 20 MiB preview limit (413),
+            // keep Download enabled so the user can still download the file directly.
+            downloadAllowed = errStatus === 413;
+            syncDownloadButtons();
             if (contentEl) {
                 const errBox = document.createElement('div');
                 errBox.className = 'term-preview-state term-preview-state-error';
@@ -580,8 +754,109 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
 
     function returnToBrowser(): void {
         detailAbort?.abort();
+        clearDownloadStatus();
         deps.setViewMode('browser');
         deps.setBrowserTab(detailReturnTab);
+    }
+
+    async function downloadCurrentFile(): Promise<void> {
+        if (!currentFilePath || !downloadAllowed || downloadingPath !== null || host.isRemoteMode()) return;
+        const targetPath = currentFilePath;
+        const targetName = currentFileName || basenameOf(targetPath) || 'download';
+        const targetCwd = currentFileCwd;
+        downloadingPath = targetPath;
+        clearDownloadStatus();
+        syncDownloadButtons();
+
+        try {
+            if (isDesktopGuestContext()) {
+                const requestId = `dl-${++downloadReqSeq}-${Date.now()}`;
+                const result = await new Promise<DesktopDownloadResultMessage>((resolve, reject) => {
+                    const timer = window.setTimeout(() => {
+                        pendingDesktopDownloads.delete(requestId);
+                        reject(new Error('下载超时，请稍后重试'));
+                    }, DESKTOP_DOWNLOAD_TIMEOUT_MS);
+                    pendingDesktopDownloads.set(requestId, { resolve, reject, timer });
+                    window.parent.postMessage(
+                        {
+                            type: 'download-terminal-file',
+                            requestId,
+                            path: targetPath,
+                            cwd: targetCwd,
+                            suggestedName: targetName,
+                        },
+                        '*'
+                    );
+                });
+                const actualName = result.fileName || basenameOf(result.savedPath || '') || targetName;
+                if (currentFilePath === targetPath) {
+                    showDownloadStatus({
+                        tone: 'ok',
+                        text: `已下载到 ${actualName}`,
+                        title: result.savedPath || actualName,
+                        revealPath: result.savedPath || undefined,
+                    });
+                } else {
+                    host.notify(`已下载到 ${actualName}`);
+                }
+                return;
+            }
+
+            const api = host.getApi();
+            if (!api) {
+                throw new Error('当前无法连接工作区下载服务');
+            }
+            const qs = new URLSearchParams();
+            qs.set('path', targetPath);
+            if (targetCwd) qs.set('cwd', targetCwd);
+            const blob = await api<Blob>(
+                `/api/terminal/files/download?${qs.toString()}`,
+                undefined,
+                undefined,
+                async (response: Response) => response.blob()
+            );
+            const objUrl = URL.createObjectURL(blob);
+            try {
+                const anchor = document.createElement('a');
+                anchor.href = objUrl;
+                anchor.download = targetName;
+                anchor.rel = 'noopener';
+                anchor.style.display = 'none';
+                document.body.append(anchor);
+                anchor.click();
+                anchor.remove();
+            } finally {
+                window.setTimeout(() => {
+                    try {
+                        URL.revokeObjectURL(objUrl);
+                    } catch {
+                        // Ignore revoke errors
+                    }
+                }, 30_000);
+            }
+            if (currentFilePath === targetPath) {
+                showDownloadStatus({
+                    tone: 'ok',
+                    text: `已下载到 ${targetName}`,
+                    title: targetName,
+                });
+            } else {
+                host.notify(`已下载到 ${targetName}`);
+            }
+        } catch (err: unknown) {
+            const msg = errorMessageOf(err);
+            if (currentFilePath === targetPath) {
+                showDownloadStatus({
+                    tone: 'error',
+                    text: `下载失败：${msg}`,
+                });
+            } else {
+                host.notify(`下载失败：${msg}`, 'error');
+            }
+        } finally {
+            downloadingPath = null;
+            syncDownloadButtons();
+        }
     }
 
     function insertCurrentPath(): void {
@@ -627,6 +902,9 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             });
         }
         deps.setViewMode('detail');
+        binaryDownloadBtn = null;
+        currentFileCwd = null;
+        clearDownloadStatus();
         renderImagePreview(
             saved.path,
             saved.name || basenameOf(saved.path),
@@ -718,6 +996,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         showLocalImagePreview,
         handleClipboardImageFile,
         returnToBrowser,
+        downloadCurrentFile,
         insertCurrentPath,
         copyCurrentPath,
     };

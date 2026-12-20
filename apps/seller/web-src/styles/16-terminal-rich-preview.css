@@ -866,8 +866,21 @@
 
 .term-preview-binary-actions {
     display: inline-flex;
+    flex-wrap: wrap;
     align-items: center;
+    justify-content: center;
     gap: 8px;
     margin-top: 6px;
+}
+
+.workspace-main .terminal-workspace .term-preview-download-primary-btn {
+    background: var(--selected);
+    border-color: color-mix(in srgb, var(--focus) 38%, var(--border));
+    font-weight: 560;
+}
+
+.workspace-main .terminal-workspace .term-preview-download-primary-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--focus) 14%, var(--selected));
+    border-color: color-mix(in srgb, var(--focus) 52%, var(--border));
 }
 

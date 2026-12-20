@@ -41,9 +41,9 @@ fn sanitize_ime_input_type(raw: &str) -> String {
 fn sanitize_ime_action(raw: &str) -> String {
     match raw {
         "compstart" | "compend" | "direct-emit" | "direct-emit-alt" | "dedup-drop"
-        | "heal-leaked" | "post-ce-veto" | "mid-comp-veto" | "capslock-veto" | "trim-ta"
-        | "shift" | "dead-key" | "recover-s1" | "recover-s2" | "async-refocus"
-        | "manual-flush" => raw.to_owned(),
+        | "heal-leaked" | "heal-orphaned" | "post-ce-veto" | "mid-comp-veto" | "capslock-veto"
+        | "meta-veto" | "trim-ta" | "shift" | "dead-key" | "recover-s1" | "recover-s2"
+        | "async-refocus" | "manual-flush" => raw.to_owned(),
         _ => "other".to_owned(),
     }
 }
@@ -51,7 +51,7 @@ fn sanitize_ime_action(raw: &str) -> String {
 fn sanitize_ime_reason(raw: &str) -> String {
     match raw {
         "" | "dead-key" | "dead-keydown-streak-s1" | "dead-keydown-streak-s2" | "heal-leaked"
-        | "shortcut" | "manual" | "auto" => raw.to_owned(),
+        | "heal-orphaned" | "shortcut" | "manual" | "auto" => raw.to_owned(),
         _ => "other".to_owned(),
     }
 }

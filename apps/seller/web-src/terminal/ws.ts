@@ -1,4 +1,4 @@
-import type { TerminalAgentState, XtermFitAddon, XtermTerminal } from '../types';
+import type { TerminalAgentState, XtermDisposable, XtermFitAddon, XtermTerminal } from '../types';
 import {
     matchPaneDirectionShortcut,
     matchShortcutAction,
@@ -10,6 +10,7 @@ import { attachMouseTrackingLinkHandler, openTerminalExternalUrl } from './links
 import { createTerminalFileLinkProvider, stripAnsiForPathScan } from './preview/index';
 import { activateTerminalUnicodeProvider } from './unicode';
 import {
+    PIN_BOTTOM_WINDOW_MS,
     TERM_FONT_FAMILY,
     TERM_LINE_HEIGHT,
     WS_CONNECT_TIMEOUT_MS,
@@ -34,9 +35,111 @@ const GATEKEEPER_HINT_ANSI =
     '\r\n\x1b[33m提示：进程可能被 macOS 安全机制（Gatekeeper）拦截。若系统弹窗提示「无法验证开发者」，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在系统终端先运行一次确认放行后再重试。\x1b[0m\r\n';
 
 const KITTY_KEYBOARD_ENABLE_RE = /\x1b\[(?:>[1-9]\d*u|\?u|>4;[12]m)/;
+const SCROLL_BOTTOM_ICON_SVG =
+    '<svg class="term-scroll-bottom-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">' +
+    '<path d="M8 3.25v9.5m0 0-3.75-3.75M8 12.75l3.75-3.75"/>' +
+    '</svg>';
+const REPLAY_READY_FALLBACK_MS = 1500;
+const REPLAY_DONE_FALLBACK_MS = 3000;
+const REPLAY_DONE_FALLBACK_MAX_MS = 12000;
+
+function replayDoneFallbackMs(replayBytes: number): number {
+    if (!Number.isFinite(replayBytes) || replayBytes <= 0) return REPLAY_DONE_FALLBACK_MS;
+    const scaled = REPLAY_DONE_FALLBACK_MS + Math.ceil(replayBytes / 32768) * 1000;
+    return Math.min(REPLAY_DONE_FALLBACK_MAX_MS, scaled);
+}
+
+function validSessionDims(cols: unknown, rows: unknown): { cols: number; rows: number } | null {
+    const c = typeof cols === 'number' && Number.isFinite(cols) ? Math.floor(cols) : 0;
+    const r = typeof rows === 'number' && Number.isFinite(rows) ? Math.floor(rows) : 0;
+    if (c >= 20 && c <= 500 && r >= 5 && r <= 200) {
+        return { cols: c, rows: r };
+    }
+    return null;
+}
 
 export function registerWsController(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
+
+    function resolveInitialTerminalDims(session: TerminalSession): { cols: number; rows: number } {
+        const fromSession = validSessionDims(session.cols, session.rows);
+        if (fromSession) return fromSession;
+        const est = actions.estimateSize();
+        return {
+            cols: Math.max(20, Math.min(500, Math.floor(est.cols || 120))),
+            rows: Math.max(5, Math.min(200, Math.floor(est.rows || 36))),
+        };
+    }
+
+    function alignTermToServerDims(tab: TabEntry, cols: unknown, rows: unknown): void {
+        if (!tab.term) return;
+        const dims = validSessionDims(cols, rows);
+        if (!dims) return;
+        if (tab.term.cols !== dims.cols || tab.term.rows !== dims.rows) {
+            tab.term.resize(dims.cols, dims.rows);
+        }
+        // Keep lastCols/lastRows aligned with authoritative server PTY dimensions so
+        // fitTab() detects any mismatch when the tab is later displayed.
+        tab.lastCols = dims.cols;
+        tab.lastRows = dims.rows;
+    }
+
+    function clearReplayFallback(tab: TabEntry): void {
+        if (tab.replayFallbackTimer) {
+            window.clearTimeout(tab.replayFallbackTimer);
+            tab.replayFallbackTimer = 0;
+        }
+    }
+
+    function cancelPendingReplay(tab: TabEntry): void {
+        clearReplayFallback(tab);
+        tab.replaySeq += 1;
+        tab.awaitingReplay = false;
+        tab.replayHadBytes = false;
+        tab.pendingRedrawOnFit = false;
+    }
+
+    function finishReplayAndFit(tab: TabEntry, expectedSeq: number, requestRedraw: boolean): void {
+        if (tab.disposed || state.remoteMode || actions.isNativeRendererActive() || tab.replaySeq !== expectedSeq) return;
+        // Bump replaySeq so duplicate callbacks for the same replay (e.g. replay_done + exit
+        // or fallback timer racing a queued write callback) become harmless no-ops.
+        const postFitSeq = ++tab.replaySeq;
+        clearReplayFallback(tab);
+        tab.awaitingReplay = false;
+        tab.replayHadBytes = false;
+        tab.lastInnerWidth = 0;
+        tab.lastInnerHeight = 0;
+        const wantRedraw = requestRedraw && tab.session.status === 'running';
+        if (wantRedraw) {
+            tab.pendingRedrawOnFit = true;
+        }
+        if (state.isPageVisible && actions.isTabDisplayed(tab.id)) {
+            tab.pinBottomUntil = Math.max(tab.pinBottomUntil, performance.now() + PIN_BOTTOM_WINDOW_MS);
+            actions.fitTab(tab, true, true, { redraw: wantRedraw });
+            actions.pinTabToBottom(tab);
+            requestAnimationFrame(() => {
+                if (!tab.disposed && !state.remoteMode && tab.term && tab.replaySeq === postFitSeq) {
+                    actions.fitTab(tab, true, false);
+                    if (tab.pinBottomUntil > performance.now()) {
+                        actions.pinTabToBottom(tab);
+                    }
+                }
+            });
+        } else {
+            actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
+        }
+    }
+
+    function armReplayFallback(tab: TabEntry, expectedWs: WebSocket, expectedSeq: number, delayMs: number): void {
+        clearReplayFallback(tab);
+        tab.replayFallbackTimer = window.setTimeout(() => {
+            tab.replayFallbackTimer = 0;
+            if (tab.disposed || tab.ws !== expectedWs || tab.replaySeq !== expectedSeq) return;
+            if (tab.awaitingReplay) {
+                finishReplayAndFit(tab, expectedSeq, tab.replayHadBytes || tab.outputBytes > 0);
+            }
+        }, delayMs);
+    }
 
     function scheduleOutputSettleSync(): void {
         if (!state.api || state.remoteMode) return;
@@ -86,9 +189,14 @@ export function registerWsController(ctx: TerminalContext): void {
         if (tab.exitNoticeShown || !tab.term) return;
         tab.exitNoticeShown = true;
         const codeLabel = exitCode == null ? '未知' : String(exitCode);
-        tab.term.write(`\r\n\x1b[90m[进程已退出 退出码 ${codeLabel}]\x1b[0m\r\n`);
+        const onNoticeWritten = (): void => {
+            if (!tab.disposed) actions.syncScrollToBottomButton(tab);
+        };
         if (isLikelyGatekeeperKill(tab, exitCode)) {
-            tab.term.write(GATEKEEPER_HINT_ANSI);
+            tab.term.write(`\r\n\x1b[90m[进程已退出 退出码 ${codeLabel}]\x1b[0m\r\n`);
+            tab.term.write(GATEKEEPER_HINT_ANSI, onNoticeWritten);
+        } else {
+            tab.term.write(`\r\n\x1b[90m[进程已退出 退出码 ${codeLabel}]\x1b[0m\r\n`, onNoticeWritten);
         }
     }
 
@@ -137,7 +245,8 @@ export function registerWsController(ctx: TerminalContext): void {
             tab &&
             !tab.disposed &&
             !state.remoteMode &&
-            tab.session.status === 'running'
+            tab.session.status === 'running' &&
+            !actions.isNativeRendererActive()
         );
     }
 
@@ -171,6 +280,7 @@ export function registerWsController(ctx: TerminalContext): void {
         tab.reconnectTimer = 0;
         window.clearTimeout(tab.stableOpenTimer);
         tab.stableOpenTimer = 0;
+        cancelPendingReplay(tab);
         tab.suspended = true;
         if (tab.ws) {
             const ws = tab.ws;
@@ -188,7 +298,14 @@ export function registerWsController(ctx: TerminalContext): void {
                 } else if (!tab.ws && !tab.connecting && !tab.reconnectTimer) {
                     void connectTabWs(tab);
                 }
-            } else if (tab.ws || tab.reconnectTimer || tab.stableOpenTimer) {
+            } else if (
+                tab.ws
+                || tab.reconnectTimer
+                || tab.stableOpenTimer
+                || tab.awaitingReplay
+                || tab.replayFallbackTimer
+                || tab.pendingRedrawOnFit
+            ) {
                 suspendTabWs(tab);
             }
         }
@@ -264,6 +381,10 @@ export function registerWsController(ctx: TerminalContext): void {
         tab.reconnectTimer = 0;
         window.clearTimeout(tab.stableOpenTimer);
         tab.stableOpenTimer = 0;
+        clearReplayFallback(tab);
+        tab.replaySeq += 1;
+        tab.awaitingReplay = true;
+        tab.replayHadBytes = false;
         tab.suspended = false;
         tab.connecting = true;
         try {
@@ -271,7 +392,10 @@ export function registerWsController(ctx: TerminalContext): void {
                 `/api/terminal/sessions/${encodeURIComponent(tab.id)}/ticket`,
                 {}
             );
-            if (tab.disposed || !shouldStreamTab(tab)) return;
+            if (tab.disposed || !shouldStreamTab(tab)) {
+                cancelPendingReplay(tab);
+                return;
+            }
             const ticket = ticketResp?.ticket;
             if (!ticket) throw new Error('未能获取终端连接凭据');
 
@@ -284,6 +408,7 @@ export function registerWsController(ctx: TerminalContext): void {
                 if (tab.disposed || tab.ws !== ws) return;
                 if (ws.readyState === WebSocket.CONNECTING) {
                     tab.ws = null;
+                    cancelPendingReplay(tab);
                     try { ws.close(); } catch { /* ignore */ }
                     if (!tab.suspended) {
                         scheduleReconnect(tab);
@@ -298,9 +423,14 @@ export function registerWsController(ctx: TerminalContext): void {
                     ws.close();
                     return;
                 }
+                const openReplaySeq = ++tab.replaySeq;
+                tab.awaitingReplay = true;
+                tab.replayHadBytes = false;
                 if (tab.hasConnectedOnce && tab.term) {
-                    // Clear before server replays 128 KiB scrollback on reconnect.
+                    // Clear and align to live PTY dimensions before server replays scrollback on reconnect.
                     tab.term.reset();
+                    actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
+                    alignTermToServerDims(tab, tab.session.cols, tab.session.rows);
                     tab.outputBytes = 0;
                     resetTabOutputScanner(tab);
                     tab.exitNoticeShown = false;
@@ -324,9 +454,9 @@ export function registerWsController(ctx: TerminalContext): void {
                     }
                 }, 4000);
                 flushPendingInput(tab);
-                if (state.isPageVisible && actions.isTabDisplayed(tab.id)) {
-                    actions.fitTab(tab, true, true);
-                }
+                // Defer fitTab until `ready` + `replay_done` complete so historical scrollback
+                // replays strictly at the PTY's live geometry; arm a fallback for legacy/mock servers.
+                armReplayFallback(tab, ws, openReplaySeq, REPLAY_READY_FALLBACK_MS);
             });
 
             ws.addEventListener('message', (event: MessageEvent) => {
@@ -343,10 +473,40 @@ export function registerWsController(ctx: TerminalContext): void {
                             }
                             feedTabOutputForArtifacts(tab, decoded);
                         }
+                        const beforeBuf = tab.term?.buffer?.active;
+                        const beforeBaseY = beforeBuf?.baseY ?? 0;
+                        const beforeViewportY = beforeBuf?.viewportY ?? 0;
+                        const wasNotAtBottomBeforeWrite = Boolean(
+                            tab.term
+                            && !tab.awaitingReplay
+                            && tab.pinBottomUntil <= performance.now()
+                            && beforeBuf
+                            && beforeBuf.type !== 'alternate'
+                            && beforeBaseY > beforeViewportY
+                        );
+                        const hasVisibleOutput = Boolean(decoded && stripAnsiForPathScan(decoded).trim().length > 0);
                         tab.term?.write(bytes, () => {
-                            if (!tab.disposed && tab.term && tab.pinBottomUntil > performance.now()) {
+                            if (tab.disposed || !tab.term) return;
+                            if (tab.pinBottomUntil > performance.now()) {
                                 actions.pinTabToBottom(tab);
                             }
+                            const afterBuf = tab.term.buffer?.active;
+                            const isNormalAfter = afterBuf?.type !== 'alternate';
+                            const scrolledUpAfter = Boolean(
+                                afterBuf
+                                && isNormalAfter
+                                && !actions.isTerminalAtBottom(tab.term, 2)
+                            );
+                            if (
+                                wasNotAtBottomBeforeWrite
+                                && scrolledUpAfter
+                                && !tab.awaitingReplay
+                                && tab.pinBottomUntil <= performance.now()
+                                && (hasVisibleOutput || (afterBuf ? afterBuf.baseY > beforeBaseY : false))
+                            ) {
+                                tab.scrollToBottomHasNewOutput = true;
+                            }
+                            actions.syncScrollToBottomButton(tab);
                         });
                         if (!state.isPageVisible || !actions.isWindowVisible() || !actions.isTabDisplayed(tab.id)) {
                             if (!tab.unread) {
@@ -363,29 +523,89 @@ export function registerWsController(ctx: TerminalContext): void {
                     let msg: TerminalWsIncomingMessage | null = null;
                     try { msg = JSON.parse(event.data) as TerminalWsIncomingMessage; } catch { return; }
                     if (msg?.type === 'reset') {
+                        const resetSeq = ++tab.replaySeq;
                         tab.outputBytes = 0;
                         resetTabOutputScanner(tab);
                         tab.exitNoticeShown = false;
                         tab.term?.reset();
+                        actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
+                        const resetDims = validSessionDims(msg.cols, msg.rows);
+                        if (resetDims) {
+                            tab.session.cols = resetDims.cols;
+                            tab.session.rows = resetDims.rows;
+                        }
+                        alignTermToServerDims(tab, msg.cols ?? tab.session.cols, msg.rows ?? tab.session.rows);
+                        const replayBytes = typeof msg.replay_bytes === 'number' && Number.isFinite(msg.replay_bytes)
+                            ? msg.replay_bytes
+                            : -1;
+                        if (replayBytes > 0) {
+                            tab.awaitingReplay = true;
+                            tab.replayHadBytes = true;
+                            armReplayFallback(tab, ws, resetSeq, replayDoneFallbackMs(replayBytes));
+                        } else {
+                            finishReplayAndFit(tab, resetSeq, false);
+                        }
                     } else if (msg?.type === 'ready' && msg.session) {
+                        const readySeq = ++tab.replaySeq;
                         tab.session = { ...tab.session, ...msg.session };
                         if (typeof msg.session.kitty_keyboard_active === 'boolean') {
                             tab.kittyKeyboardActive = msg.session.kitty_keyboard_active;
                         }
+                        const readyDims = validSessionDims(
+                            msg.cols ?? msg.session.cols,
+                            msg.rows ?? msg.session.rows
+                        );
+                        if (readyDims) {
+                            tab.session.cols = readyDims.cols;
+                            tab.session.rows = readyDims.rows;
+                        }
+                        alignTermToServerDims(
+                            tab,
+                            msg.cols ?? msg.session.cols,
+                            msg.rows ?? msg.session.rows
+                        );
                         actions.renderTabBar();
                         actions.renderSlotHeaders();
                         if (state.activeSessionId === tab.id) {
                             actions.renderInfoBar();
                         }
-                        if (state.isPageVisible && actions.isTabDisplayed(tab.id)) {
-                            actions.fitTab(tab, true, true);
-                            requestAnimationFrame(() => actions.fitTab(tab, true));
+                        const replayBytes = typeof msg.replay_bytes === 'number' && Number.isFinite(msg.replay_bytes)
+                            ? msg.replay_bytes
+                            : -1;
+                        if (replayBytes > 0) {
+                            tab.awaitingReplay = true;
+                            tab.replayHadBytes = true;
+                            armReplayFallback(tab, ws, readySeq, replayDoneFallbackMs(replayBytes));
+                        } else {
+                            finishReplayAndFit(tab, readySeq, false);
+                        }
+                    } else if (msg?.type === 'replay_done') {
+                        if (!tab.awaitingReplay) return;
+                        const doneSeq = tab.replaySeq;
+                        const shouldRedraw = tab.replayHadBytes || tab.outputBytes > 0;
+                        if (tab.term) {
+                            // Flush xterm's async write queue so all scrollback bytes finish parsing
+                            // at the PTY's live geometry before fitTab() resizes or nudges redraw.
+                            tab.term.write('', () => {
+                                finishReplayAndFit(tab, doneSeq, shouldRedraw);
+                            });
+                        } else {
+                            finishReplayAndFit(tab, doneSeq, shouldRedraw);
                         }
                     } else if (msg?.type === 'exit') {
                         tab.session.status = 'exited';
                         tab.session.agent_state = 'exited';
                         tab.session.exit_code = msg.code ?? null;
+                        tab.pendingRedrawOnFit = false;
                         state.prevAgentStates.set(tab.id, 'exited');
+                        if (tab.awaitingReplay) {
+                            const exitSeq = tab.replaySeq;
+                            if (tab.term) {
+                                tab.term.write('', () => finishReplayAndFit(tab, exitSeq, false));
+                            } else {
+                                finishReplayAndFit(tab, exitSeq, false);
+                            }
+                        }
                         writeExitNotice(tab, msg.code ?? null);
                         actions.renderTabBar();
                         actions.renderSlotHeaders();
@@ -407,12 +627,14 @@ export function registerWsController(ctx: TerminalContext): void {
                 tab.wsConnectTimer = 0;
                 window.clearTimeout(tab.stableOpenTimer);
                 tab.stableOpenTimer = 0;
+                cancelPendingReplay(tab);
                 if (tab.ws === ws) tab.ws = null;
                 if (tab.disposed || tab.suspended) return;
                 scheduleReconnect(tab);
             });
         } catch (err: unknown) {
             const errInfo = asApiError(err);
+            cancelPendingReplay(tab);
             if (!tab.disposed && !tab.suspended && errInfo.status !== 404 && errInfo.status !== 403) {
                 if (!state.remoteMode && (state.activeSessionId === tab.id || actions.isTabDisplayed(tab.id))) {
                     actions.setBanner('终端连接失败，正在重试：' + errorMessage(err), 'error');
@@ -424,7 +646,7 @@ export function registerWsController(ctx: TerminalContext): void {
         }
     }
 
-    function ensureTab(session: TerminalSession): TabEntry {
+    function ensureTab(session: TerminalSession, opts: { deferConnect?: boolean } = {}): TabEntry {
         const existing = state.tabs.get(session.id);
         if (existing) {
             existing.session = { ...existing.session, ...session };
@@ -434,8 +656,13 @@ export function registerWsController(ctx: TerminalContext): void {
             if (session.unread_since && (!state.isPageVisible || !actions.isTabDisplayed(session.id))) {
                 existing.unread = true;
             }
-            if (existing.session.status === 'exited' && !existing.exitNoticeShown) {
-                writeExitNotice(existing, existing.session.exit_code ?? null);
+            if (existing.session.status === 'exited') {
+                if (existing.awaitingReplay || existing.pendingRedrawOnFit || existing.replayFallbackTimer) {
+                    cancelPendingReplay(existing);
+                }
+                if (!existing.exitNoticeShown) {
+                    writeExitNotice(existing, existing.session.exit_code ?? null);
+                }
             }
             return existing;
         }
@@ -446,16 +673,38 @@ export function registerWsController(ctx: TerminalContext): void {
         paneEl.hidden = true;
         const paneInnerEl = document.createElement('div');
         paneInnerEl.className = 'term-pane-inner';
-        paneEl.append(paneInnerEl);
+        const scrollToBottomBtn = document.createElement('button');
+        scrollToBottomBtn.type = 'button';
+        scrollToBottomBtn.className = 'term-scroll-bottom-btn';
+        scrollToBottomBtn.dataset.visible = 'false';
+        scrollToBottomBtn.dataset.newOutput = 'false';
+        scrollToBottomBtn.setAttribute('aria-label', '回到底部');
+        scrollToBottomBtn.title = '回到底部';
+        scrollToBottomBtn.hidden = true;
+        const scrollToBottomDotEl = document.createElement('span');
+        scrollToBottomDotEl.className = 'term-scroll-bottom-dot';
+        scrollToBottomDotEl.setAttribute('aria-hidden', 'true');
+        const scrollToBottomIconWrap = document.createElement('span');
+        scrollToBottomIconWrap.className = 'term-scroll-bottom-icon-wrap';
+        scrollToBottomIconWrap.setAttribute('aria-hidden', 'true');
+        scrollToBottomIconWrap.innerHTML = SCROLL_BOTTOM_ICON_SVG;
+        const scrollToBottomLabelEl = document.createElement('span');
+        scrollToBottomLabelEl.className = 'term-scroll-bottom-label';
+        scrollToBottomLabelEl.textContent = '回到底部';
+        scrollToBottomBtn.append(scrollToBottomDotEl, scrollToBottomIconWrap, scrollToBottomLabelEl);
+        paneEl.append(paneInnerEl, scrollToBottomBtn);
         dom.parkingEl.append(paneEl);
 
         const TerminalCtor = window.Terminal;
         const FitAddonCtor = window.FitAddon?.FitAddon;
         const WebLinksCtor = window.WebLinksAddon?.WebLinksAddon;
+        const initDims = resolveInitialTerminalDims(session);
 
         const term: XtermTerminal | null = TerminalCtor
             ? new TerminalCtor({
                 allowProposedApi: true,
+                cols: initDims.cols,
+                rows: initDims.rows,
                 fontFamily: TERM_FONT_FAMILY,
                 fontSize: state.currentTermFontSize,
                 lineHeight: TERM_LINE_HEIGHT,
@@ -492,6 +741,11 @@ export function registerWsController(ctx: TerminalContext): void {
             session: { ...session },
             paneEl,
             paneInnerEl,
+            scrollToBottomBtn,
+            scrollToBottomLabelEl,
+            scrollToBottomVisible: false,
+            scrollToBottomHasNewOutput: false,
+            scrollToBottomRenderedNewOutput: false,
             term,
             fitAddon,
             ws: null,
@@ -513,6 +767,11 @@ export function registerWsController(ctx: TerminalContext): void {
             lastInnerWidth: 0,
             lastInnerHeight: 0,
             lastFontSize: 0,
+            awaitingReplay: session.status === 'running' && !state.remoteMode && !actions.isNativeRendererActive(),
+            replayHadBytes: false,
+            pendingRedrawOnFit: false,
+            replayFallbackTimer: 0,
+            replaySeq: 0,
             kittyKeyboardActive: Boolean(session.kitty_keyboard_active),
             pinBottomUntil: 0,
             wasAtBottomBeforeGeometry: false,
@@ -529,14 +788,37 @@ export function registerWsController(ctx: TerminalContext): void {
         if (term) {
             const tabListenersAbort = new AbortController();
             const tabSignal = tabListenersAbort.signal;
-            const osc52Disposable = registerOsc52ClipboardHandler(
-                term,
-                () => !entry.disposed && state.isPageVisible && actions.isWindowVisible() && actions.isTabDisplayed(entry.id)
+            const disposables: Array<XtermDisposable | undefined> = [];
+            disposables.push(
+                registerOsc52ClipboardHandler(
+                    term,
+                    () => !entry.disposed && state.isPageVisible && actions.isWindowVisible() && actions.isTabDisplayed(entry.id)
+                )
             );
             entry.cleanupListeners = () => {
                 tabListenersAbort.abort();
-                try { osc52Disposable?.dispose(); } catch { /* ignore */ }
+                for (const disposable of disposables) {
+                    try { disposable?.dispose(); } catch { /* ignore */ }
+                }
             };
+
+            scrollToBottomBtn.addEventListener('mousedown', ev => {
+                ev.preventDefault();
+                ev.stopPropagation();
+            }, { signal: tabSignal });
+
+            scrollToBottomBtn.addEventListener('click', ev => {
+                ev.stopPropagation();
+                if (entry.disposed || !entry.term) return;
+                const slotIdx = state.slotSessionIds.indexOf(entry.id);
+                if (slotIdx >= 0 && (slotIdx !== state.focusedSlotIndex || state.activeSessionId !== entry.id)) {
+                    actions.focusSlot(slotIdx, false);
+                }
+                actions.acknowledgeSession(entry.id);
+                entry.savedScrollTop = null;
+                actions.pinTabToBottom(entry);
+                actions.focusTerminalEntry(entry);
+            }, { signal: tabSignal });
 
             // Smooth Shift+Enter, Cmd+C / Cmd+V / Cmd+W / Cmd+1..9, and customizable shortcuts while preserving IME & Ctrl+key codes.
             term.attachCustomKeyEventHandler?.(ev => {
@@ -728,10 +1010,22 @@ export function registerWsController(ctx: TerminalContext): void {
                 }
             };
 
-            term.onScroll?.(enforceBottomPinIfNeeded);
+            const handleScrollTransition = (): void => {
+                enforceBottomPinIfNeeded();
+                actions.syncScrollToBottomButton(entry);
+            };
+
+            disposables.push(term.onScroll?.(handleScrollTransition));
+            disposables.push(term.onLineFeed?.(() => {
+                actions.syncScrollToBottomButton(entry);
+            }));
+            disposables.push(term.buffer?.onBufferChange?.(() => {
+                actions.syncScrollToBottomButton(entry);
+            }));
             // xterm.js Viewport._handleScroll updates ydisp with suppressScrollEvent:true,
-            // bypassing term.onScroll during drawer/splitter resizes; listen directly on .xterm-viewport.
-            viewportEl?.addEventListener('scroll', enforceBottomPinIfNeeded, { passive: true, signal: tabSignal });
+            // bypassing term.onScroll during drawer/splitter resizes and user wheel/scrollbar scrolling;
+            // listen directly on .xterm-viewport.
+            viewportEl?.addEventListener('scroll', handleScrollTransition, { passive: true, signal: tabSignal });
 
             attachMouseTrackingLinkHandler({
                 term,
@@ -809,7 +1103,7 @@ export function registerWsController(ctx: TerminalContext): void {
         state.tabs.set(session.id, entry);
         if (entry.session.status === 'exited') {
             writeExitNotice(entry, entry.session.exit_code ?? null);
-        } else if (shouldStreamTab(entry)) {
+        } else if (!opts.deferConnect && shouldStreamTab(entry)) {
             void connectTabWs(entry);
         }
         return entry;
@@ -824,6 +1118,7 @@ export function registerWsController(ctx: TerminalContext): void {
         window.clearTimeout(tab.reconnectTimer);
         window.clearTimeout(tab.stableOpenTimer);
         window.clearTimeout(tab.outputLineFlushTimer);
+        cancelPendingReplay(tab);
         tab.outputLineFlushTimer = 0;
         tab.outputLineBuf = '';
         tab.imeController?.dispose();

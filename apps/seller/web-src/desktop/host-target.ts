@@ -3,6 +3,7 @@ import { desktopState, isLegacyVm } from './state';
 import { beginDocking } from './docking';
 import { loadGuest } from './guest-bridge';
 import { render } from './lifecycle';
+import { detachAllNativeTerminals } from './native-terminal';
 import { savePage, setCurrentPage } from './navigation';
 import { cancelSshAutoReconnect, stopSshHealthPoll } from './ssh-hosts';
 import { resetHostNodeCaches } from './index';
@@ -287,6 +288,7 @@ export function initHostTarget(): void {
             syncTargetRemoteTokenToggle();
             desktopState.guestReady = false;
             desktopState.guestOrigin = '';
+            detachAllNativeTerminals();
             guest?.removeAttribute('src');
             desktopState.activeSshHost = null;
             cancelSshAutoReconnect();

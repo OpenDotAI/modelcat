@@ -19,6 +19,7 @@ export function registerProxyPopover(ctx: TerminalContext): void {
             dom.proxyPopoverEl.hidden = true;
             dom.proxyPopoverEl.replaceChildren();
         }
+        actions.scheduleNativeLayoutSync({ immediate: true });
         if (restoreFocus && anchor && document.contains(anchor)) {
             anchor.focus({ preventScroll: true });
         }
@@ -153,6 +154,7 @@ export function registerProxyPopover(ctx: TerminalContext): void {
             state.proxyPopoverAnchor.setAttribute('aria-expanded', 'false');
         }
         state.proxyPopoverOpen = true;
+        actions.scheduleNativeLayoutSync({ immediate: true });
         state.proxyPopoverSessionId = sessionId;
         state.proxyPopoverAnchor = anchor;
         const seq = ++state.proxyPopoverSeq;

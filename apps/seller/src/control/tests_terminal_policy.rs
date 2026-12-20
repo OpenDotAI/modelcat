@@ -892,7 +892,12 @@ fn terminal_ime_trace_endpoint_enforces_auth_boundary_cap_and_zero_pii() {
                     "len": 1,
                     "taLen": 0,
                     "flags": 3,
-                    "action": if i == 223 { "leaked-action" } else { "dead-key" }
+                    "action": match i {
+                        223 => "leaked-action",
+                        224 => "heal-orphaned",
+                        225 => "meta-veto",
+                        _ => "dead-key",
+                    }
                 }));
             }
             let post_resp = r
@@ -967,6 +972,10 @@ fn terminal_ime_trace_endpoint_enforces_auth_boundary_cap_and_zero_pii() {
             // First retained entry is t=30 (230 - 200), kc 65 normalized to 1
             assert_eq!(stored[0]["t"], 30);
             assert_eq!(stored[0]["kc"], 1);
+            // Allowlisted new actions are preserved while unallowlisted actions sanitize to "other"
+            assert_eq!(stored[193]["action"], "other");
+            assert_eq!(stored[194]["action"], "heal-orphaned");
+            assert_eq!(stored[195]["action"], "meta-veto");
             // Last 5 entries preserve structural keyCodes 13, 16, 20, 32, 229
             assert_eq!(stored[195]["kc"], 13);
             assert_eq!(stored[196]["kc"], 16);
@@ -986,7 +995,7 @@ fn terminal_ime_trace_endpoint_enforces_auth_boundary_cap_and_zero_pii() {
                         .header("content-type", "application/json")
                         .body(Body::from(
                             json!({
-                                "reason": "manual",
+                                "reason": "heal-orphaned",
                                 "entries": []
                             })
                             .to_string(),
@@ -1015,10 +1024,54 @@ fn terminal_ime_trace_endpoint_enforces_auth_boundary_cap_and_zero_pii() {
                     .unwrap(),
             )
             .unwrap();
+            assert_eq!(omit_snap_val["reason"], "heal-orphaned");
             assert!(
                 omit_snap_val["snapshot"].is_null(),
                 "omitting snapshot on POST must clear stale snapshot, got: {omit_snap_val}"
             );
+
+            // 5c) Unallowlisted reason sanitizes to "other"
+            let bad_reason_post = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "reason": "secret-user-reason",
+                                "entries": []
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_reason_post.status(), StatusCode::OK);
+            let after_bad_reason = r
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/terminal/ime-trace")
+                        .header("host", "127.0.0.1:19701")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bad_reason_val: Value = serde_json::from_slice(
+                &axum::body::to_bytes(after_bad_reason.into_body(), 16_384)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(bad_reason_val["reason"], "other");
 
             // 6) Oversized >64 KiB body -> 413 Payload Too Large
             let oversized = format!(

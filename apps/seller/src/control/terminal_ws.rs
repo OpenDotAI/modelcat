@@ -76,8 +76,15 @@ pub(super) async fn terminal_sessions_ws(
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum ClientTerminalMsg {
-    Input { data: String },
-    Resize { cols: u16, rows: u16 },
+    Input {
+        data: String,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        redraw: bool,
+    },
     Ping,
 }
 
@@ -85,12 +92,19 @@ async fn handle_terminal_ws(
     mut socket: WebSocket,
     session: Arc<crate::embedded_terminal::TerminalSession>,
 ) {
-    use crate::embedded_terminal::{TerminalEvent, TerminalStatus};
+    use crate::embedded_terminal::{TerminalEvent, TerminalStatus, REDRAW_NUDGE_DELAY};
 
-    let mut sub = session.subscribe();
+    let s_sub = Arc::clone(&session);
+    let Ok(mut sub) = tokio::task::spawn_blocking(move || s_sub.subscribe()).await else {
+        return;
+    };
+    let replay_bytes = sub.scrollback.len();
     let ready_payload = json!({
         "type": "ready",
         "session": session.summary(),
+        "cols": sub.cols,
+        "rows": sub.rows,
+        "replay_bytes": replay_bytes,
     });
     if socket
         .send(WsMessage::Text(ready_payload.to_string()))
@@ -105,6 +119,14 @@ async fn handle_terminal_ws(
             .send(WsMessage::Binary(std::mem::take(&mut sub.scrollback)))
             .await
             .is_err()
+    {
+        return;
+    }
+
+    if socket
+        .send(WsMessage::Text(json!({ "type": "replay_done" }).to_string()))
+        .await
+        .is_err()
     {
         return;
     }
@@ -141,18 +163,41 @@ async fn handle_terminal_ws(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Resync lagged client atomically under the scrollback lock so buffered
-                        // chunks already present in the snapshot are never replayed twice.
+                        // Resync lagged client atomically under the vt_screen lock on a blocking thread
+                        // so buffered chunks already present in the snapshot are never replayed twice
+                        // and Tokio workers never block on 4000-line serialization.
+                        let s_resync = Arc::clone(&session);
+                        let Ok((snap, fresh_rx, latest_status, cols, rows)) =
+                            tokio::task::spawn_blocking(move || s_resync.resync_scrollback_with_size())
+                                .await
+                        else {
+                            break;
+                        };
+                        sub.receiver = fresh_rx;
+                        let replay_bytes = snap.len();
                         if socket
-                            .send(WsMessage::Text(json!({ "type": "reset" }).to_string()))
+                            .send(WsMessage::Text(
+                                json!({
+                                    "type": "reset",
+                                    "cols": cols,
+                                    "rows": rows,
+                                    "replay_bytes": replay_bytes,
+                                })
+                                .to_string(),
+                            ))
                             .await
                             .is_err()
                         {
                             break;
                         }
-                        let (snap, fresh_rx, latest_status) = session.resync_scrollback();
-                        sub.receiver = fresh_rx;
                         if !snap.is_empty() && socket.send(WsMessage::Binary(snap)).await.is_err() {
+                            break;
+                        }
+                        if socket
+                            .send(WsMessage::Text(json!({ "type": "replay_done" }).to_string()))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                         if !exit_sent {
@@ -189,8 +234,22 @@ async fn handle_terminal_ws(
                                     }
                                 }
                             }
-                            Ok(ClientTerminalMsg::Resize { cols, rows }) => {
-                                let _ = session.resize(cols, rows);
+                            Ok(ClientTerminalMsg::Resize { cols, rows, redraw }) => {
+                                let s = Arc::clone(&session);
+                                if let Ok(Ok(Some(plan))) = tokio::task::spawn_blocking(move || {
+                                    s.resize_with_redraw_nudge(cols, rows, redraw)
+                                })
+                                .await
+                                {
+                                    let s_finish = Arc::clone(&session);
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(REDRAW_NUDGE_DELAY).await;
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            s_finish.finish_redraw_nudge(plan)
+                                        })
+                                        .await;
+                                    });
+                                }
                             }
                             Ok(ClientTerminalMsg::Ping) => {
                                 let _ = socket

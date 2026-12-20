@@ -780,6 +780,90 @@
     background: var(--surface);
 }
 
+.term-preview-download-status {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--divider);
+    background: var(--surface-subtle);
+    color: var(--ink);
+    font-size: 11.5px;
+    line-height: 1.35;
+    flex: 0 0 auto;
+    min-width: 0;
+}
+
+.term-preview-download-status[hidden] {
+    display: none;
+}
+
+.term-preview-download-status[data-tone="ok"] {
+    background: color-mix(in srgb, var(--signal) 10%, var(--surface));
+    color: var(--ink);
+}
+
+.term-preview-download-status[data-tone="error"] {
+    background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+    color: var(--danger);
+}
+
+.term-preview-download-status-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.term-preview-download-status-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+}
+
+.workspace-main .terminal-workspace .term-preview-reveal-btn {
+    height: 22px;
+    min-height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid color-mix(in srgb, var(--signal) 36%, var(--border));
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 11px;
+    font-weight: 540;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.workspace-main .terminal-workspace .term-preview-reveal-btn:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--signal);
+}
+
+.workspace-main .terminal-workspace .term-preview-status-dismiss {
+    display: inline-grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    min-height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.workspace-main .terminal-workspace .term-preview-status-dismiss:hover {
+    color: var(--ink);
+    background: var(--hover);
+}
+
 .term-preview-content[data-content-mode="image-fit"] {
     position: relative;
     overflow: hidden;

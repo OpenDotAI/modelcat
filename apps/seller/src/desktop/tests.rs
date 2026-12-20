@@ -1,3 +1,10 @@
+use super::downloads::{
+    candidate_filename_for_attempt, finalize_download_part_without_overwrite,
+    format_display_path_with_home, load_download_settings, resolve_download_dir_info,
+    sanitize_download_file_name, save_download_settings, split_filename_stem_and_ext,
+    stream_response_to_download_dir, validate_revealable_path, verify_directory_writable,
+    DownloadSettings, RevealAllowlist, DOWNLOAD_SETTINGS_FILE,
+};
 use super::host_commands::{validate_clipboard_write_text, MAX_CLIPBOARD_WRITE_BYTES};
 use super::menu_bar::{
     close_action, format_egress_menu_label, format_runtime_status_label,
@@ -386,4 +393,271 @@ fn desktop_osc52_clipboard_bridge_contract_invariants() {
             && terminal_js.contains("terminal-clipboard-write"),
         "terminal.js must bundle OSC 52 clipboard handler"
     );
+}
+
+#[test]
+fn download_filename_deduplication_preserves_extensions_and_never_overwrites() {
+    assert_eq!(
+        split_filename_stem_and_ext("ModelCat-Preview-arm64.dmg"),
+        ("ModelCat-Preview-arm64", ".dmg")
+    );
+    assert_eq!(
+        split_filename_stem_and_ext("archive.tar.gz"),
+        ("archive", ".tar.gz")
+    );
+    assert_eq!(
+        split_filename_stem_and_ext("backup.TAR.XZ"),
+        ("backup", ".TAR.XZ")
+    );
+    assert_eq!(
+        split_filename_stem_and_ext("types.d.ts"),
+        ("types", ".d.ts")
+    );
+    assert_eq!(split_filename_stem_and_ext("README"), ("README", ""));
+    assert_eq!(split_filename_stem_and_ext(".gitignore"), (".gitignore", ""));
+    assert_eq!(
+        split_filename_stem_and_ext(".env.example"),
+        (".env", ".example")
+    );
+
+    assert_eq!(
+        candidate_filename_for_attempt("foo.dmg", 0),
+        "foo.dmg"
+    );
+    assert_eq!(
+        candidate_filename_for_attempt("foo.dmg", 1),
+        "foo (1).dmg"
+    );
+    assert_eq!(
+        candidate_filename_for_attempt("archive.tar.gz", 1),
+        "archive (1).tar.gz"
+    );
+    assert_eq!(
+        candidate_filename_for_attempt("README", 2),
+        "README (2)"
+    );
+
+    assert_eq!(
+        sanitize_download_file_name(Some("../evil\r\n/report.pdf"), "/tmp/x"),
+        "report.pdf"
+    );
+    assert_eq!(
+        sanitize_download_file_name(None, "/Volumes/Lexar SSD/测试 包.dmg"),
+        "测试 包.dmg"
+    );
+    assert_eq!(sanitize_download_file_name(Some(".."), ".."), "download");
+
+    // Long multi-byte CJK filename stays within 220-byte budget and preserves compound extension
+    let long_cjk = format!("{}.tar.gz", "中文导出包".repeat(40));
+    let clipped = sanitize_download_file_name(Some(&long_cjk), "/tmp/x");
+    assert!(clipped.len() <= 220);
+    assert!(clipped.ends_with(".tar.gz"));
+
+    // Verify atomic collision avoidance preserves all existing files verbatim
+    let dir = unique_test_dir("download-dedup");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let part1 = dir.join(".modelcat-dl-1.part");
+    std::fs::write(&part1, b"first-payload").unwrap();
+    let (p1, n1) = finalize_download_part_without_overwrite(&part1, &dir, "pkg.dmg").unwrap();
+    assert_eq!(n1, "pkg.dmg");
+    assert_eq!(std::fs::read(&p1).unwrap(), b"first-payload");
+    assert!(!part1.exists());
+
+    let part2 = dir.join(".modelcat-dl-2.part");
+    std::fs::write(&part2, b"second-payload").unwrap();
+    let (p2, n2) = finalize_download_part_without_overwrite(&part2, &dir, "pkg.dmg").unwrap();
+    assert_eq!(n2, "pkg (1).dmg");
+    assert_eq!(std::fs::read(&p1).unwrap(), b"first-payload");
+    assert_eq!(std::fs::read(&p2).unwrap(), b"second-payload");
+    assert!(!part2.exists());
+
+    let part3 = dir.join(".modelcat-dl-3.part");
+    std::fs::write(&part3, b"third-payload").unwrap();
+    let (p3, n3) = finalize_download_part_without_overwrite(&part3, &dir, "pkg.dmg").unwrap();
+    assert_eq!(n3, "pkg (2).dmg");
+    assert_eq!(std::fs::read(&p3).unwrap(), b"third-payload");
+
+    let tar1 = dir.join(".modelcat-dl-tar1.part");
+    std::fs::write(&tar1, b"tar-v1").unwrap();
+    let (_, tn1) = finalize_download_part_without_overwrite(&tar1, &dir, "src.tar.gz").unwrap();
+    assert_eq!(tn1, "src.tar.gz");
+    let tar2 = dir.join(".modelcat-dl-tar2.part");
+    std::fs::write(&tar2, b"tar-v2").unwrap();
+    let (_, tn2) = finalize_download_part_without_overwrite(&tar2, &dir, "src.tar.gz").unwrap();
+    assert_eq!(tn2, "src (1).tar.gz");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_dir_settings_persist_reset_and_fallback_when_deleted() {
+    let root = unique_test_dir("download-settings");
+    let settings_file = root.join(DOWNLOAD_SETTINGS_FILE);
+    let default_dir = root.join("Downloads");
+    let custom_dir = root.join("CustomOut");
+    std::fs::create_dir_all(&default_dir).unwrap();
+    std::fs::create_dir_all(&custom_dir).unwrap();
+
+    // Display formatting replaces HOME prefix with ~/
+    assert_eq!(
+        format_display_path_with_home(&default_dir, Some(&root)),
+        "~/Downloads"
+    );
+    assert_eq!(format_display_path_with_home(&root, Some(&root)), "~");
+
+    // Missing config file defaults cleanly
+    let info0 = resolve_download_dir_info(&settings_file, &default_dir);
+    assert!(info0.is_default);
+    assert_eq!(info0.path, default_dir.to_string_lossy());
+
+    // Saving custom existing directory updates active path
+    save_download_settings(
+        &settings_file,
+        &DownloadSettings {
+            download_dir: Some(custom_dir.to_string_lossy().into_owned()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        load_download_settings(&settings_file).download_dir.as_deref(),
+        Some(custom_dir.to_string_lossy().as_ref())
+    );
+    let info1 = resolve_download_dir_info(&settings_file, &default_dir);
+    assert!(!info1.is_default);
+    assert_eq!(info1.path, custom_dir.to_string_lossy());
+
+    // Deleting the custom directory on disk triggers clean fallback to default_dir
+    std::fs::remove_dir_all(&custom_dir).unwrap();
+    let info2 = resolve_download_dir_info(&settings_file, &default_dir);
+    assert!(info2.is_default);
+    assert_eq!(info2.path, default_dir.to_string_lossy());
+
+    // Explicit reset clears stored override
+    save_download_settings(&settings_file, &DownloadSettings { download_dir: None }).unwrap();
+    assert_eq!(load_download_settings(&settings_file).download_dir, None);
+
+    // Relative paths in manually edited settings are rejected in favor of default_dir
+    save_download_settings(
+        &settings_file,
+        &DownloadSettings {
+            download_dir: Some(".".to_owned()),
+        },
+    )
+    .unwrap();
+    let info_rel = resolve_download_dir_info(&settings_file, &default_dir);
+    assert!(info_rel.is_default);
+    assert_eq!(info_rel.path, default_dir.to_string_lossy());
+
+    // verify_directory_writable succeeds on writable directory and rejects files
+    verify_directory_writable(&default_dir).unwrap();
+    let regular_file = default_dir.join("not-a-dir.txt");
+    std::fs::write(&regular_file, b"ok").unwrap();
+    assert!(verify_directory_writable(&regular_file).is_err());
+
+    // Reveal allowlist blocks arbitrary existing local files and permits recorded downloads only
+    let allowlist = RevealAllowlist::default();
+    assert!(validate_revealable_path(&regular_file.to_string_lossy(), &allowlist).is_err());
+    allowlist.record(&regular_file);
+    assert!(validate_revealable_path(&regular_file.to_string_lossy(), &allowlist).is_ok());
+    assert!(validate_revealable_path("relative/file.txt", &allowlist).is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stream_response_to_download_dir_streams_dedups_and_cleans_up_part_on_error() {
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(async {
+            use axum::{routing::get, Router};
+
+            let payload: Vec<u8> = (0..(180 * 1024usize))
+                .map(|i| ((i * 13 + 7) & 0xFF) as u8)
+                .collect();
+            let payload_arc = std::sync::Arc::new(payload.clone());
+
+            let router = Router::new()
+                .route(
+                    "/ok",
+                    get({
+                        let data = std::sync::Arc::clone(&payload_arc);
+                        move || {
+                            let body = (*data).clone();
+                            async move { body }
+                        }
+                    }),
+                )
+                .route(
+                    "/too-big",
+                    get(|| async move { vec![0xABu8; 4096] }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            let target_dir = unique_test_dir("stream-download");
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+            // 1) First streaming save creates exact file
+            let resp1 = client
+                .get(format!("http://{addr}/ok"))
+                .send()
+                .await
+                .unwrap();
+            let res1 = stream_response_to_download_dir(
+                resp1,
+                &target_dir,
+                "artifact.bin",
+                10 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+            assert_eq!(res1.file_name, "artifact.bin");
+            assert_eq!(res1.bytes_written, payload.len() as u64);
+            assert_eq!(std::fs::read(&res1.saved_path).unwrap(), payload);
+
+            // 2) Second streaming save auto-numbers without overwriting
+            let resp2 = client
+                .get(format!("http://{addr}/ok"))
+                .send()
+                .await
+                .unwrap();
+            let res2 = stream_response_to_download_dir(
+                resp2,
+                &target_dir,
+                "artifact.bin",
+                10 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+            assert_eq!(res2.file_name, "artifact (1).bin");
+            assert_eq!(std::fs::read(&res2.saved_path).unwrap(), payload);
+
+            // 3) Oversized stream fails cleanly and leaves ZERO `.part` files behind
+            let resp3 = client
+                .get(format!("http://{addr}/too-big"))
+                .send()
+                .await
+                .unwrap();
+            let err = stream_response_to_download_dir(resp3, &target_dir, "big.bin", 1024)
+                .await
+                .expect_err("expected size limit rejection");
+            assert!(err.contains("2 GiB"));
+            let leftover_parts: Vec<_> = std::fs::read_dir(&target_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+                .collect();
+            assert!(
+                leftover_parts.is_empty(),
+                "failed downloads must never leave .part files behind"
+            );
+
+            server.abort();
+            let _ = std::fs::remove_dir_all(&target_dir);
+        });
 }

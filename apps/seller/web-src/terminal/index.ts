@@ -47,6 +47,7 @@ import {
     xtermTheme,
 } from './utils';
 import { registerGeometry } from './geometry';
+import { registerNativeBridge } from './native-bridge';
 import { registerProxyPopover } from './proxy-popover';
 import { registerWsController } from './ws';
 import { registerGrid } from './grid';
@@ -181,6 +182,9 @@ export function initTerminal(): void {
         draggingSlotIndex: null,
         layoutResetBtn: null,
         layoutOptionButtons: new Map<LayoutPresetId, HTMLButtonElement>(),
+        rendererMenuSepEl: null,
+        rendererMenuHeadingEl: null,
+        rendererOptionButtons: new Map(),
         previewController: null,
         quickLaunchOpen: false,
         quickLaunchTargetSlotIndex: null,
@@ -313,6 +317,7 @@ export function initTerminal(): void {
                 tab.term.options.theme = theme;
             }
         }
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
     }
 
     getColorSchemeMediaQuery().addEventListener?.('change', applyThemeToAll);
@@ -441,6 +446,13 @@ export function initTerminal(): void {
 
     function focusTerminalEntry(tab: TabEntry | null | undefined): void {
         if (!tab || tab.disposed || !state.isPageVisible) return;
+        if (actions.isNativeRendererActive?.()) {
+            const slotIdx = state.slotSessionIds.indexOf(tab.id);
+            if (slotIdx >= 0) {
+                actions.focusNativeSlot(slotIdx);
+            }
+            return;
+        }
         requestGuestFrameFocus();
         tab.term?.focus();
     }
@@ -505,16 +517,20 @@ export function initTerminal(): void {
             window.parent.postMessage({ type: 'terminal-font-size', fontSize: next }, '*');
         }
         if (changed) {
-            actions.captureDisplayedBottomState(false);
-            for (const tab of state.tabs.values()) {
-                tab.lastInnerWidth = 0;
-                tab.lastInnerHeight = 0;
-                tab.lastFontSize = 0;
-                if (tab.disposed || !tab.term) continue;
-                tab.term.options.fontSize = next;
-            }
-            if (state.isPageVisible) {
-                requestAnimationFrame(() => actions.applyPostGeometryPinAndFit(true, false));
+            if (actions.isNativeRendererActive?.()) {
+                actions.scheduleNativeLayoutSync({ immediate: true, force: true });
+            } else {
+                actions.captureDisplayedBottomState(false);
+                for (const tab of state.tabs.values()) {
+                    tab.lastInnerWidth = 0;
+                    tab.lastInnerHeight = 0;
+                    tab.lastFontSize = 0;
+                    if (tab.disposed || !tab.term) continue;
+                    tab.term.options.fontSize = next;
+                }
+                if (state.isPageVisible) {
+                    requestAnimationFrame(() => actions.applyPostGeometryPinAndFit(true, false));
+                }
             }
         }
         if (opts.announce) {
@@ -578,8 +594,18 @@ export function initTerminal(): void {
                     || (actions.isMultiPane()
                         ? (state.slotSessionIds[state.zoomedSlotIndex !== null ? state.zoomedSlotIndex : state.focusedSlotIndex] ?? state.activeSessionId)
                         : (state.activeSessionId ?? state.slotSessionIds[0] ?? null));
+                if (actions.isNativeRendererActive?.()) {
+                    const slotIdx = targetId ? state.slotSessionIds.indexOf(targetId) : -1;
+                    actions.sendNativeTerminalAction({
+                        slotId: slotIdx >= 0 ? `slot-${slotIdx}` : (actions.getFocusedNativeSlotId() ?? undefined),
+                        sessionId: targetId ?? undefined,
+                        action: 'clear',
+                    });
+                    return;
+                }
                 const tab = targetId ? state.tabs.get(targetId) : null;
                 tab?.term?.clear();
+                actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
                 return;
             }
             case 'toggle_zoom': {
@@ -599,14 +625,38 @@ export function initTerminal(): void {
             case 'zoom_in':
                 if (!state.isPageVisible) return;
                 applyTerminalFontSize(state.currentTermFontSize + 1, { broadcast: true, announce: true });
+                if (actions.isNativeRendererActive?.()) {
+                    actions.sendNativeTerminalAction({
+                        slotId: actions.getFocusedNativeSlotId() ?? undefined,
+                        sessionId: actions.getFocusedSessionIdForPreview() ?? undefined,
+                        action: 'zoom_in',
+                        fontSize: state.currentTermFontSize,
+                    });
+                }
                 return;
             case 'zoom_out':
                 if (!state.isPageVisible) return;
                 applyTerminalFontSize(state.currentTermFontSize - 1, { broadcast: true, announce: true });
+                if (actions.isNativeRendererActive?.()) {
+                    actions.sendNativeTerminalAction({
+                        slotId: actions.getFocusedNativeSlotId() ?? undefined,
+                        sessionId: actions.getFocusedSessionIdForPreview() ?? undefined,
+                        action: 'zoom_out',
+                        fontSize: state.currentTermFontSize,
+                    });
+                }
                 return;
             case 'zoom_reset':
                 if (!state.isPageVisible) return;
                 applyTerminalFontSize(TERMINAL_FONT_SIZE_DEFAULT, { broadcast: true, announce: true });
+                if (actions.isNativeRendererActive?.()) {
+                    actions.sendNativeTerminalAction({
+                        slotId: actions.getFocusedNativeSlotId() ?? undefined,
+                        sessionId: actions.getFocusedSessionIdForPreview() ?? undefined,
+                        action: 'zoom_reset',
+                        fontSize: state.currentTermFontSize,
+                    });
+                }
                 return;
             case 'prev_tab':
                 cycleTerminalTab(-1);
@@ -631,6 +681,16 @@ export function initTerminal(): void {
                 state.previewController.zoomLightbox('out');
             } else if (action === 'zoom_reset') {
                 state.previewController.zoomLightbox('reset');
+            }
+            return;
+        }
+        if (action === 'find') {
+            if (state.isPageVisible && actions.isNativeRendererActive?.() && !state.quickLaunchOpen && !state.jumpPaletteOpen) {
+                actions.sendNativeTerminalAction({
+                    slotId: actions.getFocusedNativeSlotId() ?? undefined,
+                    sessionId: actions.getFocusedSessionIdForPreview() ?? undefined,
+                    action: 'find',
+                });
             }
             return;
         }
@@ -673,6 +733,7 @@ export function initTerminal(): void {
     actions.cycleTerminalTab = cycleTerminalTab;
 
     // --- Register all domain controllers ---
+    registerNativeBridge(ctx);
     registerGeometry(ctx);
     registerProxyPopover(ctx);
     registerWsController(ctx);
@@ -877,6 +938,31 @@ export function initTerminal(): void {
             }
         }
 
+        if (
+            state.isMac
+            && state.isPageVisible
+            && actions.isNativeRendererActive()
+            && !state.quickLaunchOpen
+            && !state.jumpPaletteOpen
+            && !isNonXtermEditableElement(document.activeElement)
+            && ev.metaKey
+            && !ev.ctrlKey
+            && !ev.altKey
+            && !ev.shiftKey
+            && (ev.code === 'KeyF' || lowerKey === 'f')
+        ) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+                actions.sendNativeTerminalAction({
+                    slotId: actions.getFocusedNativeSlotId() ?? undefined,
+                    sessionId: actions.getFocusedSessionIdForPreview() ?? undefined,
+                    action: 'find',
+                });
+            }
+            return;
+        }
+
         const matchedAction = matchShortcutAction(ev, state.shortcutsConfig, state.isMac);
         if (matchedAction) {
             if (matchedAction === 'jump_palette') {
@@ -954,7 +1040,18 @@ export function initTerminal(): void {
     });
     dom.clearBtn?.addEventListener('click', () => {
         const tab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
+        if (actions.isNativeRendererActive()) {
+            const slotIdx = tab ? state.slotSessionIds.indexOf(tab.id) : -1;
+            actions.sendNativeTerminalAction({
+                slotId: slotIdx >= 0 ? `slot-${slotIdx}` : (actions.getFocusedNativeSlotId() ?? undefined),
+                sessionId: tab?.id ?? undefined,
+                action: 'clear',
+            });
+            focusTerminalEntry(tab);
+            return;
+        }
         tab?.term?.clear();
+        actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
         focusTerminalEntry(tab);
     });
     dom.closeBtn?.addEventListener('click', () => {
@@ -994,6 +1091,15 @@ export function initTerminal(): void {
                 const targetId = actions.getFocusedSessionIdForPreview();
                 const tab = targetId ? state.tabs.get(targetId) : null;
                 if (!tab || tab.disposed || tab.session.status !== 'running') return false;
+                if (actions.isNativeRendererActive()) {
+                    const slotIdx = state.slotSessionIds.indexOf(tab.id);
+                    return actions.sendNativeTerminalAction({
+                        slotId: slotIdx >= 0 ? `slot-${slotIdx}` : (actions.getFocusedNativeSlotId() ?? undefined),
+                        sessionId: tab.id,
+                        action: 'input',
+                        data,
+                    });
+                }
                 if (actions.flushPendingInput(tab) && actions.sendWsJson(tab, { type: 'input', data })) {
                     return true;
                 }
@@ -1010,6 +1116,10 @@ export function initTerminal(): void {
                 const targetId = actions.getFocusedSessionIdForPreview();
                 const tab = targetId ? state.tabs.get(targetId) : null;
                 if (!tab || tab.disposed) return;
+                if (actions.isNativeRendererActive()) {
+                    focusTerminalEntry(tab);
+                    return;
+                }
                 requestGuestFrameFocus();
                 const activeEl = document.activeElement;
                 if (
@@ -1024,10 +1134,12 @@ export function initTerminal(): void {
             scrollFocusedToBottom: actions.scrollFocusedToBottomForPreview,
             onDrawerGeometryStart: (pinBottom = false) => {
                 actions.captureDisplayedBottomState(pinBottom);
+                actions.scheduleNativeLayoutSync();
             },
             onDrawerGeometryChange: (forceResize: boolean, pinBottom = false) => {
                 if (!state.isPageVisible) return;
                 actions.applyPostGeometryPinAndFit(forceResize, pinBottom);
+                actions.scheduleNativeLayoutSync({ immediate: true });
             },
         });
     }
@@ -1071,6 +1183,7 @@ export function initTerminal(): void {
             if (next === state.remoteMode) return;
             state.remoteMode = next;
             syncRemoteUi();
+            actions.reconcileNativeRendererMode();
             actions.syncPolling();
             actions.syncTabStreams();
         },
@@ -1102,6 +1215,21 @@ export function initTerminal(): void {
         isVisible(): boolean {
             return state.isPageVisible;
         },
+        isNativeRendererActive(): boolean {
+            return actions.isNativeRendererActive();
+        },
+        setNativeTerminalCapability(supported: boolean, rendererPref?: 'native' | 'web'): void {
+            actions.setNativeTerminalCapability(supported, rendererPref);
+        },
+        setNativeRendererPreference(pref: 'native' | 'web', opts?: { notifyHost?: boolean }): void {
+            actions.setNativeRendererPreference(pref, opts);
+        },
+        handleNativeTerminalEvent(event: unknown): void {
+            actions.handleNativeTerminalEvent(event);
+        },
+        syncNativeLayout(opts?: { immediate?: boolean; force?: boolean }): void {
+            actions.scheduleNativeLayoutSync(opts);
+        },
         onShow(): void {
             state.isPageVisible = true;
             actions.syncPolling();
@@ -1110,6 +1238,7 @@ export function initTerminal(): void {
             actions.reconcileStageLayout();
             actions.dismissAttentionToastIfDisplayed();
             actions.syncTabStreams();
+            actions.scheduleNativeLayoutSync({ immediate: true, force: true });
             const currentTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
             if (currentTab && !currentTab.disconnected && dom.statusBannerEl?.dataset.tone === 'error') {
                 setBanner('');
@@ -1128,6 +1257,7 @@ export function initTerminal(): void {
         onHide(): void {
             finishStuckTerminalSelection();
             state.isPageVisible = false;
+            actions.scheduleNativeLayoutSync({ immediate: true });
             actions.closeQuickLaunch(false);
             actions.closeJumpPalette(false);
             actions.closeProxyPopover(false);

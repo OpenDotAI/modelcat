@@ -67,7 +67,24 @@ import {
     switchToLocalHost,
 } from './ssh-hosts';
 import { updateMenuBarTerminalCounts } from './menu-bar';
-import type { GuestMessage, HostCatRelayConfig, RuntimeHealth, WorkspaceArrivalTarget } from './types';
+import {
+    computeHostOverlayBlocked,
+    detachAllNativeTerminals,
+    handleGuestNativeTerminalAction,
+    handleGuestNativeTerminalFocus,
+    handleGuestNativeTerminalSync,
+    isHostNativeTerminalActive,
+    sendNativeTerminalCapabilityToGuest,
+    setHostTerminalRendererPref,
+    syncHostNativeTerminalOverlayState,
+} from './native-terminal';
+import type {
+    GuestMessage,
+    HostCatRelayConfig,
+    HostDownloadFileResult,
+    RuntimeHealth,
+    WorkspaceArrivalTarget,
+} from './types';
 
 const LOCAL_GUEST_LOAD_TIMEOUT_MS = 10_000;
 const SSH_GUEST_LOAD_TIMEOUT_MS = 30_000;
@@ -159,9 +176,19 @@ export function focusGuestFrame(onFocused?: () => void): void {
     guest.inert = false;
     const stageMain = document.querySelector<HTMLElement>('.desktop-stage > main');
     if (stageMain) stageMain.hidden = true;
+    // When the native macOS Metal terminal is actively showing on the terminal page,
+    // avoid calling `guest.focus()` which would steal AppKit First Responder from the NSView.
+    if (isHostNativeTerminalActive() && getCurrentPage() === 'terminal' && !computeHostOverlayBlocked()) {
+        onFocused?.();
+        return;
+    }
     requestAnimationFrame(() => {
         if (!guest || !desktopState.guestReady || !usesGuest(getCurrentPage())) return;
         guest.inert = false;
+        if (isHostNativeTerminalActive() && getCurrentPage() === 'terminal' && !computeHostOverlayBlocked()) {
+            onFocused?.();
+            return;
+        }
         guest.focus({ preventScroll: true });
         try {
             guest.contentWindow?.focus?.();
@@ -250,6 +277,7 @@ export function applyHostVisibilityChange(): void {
     if (desktopState.guestReady) {
         sendToGuest({ type: 'visibility', hidden: !effectiveVisible, blurred: effectiveBlurred });
     }
+    syncHostNativeTerminalOverlayState(!effectiveVisible);
     if (!effectiveVisible) {
         skipWorkspaceArrival();
         stopHostEgressPoll();
@@ -328,6 +356,7 @@ export function animateWorkspaceArrival(target: WorkspaceArrivalTarget): boolean
         desktopState.workspaceArrival = undefined;
         move.cancel();
         movingCore.remove();
+        syncHostNativeTerminalOverlayState();
     };
     const finishEarly = (): void => {
         complete();
@@ -335,6 +364,7 @@ export function animateWorkspaceArrival(target: WorkspaceArrivalTarget): boolean
     };
     window.addEventListener('resize', finishEarly);
     desktopState.workspaceArrival = { cleanup, finishEarly };
+    syncHostNativeTerminalOverlayState(true);
     move.finished.then(() => complete(getCurrentPage() === 'overview'), () => {});
     return true;
 }
@@ -425,6 +455,7 @@ export function initGuestBridge(): void {
             sendEgressProfileToGuest();
             sendShortcutsToGuest();
             sendTerminalEgressDefaultToGuest();
+            sendNativeTerminalCapabilityToGuest();
             sendToGuest({
                 type: 'visibility',
                 hidden: !isHostVisible(),
@@ -493,6 +524,18 @@ export function initGuestBridge(): void {
             if (!handled) {
                 invokeHideMainWindow();
             }
+        } else if (desktopState.guestReady && message?.type === 'native-terminal-sync') {
+            handleGuestNativeTerminalSync(message.payload ?? message);
+        } else if (desktopState.guestReady && message?.type === 'native-terminal-focus') {
+            if (typeof message.slotId === 'string') {
+                handleGuestNativeTerminalFocus(message.slotId);
+            }
+        } else if (desktopState.guestReady && message?.type === 'native-terminal-action') {
+            handleGuestNativeTerminalAction(message.payload ?? message);
+        } else if (desktopState.guestReady && message?.type === 'native-terminal-detach-all') {
+            detachAllNativeTerminals();
+        } else if (desktopState.guestReady && message?.type === 'native-terminal-renderer-pref') {
+            setHostTerminalRendererPref(message.renderer, { notifyGuest: false });
         } else if (desktopState.guestReady && message?.type === 'terminal-font-size') {
             shortcutsState.terminalFontSize = clampTerminalFontSize(message.fontSize);
             saveTerminalFontSize(shortcutsState.terminalFontSize);
@@ -512,6 +555,63 @@ export function initGuestBridge(): void {
             const trimmedUrl = message.url.trim();
             if (/^https?:\/\//i.test(trimmedUrl)) {
                 void invoke('host_open_external_url', { url: trimmedUrl }).catch(() => {});
+            }
+        } else if (desktopState.guestReady && message?.type === 'download-terminal-file') {
+            const requestId = message.requestId ?? null;
+            const originAtReq = desktopState.guestOrigin;
+            const loadSeqAtReq = guestLoadSeq;
+            const replyToSameGuest = (payload: Record<string, unknown>): void => {
+                if (
+                    !desktopState.guestReady
+                    || desktopState.guestOrigin !== originAtReq
+                    || guestLoadSeq !== loadSeqAtReq
+                ) {
+                    return;
+                }
+                sendToGuest(payload);
+            };
+            const rawPath = typeof message.path === 'string' ? message.path.trim() : '';
+            const rawCwd = typeof message.cwd === 'string' && message.cwd.trim() ? message.cwd.trim() : null;
+            const suggestedName = typeof message.suggestedName === 'string' && message.suggestedName.trim()
+                ? message.suggestedName.trim()
+                : null;
+            if (!rawPath) {
+                replyToSameGuest({
+                    type: 'download-terminal-file-result',
+                    requestId,
+                    ok: false,
+                    error: '文件路径为空',
+                });
+                return;
+            }
+            invoke<HostDownloadFileResult>('host_download_terminal_file', {
+                path: rawPath,
+                cwd: rawCwd,
+                suggestedName,
+            }).then(
+                result => {
+                    replyToSameGuest({
+                        type: 'download-terminal-file-result',
+                        requestId,
+                        ok: true,
+                        savedPath: result?.savedPath ?? '',
+                        fileName: result?.fileName ?? '',
+                        bytesWritten: typeof result?.bytesWritten === 'number' ? result.bytesWritten : 0,
+                    });
+                },
+                error => {
+                    replyToSameGuest({
+                        type: 'download-terminal-file-result',
+                        requestId,
+                        ok: false,
+                        error: String(error),
+                    });
+                }
+            );
+        } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'reveal-local-file') {
+            const rawPath = typeof message.path === 'string' ? message.path.trim() : '';
+            if (rawPath) {
+                void invoke('host_reveal_in_finder', { path: rawPath }).catch(() => {});
             }
         } else if (
             desktopState.guestReady
@@ -552,6 +652,7 @@ export function initGuestBridge(): void {
             desktopState.workspaceArrival?.cleanup();
         } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'page-ready' && message.page === getCurrentPage()) {
             render();
+            syncHostNativeTerminalOverlayState();
             const flushedShortcut = flushPendingGuestShortcut(getCurrentPage());
             if (message.focus) {
                 const targetPage = getCurrentPage();
@@ -581,6 +682,7 @@ export function initGuestBridge(): void {
                 setCurrentPage(destination.id);
                 savePage();
                 renderNavigation();
+                syncHostNativeTerminalOverlayState(destination.id !== 'terminal');
             }
         } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'navigate-settings') {
             const section = typeof message.section === 'string' && message.section ? message.section : 'cat-relay';

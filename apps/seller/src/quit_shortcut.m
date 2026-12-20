@@ -196,6 +196,54 @@ bool modelcat_quit_authorization(int pid) {
     }
 }
 
+static NSTextInputContext *modelcat_find_view_input_context(NSView *view, int depth) {
+    if (!view || depth > 8) {
+        return nil;
+    }
+    if ([view conformsToProtocol:@protocol(NSTextInputClient)]) {
+        NSTextInputContext *ctx = [view inputContext];
+        if (ctx) {
+            return ctx;
+        }
+    }
+    for (NSView *sub in [view subviews]) {
+        NSTextInputContext *ctx = modelcat_find_view_input_context(sub, depth + 1);
+        if (ctx) {
+            return ctx;
+        }
+    }
+    return nil;
+}
+
+static NSTextInputContext *modelcat_find_input_context(NSWindow *win, NSResponder *fr) {
+    NSTextInputContext *ctx = [NSTextInputContext currentInputContext];
+    if (ctx) {
+        return ctx;
+    }
+    if ([fr isKindOfClass:[NSView class]]) {
+        ctx = [(NSView *)fr inputContext];
+        if (ctx) {
+            return ctx;
+        }
+        ctx = modelcat_find_view_input_context((NSView *)fr, 0);
+        if (ctx) {
+            return ctx;
+        }
+    }
+    NSView *contentView = win ? [win contentView] : nil;
+    if (contentView && contentView != fr) {
+        ctx = [contentView inputContext];
+        if (ctx) {
+            return ctx;
+        }
+        ctx = modelcat_find_view_input_context(contentView, 0);
+        if (ctx) {
+            return ctx;
+        }
+    }
+    return nil;
+}
+
 void modelcat_reset_ime_context(bool cycle_responder) {
     if (![NSThread isMainThread]) {
         return;
@@ -203,14 +251,13 @@ void modelcat_reset_ime_context(bool cycle_responder) {
     @autoreleasepool {
         NSWindow *win = NSApp.keyWindow ?: NSApp.mainWindow;
         NSResponder *fr = win ? win.firstResponder : nil;
-        NSTextInputContext *ctx = [NSTextInputContext currentInputContext];
-        if (!ctx && [fr isKindOfClass:[NSView class]]) {
-            ctx = [(NSView *)fr inputContext];
-        }
+        NSTextInputContext *ctx = modelcat_find_input_context(win, fr);
         if (ctx) {
             [ctx discardMarkedText];
             [ctx deactivate];
-            [ctx activate];
+            if (!cycle_responder || !win || !fr) {
+                [ctx activate];
+            }
         }
         if (cycle_responder && win && fr) {
             __weak NSWindow *weakWin = win;
@@ -227,10 +274,7 @@ void modelcat_reset_ime_context(bool cycle_responder) {
                         return;
                     }
                     [strongWin makeFirstResponder:strongFr];
-                    NSTextInputContext *reCtx = [NSTextInputContext currentInputContext];
-                    if (!reCtx && [strongFr isKindOfClass:[NSView class]]) {
-                        reCtx = [(NSView *)strongFr inputContext];
-                    }
+                    NSTextInputContext *reCtx = modelcat_find_input_context(strongWin, strongFr);
                     if (reCtx) {
                         [reCtx activate];
                     }

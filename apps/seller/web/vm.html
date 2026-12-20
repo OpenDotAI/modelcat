@@ -467,9 +467,38 @@
                 <input id="keep-in-menu-bar" type="checkbox" switch role="switch" aria-describedby="keep-in-menu-bar-hint" checked disabled>
             </div>
             <p id="menu-bar-error" role="alert" hidden></p>
+            <div id="native-terminal-renderer-row" class="settings-row" hidden>
+                <div class="settings-row-meta">
+                    <span class="settings-row-label" id="native-terminal-renderer-title">终端渲染引擎</span>
+                    <small class="field-hint">原生高性能渲染提供更流畅的滚动与响应；切换模式实时生效，不中断运行中的终端会话。</small>
+                </div>
+                <fieldset class="segments" id="native-terminal-renderer" aria-labelledby="native-terminal-renderer-title" disabled>
+                    <label><input type="radio" name="native-terminal-renderer" value="native" checked><span>原生高性能（推荐）</span></label>
+                    <label><input type="radio" name="native-terminal-renderer" value="web"><span>网页兼容模式</span></label>
+                </fieldset>
+            </div>
         </section>
 
-        <!-- Card 2: 运行位置 -->
+        <!-- Card 2: 文件与下载 -->
+        <section class="desktop-panel preference-group settings-section" id="host-downloads-panel" aria-labelledby="host-downloads-title">
+            <h2 class="section-title settings-section-title" id="host-downloads-title">文件与下载</h2>
+            <div id="download-dir-row" class="settings-row">
+                <div class="settings-row-meta">
+                    <div class="runtime-summary-head">
+                        <span class="settings-row-label" id="download-dir-label">下载目录</span>
+                        <code id="download-dir-path" class="settings-inline-code download-dir-path" title="">~/Downloads</code>
+                    </div>
+                    <small id="download-dir-hint" class="field-hint">终端预览区点击下载时，文件将直接保存到此目录，同名文件自动编号避免覆盖。</small>
+                </div>
+                <div class="settings-inline-control download-dir-actions">
+                    <button type="button" id="download-dir-choose" class="quiet-button" disabled>更改</button>
+                    <button type="button" id="download-dir-reset" class="quiet-button" hidden disabled>恢复默认</button>
+                </div>
+            </div>
+            <p id="download-dir-error" class="cat-save-status settings-inline-status" data-tone="error" role="alert" hidden></p>
+        </section>
+
+        <!-- Card 3: 运行位置 -->
         <section class="desktop-panel preference-group settings-section" id="host-runtime-panel" aria-labelledby="host-runtime-title">
             <h2 class="section-title settings-section-title" id="host-runtime-title">运行位置</h2>
             <div class="settings-row runtime-summary-row">

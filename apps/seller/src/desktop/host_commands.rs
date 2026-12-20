@@ -63,9 +63,9 @@ pub(super) async fn host_write_clipboard(
     }
 }
 
-static LAST_IME_RESET_AT: std::sync::Mutex<Option<std::time::Instant>> =
+static LAST_IME_RESET: std::sync::Mutex<Option<(std::time::Instant, bool)>> =
     std::sync::Mutex::new(None);
-const IME_RESET_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+const IME_RESET_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[tauri::command]
 pub(super) async fn host_reset_ime_context(
@@ -76,14 +76,17 @@ pub(super) async fn host_reset_ime_context(
         return Err("请在 ModelCat 主窗口重置输入法上下文".into());
     }
     {
-        let mut last = LAST_IME_RESET_AT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST_IME_RESET.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
-        if last.is_some_and(|prev| now.duration_since(prev) < IME_RESET_MIN_INTERVAL) {
-            return Ok(());
+        if let Some((prev, prev_cycled)) = *last {
+            // Allow Stage 1 -> Stage 2 escalation (cycle_responder: false -> true) immediately;
+            // throttle same-or-lower-stage repeats within IME_RESET_MIN_INTERVAL.
+            let is_escalation = cycle_responder && !prev_cycled;
+            if !is_escalation && now.duration_since(prev) < IME_RESET_MIN_INTERVAL {
+                return Ok(());
+            }
         }
-        *last = Some(now);
+        *last = Some((now, cycle_responder));
     }
     #[cfg(target_os = "macos")]
     {
@@ -238,7 +241,7 @@ pub(super) async fn ssh_host_disconnect(
     Ok(ssh_tunnel.disconnect().await)
 }
 
-async fn resolve_workspace_endpoint(
+pub(super) async fn resolve_workspace_endpoint(
     local_host: &LocalHostState,
     vm_state: &vm::VmState,
     ssh_tunnel: &SshTunnelManager,

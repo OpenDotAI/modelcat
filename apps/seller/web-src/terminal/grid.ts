@@ -112,6 +112,7 @@ export function registerGrid(ctx: TerminalContext): void {
         if (dimsChanged) {
             rebuildGridSplitters(ctx, def.cols, def.rows);
         }
+        actions.observeNativeSlotBodies();
     }
 
     function reconcileStageLayout(): void {
@@ -157,6 +158,7 @@ export function registerGrid(ctx: TerminalContext): void {
                     const tab = state.tabs.get(singleId);
                     if (tab) {
                         mountTabPaneIntoSlot(tab, singleNode.bodyEl);
+                        actions.syncScrollToBottomButton(tab);
                         singleNode.mountedSessionId = singleId;
                         singleNode.emptyEl.hidden = true;
                     } else {
@@ -168,6 +170,7 @@ export function registerGrid(ctx: TerminalContext): void {
                     singleNode.emptyEl.hidden = false;
                 }
             }
+            actions.scheduleNativeLayoutSync();
             return;
         }
 
@@ -207,6 +210,7 @@ export function registerGrid(ctx: TerminalContext): void {
                 const tab = state.tabs.get(targetId);
                 if (tab) {
                     mountTabPaneIntoSlot(tab, node.bodyEl);
+                    actions.syncScrollToBottomButton(tab);
                     node.mountedSessionId = targetId;
                 }
             } else {
@@ -219,6 +223,7 @@ export function registerGrid(ctx: TerminalContext): void {
         }
 
         boundRenderSlotHeaders();
+        actions.scheduleNativeLayoutSync();
     }
 
     function syncActiveFromFocusedSlot(): void {

@@ -8,6 +8,7 @@ import { getCurrentPage, openPage, savePage, setCurrentPage } from './navigation
 import { syncHostCatRelayPanel } from './cat-relay';
 import { syncHostWorkspaceConfigPanel } from './workspace-config';
 import { syncMenuBarStatus, updateMenuBarTerminalCounts } from './menu-bar';
+import { detachAllNativeTerminals, syncHostNativeTerminalOverlayState } from './native-terminal';
 import { resetHostNodeCaches } from './index';
 import type {
     HostTargetView,
@@ -289,6 +290,7 @@ export function applySshHostsList(res: SshHostsListResponse | null | undefined):
             clearGuestLoadTimer();
             cancelDocking();
             stopSshHealthPoll();
+            detachAllNativeTerminals();
             if (!wasAlreadyDisconnected) {
                 onSshInvoluntaryDisconnect();
             } else if (isNonRetryableSshError(nextError)) {
@@ -311,6 +313,7 @@ export function applySshHostsList(res: SshHostsListResponse | null | undefined):
                     error: '',
                 };
                 clearGuestLoadTimer();
+                detachAllNativeTerminals();
                 desktopState.guestReady = false;
                 desktopState.guestOrigin = '';
                 if (usesGuest(getCurrentPage())) {
@@ -461,6 +464,7 @@ export function closeSshHostMenu(restoreFocus = false): void {
         trigger.setAttribute('aria-expanded', 'false');
         if (restoreFocus) trigger.focus({ preventScroll: true });
     }
+    syncHostNativeTerminalOverlayState();
 }
 
 export function renderSshHostMenu(): void {
@@ -610,6 +614,7 @@ export function openSshHostMenu(): void {
     renderSshHostMenu();
     menu.hidden = false;
     trigger.setAttribute('aria-expanded', 'true');
+    syncHostNativeTerminalOverlayState(true);
     void refreshSshHosts();
 }
 
@@ -776,6 +781,7 @@ export async function connectSshHost(
             error: '',
         };
         clearGuestLoadTimer();
+        detachAllNativeTerminals();
         desktopState.guestReady = false;
         desktopState.guestOrigin = '';
         guest?.removeAttribute('src');
@@ -889,6 +895,7 @@ export async function switchToLocalHost(): Promise<void> {
     desktopState.sshBusy = true;
     clearGuestLoadTimer();
     stopSshHealthPoll();
+    detachAllNativeTerminals();
     desktopState.guestReady = false;
     desktopState.guestOrigin = '';
     renderSshHostUi();
