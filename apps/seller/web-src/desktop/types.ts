@@ -104,6 +104,9 @@ export interface GuestMessage {
     stage?: number;
     reason?: string;
     text?: unknown;
+    payload?: unknown;
+    slotId?: unknown;
+    renderer?: unknown;
     [key: string]: unknown;
 }
 

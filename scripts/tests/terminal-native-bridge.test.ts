@@ -1,0 +1,1420 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+interface PlaywrightConsoleMessage {
+  type(): string;
+  text(): string;
+}
+
+interface PlaywrightResponse {
+  status(): number;
+  url(): string;
+}
+
+interface PlaywrightFrame {
+  url(): string;
+  evaluate<R, A = unknown>(fn: (arg: A) => R, arg?: A): Promise<R>;
+  click(selector: string, options?: { timeout?: number; position?: { x: number; y: number } }): Promise<void>;
+  waitForFunction<A = undefined>(
+    fn: (arg: A) => unknown,
+    arg?: A,
+    options?: { timeout?: number; polling?: number | 'raf' },
+  ): Promise<unknown>;
+}
+
+interface PlaywrightPage {
+  addInitScript<A>(fn: (arg: A) => void, arg: A): Promise<void>;
+  goto(url: string, options?: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' }): Promise<unknown>;
+  click(selector: string, options?: { timeout?: number }): Promise<void>;
+  setViewportSize(viewportSize: { width: number; height: number }): Promise<void>;
+  waitForFunction<A = undefined>(
+    fn: (arg: A) => unknown,
+    arg?: A,
+    options?: { timeout?: number; polling?: number | 'raf' },
+  ): Promise<unknown>;
+  evaluate<R, A = undefined>(fn: (arg: A) => R, arg?: A): Promise<R>;
+  frames(): PlaywrightFrame[];
+  on(event: 'console', listener: (msg: PlaywrightConsoleMessage) => void): void;
+  on(event: 'pageerror', listener: (err: Error) => void): void;
+  on(event: 'response', listener: (res: PlaywrightResponse) => void): void;
+  close(): Promise<void>;
+}
+
+interface PlaywrightBrowserContext {
+  newPage(): Promise<PlaywrightPage>;
+  close(): Promise<void>;
+}
+
+interface PlaywrightBrowser {
+  newContext(options?: { viewport?: { width: number; height: number } }): Promise<PlaywrightBrowserContext>;
+  close(): Promise<void>;
+}
+
+interface PlaywrightBrowserType {
+  name(): string;
+  executablePath(): string;
+  launch(options?: { headless?: boolean }): Promise<PlaywrightBrowser>;
+}
+
+interface PlaywrightModule {
+  chromium?: PlaywrightBrowserType;
+  webkit?: PlaywrightBrowserType;
+  firefox?: PlaywrightBrowserType;
+}
+
+interface NativeSlotRect {
+  slotId: string;
+  sessionId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  focused: boolean;
+}
+
+interface NativeSyncPayload {
+  enabled: boolean;
+  overlayBlocked: boolean;
+  controlBaseUrl?: string;
+  controlToken?: string;
+  theme: 'dark' | 'light';
+  fontSize: number;
+  slots: NativeSlotRect[];
+}
+
+interface RecordedParentMessage {
+  type?: string;
+  payload?: NativeSyncPayload & Record<string, unknown>;
+  slotId?: string;
+  renderer?: string;
+  url?: string;
+  [key: string]: unknown;
+}
+
+interface GuestHarnessWindow extends Window {
+  __testSockets?: Array<{ url: string; readyState: number; closed: boolean }>;
+  __testSessions?: Array<Record<string, unknown>>;
+  __apiCalls?: Array<{ method: string; url: string }>;
+  __mockFileContents?: Record<string, { path: string; name: string; kind: string; size: number; truncated: boolean; content: string }>;
+  __testQuickLaunchState?: Record<string, unknown>;
+  modelcatLauncher?: Record<string, unknown>;
+  modelcatTerminal?: {
+    configure: (
+      call: ((url: string, body?: unknown, signal?: AbortSignal, readResponse?: (res: Response) => Promise<unknown>) => Promise<unknown>) & {
+        delete?: (url: string) => Promise<unknown>;
+        put?: (url: string, body?: unknown) => Promise<unknown>;
+      },
+      toast?: (msg: string, tone?: string) => void,
+      opts?: Record<string, unknown>,
+    ) => void;
+    onShow: () => void;
+    onHide: () => void;
+    sync: (fromPoll?: boolean) => Promise<void>;
+    attachSession: (session: Record<string, unknown>) => void;
+    isNativeRendererActive?: () => boolean;
+    setNativeTerminalCapability?: (supported: boolean, pref?: 'native' | 'web') => void;
+    setNativeRendererPreference?: (pref: 'native' | 'web', opts?: { notifyHost?: boolean }) => void;
+    handleNativeTerminalEvent?: (event: unknown) => void;
+    handleShortcutAction?: (action: string, opts?: { tabIndex?: number; dir?: string }) => void;
+    openJumpPalette?: () => void;
+  };
+}
+
+interface ParentWrapperWindow extends Window {
+  __parentMessages?: RecordedParentMessage[];
+  __sendToGuest?: (msg: Record<string, unknown>) => void;
+}
+
+interface DesktopNativeMockState {
+  supported: boolean;
+  syncCalls: NativeSyncPayload[];
+  focusCalls: string[];
+  actionCalls: Array<Record<string, unknown>>;
+  detachAllCalls: number;
+  tauriListeners: Record<string, Array<(ev: { payload: unknown }) => void>>;
+  sshConnected: boolean;
+  sshOrigin: string;
+  sshToken: string;
+}
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEB_DIR = path.resolve(__dirname, '../../apps/seller/web');
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.json': 'application/json; charset=utf-8',
+};
+
+function resolvePlaywrightBrowserType(): {
+  browserType: PlaywrightBrowserType | null;
+  skipReason: string | null;
+} {
+  let pw: PlaywrightModule | null = null;
+  const req = createRequire(import.meta.url);
+  const candidates: Array<() => PlaywrightModule> = [];
+
+  if (process.env.PLAYWRIGHT_MODULE_PATH) {
+    const customPath = process.env.PLAYWRIGHT_MODULE_PATH;
+    candidates.push(() => req(customPath) as PlaywrightModule);
+  }
+  candidates.push(() => req('playwright') as PlaywrightModule);
+
+  for (const load of candidates) {
+    try {
+      const mod = load();
+      if (mod && (mod.webkit || mod.chromium || mod.firefox)) {
+        pw = mod;
+        break;
+      }
+    } catch {
+      // Try next resolution path.
+    }
+  }
+
+  if (!pw) {
+    return {
+      browserType: null,
+      skipReason: 'playwright module not installed (set NODE_PATH or PLAYWRIGHT_MODULE_PATH to run browser tests)',
+    };
+  }
+
+  const preferred = (process.env.PLAYWRIGHT_BROWSER || '').trim().toLowerCase();
+  const order: Array<PlaywrightBrowserType | undefined> =
+    preferred === 'chromium'
+      ? [pw.chromium, pw.webkit, pw.firefox]
+      : preferred === 'firefox'
+        ? [pw.firefox, pw.webkit, pw.chromium]
+        : [pw.webkit, pw.chromium, pw.firefox];
+
+  for (const candidate of order) {
+    if (!candidate) continue;
+    try {
+      const execPath = candidate.executablePath();
+      if (execPath && fs.existsSync(execPath)) {
+        return { browserType: candidate, skipReason: null };
+      }
+    } catch {
+      // Try next browser engine.
+    }
+  }
+
+  return {
+    browserType: null,
+    skipReason: 'no installed Playwright browser binary found (check PLAYWRIGHT_BROWSERS_PATH)',
+  };
+}
+
+function listenServer(server: http.Server): Promise<number> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      const addr = server.address() as AddressInfo | null;
+      if (!addr) {
+        reject(new Error('server failed to bind ephemeral port'));
+        return;
+      }
+      resolve(addr.port);
+    });
+  });
+}
+
+function closeServer(server: http.Server | null): Promise<void> {
+  if (!server) return Promise.resolve();
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+  });
+}
+
+function extractRealTerminalMarkup(): string {
+  const indexHtml = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
+  const startMarker = '<section class="terminal-workspace" id="terminal-workspace"';
+  const endMarker = '<div id="term-attention-toast" class="term-attention-toast" role="status" aria-live="polite" hidden></div>';
+  const startIdx = indexHtml.indexOf(startMarker);
+  const endIdx = indexHtml.indexOf(endMarker);
+  assert.ok(startIdx >= 0 && endIdx > startIdx, 'expected terminal markup in apps/seller/web/index.html');
+  return indexHtml.slice(startIdx, endIdx + endMarker.length);
+}
+
+function buildGuestTerminalHarnessHtml(): string {
+  const terminalMarkup = extractRealTerminalMarkup();
+  return `<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="/vendor/xterm/xterm.css">
+<link rel="stylesheet" href="/workspace.css">
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+  .workspace-main { width: 100%; height: 100%; }
+  #app { width: 100%; height: 100%; }
+</style>
+</head>
+<body class="workspace embedded" data-active-page="terminal">
+<main class="workspace-main">
+  <div id="app">
+    ${terminalMarkup}
+  </div>
+</main>
+<script>
+  try {
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel', configurable: true });
+  } catch {}
+
+  window.__testSockets = [];
+  window.__apiCalls = [];
+  window.__mockFileContents = {};
+  window.__testQuickLaunchState = {
+    activeTool: 'codex',
+    toolLabel: 'Codex',
+    projectDir: '/Users/dev/project',
+    recentDirs: ['/Users/dev/project'],
+    canPickDir: false,
+    selectedModel: '',
+    selectedModelDisplay: '自动',
+    selectedModelBadge: '',
+    selectedModelIsAuto: true,
+    selectedModelStale: false,
+    pickerAutoItem: null,
+    pickerGroups: [],
+    skipPermissions: false,
+    skipPermissionsTitle: '',
+    cliMissing: false,
+    cliMissingText: '',
+    cliInstallCommand: '',
+    hasUsableAccount: true,
+    hasAnyToolAccount: true,
+    canLaunch: true,
+    launching: false,
+    disabledReason: '',
+    errorText: '',
+    isRemote: false,
+  };
+  window.modelcatLauncher = {
+    getQuickLaunchState: () => window.__testQuickLaunchState,
+    prepareQuickLaunch: () => {},
+    subscribeQuickLaunch: () => () => {},
+    setQuickLaunchTool: () => {},
+    setQuickLaunchProjectDir: () => {},
+    setQuickLaunchModel: () => {},
+    setQuickLaunchSkipPermissions: () => {},
+    launchEmbeddedFromQuickLaunch: async () => ({ ok: false }),
+  };
+
+  class MockWebSocket extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url) {
+      super();
+      this.url = url;
+      this.binaryType = 'arraybuffer';
+      this.readyState = MockWebSocket.CONNECTING;
+      this.closed = false;
+      window.__testSockets.push(this);
+      queueMicrotask(() => {
+        if (this.readyState !== MockWebSocket.CONNECTING) return;
+        this.readyState = MockWebSocket.OPEN;
+        this.dispatchEvent(new Event('open'));
+      });
+    }
+    send() {}
+    close() {
+      this.closed = true;
+      this.readyState = MockWebSocket.CLOSED;
+      this.dispatchEvent(new Event('close'));
+    }
+  }
+  window.WebSocket = MockWebSocket;
+</script>
+<script src="/vendor/xterm/xterm.js"></script>
+<script src="/vendor/xterm/addon-fit.js"></script>
+<script src="/vendor/xterm/addon-web-links.js"></script>
+<script src="/terminal.js"></script>
+</body>
+</html>`;
+}
+
+const EMBEDDED_WRAPPER_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;display:block;}</style></head>
+<body>
+<script>
+  window.__parentMessages = [];
+  window.addEventListener('message', (event) => {
+    if (event.data && typeof event.data === 'object') {
+      window.__parentMessages.push(event.data);
+    }
+  });
+  window.__sendToGuest = (msg) => {
+    const iframe = document.getElementById('guest-frame');
+    iframe.contentWindow.postMessage(msg, window.location.origin);
+  };
+</script>
+<iframe id="guest-frame" src="/__test/terminal-native.html"></iframe>
+</body>
+</html>`;
+
+const MOCK_DESKTOP_GUEST_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"></head>
+<body>
+<script>
+  window.__receivedHostMessages = [];
+  window.addEventListener('message', (ev) => {
+    window.__receivedHostMessages.push(ev.data);
+  });
+  window.parent.postMessage({ type: 'workspace-ready', page: 'terminal' }, '*');
+</script>
+</body>
+</html>`;
+
+function createTestServer(): http.Server {
+  const guestHarnessHtml = buildGuestTerminalHarnessHtml();
+  return http.createServer((req, res) => {
+    const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    if (pathname === '/favicon.ico') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (pathname === '/__test/terminal-native.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(guestHarnessHtml);
+      return;
+    }
+    if (pathname === '/__test/embedded-wrapper.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(EMBEDDED_WRAPPER_HTML);
+      return;
+    }
+    if (pathname === '/' || pathname === '/__test/mock-desktop-guest.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(MOCK_DESKTOP_GUEST_HTML);
+      return;
+    }
+    const relPath = pathname.replace(/^\/+/, '');
+    const fullPath = path.resolve(WEB_DIR, relPath);
+    if (!fullPath.startsWith(WEB_DIR + path.sep) && fullPath !== WEB_DIR) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
+    const ext = path.extname(fullPath).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      'Cache-Control': 'no-store',
+    });
+    fs.createReadStream(fullPath).pipe(res);
+  });
+}
+
+async function setupGuestSessions(frame: PlaywrightFrame): Promise<void> {
+  await frame.evaluate(async () => {
+    const w = window as GuestHarnessWindow;
+    localStorage.clear();
+    w.__testSessions = [
+      {
+        id: 'sess-1',
+        title: 'Codex',
+        tool_kind: 'codex',
+        cwd: '/Users/dev/project-a',
+        status: 'running',
+        agent_state: 'working',
+        proxy_enabled: false,
+      },
+      {
+        id: 'sess-2',
+        title: 'Claude',
+        tool_kind: 'claude',
+        cwd: '/Users/dev/project-b',
+        status: 'running',
+        agent_state: 'done',
+        unread_since: Date.now(),
+        proxy_enabled: false,
+      },
+    ];
+    w.__mockFileContents = {
+      '/Users/dev/project-a/README.md': {
+        path: '/Users/dev/project-a/README.md',
+        name: 'README.md',
+        kind: 'markdown',
+        size: 42,
+        truncated: false,
+        content: '# ModelCat Native Metal Terminal\n\nPreview OK!',
+      },
+    };
+    const api = Object.assign(
+      async (
+        url: string,
+        _body?: unknown,
+        _signal?: AbortSignal,
+        readResponse?: (res: Response) => Promise<unknown>,
+      ) => {
+        w.__apiCalls!.push({ method: 'GET/POST', url });
+        if (url === '/api/terminal/sessions') {
+          return { sessions: (w.__testSessions || []).map((s) => ({ ...s })) };
+        }
+        if (url.endsWith('/ticket')) {
+          return { ticket: 'tok-native-test' };
+        }
+        if (url.endsWith('/ack')) {
+          const sid = decodeURIComponent(url.split('/')[4] || '');
+          const found = (w.__testSessions || []).find((s) => s.id === sid);
+          if (found) {
+            found.agent_state = 'idle';
+            found.unread_since = null;
+          }
+          return { ok: true, session: found ? { ...found } : undefined };
+        }
+        if (url === '/api/terminal/proxy-status') {
+          return { available: true, ready: true, running: true };
+        }
+        if (url === '/api/terminal/clipboard-image') {
+          return {
+            path: '/tmp/clipboard-images/pasted-native.png',
+            name: 'pasted-native.png',
+            size: 68,
+            mime: 'image/png',
+          };
+        }
+        if (url.startsWith('/api/terminal/file-content')) {
+          const parsed = new URL(url, 'http://127.0.0.1');
+          const filePath = parsed.searchParams.get('path') || '';
+          if (filePath.endsWith('.png')) {
+            const pngBytes = new Uint8Array([
+              137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+              0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196,
+              137, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 0, 1, 0, 0,
+              5, 0, 1, 13, 10, 45, 180, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+              66, 96, 130,
+            ]);
+            const fakeImgRes = new Response(pngBytes, {
+              status: 200,
+              headers: {
+                'content-type': 'image/png',
+                'x-modelcat-file-path': encodeURIComponent(filePath),
+                'x-modelcat-file-size': String(pngBytes.byteLength),
+              },
+            });
+            return readResponse ? readResponse(fakeImgRes) : fakeImgRes;
+          }
+          const data = w.__mockFileContents?.[filePath] ?? {
+            path: filePath,
+            name: filePath.split('/').pop() || 'file.txt',
+            kind: 'text',
+            size: 12,
+            truncated: false,
+            content: 'hello native',
+          };
+          if (readResponse) {
+            const fakeRes = new Response(JSON.stringify(data), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+            return readResponse(fakeRes);
+          }
+          return data;
+        }
+        return { ok: true };
+      },
+      {
+        delete: async (url: string) => {
+          w.__apiCalls!.push({ method: 'DELETE', url });
+          const sid = decodeURIComponent(url.split('/').pop() || '');
+          w.__testSessions = (w.__testSessions || []).filter((s) => s.id !== sid);
+          return { ok: true };
+        },
+        put: async () => ({ ok: true }),
+      },
+    );
+
+    const workspaceEl = document.getElementById('terminal-workspace');
+    if (workspaceEl) workspaceEl.hidden = false;
+    w.modelcatTerminal!.configure(api, () => {}, {});
+    w.modelcatTerminal!.onShow();
+    await w.modelcatTerminal!.sync(false);
+  });
+}
+
+const resolved = resolvePlaywrightBrowserType();
+const requirePlaywright = process.env.REQUIRE_PLAYWRIGHT === '1';
+
+describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwright WebKit)', () => {
+  let server: http.Server | null = null;
+  let guestOriginServer: http.Server | null = null;
+  let sshOriginServer: http.Server | null = null;
+  let port = 0;
+  let guestPort = 0;
+  let sshPort = 0;
+  let browser: PlaywrightBrowser | null = null;
+
+  before(async () => {
+    if (!resolved.browserType) {
+      if (requirePlaywright) {
+        throw new Error(`REQUIRE_PLAYWRIGHT=1 but Playwright unavailable: ${resolved.skipReason}`);
+      }
+      return;
+    }
+    server = createTestServer();
+    guestOriginServer = createTestServer();
+    sshOriginServer = createTestServer();
+    [port, guestPort, sshPort] = await Promise.all([
+      listenServer(server),
+      listenServer(guestOriginServer),
+      listenServer(sshOriginServer),
+    ]);
+    browser = await resolved.browserType.launch({ headless: true });
+  });
+
+  after(async () => {
+    if (browser) {
+      await browser.close();
+      browser = null;
+    }
+    await Promise.all([
+      closeServer(server),
+      closeServer(guestOriginServer),
+      closeServer(sshOriginServer),
+    ]);
+  });
+
+  it('activates native mode, hides .xterm, skips duplicate WS, computes 1x1 & 1x2 rects across drawer/resize, and toggles live to web', async (t) => {
+    if (!browser) {
+      t.skip(resolved.skipReason || 'Playwright unavailable');
+      return;
+    }
+    const context = await browser.newContext({ viewport: { width: 1200, height: 760 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+
+    try {
+      await page.goto(`http://127.0.0.1:${port}/__test/embedded-wrapper.html`, { waitUntil: 'load' });
+      const guestFrame = page.frames().find((f) => f.url().includes('/__test/terminal-native.html'));
+      assert.ok(guestFrame, 'expected guest terminal iframe');
+
+      // Enable native capability BEFORE configuring sessions so zero duplicate WS ever opens!
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-capability',
+          supported: true,
+        });
+      });
+
+      await setupGuestSessions(guestFrame);
+
+      await page.waitForFunction(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        return msgs.some(
+          (m) =>
+            m.type === 'native-terminal-sync'
+            && m.payload?.enabled === true
+            && m.payload?.overlayBlocked === false
+            && (m.payload?.slots?.length ?? 0) === 1,
+        );
+      });
+
+      const initialState = await guestFrame.evaluate(() => {
+        const w = window as GuestHarnessWindow;
+        const stage = document.getElementById('term-stage')!;
+        const xtermEl = stage.querySelector<HTMLElement>('.xterm');
+        const tabItems = [...document.querySelectorAll<HTMLElement>('.term-tab')].map((el) => ({
+          sessionId: el.dataset.sessionId || '',
+          agentState: el.dataset.agentState || '',
+          active: el.dataset.active === 'true',
+        }));
+        return {
+          nativeActive: Boolean(w.modelcatTerminal?.isNativeRendererActive?.()),
+          stageNativeAttr: stage.dataset.nativeRenderer || '',
+          xtermDisplay: xtermEl ? getComputedStyle(xtermEl).display : 'missing',
+          socketsCreated: (w.__testSockets ?? []).length,
+          tabItems,
+        };
+      });
+
+      assert.equal(initialState.nativeActive, true);
+      assert.equal(initialState.stageNativeAttr, 'true');
+      assert.equal(initialState.xtermDisplay, 'none', '.xterm DOM must be hidden in native mode');
+      assert.equal(initialState.socketsCreated, 0, 'native mode must skip duplicate xterm.js WebSocket streaming');
+      assert.equal(initialState.tabItems.length, 2, 'tabbar session list must stay alive in native mode');
+      assert.equal(initialState.tabItems[0].agentState, 'working');
+      assert.equal(initialState.tabItems[1].agentState, 'done');
+
+      // Verify 1x1 slot geometry matches DOM .term-slot-body rect accurately.
+      const sync1x1 = await page.evaluate(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        return syncs[syncs.length - 1]?.payload ?? null;
+      });
+      assert.ok(sync1x1 && sync1x1.slots.length === 1);
+      assert.equal(sync1x1.slots[0].slotId, 'slot-0');
+      assert.equal(sync1x1.slots[0].sessionId, 'sess-1');
+      assert.equal(sync1x1.slots[0].focused, true);
+      assert.ok(sync1x1.slots[0].width > 1000 && sync1x1.slots[0].height > 500);
+      const widthBeforeDrawer = sync1x1.slots[0].width;
+
+      // Open preview drawer -> slot width must shrink cleanly.
+      await guestFrame.click('#term-files-btn');
+      await page.waitForFunction((prevW: number) => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        const last = syncs[syncs.length - 1]?.payload;
+        return Boolean(last && last.slots[0] && last.slots[0].width < prevW - 200);
+      }, widthBeforeDrawer);
+
+      const widthWithDrawer = await page.evaluate(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        return syncs[syncs.length - 1]?.payload?.slots[0]?.width ?? 0;
+      });
+      assert.ok(widthWithDrawer > 400 && widthWithDrawer < widthBeforeDrawer - 200);
+
+      // Resize viewport -> slot width updates cleanly.
+      await page.setViewportSize({ width: 980, height: 700 });
+      await page.waitForFunction((prevW: number) => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        const last = syncs[syncs.length - 1]?.payload;
+        return Boolean(last && last.slots[0] && last.slots[0].width < prevW - 80);
+      }, widthWithDrawer);
+
+      // Close preview drawer -> slot expands back.
+      await guestFrame.click('#term-preview-close');
+      await page.waitForFunction(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        const last = syncs[syncs.length - 1]?.payload;
+        return Boolean(last && last.slots[0] && last.slots[0].width > 900);
+      });
+
+      // Switch to 1x2 layout and attach sess-2 into slot 1 -> verify 2 side-by-side non-overlapping slot rects!
+      await page.setViewportSize({ width: 1200, height: 760 });
+      await guestFrame.click('#term-layout-btn');
+      await guestFrame.click('button[data-layout-preset="1x2"]');
+      // Attach sess-2 into slot 1 via empty slot attach pill
+      await guestFrame.click('.term-slot[data-slot-index="1"] .term-slot-attach-pill[data-slot-attach-session="sess-2"]');
+
+      await page.waitForFunction(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        const last = syncs[syncs.length - 1]?.payload;
+        return Boolean(last && !last.overlayBlocked && last.slots.length === 2);
+      });
+
+      const sync1x2 = await page.evaluate(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        return syncs[syncs.length - 1]?.payload ?? null;
+      });
+      assert.ok(sync1x2 && sync1x2.slots.length === 2);
+      assert.equal(sync1x2.slots[0].slotId, 'slot-0');
+      assert.equal(sync1x2.slots[0].sessionId, 'sess-1');
+      assert.equal(sync1x2.slots[1].slotId, 'slot-1');
+      assert.equal(sync1x2.slots[1].sessionId, 'sess-2');
+      assert.ok(
+        sync1x2.slots[1].x >= sync1x2.slots[0].x + sync1x2.slots[0].width,
+        `expected side-by-side 1x2 slots without overlap: ${JSON.stringify(sync1x2.slots)}`,
+      );
+      assert.ok(Math.abs(sync1x2.slots[0].width - sync1x2.slots[1].width) < 10);
+
+      // Live 1-click toggle from native -> web via layout menu switcher
+      await guestFrame.click('#term-layout-btn');
+      const switcherLabels = await guestFrame.evaluate(() => ({
+        heading: document.getElementById('term-renderer-menu-heading')?.textContent?.trim() || '',
+        nativeText: document.getElementById('term-renderer-opt-native')?.textContent?.trim() || '',
+        webText: document.getElementById('term-renderer-opt-web')?.textContent?.trim() || '',
+        nativeSelected: document.getElementById('term-renderer-opt-native')?.dataset.selected || '',
+      }));
+      assert.equal(switcherLabels.heading, '终端渲染引擎');
+      assert.equal(switcherLabels.nativeText, '原生高性能（推荐）');
+      assert.equal(switcherLabels.webText, '网页兼容模式');
+      assert.equal(switcherLabels.nativeSelected, 'true');
+
+      await guestFrame.click('#term-renderer-opt-web');
+
+      await page.waitForFunction(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        return msgs.some((m) => m.type === 'native-terminal-detach-all');
+      });
+
+      const afterSwitchToWeb = await guestFrame.evaluate(async () => {
+        const w = window as GuestHarnessWindow;
+        await new Promise((r) => setTimeout(r, 40));
+        const stage = document.getElementById('term-stage')!;
+        const xtermEl = stage.querySelector<HTMLElement>('.xterm');
+        const openSockets = (w.__testSockets ?? []).filter((s) => !s.closed && s.readyState === 1).length;
+        return {
+          nativeActive: Boolean(w.modelcatTerminal?.isNativeRendererActive?.()),
+          stageNativeAttr: stage.dataset.nativeRenderer || '',
+          xtermDisplay: xtermEl ? getComputedStyle(xtermEl).display : 'missing',
+          openSockets,
+          storedPref: localStorage.getItem('modelcat_terminal_renderer_v1'),
+          sessionTabsRemaining: document.querySelectorAll('.term-slot[data-empty="false"]').length,
+        };
+      });
+
+      assert.equal(afterSwitchToWeb.nativeActive, false);
+      assert.equal(afterSwitchToWeb.stageNativeAttr, '');
+      assert.notEqual(afterSwitchToWeb.xtermDisplay, 'none', '.xterm must be visible again in web mode');
+      assert.equal(afterSwitchToWeb.openSockets, 2, 'xterm.js WS must resume for both running sessions');
+      assert.equal(afterSwitchToWeb.storedPref, 'web');
+      assert.equal(afterSwitchToWeb.sessionTabsRemaining, 2, 'switching renderer must never kill sessions');
+
+      // Switch back to native -> suspends xterm WS & re-syncs native layout
+      await guestFrame.click('#term-layout-btn');
+      await guestFrame.click('#term-renderer-opt-native');
+
+      const afterSwitchBackNative = await guestFrame.evaluate(() => {
+        const w = window as GuestHarnessWindow;
+        const openSockets = (w.__testSockets ?? []).filter((s) => !s.closed && s.readyState === 1).length;
+        return {
+          nativeActive: Boolean(w.modelcatTerminal?.isNativeRendererActive?.()),
+          openSockets,
+          storedPref: localStorage.getItem('modelcat_terminal_renderer_v1'),
+        };
+      });
+      assert.equal(afterSwitchBackNative.nativeActive, true);
+      assert.equal(afterSwitchBackNative.openSockets, 0, 'switching back to native must suspend xterm.js WS');
+      assert.equal(afterSwitchBackNative.storedPref, 'native');
+
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('synchronously emits overlayBlocked=true for quick-launch, jump palette, layout menu, proxy popover, lightbox, and page hide', async (t) => {
+    if (!browser) {
+      t.skip(resolved.skipReason || 'Playwright unavailable');
+      return;
+    }
+    const context = await browser.newContext({ viewport: { width: 1200, height: 760 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+
+    try {
+      await page.goto(`http://127.0.0.1:${port}/__test/embedded-wrapper.html`, { waitUntil: 'load' });
+      const guestFrame = page.frames().find((f) => f.url().includes('/__test/terminal-native.html'));
+      assert.ok(guestFrame);
+
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-capability',
+          supported: true,
+        });
+      });
+      await setupGuestSessions(guestFrame);
+
+      await page.waitForFunction(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        const last = syncs[syncs.length - 1]?.payload;
+        return Boolean(last && last.overlayBlocked === false && last.slots.length === 1);
+      });
+
+      const waitForOverlayBlocked = async (expected: boolean, label: string): Promise<void> => {
+        try {
+          await page.waitForFunction(
+            (want: boolean) => {
+              const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+              const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+              return syncs.length > 0 && Boolean(syncs[syncs.length - 1]?.payload?.overlayBlocked) === want;
+            },
+            expected,
+            { timeout: 1500, polling: 10 },
+          );
+        } catch {
+          const actual = await page.evaluate(() => {
+            const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+            const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+            return syncs[syncs.length - 1]?.payload?.overlayBlocked;
+          });
+          assert.equal(actual, expected, label);
+        }
+      };
+
+      // 1. Layout menu (also verify synchronous postMessage before rAF!)
+      const layoutSyncImmediate = await guestFrame.evaluate(() => {
+        const origPost = window.parent.postMessage.bind(window.parent);
+        const immediateSyncs: Array<{ overlayBlocked?: boolean }> = [];
+        const patched = (msg: unknown, targetOrigin?: string) => {
+          if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'native-terminal-sync') {
+            immediateSyncs.push((msg as { payload?: { overlayBlocked?: boolean } }).payload ?? {});
+          }
+          origPost(msg, targetOrigin || '*');
+        };
+        window.parent.postMessage = patched as typeof window.parent.postMessage;
+        try {
+          document.getElementById('term-layout-btn')!.click();
+          return immediateSyncs.some((p) => p.overlayBlocked === true);
+        } finally {
+          window.parent.postMessage = origPost;
+        }
+      });
+      assert.equal(layoutSyncImmediate, true, 'layout menu must post overlayBlocked=true synchronously without waiting for rAF');
+      await waitForOverlayBlocked(true, 'layout menu must block native overlay immediately');
+      await guestFrame.click('#term-layout-btn');
+      await waitForOverlayBlocked(false, 'closing layout menu must unblock native overlay');
+
+      // 2. Proxy popover
+      await guestFrame.click('#term-info-proxy-badge');
+      await waitForOverlayBlocked(true, 'proxy popover must block native overlay immediately');
+      await guestFrame.click('#term-info-proxy-badge');
+      await waitForOverlayBlocked(false, 'closing proxy popover must unblock native overlay');
+
+      // 3. Quick Launch modal
+      await guestFrame.click('#term-quick-launch-btn');
+      await waitForOverlayBlocked(true, 'quick launch modal must block native overlay immediately');
+      await guestFrame.click('#term-ql-close');
+      await waitForOverlayBlocked(false, 'closing quick launch must unblock native overlay');
+
+      // 4. Jump Palette modal
+      await guestFrame.click('#term-jump-btn');
+      await waitForOverlayBlocked(true, 'jump palette must block native overlay immediately');
+      await guestFrame.click('.term-jp-backdrop', { position: { x: 12, y: 12 } });
+      await waitForOverlayBlocked(false, 'closing jump palette must unblock native overlay');
+
+      // 5. Real Preview Lightbox (open image via open_file -> click 全屏预览 -> close lightbox)
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { type: 'open_file', path: '/Users/dev/project-a/shot.png', sessionId: 'sess-1' },
+        });
+      });
+      await guestFrame.waitForFunction(() =>
+        Boolean(document.querySelector('#term-preview-mode-actions button[data-preview-action="fullscreen"]')),
+      );
+      await guestFrame.click('#term-preview-mode-actions button[data-preview-action="fullscreen"]');
+      await waitForOverlayBlocked(true, 'preview lightbox must block native overlay immediately');
+      await guestFrame.click('#term-lightbox-close');
+      await waitForOverlayBlocked(false, 'closing preview lightbox must unblock native overlay');
+
+      // Also verify open guest <dialog> blocks native overlay immediately
+      await guestFrame.evaluate(() => {
+        const dlg = document.createElement('dialog');
+        dlg.id = 'test-guest-dialog';
+        document.body.append(dlg);
+        dlg.showModal();
+      });
+      await waitForOverlayBlocked(true, 'open guest <dialog> must block native overlay immediately');
+      await guestFrame.evaluate(() => {
+        const dlg = document.getElementById('test-guest-dialog') as HTMLDialogElement | null;
+        dlg?.close();
+        dlg?.remove();
+      });
+      await waitForOverlayBlocked(false, 'closing guest <dialog> must unblock native overlay');
+
+      // 6. Page hide (onHide) -> synchronous overlayBlocked=true, onShow -> false
+      const hideSyncImmediate = await guestFrame.evaluate(() => {
+        const origPost = window.parent.postMessage.bind(window.parent);
+        const immediateSyncs: Array<{ overlayBlocked?: boolean }> = [];
+        const patched = (msg: unknown, targetOrigin?: string) => {
+          if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'native-terminal-sync') {
+            immediateSyncs.push((msg as { payload?: { overlayBlocked?: boolean } }).payload ?? {});
+          }
+          origPost(msg, targetOrigin || '*');
+        };
+        window.parent.postMessage = patched as typeof window.parent.postMessage;
+        try {
+          (window as GuestHarnessWindow).modelcatTerminal!.onHide();
+          return immediateSyncs.some((p) => p.overlayBlocked === true);
+        } finally {
+          window.parent.postMessage = origPost;
+        }
+      });
+      assert.equal(hideSyncImmediate, true, 'onHide must post overlayBlocked=true synchronously without waiting for rAF');
+      await waitForOverlayBlocked(true, 'onHide must synchronously block native overlay');
+      await guestFrame.evaluate(() => {
+        (window as GuestHarnessWindow).modelcatTerminal!.onShow();
+      });
+      await waitForOverlayBlocked(false, 'onShow must unblock native overlay');
+
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('handles round-trip host events (slot_focused, open_file, open_url, shortcut) and forwards toolbar actions', async (t) => {
+    if (!browser) {
+      t.skip(resolved.skipReason || 'Playwright unavailable');
+      return;
+    }
+    const context = await browser.newContext({ viewport: { width: 1200, height: 760 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+
+    try {
+      await page.goto(`http://127.0.0.1:${port}/__test/embedded-wrapper.html`, { waitUntil: 'load' });
+      const guestFrame = page.frames().find((f) => f.url().includes('/__test/terminal-native.html'));
+      assert.ok(guestFrame);
+
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-capability',
+          supported: true,
+        });
+      });
+      await setupGuestSessions(guestFrame);
+
+      // Put sess-1 and sess-2 in a 1x2 split first so we can test slot_focused & pane_dir!
+      await guestFrame.click('#term-layout-btn');
+      await guestFrame.click('button[data-layout-preset="1x2"]');
+      await guestFrame.click('.term-slot[data-slot-index="1"] .term-slot-attach-pill[data-slot-attach-session="sess-2"]');
+
+      // 1. slot_focused on slot-0 -> focuses slot 0 without echo ping-pong
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__parentMessages!.length = 0;
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { type: 'slot_focused', slotId: 'slot-0', sessionId: 'sess-1' },
+        });
+      });
+      await guestFrame.waitForFunction(() => {
+        const s0 = document.querySelector<HTMLElement>('.term-slot[data-slot-index="0"]');
+        return s0?.dataset.focused === 'true';
+      });
+      const focusEchoCount = await page.evaluate(() =>
+        ((window as ParentWrapperWindow).__parentMessages ?? []).filter((m) => m.type === 'native-terminal-focus').length,
+      );
+      assert.equal(focusEchoCount, 0, 'slot_focused must not ping-pong native-terminal-focus back to host');
+
+      // 2. shortcut pane_dir right -> focuses slot 1 & acknowledges sess-2 (done -> idle)
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { type: 'shortcut', action: 'pane_dir', dir: 'right' },
+        });
+      });
+      await guestFrame.waitForFunction(() => {
+        const s1 = document.querySelector<HTMLElement>('.term-slot[data-slot-index="1"]');
+        return s1?.dataset.focused === 'true';
+      });
+
+      // 3. open_file event -> opens preview drawer with README.md content!
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { type: 'open_file', path: '/Users/dev/project-a/README.md', sessionId: 'sess-1' },
+        });
+      });
+      await guestFrame.waitForFunction(() => {
+        const drawer = document.getElementById('term-preview-drawer');
+        const fname = document.getElementById('term-preview-filename');
+        const content = document.getElementById('term-preview-content');
+        return Boolean(
+          drawer?.dataset.open === 'true'
+          && fname?.textContent === 'README.md'
+          && (content?.textContent || '').includes('Preview OK!'),
+        );
+      });
+
+      // 4. open_url event -> posts open-external-url to parent host
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { type: 'open_url', url: 'https://modelcat.example.com/docs' },
+        });
+      });
+      await page.waitForFunction(() =>
+        ((window as ParentWrapperWindow).__parentMessages ?? []).some(
+          (m) => m.type === 'open-external-url' && m.url === 'https://modelcat.example.com/docs',
+        ),
+      );
+
+      // 5. Toolbar actions (clear, zoom_in, find) forward native-terminal-action
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__parentMessages!.length = 0;
+      });
+      await guestFrame.click('.term-slot[data-slot-index="1"] button[data-slot-action="clear"]');
+      await guestFrame.evaluate(() => {
+        const w = window as GuestHarnessWindow;
+        w.modelcatTerminal!.handleShortcutAction!('zoom_in');
+        w.modelcatTerminal!.handleShortcutAction!('find');
+      });
+      const actionsForwarded = await page.evaluate(() =>
+        ((window as ParentWrapperWindow).__parentMessages ?? [])
+          .filter((m) => m.type === 'native-terminal-action')
+          .map((m) => String((m.payload as Record<string, unknown> | undefined)?.action || '')),
+      );
+      assert.deepEqual(actionsForwarded, ['clear', 'zoom_in', 'find']);
+
+      // 5b. paste_image event with base64 PNG uploads to /api/terminal/clipboard-image & forwards input path to native host!
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__parentMessages!.length = 0;
+        const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==';
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { type: 'paste_image', base64: tinyPngBase64, mime: 'image/png', fileName: 'shot.png' },
+        });
+      });
+      await page.waitForFunction(() =>
+        ((window as ParentWrapperWindow).__parentMessages ?? []).some(
+          (m) =>
+            m.type === 'native-terminal-action'
+            && (m.payload as Record<string, unknown> | undefined)?.action === 'input'
+            && String((m.payload as Record<string, unknown> | undefined)?.data || '').includes('/tmp/clipboard-images/pasted-native.png'),
+        ),
+      );
+
+      // 6. shortcut close_tab closes focused session (sess-2) & collapses split cleanly
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { type: 'shortcut', action: 'close_tab' },
+        });
+      });
+      await guestFrame.waitForFunction(() => {
+        const w = window as GuestHarnessWindow;
+        return (w.__testSessions?.length ?? 0) === 1 && w.__testSessions?.[0]?.id === 'sess-1';
+      });
+
+      // 7. shortcut tab_number switches workspace tab when 2 workspaces exist
+      await guestFrame.evaluate(async () => {
+        const w = window as GuestHarnessWindow;
+        const s3 = {
+          id: 'sess-3',
+          title: 'Shell 3',
+          tool_kind: 'shell',
+          cwd: '/tmp/ws3',
+          status: 'running',
+          agent_state: 'idle',
+          proxy_enabled: false,
+        };
+        w.__testSessions!.push(s3);
+        w.modelcatTerminal!.attachSession(s3);
+      });
+      await guestFrame.waitForFunction(() => document.querySelectorAll('.term-tab').length === 2);
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { type: 'shortcut', action: 'tab_number', tabIndex: 1 },
+        });
+      });
+      await guestFrame.waitForFunction(() => {
+        const firstTab = document.querySelectorAll<HTMLElement>('.term-tab')[0];
+        return firstTab?.dataset.active === 'true';
+      });
+
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('desktop host translates slot coordinates, resolves local/SSH tokens, blocks host overlays, forwards events, and syncs Settings toggle', async (t) => {
+    if (!browser) {
+      t.skip(resolved.skipReason || 'Playwright unavailable');
+      return;
+    }
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+
+    const localOrigin = `http://127.0.0.1:${guestPort}`;
+    const sshOrigin = `http://127.0.0.1:${sshPort}`;
+
+    try {
+      await page.addInitScript(
+        (cfg: { localOrigin: string; localPort: number; sshOrigin: string; sshPort: number }) => {
+          if (window.self !== window.top) return;
+          const mock: DesktopNativeMockState = {
+            supported: true,
+            syncCalls: [],
+            focusCalls: [],
+            actionCalls: [],
+            detachAllCalls: 0,
+            tauriListeners: {},
+            sshConnected: false,
+            sshOrigin: cfg.sshOrigin,
+            sshToken: 'ssh-secret-token',
+          };
+          (window as unknown as Record<string, unknown>).__DESKTOP_NATIVE_MOCK__ = mock;
+          (window as unknown as Record<string, unknown>).__TAURI__ = {
+            event: {
+              listen: async (name: string, handler: (ev: { payload: unknown }) => void) => {
+                if (!mock.tauriListeners[name]) mock.tauriListeners[name] = [];
+                mock.tauriListeners[name].push(handler);
+                return () => {};
+              },
+            },
+            core: {
+              invoke: async (cmd: string, args?: Record<string, unknown>) => {
+                switch (cmd) {
+                  case 'host_native_terminal_supported':
+                    return mock.supported;
+                  case 'host_native_terminal_sync_layout':
+                    if (args?.payload) mock.syncCalls.push(args.payload as NativeSyncPayload);
+                    return null;
+                  case 'host_native_terminal_focus':
+                    mock.focusCalls.push(String(args?.slotId ?? ''));
+                    return null;
+                  case 'host_native_terminal_action':
+                    if (args?.payload) mock.actionCalls.push(args.payload as Record<string, unknown>);
+                    return null;
+                  case 'host_native_terminal_detach_all':
+                    mock.detachAllCalls += 1;
+                    return null;
+                  case 'desktop_appearance':
+                    return 'light';
+                  case 'desktop_menu_bar':
+                    return { enabled: true, supported: true };
+                  case 'desktop_update_menu_bar_status':
+                    return null;
+                  case 'host_target_get':
+                  case 'host_start_local':
+                    return {
+                      mode: 'local_host',
+                      active_url: cfg.localOrigin,
+                      token: 'local-secret-token',
+                      bind: `127.0.0.1:${cfg.localPort}`,
+                      healthy: true,
+                    };
+                  case 'ssh_hosts_list':
+                    return {
+                      hosts: [
+                        {
+                          id: 'ssh-1',
+                          name: 'Mac mini',
+                          ssh_target: 'macmini',
+                          has_saved_token: true,
+                          connected: mock.sshConnected,
+                          local_port: mock.sshConnected ? cfg.sshPort : null,
+                          active_origin: mock.sshConnected ? cfg.sshOrigin : null,
+                        },
+                      ],
+                      active_host_id: mock.sshConnected ? 'ssh-1' : null,
+                      active_origin: mock.sshConnected ? cfg.sshOrigin : null,
+                      connected: mock.sshConnected,
+                      error: null,
+                      ssh_aliases: ['macmini'],
+                    };
+                  case 'ssh_host_connect':
+                    mock.sshConnected = true;
+                    return {
+                      host_id: 'ssh-1',
+                      name: 'Mac mini',
+                      ssh_target: 'macmini',
+                      origin: cfg.sshOrigin,
+                      token: mock.sshToken,
+                      remote_port: 19701,
+                      local_port: cfg.sshPort,
+                    };
+                  case 'ssh_host_disconnect':
+                    mock.sshConnected = false;
+                    return { hosts: [], active_host_id: null, active_origin: null, connected: false, ssh_aliases: [] };
+                  case 'host_update_check':
+                    return { current_version: '0.3.0', latest_version: '0.3.0', update_available: false, can_apply: false, platform_supported: true };
+                  case 'host_cat_relay_config_get':
+                    return { has_api_key: false, ready: false, bound: false };
+                  case 'host_cat_account_summary':
+                    return { configured: false, bound: false };
+                  case 'host_cat_relay_profile':
+                    return { ok: false, error_code: 'not_configured', singbox_ready: false };
+                  case 'host_terminal_proxy_status':
+                    return { proxy_url: null, starting: false };
+                  case 'host_workspace_config_get':
+                    return { proxy_mode: 'auto', concurrency: 2, connections: [] };
+                  case 'host_cat_relay_regions':
+                    return { ok: false, configured: false, regions: [] };
+                  default:
+                    return null;
+                }
+              },
+            },
+          };
+        },
+        { localOrigin, localPort: guestPort, sshOrigin, sshPort },
+      );
+
+      await page.goto(`http://127.0.0.1:${port}/vm.html?page=terminal`, { waitUntil: 'load' });
+      await page.waitForFunction(() => document.body.hasAttribute('data-guest-visible'));
+      // Wait for docking animation to settle so overlayBlocked can become false.
+      await page.waitForFunction(() => Boolean(document.getElementById('docking-overlay')?.hidden), undefined, {
+        timeout: 6000,
+        polling: 25,
+      });
+
+      const localFrame = page.frames().find((f) => f.url().startsWith(localOrigin));
+      assert.ok(localFrame, 'expected local guest iframe');
+
+      // Verify host sent native-terminal-capability { supported: true, renderer: 'native' } to guest
+      const guestReceivedCap = await localFrame.evaluate(() => {
+        const msgs = (window as unknown as { __receivedHostMessages: Array<Record<string, unknown>> }).__receivedHostMessages;
+        return msgs.find((m) => m.type === 'native-terminal-capability') ?? null;
+      });
+      assert.deepEqual(guestReceivedCap, {
+        type: 'native-terminal-capability',
+        supported: true,
+        renderer: 'native',
+      });
+
+      // Guest sends iframe-local slot rect (10, 20, 500, 400) -> host must translate by guest.getBoundingClientRect()
+      const guestOffset = await page.evaluate(() => {
+        const r = document.getElementById('workspace-frame')!.getBoundingClientRect();
+        return { left: r.left, top: r.top };
+      });
+      assert.ok(guestOffset.left > 100, `expected sidebar offset on guest iframe, got left=${guestOffset.left}`);
+
+      await localFrame.evaluate(() => {
+        window.parent.postMessage(
+          {
+            type: 'native-terminal-sync',
+            payload: {
+              enabled: true,
+              overlayBlocked: false,
+              theme: 'light',
+              fontSize: 14,
+              slots: [{ slotId: 'slot-0', sessionId: 'sess-local', x: 10, y: 20, width: 500, height: 400, focused: true }],
+            },
+          },
+          '*',
+        );
+      });
+
+      await page.waitForFunction(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        return m.syncCalls.some((c) => c.slots.length === 1 && !c.overlayBlocked);
+      });
+
+      const localSync = await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        return m.syncCalls[m.syncCalls.length - 1];
+      });
+      assert.equal(localSync.controlBaseUrl, localOrigin);
+      assert.equal(localSync.controlToken, 'local-secret-token');
+      assert.equal(localSync.overlayBlocked, false);
+      assert.ok(Math.abs(localSync.slots[0].x - (10 + guestOffset.left)) < 1);
+      assert.ok(Math.abs(localSync.slots[0].y - (20 + guestOffset.top)) < 1);
+
+      // Opening SSH dropdown menu immediately triggers overlayBlocked=true; closing restores false!
+      await page.click('#sidebar-host-switcher');
+      const blockedBySshMenu = await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        return m.syncCalls[m.syncCalls.length - 1]?.overlayBlocked;
+      });
+      assert.equal(blockedBySshMenu, true, 'opening host SSH switcher menu must immediately block native overlay');
+
+      // Forward native-terminal-event from Tauri event bus -> guest receives it!
+      await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        for (const fn of m.tauriListeners['native-terminal-event'] ?? []) {
+          fn({ payload: { type: 'open_url', url: 'https://tauri.example.com' } });
+        }
+      });
+      await localFrame.waitForFunction(() => {
+        const msgs = (window as unknown as { __receivedHostMessages: Array<Record<string, unknown>> }).__receivedHostMessages;
+        return msgs.some((m) => m.type === 'native-terminal-event');
+      });
+
+      // Switch to SSH Remote host -> detaches old local native terminals & resolves SSH controlBaseUrl + controlToken!
+      await page.click('#sidebar-host-menu button[data-ssh-host-id="ssh-1"]');
+      await page.waitForFunction((expectedOrigin: string) => {
+        const frame = document.getElementById('workspace-frame') as HTMLIFrameElement | null;
+        return Boolean(frame?.src.startsWith(expectedOrigin) && document.getElementById('docking-overlay')?.hidden);
+      }, sshOrigin, { timeout: 6000, polling: 25 });
+
+      const sshFrame = page.frames().find((f) => f.url().startsWith(sshOrigin));
+      assert.ok(sshFrame, 'expected SSH guest iframe');
+      await sshFrame.evaluate(() => {
+        window.parent.postMessage(
+          {
+            type: 'native-terminal-sync',
+            payload: {
+              enabled: true,
+              overlayBlocked: false,
+              theme: 'dark',
+              fontSize: 13,
+              slots: [{ slotId: 'slot-0', sessionId: 'sess-ssh', x: 0, y: 0, width: 600, height: 420, focused: true }],
+            },
+          },
+          '*',
+        );
+      });
+      await page.waitForFunction((expectedOrigin: string) => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        return m.syncCalls.some((c) => c.controlBaseUrl === expectedOrigin && c.controlToken === 'ssh-secret-token');
+      }, sshOrigin);
+
+      // Navigate to Desktop Settings -> 通用: immediately blocks native overlay & renders 终端渲染引擎 switcher!
+      await page.evaluate(() => {
+        (window as unknown as { modelcatOpenPage?: (dest: string) => void }).modelcatOpenPage?.('settings');
+      });
+      await page.click('#settings-tab-general');
+
+      const settingsRowState = await page.evaluate(() => {
+        const row = document.getElementById('native-terminal-renderer-row')!;
+        const title = document.getElementById('native-terminal-renderer-title')!;
+        const nativeRadio = document.querySelector<HTMLInputElement>('#native-terminal-renderer input[value="native"]')!;
+        const webRadio = document.querySelector<HTMLInputElement>('#native-terminal-renderer input[value="web"]')!;
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        return {
+          rowHidden: row.hidden,
+          titleText: (title.textContent || '').trim(),
+          nativeChecked: nativeRadio.checked,
+          webChecked: webRadio.checked,
+          detachCallsBefore: m.detachAllCalls,
+          latestBlocked: m.syncCalls[m.syncCalls.length - 1]?.overlayBlocked,
+        };
+      });
+      assert.equal(settingsRowState.rowHidden, false);
+      assert.equal(settingsRowState.titleText, '终端渲染引擎');
+      assert.equal(settingsRowState.nativeChecked, true);
+      assert.equal(settingsRowState.latestBlocked, true, 'navigating to Settings must block native overlay');
+
+      // Toggle to web in Desktop Settings -> detaches native terminals & notifies guest!
+      await page.click('#native-terminal-renderer input[value="web"]');
+      const afterSettingsToggle = await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        return {
+          detachCalls: m.detachAllCalls,
+          stored: localStorage.getItem('modelcat_terminal_renderer_v1'),
+        };
+      });
+      assert.ok(afterSettingsToggle.detachCalls > settingsRowState.detachCallsBefore);
+      assert.equal(afterSettingsToggle.stored, 'web');
+
+      const guestSawRendererChange = await sshFrame.evaluate(() => {
+        const msgs = (window as unknown as { __receivedHostMessages: Array<Record<string, unknown>> }).__receivedHostMessages;
+        return msgs.some((m) => m.type === 'native-terminal-renderer' && m.renderer === 'web');
+      });
+      assert.equal(guestSawRendererChange, true);
+
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    } finally {
+      await context.close();
+    }
+  });
+});

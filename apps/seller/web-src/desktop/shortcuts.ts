@@ -29,6 +29,7 @@ import { byId, guest, invoke, isHostEditableElement } from './dom';
 import { desktopState, usesGuest } from './state';
 import { focusGuestFrame, sendToGuest } from './guest-bridge';
 import { getCurrentPage, openPage } from './navigation';
+import { isHostNativeTerminalActive } from './native-terminal';
 import { closeSshHostMenu } from './ssh-hosts';
 
 export const shortcutsState: {
@@ -581,6 +582,22 @@ export function initShortcuts(): void {
             event.preventDefault();
             event.stopPropagation();
             if (!event.repeat) dispatchHostTerminalShortcut('focus_pane_dir', undefined, paneDir);
+            return;
+        }
+
+        if (
+            isMacHost
+            && isHostNativeTerminalActive()
+            && getCurrentPage() === 'terminal'
+            && event.metaKey
+            && !event.ctrlKey
+            && !event.altKey
+            && !event.shiftKey
+            && (event.code === 'KeyF' || event.key.toLowerCase() === 'f')
+        ) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!event.repeat) dispatchHostTerminalShortcut('find');
             return;
         }
 

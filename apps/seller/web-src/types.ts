@@ -406,6 +406,11 @@ export interface ModelcatTerminal {
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
   isVisible?(): boolean;
+  isNativeRendererActive?(): boolean;
+  setNativeTerminalCapability?(supported: boolean, rendererPref?: 'native' | 'web'): void;
+  setNativeRendererPreference?(pref: 'native' | 'web', opts?: { notifyHost?: boolean }): void;
+  handleNativeTerminalEvent?(event: unknown): void;
+  syncNativeLayout?(opts?: { immediate?: boolean; force?: boolean }): void;
   onShow(): void;
   onHide(): void;
 }

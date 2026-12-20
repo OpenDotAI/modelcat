@@ -241,6 +241,15 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
         const sid = state.slotSessionIds[node.index];
         if (!sid) return;
         actions.focusSlot(node.index, true);
+        if (actions.isNativeRendererActive()) {
+            actions.sendNativeTerminalAction({
+                slotId: `slot-${node.index}`,
+                sessionId: sid,
+                action: 'clear',
+            });
+            actions.focusNativeSlot(node.index);
+            return;
+        }
         const tab = state.tabs.get(sid);
         tab?.term?.clear();
         actions.focusTerminalEntry(tab);
@@ -702,9 +711,14 @@ export function focusSlot(ctx: TerminalContext, slotIdx: number, focusTerm = tru
     actions.dismissAttentionToastIfDisplayed();
     const focusedCwd = state.activeSessionId ? (state.tabs.get(state.activeSessionId)?.session.cwd ?? null) : null;
     state.previewController?.onFocusedSessionChanged(state.activeSessionId, focusedCwd);
+    actions.scheduleNativeLayoutSync();
 
     if (focusTerm && state.activeSessionId && state.isPageVisible) {
-        actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
+        if (actions.isNativeRendererActive()) {
+            actions.focusNativeSlot(slotIdx);
+        } else {
+            actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
+        }
     }
 }
 

@@ -29,6 +29,7 @@ import { catAccountState, renderSidebarCatPill } from './cat-account';
 import { clearHostRemoteConnectPoll, closeHostBindingPanel, disarmHostNodeUnbind } from './remote-access';
 import { syncHostWorkspaceConfigPanel } from './workspace-config';
 import { renderSshHostUi } from './ssh-hosts';
+import { syncHostNativeTerminalOverlayState } from './native-terminal';
 import { loadHostUpdateStatus } from './updater';
 import type { HostTargetView, NavigationOrigin, OpenPageOptions, OpenSettingsTabOptions, SettingsTab } from './types';
 
@@ -282,6 +283,7 @@ export async function openPage(
     if (destination === 'settings' || destination === 'egress' || destination === 'remote') cancelDocking();
     if (desktopState.guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: 'workspace-hidden' });
     page = destination;
+    syncHostNativeTerminalOverlayState(page !== 'terminal');
     if (previous !== page || usesGuest(page)) {
         resetDesktopViewportScroll();
     }

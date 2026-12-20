@@ -522,6 +522,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         }
         state.jumpTriggerEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
         state.jumpPaletteOpen = true;
+        actions.scheduleNativeLayoutSync({ immediate: true });
         state.jumpFilter = 'all';
         state.jumpActiveIndex = 0;
         if (dom.jumpInputEl) {
@@ -547,6 +548,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         if (dom.jumpPaletteEl) dom.jumpPaletteEl.hidden = true;
         dom.jumpBtn?.setAttribute('aria-expanded', 'false');
         dom.jumpInputEl?.removeAttribute('aria-activedescendant');
+        actions.scheduleNativeLayoutSync({ immediate: true });
 
         const returnTo = state.jumpTriggerEl;
         state.jumpTriggerEl = null;

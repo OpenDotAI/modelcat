@@ -112,6 +112,7 @@ export function registerGrid(ctx: TerminalContext): void {
         if (dimsChanged) {
             rebuildGridSplitters(ctx, def.cols, def.rows);
         }
+        actions.observeNativeSlotBodies();
     }
 
     function reconcileStageLayout(): void {
@@ -168,6 +169,7 @@ export function registerGrid(ctx: TerminalContext): void {
                     singleNode.emptyEl.hidden = false;
                 }
             }
+            actions.scheduleNativeLayoutSync();
             return;
         }
 
@@ -219,6 +221,7 @@ export function registerGrid(ctx: TerminalContext): void {
         }
 
         boundRenderSlotHeaders();
+        actions.scheduleNativeLayoutSync();
     }
 
     function syncActiveFromFocusedSlot(): void {

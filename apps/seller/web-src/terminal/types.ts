@@ -85,6 +85,43 @@ export interface TerminalSessionsListResponse {
     sessions?: TerminalSession[];
 }
 
+export type TerminalRendererPreference = 'native' | 'web';
+
+export interface NativeTerminalSlotRect {
+    slotId: string;
+    sessionId: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    focused: boolean;
+}
+
+export interface NativeTerminalSyncPayload {
+    enabled: boolean;
+    overlayBlocked: boolean;
+    theme: 'dark' | 'light';
+    fontSize: number;
+    slots: NativeTerminalSlotRect[];
+}
+
+export type NativeTerminalActionKind =
+    | 'clear'
+    | 'zoom_in'
+    | 'zoom_out'
+    | 'zoom_reset'
+    | 'find'
+    | 'scroll_to_bottom'
+    | 'input';
+
+export interface NativeTerminalActionPayload {
+    slotId?: string;
+    sessionId?: string;
+    action: NativeTerminalActionKind;
+    fontSize?: number;
+    data?: string;
+}
+
 export interface TerminalWsOutgoingMessage {
     type: 'input' | 'resize';
     data?: string;
@@ -423,6 +460,9 @@ export interface TerminalState {
     draggingSlotIndex: number | null;
     layoutResetBtn: HTMLButtonElement | null;
     layoutOptionButtons: Map<LayoutPresetId, HTMLButtonElement>;
+    rendererMenuSepEl: HTMLDivElement | null;
+    rendererMenuHeadingEl: HTMLDivElement | null;
+    rendererOptionButtons: Map<TerminalRendererPreference, HTMLButtonElement>;
     previewController: TerminalPreviewController | null;
     quickLaunchOpen: boolean;
     quickLaunchTargetSlotIndex: number | null;
@@ -609,6 +649,22 @@ export interface TerminalActions {
     isWindowVisible: () => boolean;
     syncPolling: () => void;
     handleVisibilityChange: () => void;
+
+    // Native Metal terminal bridge
+    isNativeTerminalSupported: () => boolean;
+    getNativeRendererPreference: () => TerminalRendererPreference;
+    isNativeRendererActive: () => boolean;
+    getFocusedNativeSlotId: () => string | null;
+    isNativeOverlayBlocked: () => boolean;
+    setNativeTerminalCapability: (supported: boolean, incomingPref?: TerminalRendererPreference) => void;
+    setNativeRendererPreference: (rawPref: unknown, opts?: { notifyHost?: boolean }) => void;
+    reconcileNativeRendererMode: () => void;
+    observeNativeSlotBodies: () => void;
+    scheduleNativeLayoutSync: (opts?: { immediate?: boolean; force?: boolean }) => void;
+    focusNativeSlot: (slotIdx: number) => void;
+    sendNativeTerminalAction: (payload: NativeTerminalActionPayload) => boolean;
+    detachNativeTerminals: () => void;
+    handleNativeTerminalEvent: (rawEvent: unknown) => void;
 }
 
 export interface TerminalContext {

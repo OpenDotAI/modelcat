@@ -137,7 +137,8 @@ export function registerWsController(ctx: TerminalContext): void {
             tab &&
             !tab.disposed &&
             !state.remoteMode &&
-            tab.session.status === 'running'
+            tab.session.status === 'running' &&
+            !actions.isNativeRendererActive()
         );
     }
 

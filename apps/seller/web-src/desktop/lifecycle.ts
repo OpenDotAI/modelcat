@@ -24,6 +24,7 @@ import {
 } from './navigation';
 import { syncHostCatRelayPanel } from './cat-relay';
 import { syncMenuBarStatus } from './menu-bar';
+import { detachAllNativeTerminals } from './native-terminal';
 import { syncHostWorkspaceConfigPanel } from './workspace-config';
 import type { HostTargetView, SshHostsListResponse, VmLimitKey, VmLimits, VmResourcesResponse } from './types';
 
@@ -674,6 +675,7 @@ export async function restore(): Promise<void> {
 }
 
 export function showWorkspaceStopping(): void {
+    detachAllNativeTerminals();
     cancelDocking(true);
     clearReturnPath();
     desktopState.workspaceArrival?.finishEarly();

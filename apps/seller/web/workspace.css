@@ -8850,6 +8850,10 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     overflow: visible;
 }
 
+.term-stage[data-native-renderer="true"] .term-pane .xterm {
+    display: none !important;
+}
+
 .term-pane .xterm {
     height: 100%;
     width: 100%;
@@ -9077,6 +9081,20 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     height: 1px;
     margin: 3px 4px;
     background: var(--divider);
+}
+
+.term-layout-menu-sep[hidden],
+.term-layout-menu-heading[hidden],
+.workspace-main .terminal-workspace .term-layout-option[hidden] {
+    display: none !important;
+}
+
+.term-layout-menu-heading {
+    padding: 4px 8px 2px;
+    font-size: 11px;
+    font-weight: 560;
+    color: var(--ink-tertiary);
+    user-select: none;
 }
 
 .workspace-main .terminal-workspace .term-layout-reset {

@@ -142,6 +142,7 @@ export function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNod
             }
             if (changed) {
                 applyGridTrackTemplates(ctx);
+                actions.scheduleNativeLayoutSync();
                 for (const sid of actions.displayedSessionIds()) {
                     const tab = state.tabs.get(sid);
                     if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
@@ -173,6 +174,7 @@ export function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNod
             actions.persistLayout();
             actions.renderLayoutMenuState();
             actions.applyPostGeometryPinAndFit(true, false);
+            actions.scheduleNativeLayoutSync({ immediate: true });
         };
 
         window.addEventListener('pointermove', onPointerMove);

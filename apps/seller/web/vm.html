@@ -467,6 +467,16 @@
                 <input id="keep-in-menu-bar" type="checkbox" switch role="switch" aria-describedby="keep-in-menu-bar-hint" checked disabled>
             </div>
             <p id="menu-bar-error" role="alert" hidden></p>
+            <div id="native-terminal-renderer-row" class="settings-row" hidden>
+                <div class="settings-row-meta">
+                    <span class="settings-row-label" id="native-terminal-renderer-title">终端渲染引擎</span>
+                    <small class="field-hint">原生高性能渲染提供更流畅的滚动与响应；切换模式实时生效，不中断运行中的终端会话。</small>
+                </div>
+                <fieldset class="segments" id="native-terminal-renderer" aria-labelledby="native-terminal-renderer-title" disabled>
+                    <label><input type="radio" name="native-terminal-renderer" value="native" checked><span>原生高性能（推荐）</span></label>
+                    <label><input type="radio" name="native-terminal-renderer" value="web"><span>网页兼容模式</span></label>
+                </fieldset>
+            </div>
         </section>
 
         <!-- Card 2: 运行位置 -->

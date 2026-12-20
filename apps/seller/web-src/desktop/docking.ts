@@ -1,4 +1,5 @@
 import { dockingOverlay, params } from './dom';
+import { syncHostNativeTerminalOverlayState } from './native-terminal';
 import { desktopState } from './state';
 import type { DockingScope, DockingState } from './types';
 
@@ -18,6 +19,10 @@ let dockingSettleTimer = 0;
 
 export function getDockingState(): DockingState {
     return dockingState;
+}
+
+export function isDockingAnimating(): boolean {
+    return dockingState !== 'idle';
 }
 
 export function getDockingStep(): number {
@@ -69,6 +74,7 @@ export function beginDocking(scope: DockingScope = 'stage', firstLabel?: string)
     dockingOverlay.hidden = false;
     dockingOverlay.dataset.dockingScope = scope;
     dockingOverlay.dataset.docking = 'active';
+    syncHostNativeTerminalOverlayState(true);
     setDockingStep(0, initial);
     dockingStep1Timer = setTimeout(() => {
         if (dockingState === 'active' && dockingStep < 1) {
@@ -85,6 +91,7 @@ export function cancelDocking(immediate = false): void {
     dockingOverlay.dataset.docking = 'idle';
     dockingOverlay.hidden = true;
     if (immediate) dockingOverlay.dataset.dockingScope = 'stage';
+    syncHostNativeTerminalOverlayState();
 }
 
 export function settleDocking(): void {
@@ -97,12 +104,14 @@ export function settleDocking(): void {
     }
     dockingState = 'settling';
     dockingOverlay.dataset.docking = 'settling';
+    syncHostNativeTerminalOverlayState(true);
     dockingSettleTimer = setTimeout(() => {
         dockingState = 'idle';
         if (dockingOverlay) {
             dockingOverlay.dataset.docking = 'idle';
             dockingOverlay.hidden = true;
         }
+        syncHostNativeTerminalOverlayState();
     }, DOCKING_SETTLE_MS);
 }
 

@@ -797,6 +797,10 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     overflow: visible;
 }
 
+.term-stage[data-native-renderer="true"] .term-pane .xterm {
+    display: none !important;
+}
+
 .term-pane .xterm {
     height: 100%;
     width: 100%;

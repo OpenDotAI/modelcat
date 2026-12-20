@@ -493,6 +493,14 @@ export function registerGeometry(ctx: TerminalContext): void {
         const targetId = getFocusedSessionIdForPreview();
         const tab = targetId ? state.tabs.get(targetId) : null;
         if (!tab || tab.disposed) return;
+        if (actions.isNativeRendererActive()) {
+            actions.sendNativeTerminalAction({
+                slotId: actions.getFocusedNativeSlotId() ?? undefined,
+                sessionId: tab.id,
+                action: 'scroll_to_bottom',
+            });
+            return;
+        }
         tab.term?.scrollToBottom();
     }
 
@@ -651,6 +659,10 @@ export function registerGeometry(ctx: TerminalContext): void {
 
     function applyPostGeometryPinAndFit(forceResize: boolean, forceFocusedBottom = false): void {
         if (!state.isPageVisible) return;
+        if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync({ immediate: true });
+            return;
+        }
         const focusedId = getFocusedSessionIdForPreview();
         const now = performance.now();
         const restoreScrollList: Array<{ tab: TabEntry; scrollTop: number }> = [];
@@ -702,6 +714,10 @@ export function registerGeometry(ctx: TerminalContext): void {
     }
 
     function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
+        if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync();
+            return;
+        }
         if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
         if (!state.isPageVisible || !isTabDisplayed(tab.id)) return;
         if (isGeometrySuspended()) return;
@@ -815,6 +831,10 @@ export function registerGeometry(ctx: TerminalContext): void {
     }
 
     function fitVisibleTabs(forceResize = false, sendResize = true): void {
+        if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync();
+            return;
+        }
         if (!state.isPageVisible || isGeometrySuspended()) return;
         for (const sid of displayedSessionIds()) {
             const tab = state.tabs.get(sid);
@@ -823,6 +843,10 @@ export function registerGeometry(ctx: TerminalContext): void {
     }
 
     function scheduleFitVisible(): void {
+        if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync();
+            return;
+        }
         if (isGeometrySuspended()) return;
         window.clearTimeout(state.resizeDebounceTimer);
         state.resizeDebounceTimer = window.setTimeout(() => {

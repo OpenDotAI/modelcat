@@ -67,6 +67,15 @@ import {
     switchToLocalHost,
 } from './ssh-hosts';
 import { updateMenuBarTerminalCounts } from './menu-bar';
+import {
+    detachAllNativeTerminals,
+    handleGuestNativeTerminalAction,
+    handleGuestNativeTerminalFocus,
+    handleGuestNativeTerminalSync,
+    sendNativeTerminalCapabilityToGuest,
+    setHostTerminalRendererPref,
+    syncHostNativeTerminalOverlayState,
+} from './native-terminal';
 import type { GuestMessage, HostCatRelayConfig, RuntimeHealth, WorkspaceArrivalTarget } from './types';
 
 const LOCAL_GUEST_LOAD_TIMEOUT_MS = 10_000;
@@ -250,6 +259,7 @@ export function applyHostVisibilityChange(): void {
     if (desktopState.guestReady) {
         sendToGuest({ type: 'visibility', hidden: !effectiveVisible, blurred: effectiveBlurred });
     }
+    syncHostNativeTerminalOverlayState(!effectiveVisible);
     if (!effectiveVisible) {
         skipWorkspaceArrival();
         stopHostEgressPoll();
@@ -328,6 +338,7 @@ export function animateWorkspaceArrival(target: WorkspaceArrivalTarget): boolean
         desktopState.workspaceArrival = undefined;
         move.cancel();
         movingCore.remove();
+        syncHostNativeTerminalOverlayState();
     };
     const finishEarly = (): void => {
         complete();
@@ -335,6 +346,7 @@ export function animateWorkspaceArrival(target: WorkspaceArrivalTarget): boolean
     };
     window.addEventListener('resize', finishEarly);
     desktopState.workspaceArrival = { cleanup, finishEarly };
+    syncHostNativeTerminalOverlayState(true);
     move.finished.then(() => complete(getCurrentPage() === 'overview'), () => {});
     return true;
 }
@@ -425,6 +437,7 @@ export function initGuestBridge(): void {
             sendEgressProfileToGuest();
             sendShortcutsToGuest();
             sendTerminalEgressDefaultToGuest();
+            sendNativeTerminalCapabilityToGuest();
             sendToGuest({
                 type: 'visibility',
                 hidden: !isHostVisible(),
@@ -493,6 +506,18 @@ export function initGuestBridge(): void {
             if (!handled) {
                 invokeHideMainWindow();
             }
+        } else if (desktopState.guestReady && message?.type === 'native-terminal-sync') {
+            handleGuestNativeTerminalSync(message.payload ?? message);
+        } else if (desktopState.guestReady && message?.type === 'native-terminal-focus') {
+            if (typeof message.slotId === 'string') {
+                handleGuestNativeTerminalFocus(message.slotId);
+            }
+        } else if (desktopState.guestReady && message?.type === 'native-terminal-action') {
+            handleGuestNativeTerminalAction(message.payload ?? message);
+        } else if (desktopState.guestReady && message?.type === 'native-terminal-detach-all') {
+            detachAllNativeTerminals();
+        } else if (desktopState.guestReady && message?.type === 'native-terminal-renderer-pref') {
+            setHostTerminalRendererPref(message.renderer, { notifyGuest: false });
         } else if (desktopState.guestReady && message?.type === 'terminal-font-size') {
             shortcutsState.terminalFontSize = clampTerminalFontSize(message.fontSize);
             saveTerminalFontSize(shortcutsState.terminalFontSize);
@@ -552,6 +577,7 @@ export function initGuestBridge(): void {
             desktopState.workspaceArrival?.cleanup();
         } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'page-ready' && message.page === getCurrentPage()) {
             render();
+            syncHostNativeTerminalOverlayState();
             const flushedShortcut = flushPendingGuestShortcut(getCurrentPage());
             if (message.focus) {
                 const targetPage = getCurrentPage();
@@ -581,6 +607,7 @@ export function initGuestBridge(): void {
                 setCurrentPage(destination.id);
                 savePage();
                 renderNavigation();
+                syncHostNativeTerminalOverlayState(destination.id !== 'terminal');
             }
         } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'navigate-settings') {
             const section = typeof message.section === 'string' && message.section ? message.section : 'cat-relay';

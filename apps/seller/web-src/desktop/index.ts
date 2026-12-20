@@ -1,5 +1,10 @@
 import { initAppearance, updateAppearance } from './appearance';
 import { initMenuBar, updateMenuBar } from './menu-bar';
+import {
+    forwardNativeTerminalEventToGuest,
+    initNativeTerminalHost,
+    probeNativeTerminalSupport,
+} from './native-terminal';
 import { initCatAccount, resetCatAccountCache } from './cat-account';
 import { initCatSidebarPill } from './cat-sidebar-pill';
 import { initCatRelay, resetCatRelayCache } from './cat-relay';
@@ -48,6 +53,7 @@ export function initDesktop(): void {
     initGuestBridge();
     initAppearance();
     initMenuBar();
+    initNativeTerminalHost();
     initLifecycle();
     initCatRelay();
     initEgress();
@@ -63,11 +69,15 @@ export function initDesktop(): void {
     if (tauriApi?.core?.invoke) {
         void updateAppearance();
         void updateMenuBar();
+        void probeNativeTerminalSupport();
         void refreshSshHosts();
         const tauriEvent = tauriApi.event;
         const listeners = tauriEvent
             ? Promise.all([
                   tauriEvent.listen('tauri://blur', skipWorkspaceArrival),
+                  tauriEvent.listen<unknown>('native-terminal-event', event => {
+                      forwardNativeTerminalEventToGuest(event.payload);
+                  }),
                   tauriEvent.listen<boolean | { visible?: boolean; focused?: boolean }>(
                       'desktop-window-visibility',
                       event => {
