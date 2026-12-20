@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use portable_pty::{ChildKiller, MasterPty, PtySize};
 use tokio::sync::broadcast;
 
+use super::artifacts::SessionArtifactRecord;
 use super::manager::{clamp_cols, clamp_rows};
 use super::state_detect::{
     classify_screen_diff, diff_changed_screen_lines, extract_meaningful_preview_line,
@@ -329,6 +330,16 @@ impl TerminalSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .serialize_ansi_snapshot()
+    }
+
+    /// Extract deduplicated session file artifacts (most-recent-first) from the server-side
+    /// VT grid (scrollback + visible rows), including OSC 8 `file://` links and soft-wrapped
+    /// plain-text file paths.
+    pub fn list_artifacts(&self) -> Vec<SessionArtifactRecord> {
+        self.vt_screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extract_artifacts()
     }
 
     /// Atomically snapshot VT screen + scrollback (with active modes) and subscribe to live

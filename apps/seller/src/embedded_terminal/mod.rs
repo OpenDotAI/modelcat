@@ -27,6 +27,7 @@
 
 
 mod ansi;
+pub mod artifacts;
 mod manager;
 mod mode_state;
 mod proxy;
@@ -45,6 +46,10 @@ mod tests_agent_state;
 mod tests_core;
 
 pub use ansi::strip_ansi_to_plain_text;
+pub use artifacts::{
+    extract_session_artifacts_from_term, SessionArtifactRecord, DEFAULT_ARTIFACT_MAX_ITEMS,
+    DEFAULT_ARTIFACT_SCAN_LOGICAL_LINES,
+};
 pub use manager::{clamp_cols, clamp_rows, EmbeddedTerminalManager};
 #[cfg(test)]
 use mode_state::TerminalModeState;

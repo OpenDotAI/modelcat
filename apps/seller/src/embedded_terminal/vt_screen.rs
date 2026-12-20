@@ -9,6 +9,10 @@ use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 
 use super::ansi::{ChunkScanOutcome, PtyOutputTracker};
+use super::artifacts::{
+    extract_session_artifacts_from_term, SessionArtifactRecord, DEFAULT_ARTIFACT_MAX_ITEMS,
+    DEFAULT_ARTIFACT_SCAN_LOGICAL_LINES,
+};
 use super::mode_state::TerminalModeState;
 use super::state_detect::clean_screen_line_untruncated;
 use super::stream_align::{StreamBoundaryState, StreamBoundaryTracker};
@@ -468,6 +472,21 @@ impl VtScreen {
         let mut out = Vec::with_capacity(2048);
         serialize_line_range(grid, first_line, last_non_empty as i32, cols, &mut out);
         out
+    }
+
+    /// Extract deduplicated session file artifacts (most-recent-first) directly from the
+    /// live VT grid (scrollback + visible rows), joining `WRAPLINE` soft-wrapped rows and
+    /// reading both OSC 8 `file://` hyperlinks and plain-text file paths.
+    pub(crate) fn extract_artifacts(&mut self) -> Vec<SessionArtifactRecord> {
+        self.flush_expired_sync();
+        if !self.has_received_output {
+            return Vec::new();
+        }
+        extract_session_artifacts_from_term(
+            &self.term,
+            DEFAULT_ARTIFACT_SCAN_LOGICAL_LINES,
+            DEFAULT_ARTIFACT_MAX_ITEMS,
+        )
     }
 
     fn build_mode_preamble(&self, alt_screen: bool) -> Vec<u8> {

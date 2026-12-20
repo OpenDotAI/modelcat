@@ -1266,3 +1266,208 @@ fn terminal_ws_connect_mid_osc52_never_leaks_base64_tail() {
             });
     });
 }
+
+#[test]
+fn terminal_sessions_artifacts_endpoint_enforces_security_404_and_extracts_live_vt_artifacts() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("modelcat-term-artifacts-api", || {
+        let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = Arc::new(App::open().await.unwrap());
+                let r = router(Arc::clone(&app));
+
+                // 1) Spawn a narrow 80-col shell session to also exercise soft-wrapping!
+                let create_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "tool": "shell",
+                                    "cwd": project_dir.display().to_string(),
+                                    "proxy_enabled": false,
+                                    "cols": 80,
+                                    "rows": 24
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(create_resp.status(), StatusCode::CREATED);
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                let sid = created["id"].as_str().unwrap().to_owned();
+
+                // 2) Auth check (401 without bearer token)
+                let unauth = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/terminal/sessions/{sid}/artifacts"))
+                            .header("host", "127.0.0.1:19701")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+                // 3) Local boundary checks (403 on remote host, forwarded header, non-loopback peer)
+                let remote_host = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/terminal/sessions/{sid}/artifacts"))
+                            .header("host", "remote.example.com:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(remote_host.status(), StatusCode::FORBIDDEN);
+
+                let mut non_loopback_req = Request::builder()
+                    .uri(format!("/api/terminal/sessions/{sid}/artifacts"))
+                    .header("host", "127.0.0.1:19701")
+                    .header("authorization", format!("Bearer {}", app.token))
+                    .body(Body::empty())
+                    .unwrap();
+                non_loopback_req
+                    .extensions_mut()
+                    .insert(axum::extract::ConnectInfo(
+                        "192.168.1.50:54321".parse::<std::net::SocketAddr>().unwrap(),
+                    ));
+                let non_loopback = r.clone().oneshot(non_loopback_req).await.unwrap();
+                assert_eq!(non_loopback.status(), StatusCode::FORBIDDEN);
+
+                // 4) Nonexistent session ID -> 404
+                let missing = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/terminal/sessions/does-not-exist/artifacts")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+                // 5) Print real-world wrapped paths + OSC 8 file:// hyperlink with #L35-L56 via PTY!
+                let cmd = concat!(
+                    "printf '",
+                    "\\033]8;;file:///Users/bytedance/proj/classification/dal/internal/modelhttp/limit.go#L35-L56\\033\\\\",
+                    "limit.go:35-56",
+                    "\\033]8;;\\033\\\\\\n",
+                    "已有的模型实例配额限流：classification/dal/model_limiter/limiter.go、",
+                    "classification/dal/model_limiter/window.lua\\n",
+                    "trustlayer/docs/plans/2026-09-21-moderatev2-tpm-limit/spec.md ARTIFACT_READY\\n'"
+                );
+                let send_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/terminal/sessions/{sid}/input"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({ "data": cmd, "press_enter": true }).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(send_resp.status(), StatusCode::OK);
+
+                // Poll GET /api/terminal/sessions/{id}/artifacts until PTY finishes printing.
+                let mut payload = Value::Null;
+                let deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while tokio::time::Instant::now() < deadline {
+                    let resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/sessions/{sid}/artifacts"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(
+                        resp.headers().get("cache-control").unwrap(),
+                        "no-store"
+                    );
+                    let body: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let found_paths: Vec<&str> = body["artifacts"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item["path"].as_str())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if found_paths.contains(&"trustlayer/docs/plans/2026-09-21-moderatev2-tpm-limit/spec.md")
+                        && found_paths.contains(&"classification/dal/model_limiter/window.lua")
+                        && found_paths.contains(&"/Users/bytedance/proj/classification/dal/internal/modelhttp/limit.go")
+                    {
+                        payload = body;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                }
+
+                assert_eq!(payload["session_id"], sid, "payload={payload}");
+                assert_eq!(payload["cwd"], project_dir.display().to_string());
+                let items = payload["artifacts"].as_array().expect("artifacts array");
+                let spec_item = items
+                    .iter()
+                    .find(|i| i["path"] == "trustlayer/docs/plans/2026-09-21-moderatev2-tpm-limit/spec.md")
+                    .expect("spec.md artifact");
+                assert_eq!(spec_item["name"], "spec.md");
+                assert_eq!(spec_item["base_cwd"], project_dir.display().to_string());
+                assert_eq!(spec_item["source"], "output");
+                assert_eq!(spec_item["kind"], "markdown");
+
+                let osc8_item = items
+                    .iter()
+                    .find(|i| i["path"] == "/Users/bytedance/proj/classification/dal/internal/modelhttp/limit.go")
+                    .expect("osc8 limit.go artifact with #L35-L56 stripped");
+                assert_eq!(osc8_item["name"], "limit.go");
+                assert_eq!(osc8_item["kind"], "text");
+
+                app.embedded_terminals.delete_session(&sid).unwrap();
+            });
+    });
+}

@@ -140,6 +140,10 @@ pub fn router(app: Arc<AppState>) -> Router {
             get(terminal_api::terminal_sessions_scrollback),
         )
         .route(
+            "/api/terminal/sessions/:id/artifacts",
+            get(terminal_api::terminal_sessions_artifacts),
+        )
+        .route(
             "/api/terminal/sessions/:id/input",
             post(terminal_api::terminal_sessions_input),
         )

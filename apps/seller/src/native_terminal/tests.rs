@@ -7,7 +7,10 @@ use super::input::{
     encode_key_event, encode_mouse_event, encode_paste, MouseButton, MouseEventKind, KEY_ENTER,
     KEY_ESCAPE, KEY_NONE, KEY_UP, MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
-use super::links::{find_file_path_at_offset, find_url_at_offset, LinkTarget};
+use super::links::{
+    classify_osc8_uri, extract_file_paths_in_line, find_file_path_at_offset, find_url_at_offset,
+    strip_line_col_suffix, LinkTarget,
+};
 use super::palette::{pack_rgba, ThemeKind};
 use super::selection::SelectionKind;
 use super::ws_client::build_terminal_ws_url;
@@ -462,4 +465,151 @@ fn grid_flushes_expired_synchronized_update_buffer() {
         .filter_map(|c| char::from_u32(flushed_frame.cells[c].codepoint))
         .collect();
     assert_eq!(row0, "SYNC_FLUSH_OK");
+}
+
+#[test]
+fn classify_osc8_uri_strips_fragments_queries_and_line_suffixes() {
+    assert_eq!(
+        classify_osc8_uri(
+            "file:///Users/bytedance/proj/classification/dal/internal/modelhttp/limit.go#L35-L56"
+        ),
+        Some(LinkTarget::File(
+            "/Users/bytedance/proj/classification/dal/internal/modelhttp/limit.go".into()
+        ))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go#L35"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go?foo=bar"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go?foo=bar#L35-L56"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go:35-56"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go:35:10"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go:35:10-56:20"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file://localhost/tmp/a%20b.rs#L10-L20"),
+        Some(LinkTarget::File("/tmp/a b.rs".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("FILE://LOCALHOST/tmp//sub/../a%20b.rs?x=1#L10"),
+        Some(LinkTarget::File("/tmp/a b.rs".into()))
+    );
+    // Percent-encoded literal `#` in filename stays intact while trailing `#L5` fragment is stripped.
+    assert_eq!(
+        classify_osc8_uri("file:///tmp/note%231.md#L5"),
+        Some(LinkTarget::File("/tmp/note#1.md".into()))
+    );
+    // Reject null bytes, remote hosts, and bare root.
+    assert_eq!(classify_osc8_uri("file:///tmp/evil%00.rs"), None);
+    assert_eq!(classify_osc8_uri("file://evil.example.com/etc/passwd"), None);
+    assert_eq!(classify_osc8_uri("file:///"), None);
+    // HTTP(S) URLs remain LinkTarget::Url.
+    assert_eq!(
+        classify_osc8_uri("https://modelcat.dev/docs#install"),
+        Some(LinkTarget::Url("https://modelcat.dev/docs#install".into()))
+    );
+}
+
+#[test]
+fn strip_line_col_suffix_handles_colon_and_hash_ranges() {
+    let cases = [
+        ("src/limit.go:35", "src/limit.go"),
+        ("src/limit.go:35:10", "src/limit.go"),
+        ("src/limit.go:35-56", "src/limit.go"),
+        ("src/limit.go:35:10-56:20", "src/limit.go"),
+        ("src/limit.go:35:10-56", "src/limit.go"),
+        ("src/limit.go:35-56:20", "src/limit.go"),
+        ("src/limit.go#L35", "src/limit.go"),
+        ("src/limit.go#L35-L56", "src/limit.go"),
+        ("src/limit.go#L35C1", "src/limit.go"),
+        ("src/limit.go#L35C1-L56C20", "src/limit.go"),
+        ("src/limit.go#35", "src/limit.go"),
+        ("src/limit.go#35-56", "src/limit.go"),
+        ("README.md#overview", "README.md#overview"),
+        ("src/limit.go", "src/limit.go"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            strip_line_col_suffix(input),
+            expected,
+            "strip_line_col_suffix({input:?})"
+        );
+    }
+}
+
+#[test]
+fn find_file_path_at_offset_supports_ranges_anchors_and_cjk_punctuation() {
+    let line = "已有的：classification/dal/internal/modelhttp/limit.go:35-56、classification/dal/model_limiter/window.lua#L10-L20）";
+    let offset_colon = line.find("limit.go").unwrap();
+    let hit1 = find_file_path_at_offset(line, offset_colon).expect("colon range path");
+    assert_eq!(hit1.2, "classification/dal/internal/modelhttp/limit.go:35-56");
+
+    let offset_hash = line.find("window.lua").unwrap();
+    let hit2 = find_file_path_at_offset(line, offset_hash).expect("hash range path");
+    assert_eq!(hit2.2, "classification/dal/model_limiter/window.lua#L10-L20");
+}
+
+#[test]
+fn extract_file_paths_in_line_matches_real_world_cjk_lines_without_false_positives() {
+    let line1 = "已有的模型实例配额限流：classification/dal/model_limiter/limiter.go、classification/dal/model_limiter/window.lua、classification/dal/tcc/model_rate_limit.go 及调用点 classification/dal/internal/modelhttp/limit.go:35-56 — 在发往下游模型 HTTP";
+    let line2 = "trustlayer/internal/domain/tpm/limiter.go 与 trustlayer/internal/domain/tpm/redis_lua.go（对应设计文档 trustlayer/docs/plans/2026-09-21-moderatev2-tpm-limit/spec.md）";
+
+    let mut all = extract_file_paths_in_line(line1);
+    all.extend(extract_file_paths_in_line(line2));
+
+    assert_eq!(
+        all,
+        vec![
+            "classification/dal/model_limiter/limiter.go",
+            "classification/dal/model_limiter/window.lua",
+            "classification/dal/tcc/model_rate_limit.go",
+            "classification/dal/internal/modelhttp/limit.go",
+            "trustlayer/internal/domain/tpm/limiter.go",
+            "trustlayer/internal/domain/tpm/redis_lua.go",
+            "trustlayer/docs/plans/2026-09-21-moderatev2-tpm-limit/spec.md",
+        ]
+    );
+
+    // Quoted spaces, /Volumes/<Name>/..., ~/..., ./..., ../..., inline file:// URI
+    let mixed = concat!(
+        "检查 \"/Volumes/Lexar SSD/My Notes/test.md\"、",
+        "/Volumes/Lexar SSD/Dev/modelcat/repo/apps/seller/src/desktop.rs:42:5、",
+        "~/Projects/app/main.rs#L9-L15、",
+        "./scripts/deploy.sh、../config/settings.yaml、",
+        "file:///Users/bytedance/proj/a%20b.go#L35-L56"
+    );
+    assert_eq!(
+        extract_file_paths_in_line(mixed),
+        vec![
+            "/Volumes/Lexar SSD/My Notes/test.md",
+            "/Volumes/Lexar SSD/Dev/modelcat/repo/apps/seller/src/desktop.rs",
+            "~/Projects/app/main.rs",
+            "./scripts/deploy.sh",
+            "../config/settings.yaml",
+            "/Users/bytedance/proj/a b.go",
+        ]
+    );
+
+    // False positive checks: URLs, versions, decimals, emails, dotted identifiers, HTTP/1.1, read/write
+    let noise = "See https://example.com/a/b.go http://127.0.0.1:8080/api/v1/x.json v0.3.1 12.3s 0.5ms user@foo.com foo.bar obj.method HTTP/1.1 read/write 2026/09/21 console.log";
+    assert!(
+        extract_file_paths_in_line(noise).is_empty(),
+        "unexpected false positives: {:?}",
+        extract_file_paths_in_line(noise)
+    );
 }
