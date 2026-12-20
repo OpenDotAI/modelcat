@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,10 @@ use super::vt_screen::VtScreen;
 pub const REDRAW_NUDGE_DELAY: Duration = Duration::from_millis(60);
 const REDRAW_NUDGE_COOLDOWN: Duration = Duration::from_secs(2);
 const REDRAW_NUDGE_STATE_SUPPRESS_MS: i64 = 900;
+const FLOOD_SCREEN_SCAN_MIN_INTERVAL_MS: i64 = 100;
+const FLOOD_SCREEN_SCAN_QUIET_RESET_MS: i64 = 250;
+const FLOOD_SCAN_BURST_GRACE_CHUNKS: u32 = 4;
+const FLOOD_SCAN_MIN_BYTES: u32 = 16 * 1024;
 
 /// Pending 1-column PTY resize bounce scheduled when reattaching to a running TUI at unchanged
 /// dimensions so macOS `TIOCSWINSZ` actually delivers a real column-change `SIGWINCH` /
@@ -172,6 +176,13 @@ pub struct TerminalSession {
     pub(super) cols: AtomicU16,
     pub(super) rows: AtomicU16,
     pub(super) kitty_keyboard_active: AtomicBool,
+    /// Lock-free flood-scan throttling state (avoids touching `meta` before `vt_screen`,
+    /// preserving strict acyclic lock order `vt_screen -> meta`).
+    pub(super) last_screen_scan_ms: AtomicI64,
+    pub(super) flood_chunks_since_scan: AtomicU32,
+    pub(super) flood_bytes_since_scan: AtomicU32,
+    pub(super) already_working: AtomicBool,
+    pub(super) full_screen_scan_count: AtomicU64,
     pub(super) events: broadcast::Sender<TerminalEvent>,
     pub(super) pty_master: Mutex<Box<dyn MasterPty + Send>>,
     pub(super) pty_writer: Mutex<Option<Box<dyn Write + Send>>>,
@@ -271,6 +282,18 @@ impl TerminalSession {
         self.kitty_keyboard_active.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn full_screen_scan_count(&self) -> u64 {
+        self.full_screen_scan_count.load(Ordering::Acquire)
+    }
+
+    pub(super) fn reset_flood_scan_throttle(&self) {
+        self.last_screen_scan_ms.store(i64::MIN, Ordering::Release);
+        self.flood_chunks_since_scan.store(0, Ordering::Release);
+        self.flood_bytes_since_scan.store(0, Ordering::Release);
+        self.already_working.store(false, Ordering::Release);
+    }
+
     /// Mark session output as seen/acknowledged ("seen -> idle").
     pub fn acknowledge(&self) {
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -282,6 +305,7 @@ impl TerminalSession {
         meta.active_working_indicator = false;
         meta.last_working_indicator_at = None;
         meta.unread_since = None;
+        self.reset_flood_scan_throttle();
     }
 
     /// Atomically snapshot current VT screen + scrollback (with active mode preamble) and
@@ -406,6 +430,7 @@ impl TerminalSession {
                 meta.visible_bytes_since_input = 0;
             }
             meta.unread_since = None;
+            self.reset_flood_scan_throttle();
         }
 
         writer
@@ -625,11 +650,29 @@ impl TerminalSession {
     }
 
     pub(super) fn record_output_at(&self, chunk: Vec<u8>, now: DateTime<Utc>) {
+        // Decide lock-free whether we can skip full-screen agent-state extraction during
+        // sustained floods (e.g. `yes`). First `FLOOD_SCAN_BURST_GRACE_CHUNKS` chunks of any
+        // burst always scan, attention bells always force a scan inside `vt_screen`, and
+        // sustained floods still rescan every `FLOOD_SCREEN_SCAN_MIN_INTERVAL_MS`.
+        let now_ms = now.timestamp_millis();
+        let chunk_len_u32 = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+        let last_scan_ms = self.last_screen_scan_ms.load(Ordering::Acquire);
+        let burst_chunks = self.flood_chunks_since_scan.load(Ordering::Acquire);
+        let burst_bytes = self.flood_bytes_since_scan.load(Ordering::Acquire);
+        let is_already_working = self.already_working.load(Ordering::Acquire);
+        let within_scan_interval = last_scan_ms != i64::MIN
+            && now_ms >= last_scan_ms
+            && now_ms.saturating_sub(last_scan_ms) < FLOOD_SCREEN_SCAN_MIN_INTERVAL_MS;
+        let extract_screen = !(is_already_working
+            && within_scan_interval
+            && burst_chunks >= FLOOD_SCAN_BURST_GRACE_CHUNKS
+            && burst_bytes >= FLOOD_SCAN_MIN_BYTES);
+
         // Feed the real server-side VT emulator and broadcast atomically under `vt_screen`
         // lock (no nested locks, zero chunk clone, exact subscribe/resync synchronization).
         let outcome = {
             let mut vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
-            let outcome = vt.feed(&chunk);
+            let outcome = vt.feed_with_screen_extract(&chunk, extract_screen);
             let _ = self.events.send(TerminalEvent::Output(chunk));
             outcome
         };
@@ -638,6 +681,10 @@ impl TerminalSession {
 
         let scan = outcome.scan;
         let screen = outcome.screen;
+        let did_extract_screen = outcome.did_extract_screen;
+        if did_extract_screen {
+            self.full_screen_scan_count.fetch_add(1, Ordering::Relaxed);
+        }
 
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -655,6 +702,26 @@ impl TerminalSession {
                 if meta.pending_sync_chunk_lines.len() > 64 {
                     let drop_n = meta.pending_sync_chunk_lines.len() - 64;
                     meta.pending_sync_chunk_lines.drain(..drop_n);
+                }
+            }
+            return;
+        }
+
+        if !did_extract_screen {
+            let effective_visible_bytes = scan
+                .visible_bytes
+                .saturating_add(std::mem::take(&mut meta.pending_sync_visible_bytes));
+            let _ = std::mem::take(&mut meta.pending_sync_had_erase);
+            let _ = std::mem::take(&mut meta.pending_sync_timer_tick);
+            meta.pending_sync_chunk_lines.clear();
+            if effective_visible_bytes > 0 {
+                meta.last_output_at = now;
+                meta.input_after_last_output = false;
+                meta.visible_bytes_since_input = meta
+                    .visible_bytes_since_input
+                    .saturating_add(effective_visible_bytes);
+                if meta.active_subscribers == 0 && meta.unread_since.is_none() {
+                    meta.unread_since = Some(now);
                 }
             }
             return;
@@ -800,6 +867,30 @@ impl TerminalSession {
         if !ignore_timer_burst && meta.active_subscribers == 0 && meta.unread_since.is_none() {
             meta.unread_since = Some(now);
         }
+
+        // Sync lock-free flood throttle atomics after full-screen scan completes.
+        self.already_working
+            .store(meta.has_worked_since_ack, Ordering::Release);
+        self.last_screen_scan_ms.store(now_ms, Ordering::Release);
+        let quiet_reset = last_scan_ms == i64::MIN
+            || now_ms < last_scan_ms
+            || now_ms.saturating_sub(last_scan_ms) >= FLOOD_SCREEN_SCAN_QUIET_RESET_MS;
+        let (next_burst_chunks, next_burst_bytes) = if quiet_reset {
+            (1, chunk_len_u32.min(FLOOD_SCAN_MIN_BYTES))
+        } else {
+            (
+                burst_chunks
+                    .saturating_add(1)
+                    .min(FLOOD_SCAN_BURST_GRACE_CHUNKS),
+                burst_bytes
+                    .saturating_add(chunk_len_u32)
+                    .min(FLOOD_SCAN_MIN_BYTES),
+            )
+        };
+        self.flood_chunks_since_scan
+            .store(next_burst_chunks, Ordering::Release);
+        self.flood_bytes_since_scan
+            .store(next_burst_bytes, Ordering::Release);
     }
 
     pub(super) fn record_exit(&self, code: Option<i32>) {

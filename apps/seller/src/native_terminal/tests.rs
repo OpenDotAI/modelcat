@@ -613,3 +613,48 @@ fn extract_file_paths_in_line_matches_real_world_cjk_lines_without_false_positiv
         extract_file_paths_in_line(noise)
     );
 }
+
+#[test]
+fn search_recompute_throttles_under_rapid_flood_and_flushes_on_interval_or_step() {
+    use super::grid::SEARCH_RECOMPUTE_MIN_INTERVAL;
+    use std::time::{Duration, Instant};
+
+    let mut grid = TerminalGrid::new(40, 10, ThemeKind::Dark);
+    grid.feed(b"needle initial\r\n");
+    assert!(grid.set_search_query("needle"));
+    assert_eq!(grid.search_match_count(), 1);
+    assert!(!grid.is_search_dirty());
+
+    let t0 = Instant::now();
+    // Rapid burst of 20 chunks within 20ms (< 150ms): must defer search recompute and mark dirty.
+    for i in 0..20u64 {
+        grid.feed_at(b"needle burst\r\n", t0 + Duration::from_millis(i));
+    }
+    assert!(
+        grid.is_search_dirty(),
+        "rapid flood with open search must defer recompute and mark search_dirty"
+    );
+    assert_eq!(
+        grid.search_match_count(),
+        1,
+        "deferred flood chunks inside 150ms window must not rescan on every chunk"
+    );
+    assert!(
+        !grid.flush_search_if_due_at(t0 + Duration::from_millis(50)),
+        "flush_search_if_due_at before interval must remain throttled"
+    );
+
+    // Once the 150ms interval elapses, flush_search_if_due_at recomputes all 21 matches cleanly.
+    assert!(grid.flush_search_if_due_at(t0 + SEARCH_RECOMPUTE_MIN_INTERVAL + Duration::from_millis(1)));
+    assert!(!grid.is_search_dirty());
+    assert_eq!(grid.search_match_count(), 21);
+
+    // Explicit user stepping (`search_next`) must flush immediately even inside the throttle window.
+    let t1 = t0 + SEARCH_RECOMPUTE_MIN_INTERVAL + Duration::from_millis(5);
+    grid.feed_at(b"needle latest\r\n", t1);
+    assert!(grid.is_search_dirty());
+    assert_eq!(grid.search_match_count(), 21);
+    assert!(grid.search_next());
+    assert!(!grid.is_search_dirty());
+    assert_eq!(grid.search_match_count(), 22);
+}

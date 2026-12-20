@@ -293,12 +293,10 @@ async fn run_ws_loop<F>(
         let mut session_exited = false;
 
         loop {
+            // Poll outbound user input (`Ctrl+C`, typing, resize, shutdown) with strict priority
+            // ahead of incoming PTY flood frames so interactive controls never starve.
             tokio::select! {
-                _ = ping_interval.tick() => {
-                    if sink.send(WsMessage::Text(r#"{"type":"ping"}"#.to_string())).await.is_err() {
-                        break;
-                    }
-                }
+                biased;
                 outbound = rx.recv() => {
                     match outbound {
                         Some(WsOutbound::Input(bytes)) => {
@@ -335,6 +333,11 @@ async fn run_ws_loop<F>(
                             shutdown_requested = true;
                             break;
                         }
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    if sink.send(WsMessage::Text(r#"{"type":"ping"}"#.to_string())).await.is_err() {
+                        break;
                     }
                 }
                 incoming = stream.next() => {

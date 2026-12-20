@@ -18,10 +18,13 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{point_to_viewport, Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, Handler, Processor};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_SCROLLING_HISTORY: usize = 10_000;
 pub const MAX_OSC52_CLIPBOARD_BYTES: usize = 1024 * 1024;
+/// Minimum interval between automatic search recomputes during high-rate PTY output floods
+/// so an open search bar never scans 10,000 scrollback rows thousands of times per second.
+pub const SEARCH_RECOMPUTE_MIN_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy)]
 pub struct GridSize {
@@ -125,6 +128,8 @@ pub struct TerminalGrid {
     rows: usize,
     has_new_output_while_scrolled_up: bool,
     search: SearchState,
+    search_dirty: bool,
+    last_search_recompute_at: Option<Instant>,
     hover_link: Option<DetectedLink>,
 }
 
@@ -151,6 +156,8 @@ impl TerminalGrid {
             rows,
             has_new_output_while_scrolled_up: false,
             search: SearchState::default(),
+            search_dirty: false,
+            last_search_recompute_at: None,
             hover_link: None,
         }
     }
@@ -170,6 +177,11 @@ impl TerminalGrid {
     /// Feed raw PTY output bytes into the VT parser and collect emitted events
     /// (PTY protocol replies such as Kitty `? u`, DA1/DSR, OSC color replies, OSC 52 writes).
     pub fn feed(&mut self, bytes: &[u8]) -> FeedEvents {
+        self.feed_at(bytes, Instant::now())
+    }
+
+    /// Timestamped variant of [`Self::feed`] for deterministic search-throttle tests.
+    pub fn feed_at(&mut self, bytes: &[u8], now: Instant) -> FeedEvents {
         let was_scrolled_up = self.term.grid().display_offset() > 0 && !self.is_alt_screen();
         let flushed_sync = self.flush_expired_sync();
         if !bytes.is_empty() {
@@ -200,7 +212,15 @@ impl TerminalGrid {
         }
 
         if self.search.open && !self.search.query.is_empty() && had_output {
-            self.search.recompute(&mut self.term, false);
+            self.search_dirty = true;
+            let due = self.last_search_recompute_at.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= SEARCH_RECOMPUTE_MIN_INTERVAL
+            });
+            if due {
+                self.search.recompute(&mut self.term, false);
+                self.search_dirty = false;
+                self.last_search_recompute_at = Some(now);
+            }
         }
 
         FeedEvents {
@@ -212,13 +232,76 @@ impl TerminalGrid {
         }
     }
 
+    pub fn is_search_dirty(&self) -> bool {
+        self.search_dirty && self.search.open && !self.search.query.is_empty()
+    }
+
+    /// Remaining delay before a deferred search recompute becomes due.
+    pub fn search_recompute_remaining(&self, now: Instant) -> Duration {
+        if !self.is_search_dirty() {
+            return Duration::ZERO;
+        }
+        match self.last_search_recompute_at {
+            None => Duration::ZERO,
+            Some(prev) => {
+                SEARCH_RECOMPUTE_MIN_INTERVAL.saturating_sub(now.saturating_duration_since(prev))
+            }
+        }
+    }
+
+    /// Recompute deferred search matches if dirty and [`SEARCH_RECOMPUTE_MIN_INTERVAL`] has elapsed.
+    pub fn flush_search_if_due(&mut self) -> bool {
+        self.flush_search_if_due_at(Instant::now())
+    }
+
+    /// Timestamped variant of [`Self::flush_search_if_due`].
+    pub fn flush_search_if_due_at(&mut self, now: Instant) -> bool {
+        if !self.search_dirty {
+            return false;
+        }
+        if !self.search.open || self.search.query.is_empty() {
+            self.search_dirty = false;
+            return false;
+        }
+        let due = self.last_search_recompute_at.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= SEARCH_RECOMPUTE_MIN_INTERVAL
+        });
+        if !due {
+            return false;
+        }
+        self.search.recompute(&mut self.term, false);
+        self.search_dirty = false;
+        self.last_search_recompute_at = Some(now);
+        true
+    }
+
+    /// Immediately recompute deferred search matches (used for explicit user actions such as
+    /// stepping to next/previous match).
+    pub fn flush_search_now(&mut self) -> bool {
+        if !self.search_dirty {
+            return false;
+        }
+        if !self.search.open || self.search.query.is_empty() {
+            self.search_dirty = false;
+            return false;
+        }
+        self.search.recompute(&mut self.term, false);
+        self.search_dirty = false;
+        self.last_search_recompute_at = Some(Instant::now());
+        true
+    }
+
     pub fn reset(&mut self) {
         self.term.reset_state();
         self.processor = Processor::new();
         self.has_new_output_while_scrolled_up = false;
         self.hover_link = None;
+        self.search_dirty = false;
         if self.search.open && !self.search.query.is_empty() {
             self.search.recompute(&mut self.term, false);
+            self.last_search_recompute_at = Some(Instant::now());
+        } else {
+            self.last_search_recompute_at = None;
         }
         let mut guard = self.collector.inner.lock().unwrap_or_else(|e| e.into_inner());
         *guard = CollectedEvents::default();
@@ -231,8 +314,12 @@ impl TerminalGrid {
         self.term.scroll_display(Scroll::Bottom);
         self.has_new_output_while_scrolled_up = false;
         self.hover_link = None;
+        self.search_dirty = false;
         if self.search.open && !self.search.query.is_empty() {
             self.search.recompute(&mut self.term, false);
+            self.last_search_recompute_at = Some(Instant::now());
+        } else {
+            self.last_search_recompute_at = None;
         }
     }
 
@@ -247,8 +334,10 @@ impl TerminalGrid {
         self.rows = rows;
         self.term.resize(GridSize { cols, rows });
         self.hover_link = None;
+        self.search_dirty = false;
         if self.search.open && !self.search.query.is_empty() {
             self.search.recompute(&mut self.term, false);
+            self.last_search_recompute_at = Some(Instant::now());
         }
         true
     }
@@ -394,6 +483,8 @@ impl TerminalGrid {
 
     pub fn close_search(&mut self) {
         self.search.close();
+        self.search_dirty = false;
+        self.last_search_recompute_at = None;
     }
 
     pub fn is_search_open(&self) -> bool {
@@ -403,6 +494,8 @@ impl TerminalGrid {
     pub fn set_search_query(&mut self, query: &str) -> bool {
         self.search.open = true;
         let found = self.search.set_query(&mut self.term, query);
+        self.search_dirty = false;
+        self.last_search_recompute_at = (!query.is_empty()).then(Instant::now);
         if self.term.grid().display_offset() == 0 {
             self.has_new_output_while_scrolled_up = false;
         }
@@ -410,6 +503,7 @@ impl TerminalGrid {
     }
 
     pub fn search_next(&mut self) -> bool {
+        self.flush_search_now();
         let found = self.search.next_match(&mut self.term).is_some();
         if self.term.grid().display_offset() == 0 {
             self.has_new_output_while_scrolled_up = false;
@@ -418,6 +512,7 @@ impl TerminalGrid {
     }
 
     pub fn search_prev(&mut self) -> bool {
+        self.flush_search_now();
         let found = self.search.prev_match(&mut self.term).is_some();
         if self.term.grid().display_offset() == 0 {
             self.has_new_output_while_scrolled_up = false;

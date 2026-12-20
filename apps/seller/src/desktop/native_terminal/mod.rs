@@ -280,6 +280,7 @@ async fn create_slot_on_macos(
         ws_task: Mutex::new(None),
         render_scheduled: AtomicBool::new(false),
         render_dirty: AtomicBool::new(false),
+        search_flush_scheduled: AtomicBool::new(false),
         last_render_at: Mutex::new(None),
         last_render_seq: AtomicU64::new(0),
         destroyed: AtomicBool::new(false),

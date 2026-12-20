@@ -62,6 +62,12 @@ interface PlaywrightModule {
 
 interface TestXtermInstance {
   textarea?: HTMLTextAreaElement;
+  buffer?: {
+    active?: {
+      length: number;
+      getLine(y: number): { translateToString(trimRight?: boolean): string } | undefined;
+    };
+  };
   selectAll(): void;
   write(data: string | Uint8Array, callback?: () => void): void;
 }
@@ -526,11 +532,33 @@ describe('terminal OSC 52 remote clipboard (Playwright WebKit)', () => {
         );
       }
 
+      // Wait for flow-controlled large (>1 MiB) rejected payloads above to finish draining
+      // through ws.ts's 128 KiB/frame write batcher before testing hidden-tab & Cmd+C steps.
+      await guestFrame.evaluate(async () => {
+        const w = window as TerminalHarnessWindow;
+        await w.__pushPtyText!('__REJECTED_DRAINED__\r\n');
+        const term = w.__testTerms![0];
+        const deadline = performance.now() + 4000;
+        while (performance.now() < deadline) {
+          const buf = term.buffer?.active;
+          let text = '';
+          if (buf) {
+            for (let y = 0; y < buf.length; y++) {
+              const line = buf.getLine(y);
+              if (line) text += line.translateToString(true) + '\n';
+            }
+          }
+          if (text.includes('__REJECTED_DRAINED__')) break;
+          await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        }
+      });
+
       // 6. Hidden/background terminal page must NOT write clipboard via OSC 52
       await guestFrame.evaluate(async (seq: string) => {
         const w = window as TerminalHarnessWindow;
         w.modelcatTerminal!.onHide();
         await w.__pushPtyText!(seq);
+        await new Promise((r) => setTimeout(r, 40));
         w.modelcatTerminal!.onShow();
       }, `\x1b]52;c;${b64('hidden-tab-blocked')}\x07`);
 
@@ -539,6 +567,19 @@ describe('terminal OSC 52 remote clipboard (Playwright WebKit)', () => {
         const w = window as TerminalHarnessWindow;
         await w.__pushPtyText!('CMD_C_SELECTED_LINE');
         const term = w.__testTerms![0];
+        const deadline = performance.now() + 2000;
+        while (performance.now() < deadline) {
+          const buf = term.buffer?.active;
+          let text = '';
+          if (buf) {
+            for (let y = 0; y < buf.length; y++) {
+              const line = buf.getLine(y);
+              if (line) text += line.translateToString(true) + '\n';
+            }
+          }
+          if (text.includes('CMD_C_SELECTED_LINE')) break;
+          await new Promise((r) => requestAnimationFrame(() => r(undefined)));
+        }
         term.selectAll();
         const ta = term.textarea!;
         ta.focus();

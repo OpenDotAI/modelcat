@@ -73,6 +73,7 @@ fn spawn_silent_session(
         meta.last_working_indicator_at = None;
         meta.unread_since = None;
     }
+    sess.reset_flood_scan_throttle();
     sess
 }
 
@@ -1493,6 +1494,74 @@ fn pty_output_tracker_bounds_chunk_lines_under_yes_flood() {
     let out2 = tracker2.feed(numbered.as_bytes());
     assert!(out2.chunk_lines.len() <= 128);
     assert_eq!(out2.chunk_lines.last().map(String::as_str), Some("line-299"));
+}
+
+#[test]
+fn sustained_output_flood_throttles_full_screen_scans_and_resumes_on_input_bell_or_interval() {
+    let dir = temp_dir("flood_scan_throttle");
+    let mgr = EmbeddedTerminalManager::new();
+    let session = spawn_silent_session(&mgr, &dir, TerminalToolKind::Shell, 80, 24);
+
+    // Arm a shell command (`yes\r`) so the session enters `working` on output.
+    session.write_input(b"yes\r").unwrap();
+    let baseline_scans = session.full_screen_scan_count();
+    let t0 = Utc::now() + chrono::Duration::milliseconds(50);
+
+    // Feed 50 rapid 4KB flood chunks 1ms apart (50ms total < 100ms throttle window).
+    let flood_chunk = "y\n".repeat(2048).into_bytes();
+    for i in 0..50i64 {
+        session.record_output_at(flood_chunk.clone(), t0 + chrono::Duration::milliseconds(i));
+    }
+
+    let scans_during_burst = session.full_screen_scan_count() - baseline_scans;
+    assert_eq!(
+        scans_during_burst, 4,
+        "only the 4-chunk burst grace window should run full-screen scans during a 50ms flood (got {scans_during_burst})"
+    );
+    assert_eq!(
+        session
+            .summary_at(t0 + chrono::Duration::milliseconds(60))
+            .agent_state,
+        "working",
+        "flood-throttled session must remain working"
+    );
+
+    // After >= 100ms elapses, the next flood chunk performs 1 periodic full-screen scan,
+    // and subsequent rapid chunks within the new 100ms window stay throttled!
+    let t_periodic = t0 + chrono::Duration::milliseconds(160);
+    session.record_output_at(flood_chunk.clone(), t_periodic);
+    assert_eq!(session.full_screen_scan_count() - baseline_scans, 5);
+    for i in 1..=10i64 {
+        session.record_output_at(
+            flood_chunk.clone(),
+            t_periodic + chrono::Duration::milliseconds(i),
+        );
+    }
+    assert_eq!(
+        session.full_screen_scan_count() - baseline_scans,
+        5,
+        "sustained flood after periodic scan must stay throttled to once per 100ms"
+    );
+
+    // Attention bell MUST bypass flood throttling immediately and detect blocked prompt.
+    let t_bell = t_periodic + chrono::Duration::milliseconds(15);
+    session.record_output_at(b"Allow running bash command? [y/N]\x07".to_vec(), t_bell);
+    assert_eq!(session.full_screen_scan_count() - baseline_scans, 6);
+    assert_eq!(
+        session
+            .summary_at(t_bell + chrono::Duration::milliseconds(10))
+            .agent_state,
+        "blocked"
+    );
+
+    // User input (`Ctrl+C`) immediately resets flood throttle so the very next chunk scans.
+    session.write_input(b"\x03").unwrap();
+    let t_after_ctrlc = Utc::now() + chrono::Duration::milliseconds(5);
+    session.record_output_at(b"^C\r\ncreek@mac % ".to_vec(), t_after_ctrlc);
+    assert_eq!(session.full_screen_scan_count() - baseline_scans, 7);
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 

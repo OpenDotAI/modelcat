@@ -14,7 +14,7 @@ use super::artifacts::{
     DEFAULT_ARTIFACT_SCAN_LOGICAL_LINES,
 };
 use super::mode_state::TerminalModeState;
-use super::state_detect::clean_screen_line_untruncated;
+use super::state_detect::{clean_screen_line_untruncated, is_blocked_prompt};
 use super::stream_align::{StreamBoundaryState, StreamBoundaryTracker};
 
 /// Number of scrollback history rows retained on the server-side VT engine.
@@ -114,6 +114,7 @@ pub(super) struct RenderedScreenState {
 pub(super) struct VtFeedOutcome {
     pub(super) scan: ChunkScanOutcome,
     pub(super) screen: RenderedScreenState,
+    pub(super) did_extract_screen: bool,
     pub(super) kitty_keyboard_active: bool,
 }
 
@@ -230,7 +231,16 @@ impl VtScreen {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn feed(&mut self, bytes: &[u8]) -> VtFeedOutcome {
+        self.feed_with_screen_extract(bytes, true)
+    }
+
+    pub(super) fn feed_with_screen_extract(
+        &mut self,
+        bytes: &[u8],
+        extract_screen: bool,
+    ) -> VtFeedOutcome {
         let scan = self.output_tracker.feed(bytes);
         if !bytes.is_empty() {
             self.has_received_output = true;
@@ -239,11 +249,24 @@ impl VtScreen {
             self.flush_expired_sync();
             self.processor.advance(&mut self.term, bytes);
         }
-        let screen = self.extract_screen_state();
+        // Attention bells or interactive blocked prompts ALWAYS force a full screen scan so
+        // approval dialogs are never deferred even during a sustained output flood.
+        let prompt_hint = scan.last_line.as_deref().is_some_and(is_blocked_prompt);
+        let do_extract = extract_screen || scan.attention_bell || prompt_hint;
+        let screen = if do_extract {
+            self.extract_screen_state()
+        } else {
+            RenderedScreenState {
+                visible_lines: Vec::new(),
+                bottom_tail_lines: Vec::new(),
+                sync_pending: self.processor.sync_timeout().sync_timeout().is_some(),
+            }
+        };
         let kitty_keyboard_active = self.kitty_keyboard_active();
         VtFeedOutcome {
             scan,
             screen,
+            did_extract_screen: do_extract,
             kitty_keyboard_active,
         }
     }

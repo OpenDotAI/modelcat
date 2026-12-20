@@ -1471,3 +1471,158 @@ fn terminal_sessions_artifacts_endpoint_enforces_security_404_and_extracts_live_
             });
     });
 }
+
+#[test]
+fn terminal_ws_coalesces_burst_output_preserves_exit_and_accepts_concurrent_input() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+
+    crate::testenv::with_temp_data_dir("embedded-terminal-ws-coalesce-input", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = App::open_for_mode(false).await.unwrap();
+                let project_dir = app.data_dir_path().join("term-ws-coalesce");
+                std::fs::create_dir_all(&project_dir).unwrap();
+                let r = router(Arc::clone(&app));
+
+                // Spawn a session that floods lines until it receives `STOP` (or Ctrl+C),
+                // then emits a final marker and exits with code 0.
+                let spec = crate::embedded_terminal::CreateTerminalSpec {
+                    tool_kind: crate::embedded_terminal::TerminalToolKind::Shell,
+                    cwd: project_dir.clone(),
+                    title: Some("ws-coalesce-test".into()),
+                    cols: 80,
+                    rows: 24,
+                    model_id: None,
+                    cross_pool_auto: false,
+                    pinned_canonical_id: None,
+                    launch_override: None,
+                    skip_permissions: false,
+                    extra_args: vec![],
+                    proxy_enabled: false,
+                    proxy_url: None,
+                    proxy_tier: None,
+                    proxy_region: None,
+                    base_url: String::new(),
+                    api_key: String::new(),
+                };
+                let resolved = crate::embedded_terminal::ResolvedPtyCommand {
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "stty -echo 2>/dev/null; printf 'READY\\n'; read line; i=0; while [ $i -lt 40 ]; do printf 'BURST_%02d_PAYLOAD_LINE\\n' $i; i=$((i+1)); done; printf 'FINAL_DONE\\n'; exit 0".into(),
+                    ],
+                    cwd: project_dir.clone(),
+                    env_set: std::collections::BTreeMap::new(),
+                    env_remove: vec![],
+                };
+                let created = app
+                    .embedded_terminals
+                    .create_session_with_command(spec, resolved)
+                    .unwrap();
+                let sid = created.id.clone();
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv_router = r.clone();
+                let srv = tokio::spawn(async move {
+                    let _ = axum::serve(
+                        listener,
+                        srv_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await;
+                });
+
+                let ticket = app.embedded_terminals.issue_ws_ticket(&sid).unwrap();
+                let ws_url = format!("ws://{addr}/api/terminal/sessions/{sid}/ws?ticket={ticket}");
+                let mut req = ws_url.into_client_request().unwrap();
+                req.headers_mut()
+                    .insert("origin", format!("http://{addr}").parse().unwrap());
+                let (mut ws_stream, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+                // Drain ready + initial replay_done.
+                let mut saw_replay_done = false;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !saw_replay_done && tokio::time::Instant::now() < deadline {
+                    if let Ok(Some(Ok(TWsMsg::Text(t)))) = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        ws_stream.next(),
+                    )
+                    .await
+                    {
+                        if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                            if v["type"] == "replay_done" {
+                                saw_replay_done = true;
+                            }
+                        }
+                    }
+                }
+                assert!(saw_replay_done, "must complete initial replay_done");
+
+                // Send Ping + Input concurrently and verify Pong, all burst output, AND Exit(0) arrive cleanly!
+                ws_stream
+                    .send(TWsMsg::Text(json!({ "type": "ping" }).to_string()))
+                    .await
+                    .unwrap();
+                ws_stream
+                    .send(TWsMsg::Text(
+                        json!({ "type": "input", "data": "go\n" }).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let mut captured = Vec::new();
+                let mut saw_pong = false;
+                let mut exit_code: Option<Option<i64>> = None;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while (exit_code.is_none()
+                    || !saw_pong
+                    || !String::from_utf8_lossy(&captured).contains("FINAL_DONE"))
+                    && tokio::time::Instant::now() < deadline
+                {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        ws_stream.next(),
+                    )
+                    .await
+                    {
+                        Ok(Some(Ok(TWsMsg::Binary(b)))) => captured.extend_from_slice(&b),
+                        Ok(Some(Ok(TWsMsg::Text(t)))) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                                if v["type"] == "pong" {
+                                    saw_pong = true;
+                                } else if v["type"] == "exit" {
+                                    exit_code = Some(v["code"].as_i64());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let text = String::from_utf8_lossy(&captured);
+                assert!(saw_pong, "split reader->writer ctrl channel must deliver pong");
+                assert!(
+                    text.contains("BURST_00_PAYLOAD_LINE") && text.contains("BURST_39_PAYLOAD_LINE"),
+                    "coalesced burst output must preserve all lines; got len={}",
+                    text.len()
+                );
+                assert!(
+                    text.contains("FINAL_DONE"),
+                    "final output before exit must not be dropped during coalescing"
+                );
+                assert_eq!(
+                    exit_code,
+                    Some(Some(0)),
+                    "Exit event following coalesced burst output must never be lost"
+                );
+
+                let _ = ws_stream.close(None).await;
+                srv.abort();
+                let _ = app.embedded_terminals.delete_session(&sid);
+            });
+    });
+}

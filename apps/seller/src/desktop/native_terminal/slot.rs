@@ -301,6 +301,7 @@ pub(super) struct NativeSlot {
     pub(super) ws_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(super) render_scheduled: AtomicBool,
     pub(super) render_dirty: AtomicBool,
+    pub(super) search_flush_scheduled: AtomicBool,
     pub(super) last_render_at: Mutex<Option<Instant>>,
     pub(super) last_render_seq: AtomicU64,
     pub(super) destroyed: AtomicBool,
@@ -422,6 +423,31 @@ impl NativeSlot {
     }
 
     #[cfg(target_os = "macos")]
+    fn schedule_deferred_search_flush(self: &Arc<Self>, delay: Duration) {
+        if self.destroyed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.search_flush_scheduled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let slot = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(delay.max(Duration::from_millis(1))).await;
+            slot.search_flush_scheduled.store(false, Ordering::SeqCst);
+            if slot.destroyed.load(Ordering::Acquire) {
+                return;
+            }
+            let needs_render = {
+                let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.visible && guard.grid.is_search_dirty()
+            };
+            if needs_render {
+                slot.schedule_render();
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
     fn dispatch_render_to_main_thread(self: &Arc<Self>) {
         if self.destroyed.load(Ordering::Acquire) {
             self.render_scheduled.store(false, Ordering::SeqCst);
@@ -438,12 +464,17 @@ impl NativeSlot {
                 // Clear dirty BEFORE snapshotting so output arriving during snapshot/present
                 // sets `render_dirty = true` and schedules a paced follow-up frame.
                 slot.render_dirty.store(false, Ordering::SeqCst);
-                let frame_opt = {
-                    let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let (frame_opt, search_followup_delay) = {
+                    let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.view_ptr == 0 || !guard.visible {
-                        None
+                        (None, None)
                     } else {
-                        Some((guard.view_ptr, guard.grid.build_render_frame()))
+                        guard.grid.flush_search_if_due();
+                        let followup = guard
+                            .grid
+                            .is_search_dirty()
+                            .then(|| guard.grid.search_recompute_remaining(Instant::now()));
+                        (Some((guard.view_ptr, guard.grid.build_render_frame())), followup)
                     }
                 };
                 let Some((view_ptr, frame)) = frame_opt else {
@@ -468,6 +499,11 @@ impl NativeSlot {
                     // `last_render_at` was just stamped, so `schedule_render()` will sleep ~8ms
                     // on Tokio rather than re-entering `tao::handle_user_events` synchronously.
                     slot.schedule_render();
+                } else if let Some(delay) = search_followup_delay {
+                    // Output settled while search recompute was still inside its 150ms throttle
+                    // window; schedule one coalesced follow-up frame so match counts & highlights
+                    // refresh cleanly once the interval elapses.
+                    slot.schedule_deferred_search_flush(delay);
                 }
             })
             .is_err()
@@ -482,12 +518,17 @@ impl NativeSlot {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
-        let (view_ptr, frame) = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ((view_ptr, frame), search_followup_delay) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.view_ptr == 0 || !guard.visible {
                 return;
             }
-            (guard.view_ptr, guard.grid.build_render_frame())
+            guard.grid.flush_search_if_due();
+            let followup = guard
+                .grid
+                .is_search_dirty()
+                .then(|| guard.grid.search_recompute_remaining(Instant::now()));
+            ((guard.view_ptr, guard.grid.build_render_frame()), followup)
         };
         self.last_render_seq.fetch_add(1, Ordering::Relaxed);
         let ffi_frame = frame.as_ffi();
@@ -498,6 +539,10 @@ impl NativeSlot {
         if !presented {
             if let Some(arc_self) = self.self_weak.upgrade() {
                 arc_self.schedule_render();
+            }
+        } else if let Some(delay) = search_followup_delay {
+            if let Some(arc_self) = self.self_weak.upgrade() {
+                arc_self.schedule_deferred_search_flush(delay);
             }
         }
     }

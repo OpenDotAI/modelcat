@@ -8453,6 +8453,12 @@
   var REPLAY_READY_FALLBACK_MS = 1500;
   var REPLAY_DONE_FALLBACK_MS = 3e3;
   var REPLAY_DONE_FALLBACK_MAX_MS = 12e3;
+  var MAX_WRITE_BATCH_BYTES = 128 * 1024;
+  var MAX_INFLIGHT_WRITE_BYTES = 256 * 1024;
+  var MAX_PENDING_WRITE_BYTES = 8 * 1024 * 1024;
+  var ARTIFACT_SCAN_WINDOW_MS = 250;
+  var ARTIFACT_SCAN_FLOOD_BYTES = 64 * 1024;
+  var SETTLE_SYNC_THROTTLE_MS = 100;
   function replayDoneFallbackMs(replayBytes) {
     if (!Number.isFinite(replayBytes) || replayBytes <= 0) return REPLAY_DONE_FALLBACK_MS;
     const scaled = REPLAY_DONE_FALLBACK_MS + Math.ceil(replayBytes / 32768) * 1e3;
@@ -8540,6 +8546,11 @@
     }
     function scheduleOutputSettleSync() {
       if (!state.api || state.remoteMode) return;
+      const now = performance.now();
+      if (state.settleBlockedSyncTimer && state.settleDoneSyncTimer && now - state.lastSettleScheduleAt < SETTLE_SYNC_THROTTLE_MS) {
+        return;
+      }
+      state.lastSettleScheduleAt = now;
       window.clearTimeout(state.settleBlockedSyncTimer);
       state.settleBlockedSyncTimer = window.setTimeout(() => {
         state.settleBlockedSyncTimer = 0;
@@ -8550,6 +8561,163 @@
         state.settleDoneSyncTimer = 0;
         void actions.syncSessionsFromServer(true);
       }, 1900);
+    }
+    function cancelWriteFlush(tab) {
+      if (!tab.writeFlushHandle) return;
+      if (tab.writeFlushUsesTimeout) {
+        window.clearTimeout(tab.writeFlushHandle);
+      } else {
+        window.cancelAnimationFrame(tab.writeFlushHandle);
+      }
+      tab.writeFlushHandle = 0;
+      tab.writeFlushUsesTimeout = false;
+    }
+    function clearPendingWrites(tab) {
+      cancelWriteFlush(tab);
+      tab.writeEpoch += 1;
+      tab.pendingWriteChunks.length = 0;
+      tab.pendingWriteBytes = 0;
+      tab.inFlightWriteBytes = 0;
+      tab.writeDrainWaiters.length = 0;
+    }
+    function dequeueWriteBatch(tab) {
+      if (tab.pendingWriteChunks.length === 0) return null;
+      const first = tab.pendingWriteChunks[0];
+      if (first.bytes.length > MAX_WRITE_BATCH_BYTES) {
+        const slice = first.bytes.subarray(0, MAX_WRITE_BATCH_BYTES);
+        first.bytes = first.bytes.subarray(MAX_WRITE_BATCH_BYTES);
+        tab.pendingWriteBytes = Math.max(0, tab.pendingWriteBytes - slice.length);
+        return { bytes: slice, hasVisible: first.hasVisible };
+      }
+      if (tab.pendingWriteChunks.length === 1) {
+        tab.pendingWriteChunks.shift();
+        tab.pendingWriteBytes = 0;
+        return first;
+      }
+      let batchLen = 0;
+      let takeCount = 0;
+      let hasVisible = false;
+      while (takeCount < tab.pendingWriteChunks.length) {
+        const item = tab.pendingWriteChunks[takeCount];
+        if (takeCount > 0 && batchLen + item.bytes.length > MAX_WRITE_BATCH_BYTES) {
+          break;
+        }
+        batchLen += item.bytes.length;
+        if (item.hasVisible) hasVisible = true;
+        takeCount += 1;
+      }
+      const taken = tab.pendingWriteChunks.splice(0, takeCount);
+      tab.pendingWriteBytes = Math.max(0, tab.pendingWriteBytes - batchLen);
+      if (taken.length === 1) {
+        return taken[0];
+      }
+      const merged = new Uint8Array(batchLen);
+      let offset = 0;
+      for (const item of taken) {
+        merged.set(item.bytes, offset);
+        offset += item.bytes.length;
+      }
+      return { bytes: merged, hasVisible };
+    }
+    function scheduleWriteFlush(tab) {
+      if (tab.disposed || !tab.term || tab.writeFlushHandle) return;
+      if (tab.pendingWriteChunks.length === 0 && tab.writeDrainWaiters.length === 0) return;
+      if (tab.pendingWriteChunks.length > 0 && tab.inFlightWriteBytes >= MAX_INFLIGHT_WRITE_BYTES) return;
+      if (document.hidden || !state.isPageVisible) {
+        tab.writeFlushUsesTimeout = true;
+        tab.writeFlushHandle = window.setTimeout(() => {
+          tab.writeFlushHandle = 0;
+          tab.writeFlushUsesTimeout = false;
+          flushPendingWrites(tab);
+        }, 0);
+      } else {
+        tab.writeFlushUsesTimeout = false;
+        tab.writeFlushHandle = window.requestAnimationFrame(() => {
+          tab.writeFlushHandle = 0;
+          tab.writeFlushUsesTimeout = false;
+          flushPendingWrites(tab);
+        });
+      }
+    }
+    function flushWriteDrainWaiters(tab) {
+      if (tab.disposed || !tab.term || tab.pendingWriteChunks.length > 0 || tab.writeDrainWaiters.length === 0) {
+        return;
+      }
+      const waiters = tab.writeDrainWaiters.splice(0, tab.writeDrainWaiters.length);
+      const epoch = tab.writeEpoch;
+      tab.term.write("", () => {
+        if (tab.disposed || tab.writeEpoch !== epoch) return;
+        for (const fn of waiters) {
+          fn();
+        }
+      });
+    }
+    function flushPendingWrites(tab) {
+      if (tab.disposed || !tab.term) return;
+      if (tab.pendingWriteChunks.length === 0) {
+        flushWriteDrainWaiters(tab);
+        return;
+      }
+      if (tab.inFlightWriteBytes >= MAX_INFLIGHT_WRITE_BYTES) return;
+      const batch = dequeueWriteBatch(tab);
+      if (!batch) {
+        flushWriteDrainWaiters(tab);
+        return;
+      }
+      const beforeBuf = tab.term.buffer?.active;
+      const beforeBaseY = beforeBuf?.baseY ?? 0;
+      const beforeViewportY = beforeBuf?.viewportY ?? 0;
+      const wasNotAtBottomBeforeWrite = Boolean(
+        !tab.awaitingReplay && tab.pinBottomUntil <= performance.now() && beforeBuf && beforeBuf.type !== "alternate" && beforeBaseY > beforeViewportY
+      );
+      const batchLen = batch.bytes.length;
+      const hasVisibleOutput = batch.hasVisible;
+      const epoch = tab.writeEpoch;
+      tab.inFlightWriteBytes += batchLen;
+      tab.term.write(batch.bytes, () => {
+        if (tab.disposed || !tab.term || tab.writeEpoch !== epoch) return;
+        tab.inFlightWriteBytes = Math.max(0, tab.inFlightWriteBytes - batchLen);
+        if (tab.pinBottomUntil > performance.now()) {
+          actions.pinTabToBottom(tab);
+        }
+        const afterBuf = tab.term.buffer?.active;
+        const isNormalAfter = afterBuf?.type !== "alternate";
+        const scrolledUpAfter = Boolean(
+          afterBuf && isNormalAfter && !actions.isTerminalAtBottom(tab.term, 2)
+        );
+        if (wasNotAtBottomBeforeWrite && scrolledUpAfter && !tab.awaitingReplay && tab.pinBottomUntil <= performance.now() && (hasVisibleOutput || (afterBuf ? afterBuf.baseY > beforeBaseY : false))) {
+          tab.scrollToBottomHasNewOutput = true;
+        }
+        actions.syncScrollToBottomButton(tab);
+        if (tab.pendingWriteChunks.length > 0) {
+          scheduleWriteFlush(tab);
+        } else if (tab.writeDrainWaiters.length > 0) {
+          flushWriteDrainWaiters(tab);
+        }
+      });
+      if (tab.pendingWriteChunks.length === 0 && tab.writeDrainWaiters.length > 0) {
+        flushWriteDrainWaiters(tab);
+      } else if (tab.pendingWriteChunks.length > 0 && tab.inFlightWriteBytes < MAX_INFLIGHT_WRITE_BYTES) {
+        scheduleWriteFlush(tab);
+      }
+    }
+    function afterQueuedWritesFlushed(tab, cb) {
+      if (tab.disposed) return;
+      if (!tab.term) {
+        cb();
+        return;
+      }
+      if (tab.pendingWriteChunks.length === 0) {
+        const epoch = tab.writeEpoch;
+        tab.term.write("", () => {
+          if (!tab.disposed && tab.writeEpoch === epoch) cb();
+        });
+        return;
+      }
+      tab.writeDrainWaiters.push(cb);
+      if (tab.inFlightWriteBytes < MAX_INFLIGHT_WRITE_BYTES) {
+        scheduleWriteFlush(tab);
+      }
     }
     function sendWsJson(tab, payload) {
       if (tab?.ws && tab.ws.readyState === WebSocket.OPEN) {
@@ -8667,6 +8835,7 @@
       window.clearTimeout(tab.stableOpenTimer);
       tab.stableOpenTimer = 0;
       cancelPendingReplay(tab);
+      clearPendingWrites(tab);
       tab.suspended = true;
       if (tab.ws) {
         const ws = tab.ws;
@@ -8746,6 +8915,8 @@
       tab.outputLineFlushTimer = 0;
       tab.outputLineBuf = "";
       tab.outputDecoder = new TextDecoder("utf-8", { fatal: false });
+      tab.artifactScanWindowStart = 0;
+      tab.artifactScanWindowBytes = 0;
     }
     async function connectTabWs(tab) {
       if (!state.api || tab.disposed || tab.connecting || !shouldStreamTab(tab)) return;
@@ -8804,6 +8975,7 @@
           tab.awaitingReplay = true;
           tab.replayHadBytes = false;
           if (tab.hasConnectedOnce && tab.term) {
+            clearPendingWrites(tab);
             tab.term.reset();
             actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
             alignTermToServerDims(tab, tab.session.cols, tab.session.rows);
@@ -8834,35 +9006,55 @@
             if (bytes.length > 0) {
               tab.outputBytes += bytes.length;
               scheduleOutputSettleSync();
-              const decoded = tab.outputDecoder.decode(bytes, { stream: true });
-              if (decoded) {
-                if (KITTY_KEYBOARD_ENABLE_RE.test(decoded)) {
-                  tab.kittyKeyboardActive = true;
+              if (tab.pendingWriteBytes + bytes.length > MAX_PENDING_WRITE_BYTES) {
+                clearPendingWrites(tab);
+                resetTabOutputScanner(tab);
+                tab.reconnectAttempts = 0;
+                try {
+                  ws.close();
+                } catch {
                 }
-                feedTabOutputForArtifacts(tab, decoded);
+                return;
               }
-              const beforeBuf = tab.term?.buffer?.active;
-              const beforeBaseY = beforeBuf?.baseY ?? 0;
-              const beforeViewportY = beforeBuf?.viewportY ?? 0;
-              const wasNotAtBottomBeforeWrite = Boolean(
-                tab.term && !tab.awaitingReplay && tab.pinBottomUntil <= performance.now() && beforeBuf && beforeBuf.type !== "alternate" && beforeBaseY > beforeViewportY
-              );
-              const hasVisibleOutput = Boolean(decoded && stripAnsiForPathScan(decoded).trim().length > 0);
-              tab.term?.write(bytes, () => {
-                if (tab.disposed || !tab.term) return;
-                if (tab.pinBottomUntil > performance.now()) {
-                  actions.pinTabToBottom(tab);
+              const nowMs = performance.now();
+              if (nowMs - tab.artifactScanWindowStart >= ARTIFACT_SCAN_WINDOW_MS) {
+                tab.artifactScanWindowStart = nowMs;
+                tab.artifactScanWindowBytes = 0;
+              }
+              tab.artifactScanWindowBytes += bytes.length;
+              const isFlooding = tab.artifactScanWindowBytes > ARTIFACT_SCAN_FLOOD_BYTES;
+              let hasVisibleOutput = isFlooding;
+              if (!isFlooding) {
+                const decoded = tab.outputDecoder.decode(bytes, { stream: true });
+                if (decoded) {
+                  if (!tab.kittyKeyboardActive && KITTY_KEYBOARD_ENABLE_RE.test(decoded)) {
+                    tab.kittyKeyboardActive = true;
+                  }
+                  feedTabOutputForArtifacts(tab, decoded);
+                  hasVisibleOutput = stripAnsiForPathScan(decoded).trim().length > 0;
                 }
-                const afterBuf = tab.term.buffer?.active;
-                const isNormalAfter = afterBuf?.type !== "alternate";
-                const scrolledUpAfter = Boolean(
-                  afterBuf && isNormalAfter && !actions.isTerminalAtBottom(tab.term, 2)
-                );
-                if (wasNotAtBottomBeforeWrite && scrolledUpAfter && !tab.awaitingReplay && tab.pinBottomUntil <= performance.now() && (hasVisibleOutput || (afterBuf ? afterBuf.baseY > beforeBaseY : false))) {
-                  tab.scrollToBottomHasNewOutput = true;
+              } else {
+                if (tab.outputLineBuf) {
+                  tab.outputLineBuf = "";
+                  window.clearTimeout(tab.outputLineFlushTimer);
+                  tab.outputLineFlushTimer = 0;
                 }
-                actions.syncScrollToBottomButton(tab);
-              });
+                if (!tab.kittyKeyboardActive && bytes.length <= 8192) {
+                  const decoded = tab.outputDecoder.decode(bytes, { stream: true });
+                  if (decoded && KITTY_KEYBOARD_ENABLE_RE.test(decoded)) {
+                    tab.kittyKeyboardActive = true;
+                  }
+                }
+              }
+              if (tab.term) {
+                tab.pendingWriteChunks.push({ bytes, hasVisible: hasVisibleOutput });
+                tab.pendingWriteBytes += bytes.length;
+                if (tab.inFlightWriteBytes === 0 && !tab.writeFlushHandle && tab.pendingWriteChunks.length === 1 && bytes.length <= MAX_WRITE_BATCH_BYTES) {
+                  flushPendingWrites(tab);
+                } else {
+                  scheduleWriteFlush(tab);
+                }
+              }
               if (!state.isPageVisible || !actions.isWindowVisible() || !actions.isTabDisplayed(tab.id)) {
                 if (!tab.unread) {
                   tab.unread = true;
@@ -8885,6 +9077,7 @@
               const resetSeq = ++tab.replaySeq;
               tab.outputBytes = 0;
               resetTabOutputScanner(tab);
+              clearPendingWrites(tab);
               tab.exitNoticeShown = false;
               tab.term?.reset();
               actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
@@ -8938,28 +9131,29 @@
               if (!tab.awaitingReplay) return;
               const doneSeq = tab.replaySeq;
               const shouldRedraw = tab.replayHadBytes || tab.outputBytes > 0;
-              if (tab.term) {
-                tab.term.write("", () => {
-                  finishReplayAndFit(tab, doneSeq, shouldRedraw);
-                });
-              } else {
+              afterQueuedWritesFlushed(tab, () => {
                 finishReplayAndFit(tab, doneSeq, shouldRedraw);
-              }
+              });
             } else if (msg?.type === "exit") {
               tab.session.status = "exited";
               tab.session.agent_state = "exited";
               tab.session.exit_code = msg.code ?? null;
               tab.pendingRedrawOnFit = false;
               state.prevAgentStates.set(tab.id, "exited");
+              const exitCode = msg.code ?? null;
               if (tab.awaitingReplay) {
                 const exitSeq = tab.replaySeq;
-                if (tab.term) {
-                  tab.term.write("", () => finishReplayAndFit(tab, exitSeq, false));
-                } else {
+                afterQueuedWritesFlushed(tab, () => {
                   finishReplayAndFit(tab, exitSeq, false);
-                }
+                  writeExitNotice(tab, exitCode);
+                });
+              } else if (tab.pendingWriteChunks.length > 0) {
+                afterQueuedWritesFlushed(tab, () => {
+                  writeExitNotice(tab, exitCode);
+                });
+              } else {
+                writeExitNotice(tab, exitCode);
               }
-              writeExitNotice(tab, msg.code ?? null);
               actions.renderTabBar();
               actions.renderSlotHeaders();
               actions.emitBadgeUpdate();
@@ -9124,6 +9318,15 @@
         outputDecoder: new TextDecoder("utf-8", { fatal: false }),
         outputLineBuf: "",
         outputLineFlushTimer: 0,
+        pendingWriteChunks: [],
+        pendingWriteBytes: 0,
+        inFlightWriteBytes: 0,
+        writeFlushHandle: 0,
+        writeFlushUsesTimeout: false,
+        writeEpoch: 0,
+        writeDrainWaiters: [],
+        artifactScanWindowStart: 0,
+        artifactScanWindowBytes: 0,
         exitNoticeShown: false,
         unread: Boolean(session.unread_since) && (!state.isPageVisible || !actions.isTabDisplayed(session.id)),
         disposed: false
@@ -9404,6 +9607,7 @@
       window.clearTimeout(tab.stableOpenTimer);
       window.clearTimeout(tab.outputLineFlushTimer);
       cancelPendingReplay(tab);
+      clearPendingWrites(tab);
       tab.outputLineFlushTimer = 0;
       tab.outputLineBuf = "";
       tab.imeController?.dispose();
@@ -13483,6 +13687,7 @@
       hasSeededInitialAgentStates: false,
       settleBlockedSyncTimer: 0,
       settleDoneSyncTimer: 0,
+      lastSettleScheduleAt: 0,
       attentionToastTimer: 0,
       attentionToastSessionId: null,
       jumpPaletteOpen: false,

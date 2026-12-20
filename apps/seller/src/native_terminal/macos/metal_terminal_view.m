@@ -201,6 +201,11 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
     layer.presentsWithTransaction = NO;
+    // Pin drawable to visual top-left (NSView.isFlipped == NO => kCAGravityTopLeft anchors
+    // to maxY/minX) and clip overflow so drawer/splitter resizes never squish the previous
+    // drawable horizontally for 1 vsync before the resized Metal frame commits.
+    layer.contentsGravity = kCAGravityTopLeft;
+    layer.masksToBounds = YES;
     return layer;
 }
 

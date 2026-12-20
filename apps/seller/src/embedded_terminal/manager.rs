@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicU16};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -320,6 +320,11 @@ impl EmbeddedTerminalManager {
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
             kitty_keyboard_active: AtomicBool::new(false),
+            last_screen_scan_ms: AtomicI64::new(i64::MIN),
+            flood_chunks_since_scan: AtomicU32::new(0),
+            flood_bytes_since_scan: AtomicU32::new(0),
+            already_working: AtomicBool::new(false),
+            full_screen_scan_count: AtomicU64::new(0),
             events,
             pty_master: Mutex::new(pair.master),
             pty_writer: Mutex::new(Some(writer)),

@@ -204,6 +204,7 @@ export function initTerminal(): void {
         hasSeededInitialAgentStates: false,
         settleBlockedSyncTimer: 0,
         settleDoneSyncTimer: 0,
+        lastSettleScheduleAt: 0,
         attentionToastTimer: 0,
         attentionToastSessionId: null,
         jumpPaletteOpen: false,

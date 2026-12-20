@@ -223,6 +223,15 @@ export interface TabEntry {
     outputDecoder: TextDecoder;
     outputLineBuf: string;
     outputLineFlushTimer: number;
+    pendingWriteChunks: Array<{ bytes: Uint8Array; hasVisible: boolean }>;
+    pendingWriteBytes: number;
+    inFlightWriteBytes: number;
+    writeFlushHandle: number;
+    writeFlushUsesTimeout: boolean;
+    writeEpoch: number;
+    writeDrainWaiters: Array<() => void>;
+    artifactScanWindowStart: number;
+    artifactScanWindowBytes: number;
     exitNoticeShown: boolean;
     unread: boolean;
     disposed: boolean;
@@ -509,6 +518,7 @@ export interface TerminalState {
     hasSeededInitialAgentStates: boolean;
     settleBlockedSyncTimer: number;
     settleDoneSyncTimer: number;
+    lastSettleScheduleAt: number;
     attentionToastTimer: number;
     attentionToastSessionId: string | null;
     jumpPaletteOpen: boolean;
