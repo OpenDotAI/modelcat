@@ -74,6 +74,20 @@ export interface TerminalFilesStatResponse {
     existing?: TerminalFileStatItem[];
 }
 
+export interface ServerSessionArtifactRecord {
+    path: string;
+    name?: string;
+    base_cwd?: string | null;
+    source?: string;
+    kind?: string;
+}
+
+export interface TerminalSessionArtifactsResponse {
+    session_id?: string;
+    cwd?: string | null;
+    artifacts?: ServerSessionArtifactRecord[];
+}
+
 export type LoadedPreviewPayload =
     | {
         mode: 'image';
@@ -132,6 +146,7 @@ export interface TerminalPreviewController {
     onFocusedSessionChanged: (sessionId: string | null, cwd: string | null) => void;
     onSessionClosed: (sessionId: string) => void;
     recordTerminalOutputLine: (sessionId: string, strippedLine: string, cwd: string | null) => void;
+    onNativeSessionActivity?: (sessionId?: string | null) => void;
     syncRemoteMode: (isRemote: boolean) => void;
     syncHasSessions: (hasSessions: boolean) => void;
     onWorkspaceHide: () => void;
@@ -341,14 +356,33 @@ export function isAbortError(err: unknown): boolean {
     );
 }
 
-function stripTrailingPunctuationAndLocation(token: string): string {
-    let clean = token.replace(/[.,;!?)\]}'"`>]+$/g, '');
-    // Strip optional :line or :line:col suffix from compiler/grep output (e.g. src/app.ts:42:10)
-    const locMatch = clean.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
-    if (locMatch && locMatch[1]) {
-        clean = locMatch[1];
+export function stripFileLocationSuffix(rawPath: string): string {
+    const trimmed = String(rawPath || '').trim();
+    if (!trimmed) return '';
+    const lastSlash = trimmed.lastIndexOf('/');
+    const dirPart = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : '';
+    let base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+    // Strip trailing line/column anchor after filename only (never touching directory names like /issue#42/shot.png)
+    // Supports #L35, #L35-L56, #L35C1, #L35C1-L56C20, #35, #35-56 (leaves non-numeric anchors like #overview intact)
+    base = base.replace(/^(.+?)#(?:[Ll]\d+(?:[Cc]\d+)?(?:-[Ll]?\d+(?:[Cc]\d+)?)?|\d+(?:-\d+)?)$/, '$1');
+    // Strip trailing :line, :line:col, :line-end, :line:col-end:col, :line:col-end, :line-end:col
+    base = base.replace(/^(.+?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/, '$1');
+    return dirPart + base;
+}
+
+export function sanitizePreviewFilePath(rawPath: string): string {
+    const trimmed = String(rawPath || '').trim();
+    if (!trimmed) return '';
+    if (/^file:\/\//i.test(trimmed)) {
+        const decoded = decodeLocalFileUri(trimmed);
+        if (decoded) return decoded;
     }
-    return clean;
+    return stripFileLocationSuffix(trimmed);
+}
+
+function stripTrailingPunctuationAndLocation(token: string): string {
+    const clean = token.replace(/[.,;!?)\]}'"`>\u3001\u3002\uff0c\uff1b\uff09\u3011\u300b]+$/g, '');
+    return stripFileLocationSuffix(clean);
 }
 
 function isPreviewablePathCandidate(rawToken: string, textBefore: string): string | null {
@@ -405,10 +439,7 @@ export function decodeLocalFileUri(rawUri: string): string | null {
     if (!decoded || decoded.includes('\0') || !decoded.startsWith('/')) {
         return null;
     }
-    const locMatch = decoded.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
-    if (locMatch && locMatch[1]) {
-        decoded = locMatch[1];
-    }
+    decoded = stripFileLocationSuffix(decoded);
     const normalized = normalizePosixPath(decoded);
     if (!normalized || normalized === '/') return null;
     return normalized;

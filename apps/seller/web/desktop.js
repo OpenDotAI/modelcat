@@ -8629,6 +8629,7 @@
       overlayBlocked: Boolean(rec.overlayBlocked),
       theme,
       fontSize,
+      liveResizing: Boolean(rec.liveResizing),
       slots,
       ...activeSessionIds !== void 0 ? { activeSessionIds } : {}
     };
@@ -8656,6 +8657,7 @@
       theme: parsed.theme,
       fontSize: parsed.fontSize,
       showFpsHud: hostShowFpsHud,
+      liveResizing: Boolean(parsed.liveResizing),
       slots: translateSlotsToDesktopViewport(parsed.slots),
       ...parsed.activeSessionIds !== void 0 ? { activeSessionIds: parsed.activeSessionIds } : {}
     };
@@ -8675,6 +8677,7 @@
         theme: resolveAppearanceTheme(desktopState.savedAppearance),
         fontSize: shortcutsState.terminalFontSize,
         showFpsHud: hostShowFpsHud,
+        liveResizing: false,
         slots: []
       });
       return;
@@ -8688,6 +8691,7 @@
       theme: lastGuestSync.theme,
       fontSize: lastGuestSync.fontSize,
       showFpsHud: hostShowFpsHud,
+      liveResizing: Boolean(lastGuestSync.liveResizing),
       slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
       ...lastGuestSync.activeSessionIds !== void 0 ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}
     }, !overlayBlocked);

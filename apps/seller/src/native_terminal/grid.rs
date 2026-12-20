@@ -475,6 +475,32 @@ impl TerminalGrid {
         &self.term
     }
 
+    /// Returns `true` when every visible viewport cell is space/empty with default background.
+    /// Used to detect post-resize `\x1b[2J` clear-screen frames before a TUI finishes repainting.
+    pub fn is_visible_screen_blank(&self) -> bool {
+        let content = self.term.renderable_content();
+        let display_offset = content.display_offset as i32;
+        let grid = self.term.grid();
+        let default_bg = alacritty_terminal::vte::ansi::Color::Named(
+            alacritty_terminal::vte::ansi::NamedColor::Background,
+        );
+
+        for row in 0..self.rows {
+            let line = Line(row as i32 - display_offset);
+            let grid_row = &grid[line];
+            for col in 0..self.cols {
+                let cell = &grid_row[Column(col)];
+                let has_char = cell.c != ' ' && cell.c != '\0';
+                let has_zw = cell.zerowidth().is_some_and(|zw| !zw.is_empty());
+                let has_bg = cell.bg != default_bg || cell.flags.contains(Flags::INVERSE);
+                if has_char || has_zw || has_bg {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Build a flat C-ABI render snapshot for the Metal GPU renderer.
     pub fn build_render_frame(&self) -> OwnedRenderFrame {
         let palette = TerminalPalette::for_theme(self.theme);

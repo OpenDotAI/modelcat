@@ -206,6 +206,7 @@ extern "C" {
         w: f64,
         h: f64,
         visible: bool,
+        live_resizing: bool,
     );
 
     pub fn modelcat_metal_view_set_font_size(view_ptr: *mut c_void, font_size: f64);

@@ -208,11 +208,16 @@ export function registerNativeBridge(ctx: TerminalContext): void {
     function flushNativeLayoutSync(force = false): void {
         if (!isNativeRendererActive()) return;
         const overlayBlocked = isNativeOverlayBlocked();
+        const liveResizing = Boolean(
+            dom.workspaceBodyEl?.dataset.previewResizing === 'true'
+            || dom.stageEl.dataset.resizing === 'true'
+        );
         const payload: NativeTerminalSyncPayload = {
             enabled: true,
             overlayBlocked,
             theme: isDarkThemeActive() ? 'dark' : 'light',
             fontSize: state.currentTermFontSize,
+            liveResizing,
             slots: collectVisibleNativeSlots(),
             activeSessionIds: [...state.sessionsOrder],
         };
@@ -547,7 +552,11 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                 return;
             }
             case 'session_activity': {
+                const rawSessionId = typeof ev.sessionId === 'string'
+                    ? ev.sessionId
+                    : (typeof ev.session_id === 'string' ? ev.session_id : null);
                 scheduleSessionActivitySync();
+                state.previewController?.onNativeSessionActivity?.(rawSessionId);
                 return;
             }
         }

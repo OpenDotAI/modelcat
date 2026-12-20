@@ -176,7 +176,8 @@ void modelcat_metal_view_set_frame(
     double y,
     double w,
     double h,
-    bool visible
+    bool visible,
+    bool live_resizing
 );
 
 void modelcat_metal_view_set_font_size(void *view_ptr, double font_size);

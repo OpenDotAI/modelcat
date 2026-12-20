@@ -724,13 +724,28 @@
       err && typeof err === "object" && "name" in err && err.name === "AbortError"
     );
   }
-  function stripTrailingPunctuationAndLocation(token) {
-    let clean = token.replace(/[.,;!?)\]}'"`>]+$/g, "");
-    const locMatch = clean.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
-    if (locMatch && locMatch[1]) {
-      clean = locMatch[1];
+  function stripFileLocationSuffix(rawPath) {
+    const trimmed = String(rawPath || "").trim();
+    if (!trimmed) return "";
+    const lastSlash = trimmed.lastIndexOf("/");
+    const dirPart = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : "";
+    let base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+    base = base.replace(/^(.+?)#(?:[Ll]\d+(?:[Cc]\d+)?(?:-[Ll]?\d+(?:[Cc]\d+)?)?|\d+(?:-\d+)?)$/, "$1");
+    base = base.replace(/^(.+?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/, "$1");
+    return dirPart + base;
+  }
+  function sanitizePreviewFilePath(rawPath) {
+    const trimmed = String(rawPath || "").trim();
+    if (!trimmed) return "";
+    if (/^file:\/\//i.test(trimmed)) {
+      const decoded = decodeLocalFileUri(trimmed);
+      if (decoded) return decoded;
     }
-    return clean;
+    return stripFileLocationSuffix(trimmed);
+  }
+  function stripTrailingPunctuationAndLocation(token) {
+    const clean = token.replace(/[.,;!?)\]}'"`>\u3001\u3002\uff0c\uff1b\uff09\u3011\u300b]+$/g, "");
+    return stripFileLocationSuffix(clean);
   }
   function isPreviewablePathCandidate(rawToken, textBefore) {
     if (!rawToken || rawToken.includes("://")) return null;
@@ -778,10 +793,7 @@
     if (!decoded || decoded.includes("\0") || !decoded.startsWith("/")) {
       return null;
     }
-    const locMatch = decoded.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
-    if (locMatch && locMatch[1]) {
-      decoded = locMatch[1];
-    }
+    decoded = stripFileLocationSuffix(decoded);
     const normalized = normalizePosixPath(decoded);
     if (!normalized || normalized === "/") return null;
     return normalized;
@@ -2776,13 +2788,15 @@
     async function loadFilePreview(rawPath, baseCwd, opts) {
       const api = host.getApi();
       if (!api || host.isRemoteMode()) return;
+      const cleanPath = sanitizePreviewFilePath(rawPath);
+      if (!cleanPath) return;
       const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
-      const isClip = isClipboardImagePath(rawPath);
+      const isClip = isClipboardImagePath(cleanPath);
       detailReturnTab = isClip ? "artifacts" : opts?.returnTab ?? "artifacts";
       currentDetailSessionId = sessionId;
       if (opts?.recordArtifact !== false && sessionId && detailReturnTab === "artifacts") {
         deps.upsertSessionArtifact(sessionId, {
-          path: rawPath,
+          path: cleanPath,
           baseCwd: baseCwd ?? host.getFocusedSessionCwd(),
           source: isClip ? "pasted" : "output"
         });
@@ -2801,7 +2815,7 @@
       clearDownloadStatus();
       const cwd = baseCwd ?? host.getFocusedSessionCwd() ?? deps.getCurrentDir();
       currentFileCwd = cwd || null;
-      setDetailHeader(rawPath, basenameOf(rawPath), false);
+      setDetailHeader(cleanPath, basenameOf(cleanPath), false);
       if (modeActionsEl) modeActionsEl.replaceChildren();
       if (subbarEl) subbarEl.hidden = true;
       if (contentEl) {
@@ -2811,7 +2825,7 @@
         contentEl.replaceChildren(loading);
       }
       const qs = new URLSearchParams();
-      qs.set("path", rawPath);
+      qs.set("path", cleanPath);
       if (cwd) qs.set("cwd", cwd);
       try {
         const payload = await api(
@@ -2823,7 +2837,7 @@
             if (contentType.startsWith("image/")) {
               const blob = await response.blob();
               const rawHeaderPath = response.headers.get("x-modelcat-file-path") || "";
-              let resolvedPath = rawPath;
+              let resolvedPath = cleanPath;
               if (rawHeaderPath) {
                 try {
                   resolvedPath = decodeURIComponent(rawHeaderPath);
@@ -4021,13 +4035,13 @@
         if (activeDragPointerId !== null) {
           finishDrag();
         }
-        host.onDrawerGeometryStart(false);
         activeDragPointerId = ev.pointerId;
         dragStartX = ev.clientX;
         dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
         dragCurrentWidth = dragStartWidth;
         resizerEl.dataset.dragging = "true";
         host.workspaceBodyEl.dataset.previewResizing = "true";
+        host.onDrawerGeometryStart(false);
         window.addEventListener("pointermove", onWindowPointerMove);
         window.addEventListener("pointerup", finishDrag);
         window.addEventListener("pointercancel", finishDrag);
@@ -4100,9 +4114,143 @@
     let browserError = "";
     let browserSeq = 0;
     let browserAbort = null;
+    let artifactsSeq = 0;
+    let artifactsAbort = null;
+    let nativeActivityRefreshTimer = 0;
     const sessionArtifacts = /* @__PURE__ */ new Map();
     const pendingArtifactBatches = /* @__PURE__ */ new Map();
     const closedSessionIds = /* @__PURE__ */ new Set();
+    function clearNativeActivityRefreshTimer() {
+      if (nativeActivityRefreshTimer) {
+        window.clearTimeout(nativeActivityRefreshTimer);
+        nativeActivityRefreshTimer = 0;
+      }
+    }
+    function abortArtifactsSync() {
+      clearNativeActivityRefreshTimer();
+      artifactsAbort?.abort();
+      artifactsAbort = null;
+      artifactsSeq += 1;
+    }
+    function normalizeServerArtifactKind(rawKind, resolvedPath) {
+      if (rawKind === "image" || rawKind === "markdown" || rawKind === "text" || rawKind === "binary") {
+        return rawKind;
+      }
+      return kindForPath(resolvedPath);
+    }
+    function mergeServerArtifacts(sessionId, records, serverCwd) {
+      if (!sessionId || closedSessionIds.has(sessionId)) return;
+      const existing = sessionArtifacts.get(sessionId) ?? [];
+      const pastedItems = [];
+      const existingOutputById = /* @__PURE__ */ new Map();
+      const pastedIds = /* @__PURE__ */ new Set();
+      const pastedNames = /* @__PURE__ */ new Set();
+      for (const item of existing) {
+        if (item.source === "pasted") {
+          pastedItems.push(item);
+          pastedIds.add(item.id);
+          pastedNames.add(item.name);
+        } else {
+          existingOutputById.set(item.id, item);
+        }
+      }
+      const now = Date.now();
+      const serverOutputItems = [];
+      const seenOutputIds = /* @__PURE__ */ new Set();
+      for (let idx = 0; idx < records.length; idx++) {
+        const rec = records[idx];
+        if (!rec || typeof rec.path !== "string") continue;
+        const cleanRaw = sanitizePreviewFilePath(rec.path);
+        if (!cleanRaw) continue;
+        const baseCwd = typeof rec.base_cwd === "string" && rec.base_cwd.trim() ? rec.base_cwd.trim() : serverCwd || host.getFocusedSessionCwd() || null;
+        const resolvedPath = resolveArtifactPath(cleanRaw, baseCwd);
+        if (!resolvedPath || isNoisyOutputArtifactPath(resolvedPath)) continue;
+        const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : basenameOf(resolvedPath);
+        const isClip = isClipboardImagePath(resolvedPath);
+        const isBare = !cleanRaw.includes("/");
+        if (pastedIds.has(resolvedPath) || isClip && pastedNames.has(name) || isBare && pastedNames.has(name)) {
+          continue;
+        }
+        if (seenOutputIds.has(resolvedPath)) continue;
+        seenOutputIds.add(resolvedPath);
+        const prev = existingOutputById.get(resolvedPath);
+        serverOutputItems.push({
+          id: resolvedPath,
+          path: resolvedPath,
+          baseCwd: baseCwd ?? prev?.baseCwd ?? null,
+          name: name || prev?.name || basenameOf(resolvedPath),
+          kind: normalizeServerArtifactKind(rec.kind, resolvedPath),
+          source: isClip ? "pasted" : "output",
+          size: prev?.size,
+          width: prev?.width,
+          height: prev?.height,
+          previewBlob: prev?.previewBlob,
+          createdAt: prev?.createdAt ?? Math.max(1, now - idx)
+        });
+      }
+      const remainingLocalOutputs = [];
+      for (const item of existing) {
+        if (item.source === "pasted") continue;
+        if (seenOutputIds.has(item.id)) continue;
+        remainingLocalOutputs.push(item);
+      }
+      const merged = [...pastedItems, ...serverOutputItems, ...remainingLocalOutputs];
+      while (merged.length > MAX_ARTIFACTS_PER_SESSION) {
+        const evicted = merged.pop();
+        if (evicted) {
+          evicted.previewBlob = void 0;
+        }
+      }
+      sessionArtifacts.set(sessionId, merged);
+      if (host.getFocusedSessionId() === sessionId) {
+        syncArtifactsCountBadge();
+        if (isDrawerOpen() && getViewMode() === "browser" && browserTab === "artifacts") {
+          renderArtifactsList();
+        }
+      }
+    }
+    async function syncServerArtifacts(targetSessionId) {
+      const sessionId = targetSessionId ?? host.getFocusedSessionId();
+      if (!sessionId || closedSessionIds.has(sessionId) || host.isRemoteMode()) return;
+      const api = host.getApi();
+      if (!api) return;
+      artifactsAbort?.abort();
+      const controller = new AbortController();
+      artifactsAbort = controller;
+      const seq = ++artifactsSeq;
+      try {
+        const resp = await api(
+          `/api/terminal/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+          void 0,
+          controller.signal
+        );
+        if (seq !== artifactsSeq || closedSessionIds.has(sessionId)) return;
+        const list = Array.isArray(resp?.artifacts) ? resp.artifacts : [];
+        const serverCwd = typeof resp?.cwd === "string" && resp.cwd.trim() ? resp.cwd.trim() : null;
+        mergeServerArtifacts(sessionId, list, serverCwd);
+      } catch {
+      } finally {
+        if (artifactsAbort === controller) {
+          artifactsAbort = null;
+        }
+      }
+    }
+    function onNativeSessionActivity(sessionId) {
+      if (host.isRemoteMode() || !isDrawerOpen() || getViewMode() !== "browser" || browserTab !== "artifacts") {
+        return;
+      }
+      const focusedId = host.getFocusedSessionId();
+      if (!focusedId) return;
+      if (sessionId && sessionId !== focusedId) return;
+      clearNativeActivityRefreshTimer();
+      nativeActivityRefreshTimer = window.setTimeout(() => {
+        nativeActivityRefreshTimer = 0;
+        if (!isDrawerOpen() || getViewMode() !== "browser" || browserTab !== "artifacts") return;
+        const currentFocused = host.getFocusedSessionId();
+        if (!currentFocused) return;
+        void syncServerArtifacts(currentFocused);
+      }, 420);
+    }
     function getFocusedArtifacts() {
       const sid = host.getFocusedSessionId();
       if (!sid) return [];
@@ -4227,7 +4375,11 @@
       syncBrowserModeUi();
       if (next === "artifacts") {
         renderArtifactsList();
+        if (isDrawerOpen()) {
+          void syncServerArtifacts();
+        }
       } else {
+        abortArtifactsSync();
         const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
         if (opts?.forceLoadWorkspace || !dirEntries.length || !currentDir || followSessionCwd && target && target !== currentDir) {
           void loadDirectory(target);
@@ -4591,15 +4743,22 @@
       renderArtifactsList,
       renderWorkspaceList,
       loadDirectory,
-      abortBrowserLoad: () => browserAbort?.abort(),
+      abortBrowserLoad: () => {
+        browserAbort?.abort();
+        abortArtifactsSync();
+      },
       upsertSessionArtifact,
       updateArtifactDimensions,
       recordTerminalOutputLine,
+      syncServerArtifacts,
+      onNativeSessionActivity,
       onFocusedSessionChanged(cwd) {
+        abortArtifactsSync();
         syncArtifactsCountBadge();
         if (!isDrawerOpen() || getViewMode() !== "browser") return;
         if (browserTab === "artifacts") {
           renderArtifactsList();
+          void syncServerArtifacts();
           return;
         }
         if (followSessionCwd && cwd && cwd !== currentDir) {
@@ -4608,6 +4767,9 @@
       },
       onSessionClosed(sessionId) {
         closedSessionIds.add(sessionId);
+        if (host.getFocusedSessionId() === sessionId) {
+          abortArtifactsSync();
+        }
         const batch = pendingArtifactBatches.get(sessionId);
         if (batch) {
           window.clearTimeout(batch.timer);
@@ -4629,6 +4791,7 @@
         syncBrowserModeUi();
         if (browserTab === "artifacts") {
           renderArtifactsList();
+          void syncServerArtifacts();
         } else {
           const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
           if (!wasOpen || forceRefresh || target !== currentDir || !dirEntries.length) {
@@ -4641,6 +4804,7 @@
       refreshOnHasSessions() {
         if (browserTab === "artifacts") {
           renderArtifactsList();
+          void syncServerArtifacts();
         } else if (!dirEntries.length) {
           const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
           void loadDirectory(target);
@@ -5060,6 +5224,7 @@
         artifacts.onSessionClosed(sessionId);
       },
       recordTerminalOutputLine: (sessionId, strippedLine, cwd) => artifacts.recordTerminalOutputLine(sessionId, strippedLine, cwd),
+      onNativeSessionActivity: (sessionId) => artifacts.onNativeSessionActivity(sessionId),
       syncRemoteMode(isRemote) {
         if (isRemote) {
           pastePeek.dismissPastePeek();
@@ -7211,11 +7376,15 @@
     function flushNativeLayoutSync(force = false) {
       if (!isNativeRendererActive()) return;
       const overlayBlocked = isNativeOverlayBlocked();
+      const liveResizing = Boolean(
+        dom.workspaceBodyEl?.dataset.previewResizing === "true" || dom.stageEl.dataset.resizing === "true"
+      );
       const payload = {
         enabled: true,
         overlayBlocked,
         theme: isDarkThemeActive() ? "dark" : "light",
         fontSize: state.currentTermFontSize,
+        liveResizing,
         slots: collectVisibleNativeSlots(),
         activeSessionIds: [...state.sessionsOrder]
       };
@@ -7505,7 +7674,9 @@
           return;
         }
         case "session_activity": {
+          const rawSessionId = typeof ev.sessionId === "string" ? ev.sessionId : typeof ev.session_id === "string" ? ev.session_id : null;
           scheduleSessionActivitySync();
+          state.previewController?.onNativeSessionActivity?.(rawSessionId);
           return;
         }
       }

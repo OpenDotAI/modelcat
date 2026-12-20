@@ -8,6 +8,7 @@ import {
     isAbortError,
     isClipboardImagePath,
     MAX_CLIPBOARD_IMAGE_BYTES,
+    sanitizePreviewFilePath,
     shellEscapePath,
     type LoadedPreviewPayload,
     type OpenFilePreviewOptions,
@@ -613,14 +614,17 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         const api = host.getApi();
         if (!api || host.isRemoteMode()) return;
 
+        const cleanPath = sanitizePreviewFilePath(rawPath);
+        if (!cleanPath) return;
+
         const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
-        const isClip = isClipboardImagePath(rawPath);
+        const isClip = isClipboardImagePath(cleanPath);
         detailReturnTab = isClip ? 'artifacts' : (opts?.returnTab ?? 'artifacts');
         currentDetailSessionId = sessionId;
 
         if (opts?.recordArtifact !== false && sessionId && detailReturnTab === 'artifacts') {
             deps.upsertSessionArtifact(sessionId, {
-                path: rawPath,
+                path: cleanPath,
                 baseCwd: baseCwd ?? host.getFocusedSessionCwd(),
                 source: isClip ? 'pasted' : 'output',
             });
@@ -641,7 +645,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         clearDownloadStatus();
         const cwd = baseCwd ?? host.getFocusedSessionCwd() ?? deps.getCurrentDir();
         currentFileCwd = cwd || null;
-        setDetailHeader(rawPath, basenameOf(rawPath), false);
+        setDetailHeader(cleanPath, basenameOf(cleanPath), false);
         if (modeActionsEl) modeActionsEl.replaceChildren();
         if (subbarEl) subbarEl.hidden = true;
         if (contentEl) {
@@ -652,7 +656,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         }
 
         const qs = new URLSearchParams();
-        qs.set('path', rawPath);
+        qs.set('path', cleanPath);
         if (cwd) qs.set('cwd', cwd);
 
         try {
@@ -665,7 +669,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
                     if (contentType.startsWith('image/')) {
                         const blob = await response.blob();
                         const rawHeaderPath = response.headers.get('x-modelcat-file-path') || '';
-                        let resolvedPath = rawPath;
+                        let resolvedPath = cleanPath;
                         if (rawHeaderPath) {
                             try {
                                 resolvedPath = decodeURIComponent(rawHeaderPath);

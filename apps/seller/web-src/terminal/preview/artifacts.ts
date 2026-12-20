@@ -14,14 +14,18 @@ import {
     MAX_ARTIFACTS_PER_SESSION,
     normalizePosixPath,
     resolveArtifactPath,
+    sanitizePreviewFilePath,
     shortenHomeForDisplay,
     type PreviewBrowserTab,
+    type PreviewFileKind,
+    type ServerSessionArtifactRecord,
     type SessionArtifactItem,
     type SessionArtifactSource,
     type TerminalFileEntry,
     type TerminalFilesListResponse,
     type TerminalFilesStatResponse,
     type TerminalPreviewHost,
+    type TerminalSessionArtifactsResponse,
 } from './paths';
 
 export interface PreviewArtifactsDom {
@@ -74,6 +78,8 @@ export interface PreviewArtifactsController {
     ) => void;
     updateArtifactDimensions: (sessionId: string | null, filePath: string, width: number, height: number) => void;
     recordTerminalOutputLine: (sessionId: string, strippedLine: string, cwd: string | null) => void;
+    syncServerArtifacts: (sessionId?: string | null) => Promise<void>;
+    onNativeSessionActivity: (sessionId?: string | null) => void;
     onFocusedSessionChanged: (cwd: string | null) => void;
     onSessionClosed: (sessionId: string) => void;
     refreshForDrawerOpen: (wasOpen: boolean, forceRefresh?: boolean) => void;
@@ -122,10 +128,175 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
     let browserError = '';
     let browserSeq = 0;
     let browserAbort: AbortController | null = null;
+    let artifactsSeq = 0;
+    let artifactsAbort: AbortController | null = null;
+    let nativeActivityRefreshTimer = 0;
 
     const sessionArtifacts = new Map<string, SessionArtifactItem[]>();
     const pendingArtifactBatches = new Map<string, PendingArtifactBatch>();
     const closedSessionIds = new Set<string>();
+
+    function clearNativeActivityRefreshTimer(): void {
+        if (nativeActivityRefreshTimer) {
+            window.clearTimeout(nativeActivityRefreshTimer);
+            nativeActivityRefreshTimer = 0;
+        }
+    }
+
+    function abortArtifactsSync(): void {
+        clearNativeActivityRefreshTimer();
+        artifactsAbort?.abort();
+        artifactsAbort = null;
+        artifactsSeq += 1;
+    }
+
+    function normalizeServerArtifactKind(rawKind: unknown, resolvedPath: string): PreviewFileKind {
+        if (rawKind === 'image' || rawKind === 'markdown' || rawKind === 'text' || rawKind === 'binary') {
+            return rawKind;
+        }
+        return kindForPath(resolvedPath);
+    }
+
+    function mergeServerArtifacts(
+        sessionId: string,
+        records: readonly ServerSessionArtifactRecord[],
+        serverCwd: string | null
+    ): void {
+        if (!sessionId || closedSessionIds.has(sessionId)) return;
+        const existing = sessionArtifacts.get(sessionId) ?? [];
+        const pastedItems: SessionArtifactItem[] = [];
+        const existingOutputById = new Map<string, SessionArtifactItem>();
+        const pastedIds = new Set<string>();
+        const pastedNames = new Set<string>();
+
+        for (const item of existing) {
+            if (item.source === 'pasted') {
+                pastedItems.push(item);
+                pastedIds.add(item.id);
+                pastedNames.add(item.name);
+            } else {
+                existingOutputById.set(item.id, item);
+            }
+        }
+
+        const now = Date.now();
+        const serverOutputItems: SessionArtifactItem[] = [];
+        const seenOutputIds = new Set<string>();
+
+        for (let idx = 0; idx < records.length; idx++) {
+            const rec = records[idx];
+            if (!rec || typeof rec.path !== 'string') continue;
+            const cleanRaw = sanitizePreviewFilePath(rec.path);
+            if (!cleanRaw) continue;
+            const baseCwd = (typeof rec.base_cwd === 'string' && rec.base_cwd.trim())
+                ? rec.base_cwd.trim()
+                : (serverCwd || host.getFocusedSessionCwd() || null);
+            const resolvedPath = resolveArtifactPath(cleanRaw, baseCwd);
+            if (!resolvedPath || isNoisyOutputArtifactPath(resolvedPath)) continue;
+
+            const name = (typeof rec.name === 'string' && rec.name.trim())
+                ? rec.name.trim()
+                : basenameOf(resolvedPath);
+            const isClip = isClipboardImagePath(resolvedPath);
+            const isBare = !cleanRaw.includes('/');
+
+            // Keep existing pasted artifacts (with previewBlob & dimensions) intact and never duplicate them.
+            if (
+                pastedIds.has(resolvedPath)
+                || (isClip && pastedNames.has(name))
+                || (isBare && pastedNames.has(name))
+            ) {
+                continue;
+            }
+            if (seenOutputIds.has(resolvedPath)) continue;
+            seenOutputIds.add(resolvedPath);
+
+            const prev = existingOutputById.get(resolvedPath);
+            serverOutputItems.push({
+                id: resolvedPath,
+                path: resolvedPath,
+                baseCwd: baseCwd ?? prev?.baseCwd ?? null,
+                name: name || prev?.name || basenameOf(resolvedPath),
+                kind: normalizeServerArtifactKind(rec.kind, resolvedPath),
+                source: isClip ? 'pasted' : 'output',
+                size: prev?.size,
+                width: prev?.width,
+                height: prev?.height,
+                previewBlob: prev?.previewBlob,
+                createdAt: prev?.createdAt ?? Math.max(1, now - idx),
+            });
+        }
+
+        const remainingLocalOutputs: SessionArtifactItem[] = [];
+        for (const item of existing) {
+            if (item.source === 'pasted') continue;
+            if (seenOutputIds.has(item.id)) continue;
+            remainingLocalOutputs.push(item);
+        }
+
+        const merged = [...pastedItems, ...serverOutputItems, ...remainingLocalOutputs];
+        while (merged.length > MAX_ARTIFACTS_PER_SESSION) {
+            const evicted = merged.pop();
+            if (evicted) {
+                evicted.previewBlob = undefined;
+            }
+        }
+        sessionArtifacts.set(sessionId, merged);
+
+        if (host.getFocusedSessionId() === sessionId) {
+            syncArtifactsCountBadge();
+            if (isDrawerOpen() && getViewMode() === 'browser' && browserTab === 'artifacts') {
+                renderArtifactsList();
+            }
+        }
+    }
+
+    async function syncServerArtifacts(targetSessionId?: string | null): Promise<void> {
+        const sessionId = targetSessionId ?? host.getFocusedSessionId();
+        if (!sessionId || closedSessionIds.has(sessionId) || host.isRemoteMode()) return;
+        const api = host.getApi();
+        if (!api) return;
+
+        artifactsAbort?.abort();
+        const controller = new AbortController();
+        artifactsAbort = controller;
+        const seq = ++artifactsSeq;
+
+        try {
+            const resp = await api<TerminalSessionArtifactsResponse>(
+                `/api/terminal/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+                undefined,
+                controller.signal
+            );
+            if (seq !== artifactsSeq || closedSessionIds.has(sessionId)) return;
+            const list = Array.isArray(resp?.artifacts) ? resp.artifacts : [];
+            const serverCwd = typeof resp?.cwd === 'string' && resp.cwd.trim() ? resp.cwd.trim() : null;
+            mergeServerArtifacts(sessionId, list, serverCwd);
+        } catch {
+            // Silently fall back to local artifacts on 404 (older SSH servers), aborts, or transient errors.
+        } finally {
+            if (artifactsAbort === controller) {
+                artifactsAbort = null;
+            }
+        }
+    }
+
+    function onNativeSessionActivity(sessionId?: string | null): void {
+        if (host.isRemoteMode() || !isDrawerOpen() || getViewMode() !== 'browser' || browserTab !== 'artifacts') {
+            return;
+        }
+        const focusedId = host.getFocusedSessionId();
+        if (!focusedId) return;
+        if (sessionId && sessionId !== focusedId) return;
+        clearNativeActivityRefreshTimer();
+        nativeActivityRefreshTimer = window.setTimeout(() => {
+            nativeActivityRefreshTimer = 0;
+            if (!isDrawerOpen() || getViewMode() !== 'browser' || browserTab !== 'artifacts') return;
+            const currentFocused = host.getFocusedSessionId();
+            if (!currentFocused) return;
+            void syncServerArtifacts(currentFocused);
+        }, 420);
+    }
 
     function getFocusedArtifacts(): SessionArtifactItem[] {
         const sid = host.getFocusedSessionId();
@@ -275,7 +446,11 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
         syncBrowserModeUi();
         if (next === 'artifacts') {
             renderArtifactsList();
+            if (isDrawerOpen()) {
+                void syncServerArtifacts();
+            }
         } else {
+            abortArtifactsSync();
             const target = followSessionCwd
                 ? (host.getFocusedSessionCwd() || currentDir)
                 : (currentDir || host.getFocusedSessionCwd() || '');
@@ -690,15 +865,22 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
         renderArtifactsList,
         renderWorkspaceList,
         loadDirectory,
-        abortBrowserLoad: () => browserAbort?.abort(),
+        abortBrowserLoad: () => {
+            browserAbort?.abort();
+            abortArtifactsSync();
+        },
         upsertSessionArtifact,
         updateArtifactDimensions,
         recordTerminalOutputLine,
+        syncServerArtifacts,
+        onNativeSessionActivity,
         onFocusedSessionChanged(cwd: string | null): void {
+            abortArtifactsSync();
             syncArtifactsCountBadge();
             if (!isDrawerOpen() || getViewMode() !== 'browser') return;
             if (browserTab === 'artifacts') {
                 renderArtifactsList();
+                void syncServerArtifacts();
                 return;
             }
             if (followSessionCwd && cwd && cwd !== currentDir) {
@@ -707,6 +889,9 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
         },
         onSessionClosed(sessionId: string): void {
             closedSessionIds.add(sessionId);
+            if (host.getFocusedSessionId() === sessionId) {
+                abortArtifactsSync();
+            }
             const batch = pendingArtifactBatches.get(sessionId);
             if (batch) {
                 window.clearTimeout(batch.timer);
@@ -728,6 +913,7 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
             syncBrowserModeUi();
             if (browserTab === 'artifacts') {
                 renderArtifactsList();
+                void syncServerArtifacts();
             } else {
                 const target = followSessionCwd
                     ? (host.getFocusedSessionCwd() || currentDir)
@@ -742,6 +928,7 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
         refreshOnHasSessions(): void {
             if (browserTab === 'artifacts') {
                 renderArtifactsList();
+                void syncServerArtifacts();
             } else if (!dirEntries.length) {
                 const target = followSessionCwd
                     ? (host.getFocusedSessionCwd() || currentDir)

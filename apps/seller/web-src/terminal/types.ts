@@ -103,6 +103,7 @@ export interface NativeTerminalSyncPayload {
     overlayBlocked: boolean;
     theme: 'dark' | 'light';
     fontSize: number;
+    liveResizing?: boolean;
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
 }

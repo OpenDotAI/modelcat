@@ -89,6 +89,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     uint32_t _lastRows;
     BOOL _isDark;
     uint32_t _bgRGBA;
+    BOOL _suppressLayoutRender;
 
     // Mouse / drag / scroll state
     NSTrackingArea *_trackingArea;
@@ -144,6 +145,8 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 - (void)dismissPastePeekNotify:(BOOL)notify;
 - (void)setShowFpsHud:(BOOL)show;
 - (void)syncFpsHudVisibility;
+- (void)syncLayerBackgroundColor;
+- (void)setFrameSuppressingRender:(NSRect)frame;
 - (void)getGridCols:(uint32_t *)outCols rows:(uint32_t *)outRows;
 - (void)performSmartPaste;
 - (void)detachAndDestroy;
@@ -183,6 +186,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
     [self setupHUD];
     [self updateHUDAppearance];
+    [self syncLayerBackgroundColor];
     [self registerForDraggedTypes:@[
         NSPasteboardTypeFileURL,
         NSPasteboardTypePNG,
@@ -762,9 +766,30 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     [self renderCurrentFrame];
 }
 
+- (void)syncLayerBackgroundColor {
+    CALayer *layer = self.layer;
+    if (!layer) return;
+    CGFloat r = (CGFloat)((_bgRGBA >> 24) & 0xFFu) / 255.0;
+    CGFloat g = (CGFloat)((_bgRGBA >> 16) & 0xFFu) / 255.0;
+    CGFloat b = (CGFloat)((_bgRGBA >> 8) & 0xFFu) / 255.0;
+    CGFloat a = (CGFloat)(_bgRGBA & 0xFFu) / 255.0;
+    NSColor *bg = [NSColor colorWithSRGBRed:r green:g blue:b alpha:(a > 0.0 ? a : 1.0)];
+    layer.backgroundColor = bg.CGColor;
+}
+
+- (void)setFrameSuppressingRender:(NSRect)frame {
+    BOOL prev = _suppressLayoutRender;
+    _suppressLayoutRender = YES;
+    self.frame = frame;
+    _suppressLayoutRender = prev;
+}
+
 - (void)setFrame:(NSRect)frame {
     [super setFrame:frame];
     [self layoutHUD];
+    if (_suppressLayoutRender) {
+        return;
+    }
     [self recomputeGridAndNotify:YES];
     [self renderCurrentFrame];
 }
@@ -807,6 +832,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 - (void)updateThemeDark:(BOOL)isDark bgRGBA:(uint32_t)bgRGBA {
     _isDark = isDark;
     _bgRGBA = bgRGBA;
+    [self syncLayerBackgroundColor];
     [self updateHUDAppearance];
     if (_hasFrame) {
         _frame.is_dark = isDark ? 1 : 0;
@@ -1837,7 +1863,8 @@ void modelcat_metal_view_set_frame(
     double y,
     double w,
     double h,
-    bool visible
+    bool visible,
+    bool live_resizing
 ) {
     if (![NSThread isMainThread] || !view_ptr) {
         return;
@@ -1855,15 +1882,21 @@ void modelcat_metal_view_set_frame(
             // or trigger a spurious resize/redraw when switching back to the same pane size.
             return;
         }
+        [view syncLayerBackgroundColor];
         NSRect nextFrame = NSMakeRect(x, y, fmax(0.0, w), fmax(0.0, h));
         if (!NSEqualRects(view.frame, nextFrame)) {
-            view.frame = nextFrame;
+            [view setFrameSuppressingRender:nextFrame];
         }
         if (view.hidden) {
             view.hidden = NO;
             [view syncFpsHudVisibility];
+        }
+        if (!live_resizing) {
+            // Recompute grid cols/rows ONCE and notify Rust `on_resize` if changed.
+            // Do not call `renderCurrentFrame` here: `host_native_terminal_sync_layout`
+            // (or `on_resize`) performs the single final present on the main thread,
+            // eliminating back-to-back `nextDrawable` storms.
             [view recomputeGridAndNotify:YES];
-            [view renderCurrentFrame];
         }
     }
 }

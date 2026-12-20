@@ -27,6 +27,7 @@ export interface NativeTerminalSyncPayload {
     theme: 'dark' | 'light';
     fontSize: number;
     showFpsHud: boolean;
+    liveResizing?: boolean;
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
 }
@@ -36,6 +37,7 @@ export interface GuestNativeTerminalSyncData {
     overlayBlocked: boolean;
     theme: 'dark' | 'light';
     fontSize: number;
+    liveResizing?: boolean;
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
 }
@@ -244,6 +246,7 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
         overlayBlocked: Boolean(rec.overlayBlocked),
         theme,
         fontSize,
+        liveResizing: Boolean(rec.liveResizing),
         slots,
         ...(activeSessionIds !== undefined ? { activeSessionIds } : {}),
     };
@@ -272,6 +275,7 @@ export function handleGuestNativeTerminalSync(rawPayload: unknown): void {
         theme: parsed.theme,
         fontSize: parsed.fontSize,
         showFpsHud: hostShowFpsHud,
+        liveResizing: Boolean(parsed.liveResizing),
         slots: translateSlotsToDesktopViewport(parsed.slots),
         ...(parsed.activeSessionIds !== undefined ? { activeSessionIds: parsed.activeSessionIds } : {}),
     };
@@ -292,6 +296,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
             theme: resolveAppearanceTheme(desktopState.savedAppearance),
             fontSize: shortcutsState.terminalFontSize,
             showFpsHud: hostShowFpsHud,
+            liveResizing: false,
             slots: [],
         });
         return;
@@ -305,6 +310,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         theme: lastGuestSync.theme,
         fontSize: lastGuestSync.fontSize,
         showFpsHud: hostShowFpsHud,
+        liveResizing: Boolean(lastGuestSync.liveResizing),
         slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
         ...(lastGuestSync.activeSessionIds !== undefined ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}),
     }, !overlayBlocked);

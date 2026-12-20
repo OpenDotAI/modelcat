@@ -18,7 +18,9 @@ export {
     createTerminalFileLinkProvider,
     decodeLocalFileUri,
     detectTerminalFilePaths,
+    sanitizePreviewFilePath,
     stripAnsiForPathScan,
+    stripFileLocationSuffix,
     type TerminalPreviewController,
     type TerminalPreviewHost,
 } from './paths';
@@ -491,6 +493,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         },
         recordTerminalOutputLine: (sessionId: string, strippedLine: string, cwd: string | null) =>
             artifacts.recordTerminalOutputLine(sessionId, strippedLine, cwd),
+        onNativeSessionActivity: (sessionId?: string | null) =>
+            artifacts.onNativeSessionActivity(sessionId),
         syncRemoteMode(isRemote: boolean): void {
             if (isRemote) {
                 pastePeek.dismissPastePeek();
