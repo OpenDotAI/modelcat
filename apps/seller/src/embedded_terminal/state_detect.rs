@@ -1165,6 +1165,10 @@ pub(super) fn is_terminal_protocol_report(data: &[u8]) -> bool {
                 .iter()
                 .all(|b| b.is_ascii_digit() || matches!(*b, b';' | b'?'));
         }
+        // Kitty keyboard flags query reply (`\x1b[?0u`, `\x1b[?1u`, etc.)
+        if final_byte == b'u' && body.starts_with(b"?") && body.len() > 1 {
+            return body[1..].iter().all(|b| b.is_ascii_digit());
+        }
     }
     if let Some(osc) = data.strip_prefix(b"\x1b]") {
         let terminated = osc.ends_with(b"\x07") || osc.ends_with(b"\x1b\\");

@@ -36,7 +36,7 @@ mod scrollback;
 mod session;
 mod state_detect;
 mod types;
-mod vt_screen;
+pub(crate) mod vt_screen;
 
 #[cfg(test)]
 mod tests_agent_state;

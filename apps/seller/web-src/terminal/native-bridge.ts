@@ -199,6 +199,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                 width: roundCoord(rect.width),
                 height: roundCoord(rect.height),
                 focused: node.index === focusedSlotIdx,
+                visible: true,
             });
         }
         return slots;
@@ -435,11 +436,29 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                     }
                     return;
                 }
+                if (action === 'new_tab') {
+                    actions.executeShortcutAction('new_terminal_tab', { sourceSessionId: sessionId });
+                    return;
+                }
+                if (action.startsWith('tab_number:')) {
+                    const tabIndex = Number.parseInt(action.slice('tab_number:'.length), 10);
+                    if (Number.isInteger(tabIndex)) {
+                        actions.switchToTabByNumber(tabIndex);
+                    }
+                    return;
+                }
                 if (action === 'tab_number' || action === 'switch_tab_n') {
                     const rawIdx = ev.tabIndex ?? ev.tab_index ?? ev.number ?? ev.index;
                     const tabIndex = typeof rawIdx === 'number' ? rawIdx : Number(rawIdx);
                     if (Number.isInteger(tabIndex)) {
                         actions.switchToTabByNumber(tabIndex);
+                    }
+                    return;
+                }
+                if (action.startsWith('pane_dir:')) {
+                    const rawDir = action.slice('pane_dir:'.length).trim();
+                    if (rawDir === 'left' || rawDir === 'right' || rawDir === 'up' || rawDir === 'down') {
+                        actions.focusPaneInDirection(rawDir as PaneFocusDirection);
                     }
                     return;
                 }
@@ -467,9 +486,11 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             case 'paste_image': {
                 const rawBase64 = typeof ev.base64 === 'string'
                     ? ev.base64
-                    : (typeof ev.dataBase64 === 'string'
-                        ? ev.dataBase64
-                        : (typeof ev.data_base64 === 'string' ? ev.data_base64 : ''));
+                    : (typeof ev.pngBase64 === 'string'
+                        ? ev.pngBase64
+                        : (typeof ev.dataBase64 === 'string'
+                            ? ev.dataBase64
+                            : (typeof ev.data_base64 === 'string' ? ev.data_base64 : '')));
                 if (rawBase64) {
                     const bytes = decodeBase64ToBytes(rawBase64);
                     if (!bytes || bytes.byteLength === 0) {

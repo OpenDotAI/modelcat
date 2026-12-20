@@ -16,8 +16,9 @@ use channel_node::native_terminal::selection::SelectionKind;
 use channel_node::native_terminal::ws_client::{
     spawn_terminal_ws_client, WsClientConfig, WsInbound, WsOutbound,
 };
+use base64::Engine as _;
 use channel_node::native_terminal::{
-    css_rect_to_appkit_frame, save_clipboard_png, validate_loopback_control_url,
+    css_rect_to_appkit_frame, validate_loopback_control_url, MAX_CLIPBOARD_IMAGE_BYTES,
 };
 use channel_node::ssh_tunnel::SshTunnelManager;
 use serde::Deserialize;
@@ -40,6 +41,10 @@ use channel_node::native_terminal::ffi::{
 
 const ACTIVITY_EMIT_MIN_INTERVAL_MS: u64 = 250;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTerminalSlotRect {
@@ -50,6 +55,7 @@ pub struct NativeTerminalSlotRect {
     pub width: f64,
     pub height: f64,
     pub focused: bool,
+    #[serde(default = "default_true")]
     pub visible: bool,
 }
 
@@ -75,12 +81,19 @@ pub struct NativeTerminalActionPayload {
     #[serde(default)]
     pub session_id: Option<String>,
     pub action: String,
+    #[serde(default)]
+    pub font_size: Option<f64>,
+    #[serde(default)]
+    pub data: Option<String>,
 }
 
 struct SlotInner {
     grid: TerminalGrid,
     visible: bool,
     focused: bool,
+    replaying: bool,
+    expects_replay_done: bool,
+    exit_notice_shown: bool,
     font_size: f64,
     #[cfg(target_os = "macos")]
     view_ptr: usize,
@@ -195,14 +208,23 @@ impl NativeSlot {
         }
         match msg {
             WsInbound::Output(bytes) => {
-                let (events, allow_osc52) = {
+                let (events, allow_osc52, is_replaying) = {
                     let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     let events = guard.grid.feed(&bytes);
-                    let allow_osc52 = guard.focused && guard.visible;
-                    (events, allow_osc52)
+                    let is_replaying = guard.replaying;
+                    let allow_osc52 = !is_replaying && guard.focused && guard.visible;
+                    // Backward compatibility with older remote SSH servers that do not send
+                    // `replay_bytes` / `replay_done`: clear `replaying` after the first binary
+                    // scrollback chunk so live PTY protocol replies & OSC 52 work normally.
+                    if is_replaying && !guard.expects_replay_done {
+                        guard.replaying = false;
+                    }
+                    (events, allow_osc52, is_replaying)
                 };
-                for reply in events.pty_writes {
-                    self.send_input(reply.into_bytes());
+                if !is_replaying {
+                    for reply in events.pty_writes {
+                        self.send_input(reply.into_bytes());
+                    }
                 }
                 if allow_osc52 && !events.clipboard_writes.is_empty() {
                     if let Some(last_clip) = events.clipboard_writes.into_iter().last() {
@@ -214,17 +236,64 @@ impl NativeSlot {
                     self.schedule_render();
                 }
             }
-            WsInbound::Reset => {
+            WsInbound::Reset { expects_replay_done } => {
                 {
                     let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.replaying = true;
+                    guard.expects_replay_done = expects_replay_done;
+                    guard.exit_notice_shown = false;
                     guard.grid.reset();
                 }
                 self.schedule_render();
             }
-            WsInbound::Ready | WsInbound::ReplayDone | WsInbound::Connected => {
+            WsInbound::Connected => {
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.replaying = true;
+                    guard.expects_replay_done = false;
+                }
                 self.schedule_render();
             }
-            WsInbound::Exit(_) | WsInbound::Disconnected | WsInbound::Error(_) => {}
+            WsInbound::Ready { expects_replay_done } => {
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.replaying = true;
+                    guard.expects_replay_done = expects_replay_done;
+                }
+                self.schedule_render();
+            }
+            WsInbound::ReplayDone => {
+                {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.replaying = false;
+                }
+                self.schedule_render();
+            }
+            WsInbound::Exit(code) => {
+                let wrote_notice = {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.replaying = false;
+                    if !guard.exit_notice_shown {
+                        guard.exit_notice_shown = true;
+                        let code_label = code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "未知".to_string());
+                        let notice = format!("\r\n\x1b[90m[进程已退出 退出码 {code_label}]\x1b[0m\r\n");
+                        let _ = guard.grid.feed(notice.as_bytes());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if wrote_notice {
+                    self.schedule_render();
+                }
+                self.emit_event(json!({
+                    "kind": "session_activity",
+                    "sessionId": self.session_id,
+                }));
+            }
+            WsInbound::Disconnected | WsInbound::Error(_) => {}
         }
     }
 
@@ -286,6 +355,7 @@ impl NativeSlot {
 #[derive(Default)]
 pub struct NativeTerminalManager {
     slots: Mutex<HashMap<String, Arc<NativeSlot>>>,
+    sync_lock: tokio::sync::Mutex<()>,
 }
 
 impl NativeTerminalManager {
@@ -302,30 +372,41 @@ impl NativeTerminalManager {
     pub fn hide_all(&self, app: &tauri::AppHandle) {
         #[cfg(target_os = "macos")]
         {
-            let views: Vec<usize> = {
+            // Capture `Arc<NativeSlot>` rather than raw `view_ptr` so concurrent `teardown()`
+            // cannot free an NSView before the main-thread closure executes (prevents UAF).
+            let slots: Vec<Arc<NativeSlot>> = {
                 let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
                 map.values()
-                    .filter_map(|slot| {
+                    .map(|slot| {
                         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                         guard.visible = false;
                         guard.focused = false;
-                        (guard.view_ptr != 0).then_some(guard.view_ptr)
+                        Arc::clone(slot)
                     })
                     .collect()
             };
-            if !views.is_empty() {
+            if !slots.is_empty() {
                 let _ = app.run_on_main_thread(move || {
-                    for vp in views {
-                        unsafe {
-                            modelcat_metal_view_unfocus(vp as *mut std::ffi::c_void);
-                            modelcat_metal_view_set_frame(
-                                vp as *mut std::ffi::c_void,
-                                0.0,
-                                0.0,
-                                0.0,
-                                0.0,
-                                false,
-                            );
+                    for slot in slots {
+                        if slot.destroyed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let vp = {
+                            let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.view_ptr
+                        };
+                        if vp != 0 {
+                            unsafe {
+                                modelcat_metal_view_unfocus(vp as *mut std::ffi::c_void);
+                                modelcat_metal_view_set_frame(
+                                    vp as *mut std::ffi::c_void,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    false,
+                                );
+                            }
                         }
                     }
                 });
@@ -633,21 +714,27 @@ mod macos_callbacks {
         if png_bytes.is_null() || len == 0 {
             return;
         }
-        let bytes = unsafe { std::slice::from_raw_parts(png_bytes, len) };
-        match save_clipboard_png(bytes) {
-            Ok(path) => {
-                let path_str = path.to_string_lossy().into_owned();
-                slot.emit_event(json!({
-                    "kind": "paste_image",
-                    "slotId": slot.slot_id,
-                    "sessionId": slot.session_id,
-                    "filePath": path_str,
-                }));
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to save pasted clipboard image");
-            }
+        if len > MAX_CLIPBOARD_IMAGE_BYTES {
+            tracing::warn!(
+                bytes = len,
+                limit = MAX_CLIPBOARD_IMAGE_BYTES,
+                "pasted clipboard image exceeds size limit"
+            );
+            return;
         }
+        let bytes = unsafe { std::slice::from_raw_parts(png_bytes, len) };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        // Forward PNG bytes to WebUI so it uploads via `/api/terminal/clipboard-image` to the
+        // active control target (works identically for both Local Host and SSH Remote hosts!).
+        slot.emit_event(json!({
+            "kind": "paste_image",
+            "slotId": slot.slot_id,
+            "sessionId": slot.session_id,
+            "base64": encoded,
+            "pngBase64": encoded,
+            "mime": "image/png",
+            "fileName": "clipboard-image.png",
+        }));
     }
 
     pub extern "C" fn on_search_query(ctx: *mut c_void, utf8: *const u8, len: usize) {
@@ -727,13 +814,15 @@ mod macos_callbacks {
         let Some(slot) = (unsafe { borrow_slot(ctx) }) else {
             return 0;
         };
-        let is_link = {
+        let (is_link, changed) = {
             let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .grid
-                .update_hover_link(col as usize, row as usize, cmd_down != 0)
+                .update_hover_link_checked(col as usize, row as usize, cmd_down != 0)
         };
-        slot.render_now_on_main_thread();
+        if changed {
+            slot.render_now_on_main_thread();
+        }
         u8::from(is_link && cmd_down != 0)
     }
 
@@ -763,14 +852,12 @@ async fn resolve_control_endpoint(
     override_url: Option<&str>,
     override_token: Option<&str>,
 ) -> Result<(String, String), String> {
-    if let Some(url) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
+    if let (Some(url), Some(token)) = (
+        override_url.map(str::trim).filter(|s| !s.is_empty()),
+        override_token.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
         let validated = validate_loopback_control_url(url)?;
-        let token = override_token
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_default();
-        return Ok((validated, token));
+        return Ok((validated, token.to_owned()));
     }
 
     let ssh_tunnel = app.state::<Arc<SshTunnelManager>>();
@@ -798,6 +885,31 @@ async fn resolve_control_endpoint(
 }
 
 #[cfg(target_os = "macos")]
+struct SlotCleanupGuard {
+    slot: Option<Arc<NativeSlot>>,
+}
+
+#[cfg(target_os = "macos")]
+impl SlotCleanupGuard {
+    fn new(slot: Arc<NativeSlot>) -> Self {
+        Self { slot: Some(slot) }
+    }
+
+    fn disarm(mut self) -> Arc<NativeSlot> {
+        self.slot.take().expect("slot guard already disarmed")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SlotCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            slot.teardown();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 async fn create_slot_on_macos(
     app: tauri::AppHandle,
     rect: &NativeTerminalSlotRect,
@@ -821,6 +933,9 @@ async fn create_slot_on_macos(
             grid,
             visible: effective_visible,
             focused: rect.focused && effective_visible,
+            replaying: true,
+            expects_replay_done: false,
+            exit_notice_shown: false,
             font_size,
             view_ptr: 0,
             ctx_ptr: 0,
@@ -831,6 +946,8 @@ async fn create_slot_on_macos(
         destroyed: AtomicBool::new(false),
         last_activity_ms: AtomicU64::new(0),
     });
+    // Ensure cancelling this future mid-await never leaks an orphaned NSView + Arc cycle.
+    let cleanup_guard = SlotCleanupGuard::new(Arc::clone(&slot));
 
     // Attach NSView on AppKit main thread and compute initial cols/rows.
     let (tx_done, rx_done) = tokio::sync::oneshot::channel::<Result<(u32, u32), String>>();
@@ -937,7 +1054,7 @@ async fn create_slot_on_macos(
     });
     *slot.ws_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(bridge_task);
 
-    Ok(slot)
+    Ok(cleanup_guard.disarm())
 }
 
 #[tauri::command]
@@ -951,6 +1068,7 @@ pub(super) async fn host_native_terminal_sync_layout(
     payload: NativeTerminalLayoutSync,
 ) -> std::result::Result<(), String> {
     let manager = app.state::<Arc<NativeTerminalManager>>();
+    let _sync_guard = manager.sync_lock.lock().await;
 
     if !cfg!(target_os = "macos") || !payload.enabled {
         manager.detach_all();
@@ -1143,11 +1261,11 @@ pub(super) async fn host_native_terminal_focus(
             return Ok(());
         };
         let _ = app.run_on_main_thread(move || {
-            let view_ptr = {
+            let (view_ptr, visible) = {
                 let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.view_ptr
+                (guard.view_ptr, guard.visible)
             };
-            if view_ptr != 0 {
+            if view_ptr != 0 && visible {
                 unsafe { modelcat_metal_view_focus(view_ptr as *mut std::ffi::c_void) };
             }
         });
@@ -1185,12 +1303,28 @@ pub(super) async fn host_native_terminal_action(
         };
 
         let action = payload.action.trim().to_ascii_lowercase();
+        let explicit_font_size = payload
+            .font_size
+            .filter(|v| v.is_finite() && *v >= 9.0)
+            .map(|v| v.clamp(9.0, 36.0));
+        let input_data = payload.data;
         let _ = app.run_on_main_thread(move || {
             let view_ptr = {
                 let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                 guard.view_ptr
             };
             match action.as_str() {
+                "input" => {
+                    if let Some(text) = input_data.filter(|s| !s.is_empty()) {
+                        {
+                            let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.grid.scroll_to_bottom();
+                            guard.grid.clear_selection();
+                        }
+                        slot.send_input(text.into_bytes());
+                        slot.render_now_on_main_thread();
+                    }
+                }
                 "scroll_to_bottom" => {
                     {
                         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1205,7 +1339,7 @@ pub(super) async fn host_native_terminal_action(
                     }
                     slot.render_now_on_main_thread();
                 }
-                "open_find" => {
+                "find" | "open_find" => {
                     {
                         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                         guard.grid.open_search();
@@ -1236,25 +1370,26 @@ pub(super) async fn host_native_terminal_action(
                     slot.render_now_on_main_thread();
                 }
                 "zoom_in" | "zoom_out" | "zoom_reset" => {
-                    let next_size = {
+                    let (changed, next_size) = {
                         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        let next = match action.as_str() {
+                        let next = explicit_font_size.unwrap_or_else(|| match action.as_str() {
                             "zoom_in" => (guard.font_size + 1.0).clamp(9.0, 36.0),
                             "zoom_out" => (guard.font_size - 1.0).clamp(9.0, 36.0),
                             _ => 13.0,
-                        };
+                        });
+                        let changed = (guard.font_size - next).abs() > 0.05;
                         guard.font_size = next;
-                        next
+                        (changed, next)
                     };
-                    if view_ptr != 0 {
+                    if changed && view_ptr != 0 {
                         unsafe {
                             modelcat_metal_view_set_font_size(
                                 view_ptr as *mut std::ffi::c_void,
                                 next_size,
                             );
                         }
+                        slot.render_now_on_main_thread();
                     }
-                    slot.render_now_on_main_thread();
                 }
                 "paste" => {
                     if view_ptr != 0 {
@@ -1278,6 +1413,8 @@ pub(super) async fn host_native_terminal_action(
 pub(super) async fn host_native_terminal_detach_all(
     app: tauri::AppHandle,
 ) -> std::result::Result<(), String> {
-    app.state::<Arc<NativeTerminalManager>>().detach_all();
+    let manager = app.state::<Arc<NativeTerminalManager>>();
+    let _sync_guard = manager.sync_lock.lock().await;
+    manager.detach_all();
     Ok(())
 }

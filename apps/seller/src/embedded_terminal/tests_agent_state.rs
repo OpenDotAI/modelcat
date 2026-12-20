@@ -1200,3 +1200,80 @@ fn agy_wide_subagent_rows_midline_timer_patches_and_live_agents_footer_state_det
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn split_sync_2026_frames_kitty_query_reply_and_multiline_blocked_prompts_behave_cleanly() {
+    let dir = temp_dir("sync2026");
+    let mgr = EmbeddedTerminalManager::new();
+
+    // 1) Kitty keyboard query reply `\x1b[?0u` is recognized as a protocol report.
+    assert!(super::state_detect::is_terminal_protocol_report(b"\x1b[?0u"));
+    assert!(super::state_detect::is_terminal_protocol_report(b"\x1b[?15u"));
+    assert!(!super::state_detect::is_terminal_protocol_report(b"hello"));
+
+    // 2) Split `?2026h ... ?2026l` synchronized update across two PTY chunks must NOT be
+    //    misclassified as control-only when the closing `?2026l` chunk has 0 visible bytes.
+    let mut spec = base_spec(&dir, TerminalToolKind::Claude);
+    spec.cols = 100;
+    spec.rows = 30;
+    let created = mgr
+        .create_session_with_command(
+            spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let session = mgr.get_session(&created.id).unwrap();
+    let t0 = Utc::now();
+    session.record_output_at(
+        b"\x1b[?2026h\x1b[2J\x1b[HFinished refactoring the Metal glyph atlas.\r\n".to_vec(),
+        t0,
+    );
+    session.record_output_at(b"\x1b[?2026l".to_vec(), t0 + chrono::Duration::milliseconds(20));
+
+    let working = session.summary_at(t0 + chrono::Duration::milliseconds(200));
+    assert_eq!(
+        working.agent_state, "working",
+        "split ?2026h/?2026l frame must record substantive output as working"
+    );
+    let done = session.summary_at(t0 + chrono::Duration::milliseconds(3700));
+    assert_eq!(
+        done.agent_state, "done",
+        "split ?2026h/?2026l frame must transition cleanly to done"
+    );
+    assert_eq!(
+        done.last_line.as_deref(),
+        Some("Finished refactoring the Metal glyph atlas.")
+    );
+
+    // Kitty `\x1b[?0u` protocol reply must NOT acknowledge or clear `done`!
+    session.write_input(b"\x1b[?0u").unwrap();
+    let after_kitty = session.summary_at(t0 + chrono::Duration::milliseconds(3800));
+    assert_eq!(
+        after_kitty.agent_state, "done",
+        "Kitty ? u protocol reply must not clear done state"
+    );
+
+    // 3) Multi-line approval dialog with trailing option rows must still classify as `blocked`.
+    let t_blk = t0 + chrono::Duration::seconds(5);
+    session.record_output_at(
+        "\x1b[2J\x1b[HDo you want to run `rm -rf build`? [y/N]\r\n❯ 1. Yes\r\n  2. No\r\n"
+            .as_bytes()
+            .to_vec(),
+        t_blk,
+    );
+    let blk = session.summary_at(t_blk + chrono::Duration::milliseconds(500));
+    assert_eq!(
+        blk.agent_state, "blocked",
+        "multi-line approval prompt followed by option rows must classify as blocked"
+    );
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

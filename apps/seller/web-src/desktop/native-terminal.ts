@@ -16,6 +16,7 @@ export interface NativeTerminalSlotRect {
     width: number;
     height: number;
     focused: boolean;
+    visible: boolean;
 }
 
 export interface NativeTerminalSyncPayload {
@@ -43,6 +44,7 @@ let hostRendererPref: TerminalRendererPreference = 'native';
 let lastGuestSync: GuestNativeTerminalSyncData | null = null;
 let lastSentSyncKey = '';
 let hostOverlayObserver: MutationObserver | null = null;
+let hostGuestResizeObserver: ResizeObserver | null = null;
 
 function roundCoord(value: number): number {
     if (!Number.isFinite(value)) return 0;
@@ -158,6 +160,7 @@ function translateSlotsToDesktopViewport(
             width,
             height,
             focused: Boolean(slot.focused),
+            visible: slot.visible !== false,
         });
     }
     return translated;
@@ -182,6 +185,7 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
             width: Number(s.width) || 0,
             height: Number(s.height) || 0,
             focused: Boolean(s.focused),
+            visible: s.visible !== false,
         });
     }
     const theme = rec.theme === 'light' || rec.theme === 'dark'
@@ -252,7 +256,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         theme: lastGuestSync.theme,
         fontSize: lastGuestSync.fontSize,
         slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
-    });
+    }, !overlayBlocked);
 }
 
 export function handleGuestNativeTerminalFocus(slotId: string): void {
@@ -337,7 +341,11 @@ export function initNativeTerminalHost(): void {
     if (typeof MutationObserver === 'function' && document.body && !hostOverlayObserver) {
         hostOverlayObserver = new MutationObserver(records => {
             for (const record of records) {
-                if (record.target instanceof HTMLDialogElement) {
+                if (
+                    record.target instanceof HTMLDialogElement
+                    || (record.target instanceof HTMLElement
+                        && (record.target.id === 'ssh-reconnect-bar' || record.target.id === 'return-bar'))
+                ) {
                     syncHostNativeTerminalOverlayState();
                     break;
                 }
@@ -346,8 +354,17 @@ export function initNativeTerminalHost(): void {
         hostOverlayObserver.observe(document.body, {
             subtree: true,
             attributes: true,
-            attributeFilter: ['open'],
+            attributeFilter: ['open', 'hidden'],
         });
+    }
+
+    if (typeof ResizeObserver === 'function' && guest && !hostGuestResizeObserver) {
+        hostGuestResizeObserver = new ResizeObserver(() => {
+            if (nativeTerminalSupported && lastGuestSync) {
+                syncHostNativeTerminalOverlayState();
+            }
+        });
+        hostGuestResizeObserver.observe(guest);
     }
 
     window.addEventListener('resize', () => {

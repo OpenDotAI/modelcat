@@ -1114,6 +1114,10 @@ export function initTerminal(): void {
                 const targetId = actions.getFocusedSessionIdForPreview();
                 const tab = targetId ? state.tabs.get(targetId) : null;
                 if (!tab || tab.disposed) return;
+                if (actions.isNativeRendererActive()) {
+                    focusTerminalEntry(tab);
+                    return;
+                }
                 requestGuestFrameFocus();
                 const activeEl = document.activeElement;
                 if (

@@ -8365,6 +8365,7 @@
   var lastGuestSync = null;
   var lastSentSyncKey = "";
   var hostOverlayObserver = null;
+  var hostGuestResizeObserver = null;
   function roundCoord(value) {
     if (!Number.isFinite(value)) return 0;
     return Math.round(value * 100) / 100;
@@ -8446,7 +8447,8 @@
         y: roundCoord(Math.max(0, (Number(slot.y) || 0) + offsetY)),
         width,
         height,
-        focused: Boolean(slot.focused)
+        focused: Boolean(slot.focused),
+        visible: slot.visible !== false
       });
     }
     return translated;
@@ -8469,7 +8471,8 @@
         y: Number(s.y) || 0,
         width: Number(s.width) || 0,
         height: Number(s.height) || 0,
-        focused: Boolean(s.focused)
+        focused: Boolean(s.focused),
+        visible: s.visible !== false
       });
     }
     const theme = rec.theme === "light" || rec.theme === "dark" ? rec.theme : resolveAppearanceTheme(desktopState.savedAppearance);
@@ -8534,7 +8537,7 @@
       theme: lastGuestSync.theme,
       fontSize: lastGuestSync.fontSize,
       slots: translateSlotsToDesktopViewport(lastGuestSync.slots)
-    });
+    }, !overlayBlocked);
   }
   function handleGuestNativeTerminalFocus(slotId) {
     if (!nativeTerminalSupported || !slotId) return;
@@ -8610,7 +8613,7 @@
     if (typeof MutationObserver === "function" && document.body && !hostOverlayObserver) {
       hostOverlayObserver = new MutationObserver((records) => {
         for (const record of records) {
-          if (record.target instanceof HTMLDialogElement) {
+          if (record.target instanceof HTMLDialogElement || record.target instanceof HTMLElement && (record.target.id === "ssh-reconnect-bar" || record.target.id === "return-bar")) {
             syncHostNativeTerminalOverlayState();
             break;
           }
@@ -8619,8 +8622,16 @@
       hostOverlayObserver.observe(document.body, {
         subtree: true,
         attributes: true,
-        attributeFilter: ["open"]
+        attributeFilter: ["open", "hidden"]
       });
+    }
+    if (typeof ResizeObserver === "function" && guest && !hostGuestResizeObserver) {
+      hostGuestResizeObserver = new ResizeObserver(() => {
+        if (nativeTerminalSupported && lastGuestSync) {
+          syncHostNativeTerminalOverlayState();
+        }
+      });
+      hostGuestResizeObserver.observe(guest);
     }
     window.addEventListener("resize", () => {
       if (nativeTerminalSupported && lastGuestSync) {
@@ -8846,9 +8857,17 @@
     guest.inert = false;
     const stageMain = document.querySelector(".desktop-stage > main");
     if (stageMain) stageMain.hidden = true;
+    if (isHostNativeTerminalActive() && getCurrentPage() === "terminal" && !computeHostOverlayBlocked()) {
+      onFocused?.();
+      return;
+    }
     requestAnimationFrame(() => {
       if (!guest || !desktopState.guestReady || !usesGuest(getCurrentPage())) return;
       guest.inert = false;
+      if (isHostNativeTerminalActive() && getCurrentPage() === "terminal" && !computeHostOverlayBlocked()) {
+        onFocused?.();
+        return;
+      }
       guest.focus({ preventScroll: true });
       try {
         guest.contentWindow?.focus?.();

@@ -39,9 +39,51 @@ pub(super) struct SessionMeta {
     pub(super) active_working_indicator: bool,
     pub(super) last_working_indicator_at: Option<DateTime<Utc>>,
     pub(super) prev_screen_lines: Vec<String>,
+    pub(super) pending_sync_visible_bytes: usize,
+    pub(super) pending_sync_had_erase: bool,
+    pub(super) pending_sync_timer_tick: bool,
+    pub(super) pending_sync_chunk_lines: Vec<String>,
     pub(super) last_redraw_nudge_at: Option<Instant>,
     pub(super) unread_since: Option<DateTime<Utc>>,
     pub(super) active_subscribers: usize,
+}
+
+fn is_approval_option_or_hint_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let stripped = trimmed
+        .trim_start_matches(|c: char| matches!(c, '❯' | '›' | '>' | '●' | '○' | '•' | '*' | '-' | ' '));
+    let mut chars = stripped.chars();
+    if let Some(first) = chars.next() {
+        if first.is_ascii_digit() && matches!(chars.next(), Some('.' | ')' | ':')) {
+            return true;
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("esc to cancel")
+        || lower.contains("enter to confirm")
+        || lower.contains("enter to select")
+        || lower.contains("arrow keys")
+        || lower.starts_with("use ↑")
+        || lower.starts_with("press ")
+}
+
+fn find_active_blocked_line(lines: &[String]) -> Option<String> {
+    let tail_start = lines.len().saturating_sub(RECENT_TAIL_LINE_LIMIT);
+    let tail = &lines[tail_start..];
+    let pos = tail.iter().rposition(|l| is_blocked_prompt(l))?;
+    // Only treat as an active blocked prompt if any trailing lines below it are
+    // approval menu options/hints (e.g. `❯ 1. Yes`, `2. No`), NOT new work output!
+    if tail[pos + 1..]
+        .iter()
+        .all(|l| is_approval_option_or_hint_line(l))
+    {
+        sanitize_preview_line(&tail[pos])
+    } else {
+        None
+    }
 }
 
 fn compute_agent_state(
@@ -466,39 +508,54 @@ impl TerminalSession {
 
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
 
-        // If `vte` is buffering an incomplete `?2026h` synchronized update frame, wait for ESU
-        // (`?2026l`) before mutating screen-row state (still honor attention bells immediately).
+        // If `vte` is buffering an incomplete `?2026h` synchronized update frame, accumulate
+        // scan stats until ESU (`?2026l`) flushes so split sync frames never get misclassified
+        // as control-only (still honor attention bells immediately).
         if screen.sync_pending && !scan.attention_bell {
+            meta.pending_sync_visible_bytes = meta
+                .pending_sync_visible_bytes
+                .saturating_add(scan.visible_bytes);
+            meta.pending_sync_had_erase |= scan.had_erase;
+            meta.pending_sync_timer_tick |= scan.has_differential_timer_tick;
+            if !scan.chunk_lines.is_empty() {
+                meta.pending_sync_chunk_lines.extend(scan.chunk_lines);
+                if meta.pending_sync_chunk_lines.len() > 64 {
+                    let drop_n = meta.pending_sync_chunk_lines.len() - 64;
+                    meta.pending_sync_chunk_lines.drain(..drop_n);
+                }
+            }
             return;
         }
+
+        let effective_visible_bytes = scan
+            .visible_bytes
+            .saturating_add(std::mem::take(&mut meta.pending_sync_visible_bytes));
+        let effective_had_erase =
+            scan.had_erase || std::mem::take(&mut meta.pending_sync_had_erase);
+        let effective_timer_tick = scan.has_differential_timer_tick
+            || std::mem::take(&mut meta.pending_sync_timer_tick);
+        let mut effective_chunk_lines = std::mem::take(&mut meta.pending_sync_chunk_lines);
+        effective_chunk_lines.extend(scan.chunk_lines);
 
         let screen_diff = classify_screen_diff(&meta.prev_screen_lines, &screen.visible_lines);
         let changed_lines = diff_changed_screen_lines(&meta.prev_screen_lines, &screen.visible_lines);
         meta.prev_screen_lines = screen.visible_lines.clone();
 
-        let screen_has_blocked = changed_lines
-            .iter()
-            .rev()
-            .take(RECENT_TAIL_LINE_LIMIT)
-            .any(|l| is_blocked_prompt(l))
-            || scan
-                .chunk_lines
-                .iter()
-                .rev()
-                .take(RECENT_TAIL_LINE_LIMIT)
-                .any(|l| is_blocked_prompt(l));
+        let matched_blocked_line = find_active_blocked_line(&changed_lines)
+            .or_else(|| find_active_blocked_line(&effective_chunk_lines));
+        let screen_has_blocked = matched_blocked_line.is_some();
 
         let chunk_is_timer_only = !scan.attention_bell
             && !screen_has_blocked
             && (screen_diff == ScreenDiffKind::TimerOnly
-                || (scan.has_differential_timer_tick && scan.chunk_lines.is_empty()));
+                || (effective_timer_tick && effective_chunk_lines.is_empty()));
 
         let chunk_is_control_only = !scan.attention_bell
             && !screen_has_blocked
             && !chunk_is_timer_only
-            && !scan.had_erase
-            && (scan.visible_bytes == 0
-                || (screen_diff == ScreenDiffKind::Unchanged && scan.chunk_lines.is_empty()));
+            && !effective_had_erase
+            && (effective_visible_bytes == 0
+                || (screen_diff == ScreenDiffKind::Unchanged && effective_chunk_lines.is_empty()));
 
         let chunk_is_non_substantive = chunk_is_timer_only || chunk_is_control_only;
 
@@ -507,7 +564,9 @@ impl TerminalSession {
             meta.input_after_last_output = false;
         }
 
-        if !chunk_is_non_substantive && !changed_lines.is_empty() {
+        if let Some(blocked_line) = matched_blocked_line {
+            meta.last_line = Some(blocked_line);
+        } else if !chunk_is_non_substantive && !changed_lines.is_empty() {
             let next_last_line = extract_meaningful_preview_line(&changed_lines).or_else(|| {
                 if meta.last_line.is_none()
                     || meta.last_line.as_deref().is_some_and(is_blocked_prompt)
@@ -556,7 +615,7 @@ impl TerminalSession {
         } else if meta.active_working_indicator {
             if !screen_tail_has_working
                 && (!changed_lines.is_empty()
-                    || scan.had_erase
+                    || effective_had_erase
                     || since_working_ms.is_some_and(|ms| ms >= WORKING_SPLIT_FRAME_COALESCE_MS))
             {
                 meta.active_working_indicator = false;
@@ -571,9 +630,10 @@ impl TerminalSession {
         }
         let ignore_timer_burst =
             (chunk_is_timer_only && !meta.active_working_indicator) || chunk_is_control_only;
-        if scan.visible_bytes > 0 && !ignore_timer_burst {
-            meta.visible_bytes_since_input =
-                meta.visible_bytes_since_input.saturating_add(scan.visible_bytes);
+        if effective_visible_bytes > 0 && !ignore_timer_burst {
+            meta.visible_bytes_since_input = meta
+                .visible_bytes_since_input
+                .saturating_add(effective_visible_bytes);
             let since_input_ms = now
                 .signed_duration_since(meta.last_input_at)
                 .num_milliseconds()
@@ -584,7 +644,7 @@ impl TerminalSession {
                 changed_has_working
                     || (screen_tail_has_working && !chunk_is_non_substantive)
                     || meta.visible_bytes_since_input > AI_OUTPUT_BURST_VISIBLE_BYTES
-                    || (since_input_ms > POST_INPUT_ECHO_GUARD_MS && scan.visible_bytes > 8)
+                    || (since_input_ms > POST_INPUT_ECHO_GUARD_MS && effective_visible_bytes > 8)
             } else {
                 false
             };

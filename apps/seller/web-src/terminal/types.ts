@@ -95,6 +95,7 @@ export interface NativeTerminalSlotRect {
     width: number;
     height: number;
     focused: boolean;
+    visible?: boolean;
 }
 
 export interface NativeTerminalSyncPayload {

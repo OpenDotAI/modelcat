@@ -1,6 +1,6 @@
 use super::ffi::{
-    CELL_FLAG_LINK_HOVER, CELL_FLAG_SEARCH_CURRENT, CELL_FLAG_SEARCH_MATCH, CELL_FLAG_SELECTED,
-    CELL_FLAG_WIDE, CELL_FLAG_WIDE_SPACER,
+    CELL_FLAG_BOLD, CELL_FLAG_LINK_HOVER, CELL_FLAG_SEARCH_CURRENT, CELL_FLAG_SEARCH_MATCH,
+    CELL_FLAG_SELECTED, CELL_FLAG_WIDE, CELL_FLAG_WIDE_SPACER, CURSOR_SHAPE_BEAM,
 };
 use super::grid::TerminalGrid;
 use super::input::{
@@ -373,4 +373,64 @@ fn loopback_control_url_validation_rejects_non_loopback() {
     assert!(validate_loopback_control_url("http://user:pass@127.0.0.1:9090").is_err());
     assert!(validate_loopback_control_url("file:///etc/passwd").is_err());
     assert!(validate_loopback_control_url("").is_err());
+}
+
+#[test]
+fn server_vt_snapshot_to_client_metal_grid_round_trip_smoke() {
+    // End-to-end integration smoke test across Track 1 (server VtScreen snapshot) ->
+    // Track 2 (client TerminalGrid + Metal C-ABI frame + hover link idempotency + search).
+    let mut server_vt = crate::embedded_terminal::vt_screen::VtScreen::new(80, 24);
+    server_vt.feed_bytes(
+        concat!(
+            "\x1b[38;2;255;128;64m\x1b[1mModelCat 原生终端\x1b[0m\r\n",
+            "See \x1b]8;;https://modelcat.dev/docs\x1b\\docs\x1b]8;;\x1b\\ and /Volumes/Lexar SSD/Dev/test.rs\r\n",
+            "\x1b[6 q", // steady beam cursor
+            "prompt> "
+        )
+        .as_bytes(),
+    );
+
+    let snapshot = server_vt.serialize_ansi_snapshot();
+    assert!(!snapshot.is_empty(), "server VT snapshot must be non-empty");
+
+    let mut client_grid = TerminalGrid::new(80, 24, ThemeKind::Dark);
+    let events = client_grid.feed(&snapshot);
+    assert!(events.had_output);
+    assert!(
+        events.clipboard_writes.is_empty(),
+        "snapshot replay must never emit OSC 52 clipboard writes"
+    );
+
+    let frame = client_grid.build_render_frame();
+    assert_eq!(frame.cols, 80);
+    assert_eq!(frame.rows, 24);
+    assert_eq!(frame.cursor_row, 2);
+    assert_eq!(frame.cursor_col, 8);
+    assert_eq!(frame.cursor_shape, CURSOR_SHAPE_BEAM);
+    assert!(frame.cursor_visible);
+
+    // Row 0: truecolor orange bold "ModelCat 原生终端"
+    let first_cell = frame.cells[0];
+    assert_eq!(first_cell.codepoint, 'M' as u32);
+    assert_eq!(first_cell.fg_rgba, 0xFF8040FF);
+    assert_ne!(first_cell.flags & CELL_FLAG_BOLD, 0);
+
+    // Wide CJK glyph '原' at col 9 + wide spacer at col 10
+    assert_eq!(frame.cells[9].codepoint, '原' as u32);
+    assert_ne!(frame.cells[9].flags & CELL_FLAG_WIDE, 0);
+    assert_ne!(frame.cells[10].flags & CELL_FLAG_WIDE_SPACER, 0);
+
+    // Hover link detection: OSC 8 link on row 1 col 5, and repeated hover reports changed=false (0% GPU redraw!)
+    let (is_link_1, changed_1) = client_grid.update_hover_link_checked(5, 1, true);
+    assert!(is_link_1 && changed_1);
+    let (is_link_2, changed_2) = client_grid.update_hover_link_checked(5, 1, true);
+    assert!(is_link_2 && !changed_2);
+    let (is_link_3, changed_3) = client_grid.update_hover_link_checked(5, 1, false);
+    assert!(!is_link_3 && changed_3);
+    let (is_link_4, changed_4) = client_grid.update_hover_link_checked(5, 1, false);
+    assert!(!is_link_4 && !changed_4);
+
+    // Search round-trip on replayed content
+    assert!(client_grid.set_search_query("原生终端"));
+    assert_eq!(client_grid.search_match_count(), 1);
 }

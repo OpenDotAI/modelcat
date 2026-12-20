@@ -379,6 +379,8 @@ static BOOL emitProceduralCellGlyph(
     return NO;
 }
 
+static const NSUInteger kMaxFramesInFlight = 3;
+
 @interface MCMetalRenderer () {
     id<MTLDevice> _device;
     id<MTLCommandQueue> _commandQueue;
@@ -387,10 +389,13 @@ static BOOL emitProceduralCellGlyph(
     id<MTLSamplerState> _sampler;
     MCGlyphAtlas *_atlas;
 
-    id<MTLBuffer> _quadBuffer;
-    NSUInteger _quadBufferBytes;
-    id<MTLBuffer> _glyphBuffer;
-    NSUInteger _glyphBufferBytes;
+    // Triple-buffered vertex instance buffers + bounded semaphore prevent CPU/GPU data races.
+    dispatch_semaphore_t _inFlightSemaphore;
+    NSUInteger _frameSlot;
+    id<MTLBuffer> _quadBuffers[3];
+    NSUInteger _quadBufferBytes[3];
+    id<MTLBuffer> _glyphBuffers[3];
+    NSUInteger _glyphBufferBytes[3];
 
     MCQuadList _quads;
     MCGlyphList _glyphs;
@@ -480,6 +485,9 @@ static BOOL emitProceduralCellGlyph(
     _atlas = [[MCGlyphAtlas alloc] initWithDevice:_device fontSizePt:fontSizePt backingScale:backingScale];
     if (!_atlas) return nil;
 
+    _inFlightSemaphore = dispatch_semaphore_create((long)kMaxFramesInFlight);
+    _frameSlot = 0;
+
     return self;
 }
 
@@ -492,24 +500,24 @@ static BOOL emitProceduralCellGlyph(
     [_atlas updateFontSizePt:fontSizePt backingScale:backingScale];
 }
 
-- (id<MTLBuffer>)ensureQuadBufferBytes:(NSUInteger)needed {
-    if (_quadBuffer && _quadBufferBytes >= needed) {
-        return _quadBuffer;
+- (id<MTLBuffer>)ensureQuadBufferBytes:(NSUInteger)needed forSlot:(NSUInteger)slot {
+    if (_quadBuffers[slot] && _quadBufferBytes[slot] >= needed) {
+        return _quadBuffers[slot];
     }
     NSUInteger cap = needed < 4096 ? 4096 : needed * 2;
-    _quadBuffer = [_device newBufferWithLength:cap options:MTLResourceStorageModeShared];
-    _quadBufferBytes = cap;
-    return _quadBuffer;
+    _quadBuffers[slot] = [_device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+    _quadBufferBytes[slot] = cap;
+    return _quadBuffers[slot];
 }
 
-- (id<MTLBuffer>)ensureGlyphBufferBytes:(NSUInteger)needed {
-    if (_glyphBuffer && _glyphBufferBytes >= needed) {
-        return _glyphBuffer;
+- (id<MTLBuffer>)ensureGlyphBufferBytes:(NSUInteger)needed forSlot:(NSUInteger)slot {
+    if (_glyphBuffers[slot] && _glyphBufferBytes[slot] >= needed) {
+        return _glyphBuffers[slot];
     }
     NSUInteger cap = needed < 8192 ? 8192 : needed * 2;
-    _glyphBuffer = [_device newBufferWithLength:cap options:MTLResourceStorageModeShared];
-    _glyphBufferBytes = cap;
-    return _glyphBuffer;
+    _glyphBuffers[slot] = [_device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+    _glyphBufferBytes[slot] = cap;
+    return _glyphBuffers[slot];
 }
 
 - (void)renderFrame:(const ModelCatTerminalFrame *)frame
@@ -569,183 +577,213 @@ static BOOL emitProceduralCellGlyph(
     uint32_t rows = frame->rows;
     BOOL hasSolidBlockCursor = frame->cursor_visible && frame->cursor_shape == MC_CURSOR_BLOCK;
 
-    // Pass build: cells
-    for (uint32_t row = 0; row < rows; row++) {
-        float y = originY + (float)row * cellH;
-        for (uint32_t col = 0; col < cols; col++) {
-            size_t idx = (size_t)row * (size_t)cols + (size_t)col;
-            if (idx >= frame->cells_len) break;
+    NSUInteger baseQuadCount = 0;
+    NSUInteger baseGlyphCount = 0;
 
-            const ModelCatTerminalCell *cell = &frame->cells[idx];
-            float x = originX + (float)col * cellW;
-            uint16_t flags = cell->flags;
+    // Build passes with mid-frame glyph atlas eviction guard: if rasterization triggers an
+    // atlas reset mid-frame, rebuild once so every glyph references the current atlas generation.
+    for (int attempt = 0; attempt < 2; attempt++) {
+        uint64_t genBefore = _atlas.generation;
+        _quads.count = 0;
+        _glyphs.count = 0;
 
-            // Cell background (skip default bg since render pass clears to defaultBg)
-            if (cell->bg_rgba != frame->bg_rgba) {
-                quadListPush(&_quads, x, y, cellW, cellH, unpackRGBA(cell->bg_rgba));
-            }
+        // Base Pass: cells
+        for (uint32_t row = 0; row < rows; row++) {
+            float y = originY + (float)row * cellH;
+            for (uint32_t col = 0; col < cols; col++) {
+                size_t idx = (size_t)row * (size_t)cols + (size_t)col;
+                if (idx >= frame->cells_len) break;
 
-            // Search highlight
-            if ((flags & MC_CELL_FLAG_SEARCH_CURRENT) != 0) {
-                quadListPush(&_quads, x, y, cellW, cellH, searchCurrentBg);
-            } else if ((flags & MC_CELL_FLAG_SEARCH_MATCH) != 0) {
-                quadListPush(&_quads, x, y, cellW, cellH, searchMatchBg);
-            }
+                const ModelCatTerminalCell *cell = &frame->cells[idx];
+                float x = originX + (float)col * cellW;
+                uint16_t flags = cell->flags;
 
-            // Selection highlight
-            if ((flags & MC_CELL_FLAG_SELECTED) != 0) {
-                quadListPush(&_quads, x, y, cellW, cellH, selectionColor);
-            }
+                // Cell background (skip default bg since render pass clears to defaultBg)
+                if (cell->bg_rgba != frame->bg_rgba) {
+                    quadListPush(&_quads, x, y, cellW, cellH, unpackRGBA(cell->bg_rgba));
+                }
 
-            // Skip wide-char trailing spacer for glyph drawing
-            if ((flags & MC_CELL_FLAG_WIDE_SPACER) != 0) {
+                // Search highlight
+                if ((flags & MC_CELL_FLAG_SEARCH_CURRENT) != 0) {
+                    quadListPush(&_quads, x, y, cellW, cellH, searchCurrentBg);
+                } else if ((flags & MC_CELL_FLAG_SEARCH_MATCH) != 0) {
+                    quadListPush(&_quads, x, y, cellW, cellH, searchMatchBg);
+                }
+
+                // Selection highlight
+                if ((flags & MC_CELL_FLAG_SELECTED) != 0) {
+                    quadListPush(&_quads, x, y, cellW, cellH, selectionColor);
+                }
+
+                // Skip wide-char trailing spacer for glyph drawing
+                if ((flags & MC_CELL_FLAG_WIDE_SPACER) != 0) {
+                    if ((flags & MC_CELL_FLAG_LINK_HOVER) != 0) {
+                        quadListPush(&_quads, x, y + underlineYOffset, cellW, underlineTh, linkUnderlineColor);
+                    }
+                    continue;
+                }
+
+                BOOL isWide = (flags & MC_CELL_FLAG_WIDE) != 0;
+                float spanW = isWide ? (cellW * 2.0f) : cellW;
+                BOOL underSolidCursor = hasSolidBlockCursor && row == frame->cursor_row &&
+                    (col == frame->cursor_col || (isWide && col + 1 == frame->cursor_col));
+
+                // Draw solid block cursor behind glyph so glyph stays crisp on top!
+                if (hasSolidBlockCursor && row == frame->cursor_row && col == frame->cursor_col) {
+                    quadListPush(&_quads, x, y, spanW, cellH, cursorColor);
+                }
+
+                simd_float4 fg = underSolidCursor ? cursorAccent : unpackRGBA(cell->fg_rgba);
+
+                // Underlines & strikethrough
                 if ((flags & MC_CELL_FLAG_LINK_HOVER) != 0) {
-                    quadListPush(&_quads, x, y + underlineYOffset, cellW, underlineTh, linkUnderlineColor);
+                    quadListPush(&_quads, x, y + underlineYOffset, spanW, underlineTh, linkUnderlineColor);
+                } else if ((flags & MC_CELL_FLAG_DOUBLE_UNDERLINE) != 0) {
+                    quadListPush(&_quads, x, y + underlineYOffset - underlineTh, spanW, underlineTh, fg);
+                    quadListPush(&_quads, x, y + underlineYOffset + underlineTh, spanW, underlineTh, fg);
+                } else if ((flags & (MC_CELL_FLAG_UNDERLINE | MC_CELL_FLAG_UNDERCURL)) != 0) {
+                    quadListPush(&_quads, x, y + underlineYOffset, spanW, underlineTh, fg);
                 }
-                continue;
+                if ((flags & MC_CELL_FLAG_STRIKETHROUGH) != 0) {
+                    quadListPush(&_quads, x, y + floorf(cellH * 0.52f), spanW, underlineTh, fg);
+                }
+
+                // Glyph content
+                uint32_t cp = cell->codepoint;
+                if (cell->extra_len == 0 && (cp == 0 || cp == ' ')) {
+                    continue;
+                }
+
+                // Procedural pixel-accurate Box Drawing / Blocks / Braille
+                if (cell->extra_len == 0 && emitProceduralCellGlyph(&_quads, cp, x, y, spanW, cellH, (float)scale, fg)) {
+                    continue;
+                }
+
+                NSString *glyphStr = nil;
+                if (cell->extra_len > 0 && frame->extra_utf8 != NULL &&
+                    (size_t)cell->extra_offset + (size_t)cell->extra_len <= frame->extra_utf8_len) {
+                    glyphStr = [[NSString alloc] initWithBytes:frame->extra_utf8 + cell->extra_offset
+                                                        length:cell->extra_len
+                                                      encoding:NSUTF8StringEncoding];
+                } else if (cp > 0x20) {
+                    UTF32Char u32 = cp;
+                    glyphStr = [[NSString alloc] initWithBytes:&u32
+                                                        length:sizeof(u32)
+                                                      encoding:NSUTF32LittleEndianStringEncoding];
+                }
+
+                if (glyphStr.length > 0) {
+                    uint8_t style = 0;
+                    if (flags & MC_CELL_FLAG_BOLD) style |= 1u;
+                    if (flags & MC_CELL_FLAG_ITALIC) style |= 2u;
+                    MCGlyphEntry entry = [_atlas glyphForText:glyphStr style:style isWide:isWide];
+                    if (!entry.isEmpty) {
+                        glyphListPush(
+                            &_glyphs,
+                            x + entry.offsetXPx,
+                            y + entry.offsetYPx,
+                            entry.widthPx,
+                            entry.heightPx,
+                            entry,
+                            fg
+                        );
+                    }
+                }
             }
+        }
 
-            BOOL isWide = (flags & MC_CELL_FLAG_WIDE) != 0;
-            float spanW = isWide ? (cellW * 2.0f) : cellW;
-            BOOL underSolidCursor = hasSolidBlockCursor && row == frame->cursor_row &&
-                (col == frame->cursor_col || (isWide && col + 1 == frame->cursor_col));
-
-            // Draw solid block cursor behind glyph so glyph stays crisp on top!
-            if (hasSolidBlockCursor && row == frame->cursor_row && col == frame->cursor_col) {
-                quadListPush(&_quads, x, y, spanW, cellH, cursorColor);
+        // Non-block cursor shapes (Beam, Underline, Hollow Block)
+        if (frame->cursor_visible && frame->cursor_shape != MC_CURSOR_BLOCK && frame->cursor_shape != MC_CURSOR_HIDDEN) {
+            float cx = originX + (float)frame->cursor_col * cellW;
+            float cy = originY + (float)frame->cursor_row * cellH;
+            float thick = fmaxf(1.5f, roundf(1.5f * (float)scale));
+            if (frame->cursor_shape == MC_CURSOR_BEAM) {
+                quadListPush(&_quads, cx, cy, thick, cellH, cursorColor);
+            } else if (frame->cursor_shape == MC_CURSOR_UNDERLINE) {
+                quadListPush(&_quads, cx, cy + cellH - thick, cellW, thick, cursorColor);
+            } else if (frame->cursor_shape == MC_CURSOR_HOLLOW_BLOCK) {
+                float border = fmaxf(1.0f, roundf(1.0f * (float)scale));
+                quadListPush(&_quads, cx, cy, cellW, border, cursorColor);
+                quadListPush(&_quads, cx, cy + cellH - border, cellW, border, cursorColor);
+                quadListPush(&_quads, cx, cy, border, cellH, cursorColor);
+                quadListPush(&_quads, cx + cellW - border, cy, border, cellH, cursorColor);
             }
+        }
 
-            simd_float4 fg = underSolidCursor ? cursorAccent : unpackRGBA(cell->fg_rgba);
+        // Record split point so inline IME preedit renders in Passes 3 & 4 ON TOP of
+        // underlying terminal cell glyphs (zero glyph bleed-through).
+        baseQuadCount = _quads.count;
+        baseGlyphCount = _glyphs.count;
 
-            // Underlines & strikethrough
-            if ((flags & MC_CELL_FLAG_LINK_HOVER) != 0) {
-                quadListPush(&_quads, x, y + underlineYOffset, spanW, underlineTh, linkUnderlineColor);
-            } else if ((flags & MC_CELL_FLAG_DOUBLE_UNDERLINE) != 0) {
-                quadListPush(&_quads, x, y + underlineYOffset - underlineTh, spanW, underlineTh, fg);
-                quadListPush(&_quads, x, y + underlineYOffset + underlineTh, spanW, underlineTh, fg);
-            } else if ((flags & (MC_CELL_FLAG_UNDERLINE | MC_CELL_FLAG_UNDERCURL)) != 0) {
-                quadListPush(&_quads, x, y + underlineYOffset, spanW, underlineTh, fg);
+        // Inline IME Preedit overlay (Chinese Pinyin / WeType composition right at cursor cell!)
+        if (markedText.length > 0) {
+            float px = originX + (float)frame->cursor_col * cellW;
+            float py = originY + (float)frame->cursor_row * cellH;
+
+            NSMutableArray<NSString *> *clusters = [NSMutableArray array];
+            NSMutableArray<NSNumber *> *widths = [NSMutableArray array];
+            __block float totalCols = 0.0f;
+            [markedText enumerateSubstringsInRange:NSMakeRange(0, markedText.length)
+                                           options:NSStringEnumerationByComposedCharacterSequences
+                                        usingBlock:^(NSString *substring, NSRange __unused r, NSRange __unused er, BOOL * __unused stop) {
+                if (!substring.length) return;
+                unichar first = [substring characterAtIndex:0];
+                BOOL wide = (first >= 0x1100);
+                [clusters addObject:substring];
+                [widths addObject:@(wide ? 2 : 1)];
+                totalCols += wide ? 2.0f : 1.0f;
+            }];
+
+            float preeditW = fmaxf(cellW, totalCols * cellW);
+            if (px + preeditW > (float)drawableW - originX) {
+                px = fmaxf(originX, (float)drawableW - originX - preeditW);
             }
-            if ((flags & MC_CELL_FLAG_STRIKETHROUGH) != 0) {
-                quadListPush(&_quads, x, y + floorf(cellH * 0.52f), spanW, underlineTh, fg);
-            }
+            simd_float4 preeditBg = frame->is_dark
+                ? simd_make_float4(0.16f, 0.20f, 0.26f, 0.98f)
+                : simd_make_float4(0.91f, 0.94f, 0.98f, 0.98f);
+            simd_float4 preeditFg = unpackRGBA(frame->fg_rgba);
+            simd_float4 preeditUnderline = frame->is_dark
+                ? simd_make_float4(0.54f, 0.72f, 0.95f, 1.0f)
+                : simd_make_float4(0.18f, 0.42f, 0.74f, 1.0f);
 
-            // Glyph content
-            uint32_t cp = cell->codepoint;
-            if (cell->extra_len == 0 && (cp == 0 || cp == ' ')) {
-                continue;
-            }
+            quadListPush(&_quads, px, py, preeditW, cellH, preeditBg);
+            quadListPush(&_quads, px, py + cellH - fmaxf(2.0f, underlineTh * 1.5f), preeditW, fmaxf(2.0f, underlineTh * 1.5f), preeditUnderline);
 
-            // Procedural pixel-accurate Box Drawing / Blocks / Braille
-            if (cell->extra_len == 0 && emitProceduralCellGlyph(&_quads, cp, x, y, spanW, cellH, (float)scale, fg)) {
-                continue;
-            }
-
-            NSString *glyphStr = nil;
-            if (cell->extra_len > 0 && frame->extra_utf8 != NULL &&
-                (size_t)cell->extra_offset + (size_t)cell->extra_len <= frame->extra_utf8_len) {
-                glyphStr = [[NSString alloc] initWithBytes:frame->extra_utf8 + cell->extra_offset
-                                                    length:cell->extra_len
-                                                  encoding:NSUTF8StringEncoding];
-            } else if (cp > 0x20) {
-                UTF32Char u32 = cp;
-                glyphStr = [[NSString alloc] initWithBytes:&u32
-                                                    length:sizeof(u32)
-                                                  encoding:NSUTF32LittleEndianStringEncoding];
-            }
-
-            if (glyphStr.length > 0) {
-                uint8_t style = 0;
-                if (flags & MC_CELL_FLAG_BOLD) style |= 1u;
-                if (flags & MC_CELL_FLAG_ITALIC) style |= 2u;
-                MCGlyphEntry entry = [_atlas glyphForText:glyphStr style:style isWide:isWide];
+            float curX = px;
+            NSUInteger utf16Pos = 0;
+            for (NSUInteger i = 0; i < clusters.count; i++) {
+                NSString *ch = clusters[i];
+                BOOL wide = widths[i].intValue >= 2;
+                float cw = wide ? (cellW * 2.0f) : cellW;
+                MCGlyphEntry entry = [_atlas glyphForText:ch style:0 isWide:wide];
                 if (!entry.isEmpty) {
-                    glyphListPush(
-                        &_glyphs,
-                        x + entry.offsetXPx,
-                        y + entry.offsetYPx,
-                        entry.widthPx,
-                        entry.heightPx,
-                        entry,
-                        fg
-                    );
+                    glyphListPush(&_glyphs, curX + entry.offsetXPx, py + entry.offsetYPx, entry.widthPx, entry.heightPx, entry, preeditFg);
                 }
+                if (markedSelectedRange.location == utf16Pos) {
+                    quadListPush(&_quads, curX, py, fmaxf(1.5f, (float)scale), cellH, preeditUnderline);
+                }
+                utf16Pos += ch.length;
+                curX += cw;
             }
-        }
-    }
-
-    // Non-block cursor shapes (Beam, Underline, Hollow Block)
-    if (frame->cursor_visible && frame->cursor_shape != MC_CURSOR_BLOCK && frame->cursor_shape != MC_CURSOR_HIDDEN) {
-        float cx = originX + (float)frame->cursor_col * cellW;
-        float cy = originY + (float)frame->cursor_row * cellH;
-        float thick = fmaxf(1.5f, roundf(1.5f * (float)scale));
-        if (frame->cursor_shape == MC_CURSOR_BEAM) {
-            quadListPush(&_quads, cx, cy, thick, cellH, cursorColor);
-        } else if (frame->cursor_shape == MC_CURSOR_UNDERLINE) {
-            quadListPush(&_quads, cx, cy + cellH - thick, cellW, thick, cursorColor);
-        } else if (frame->cursor_shape == MC_CURSOR_HOLLOW_BLOCK) {
-            float border = fmaxf(1.0f, roundf(1.0f * (float)scale));
-            quadListPush(&_quads, cx, cy, cellW, border, cursorColor);
-            quadListPush(&_quads, cx, cy + cellH - border, cellW, border, cursorColor);
-            quadListPush(&_quads, cx, cy, border, cellH, cursorColor);
-            quadListPush(&_quads, cx + cellW - border, cy, border, cellH, cursorColor);
-        }
-    }
-
-    // Inline IME Preedit overlay (Chinese Pinyin / WeType composition right at cursor cell!)
-    if (markedText.length > 0) {
-        float px = originX + (float)frame->cursor_col * cellW;
-        float py = originY + (float)frame->cursor_row * cellH;
-
-        // Compute visual column width of markedText
-        NSMutableArray<NSString *> *clusters = [NSMutableArray array];
-        NSMutableArray<NSNumber *> *widths = [NSMutableArray array];
-        __block float totalCols = 0.0f;
-        [markedText enumerateSubstringsInRange:NSMakeRange(0, markedText.length)
-                                       options:NSStringEnumerationByComposedCharacterSequences
-                                    usingBlock:^(NSString *substring, NSRange __unused r, NSRange __unused er, BOOL * __unused stop) {
-            if (!substring.length) return;
-            unichar first = [substring characterAtIndex:0];
-            BOOL wide = (first >= 0x1100);
-            [clusters addObject:substring];
-            [widths addObject:@(wide ? 2 : 1)];
-            totalCols += wide ? 2.0f : 1.0f;
-        }];
-
-        float preeditW = fmaxf(cellW, totalCols * cellW);
-        if (px + preeditW > (float)drawableW - originX) {
-            px = fmaxf(originX, (float)drawableW - originX - preeditW);
-        }
-        simd_float4 preeditBg = frame->is_dark
-            ? simd_make_float4(0.16f, 0.20f, 0.26f, 0.96f)
-            : simd_make_float4(0.91f, 0.94f, 0.98f, 0.96f);
-        simd_float4 preeditFg = unpackRGBA(frame->fg_rgba);
-        simd_float4 preeditUnderline = frame->is_dark
-            ? simd_make_float4(0.54f, 0.72f, 0.95f, 1.0f)
-            : simd_make_float4(0.18f, 0.42f, 0.74f, 1.0f);
-
-        quadListPush(&_quads, px, py, preeditW, cellH, preeditBg);
-        quadListPush(&_quads, px, py + cellH - fmaxf(2.0f, underlineTh * 1.5f), preeditW, fmaxf(2.0f, underlineTh * 1.5f), preeditUnderline);
-
-        float curX = px;
-        NSUInteger utf16Pos = 0;
-        for (NSUInteger i = 0; i < clusters.count; i++) {
-            NSString *ch = clusters[i];
-            BOOL wide = widths[i].intValue >= 2;
-            float cw = wide ? (cellW * 2.0f) : cellW;
-            MCGlyphEntry entry = [_atlas glyphForText:ch style:0 isWide:wide];
-            if (!entry.isEmpty) {
-                glyphListPush(&_glyphs, curX + entry.offsetXPx, py + entry.offsetYPx, entry.widthPx, entry.heightPx, entry, preeditFg);
-            }
-            if (markedSelectedRange.location == utf16Pos) {
+            if (markedSelectedRange.location >= utf16Pos) {
                 quadListPush(&_quads, curX, py, fmaxf(1.5f, (float)scale), cellH, preeditUnderline);
             }
-            utf16Pos += ch.length;
-            curX += cw;
         }
-        if (markedSelectedRange.location >= utf16Pos) {
-            quadListPush(&_quads, curX, py, fmaxf(1.5f, (float)scale), cellH, preeditUnderline);
+
+        if (_atlas.generation == genBefore) {
+            break;
         }
+    }
+
+    // Acquire a triple-buffered ring slot (bounded 16ms wait so main thread never stalls on sleep/hide;
+    // falls back to transient buffers if all 3 GPU slots are still busy).
+    BOOL acquiredSlot = (dispatch_semaphore_wait(
+        _inFlightSemaphore,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC))
+    ) == 0);
+    NSUInteger slot = _frameSlot;
+    if (acquiredSlot) {
+        _frameSlot = (_frameSlot + 1) % kMaxFramesInFlight;
     }
 
     // Encode Metal render pass
@@ -756,41 +794,87 @@ static BOOL emitProceduralCellGlyph(
     passDesc.colorAttachments[0].clearColor = MTLClearColorMake(defaultBg.x, defaultBg.y, defaultBg.z, 1.0);
 
     id<MTLCommandBuffer> cmdBuf = [_commandQueue commandBuffer];
-    if (!cmdBuf) return;
+    if (!cmdBuf) {
+        if (acquiredSlot) dispatch_semaphore_signal(_inFlightSemaphore);
+        return;
+    }
+
+    if (acquiredSlot) {
+        dispatch_semaphore_t sem = _inFlightSemaphore;
+        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> __unused cb) {
+            dispatch_semaphore_signal(sem);
+        }];
+    }
 
     id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:passDesc];
-    if (!enc) return;
+    if (!enc) {
+        if (acquiredSlot) dispatch_semaphore_signal(_inFlightSemaphore);
+        return;
+    }
 
     MCUniforms uniforms;
     uniforms.viewportSize = simd_make_float2((float)drawableW, (float)drawableH);
 
-    // Pass 1: Instanced quads
+    id<MTLBuffer> quadBuf = nil;
     if (_quads.count > 0) {
         NSUInteger bytes = _quads.count * sizeof(MCQuadInstance);
-        id<MTLBuffer> buf = [self ensureQuadBufferBytes:bytes];
-        if (buf) {
-            memcpy(buf.contents, _quads.data, bytes);
-            [enc setRenderPipelineState:_quadPipeline];
-            [enc setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:0];
-            [enc setVertexBuffer:buf offset:0 atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:_quads.count];
+        quadBuf = acquiredSlot
+            ? [self ensureQuadBufferBytes:bytes forSlot:slot]
+            : [_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (quadBuf) {
+            memcpy(quadBuf.contents, _quads.data, bytes);
         }
     }
 
-    // Pass 2: Instanced glyphs
+    id<MTLBuffer> glyphBuf = nil;
     if (_glyphs.count > 0) {
         NSUInteger bytes = _glyphs.count * sizeof(MCGlyphInstance);
-        id<MTLBuffer> buf = [self ensureGlyphBufferBytes:bytes];
-        if (buf) {
-            memcpy(buf.contents, _glyphs.data, bytes);
-            [enc setRenderPipelineState:_glyphPipeline];
-            [enc setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:0];
-            [enc setVertexBuffer:buf offset:0 atIndex:1];
-            [enc setFragmentTexture:_atlas.alphaTexture atIndex:0];
-            [enc setFragmentTexture:_atlas.colorTexture atIndex:1];
-            [enc setFragmentSamplerState:_sampler atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:_glyphs.count];
+        glyphBuf = acquiredSlot
+            ? [self ensureGlyphBufferBytes:bytes forSlot:slot]
+            : [_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (glyphBuf) {
+            memcpy(glyphBuf.contents, _glyphs.data, bytes);
         }
+    }
+
+    // Pass 1: Base cell & cursor quads
+    if (quadBuf && baseQuadCount > 0) {
+        [enc setRenderPipelineState:_quadPipeline];
+        [enc setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+        [enc setVertexBuffer:quadBuf offset:0 atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:baseQuadCount];
+    }
+
+    // Pass 2: Base terminal glyphs
+    if (glyphBuf && baseGlyphCount > 0) {
+        [enc setRenderPipelineState:_glyphPipeline];
+        [enc setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+        [enc setVertexBuffer:glyphBuf offset:0 atIndex:1];
+        [enc setFragmentTexture:_atlas.alphaTexture atIndex:0];
+        [enc setFragmentTexture:_atlas.colorTexture atIndex:1];
+        [enc setFragmentSamplerState:_sampler atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:baseGlyphCount];
+    }
+
+    // Pass 3: Inline IME preedit background / underline / caret ON TOP of terminal glyphs
+    NSUInteger preeditQuadCount = _quads.count - baseQuadCount;
+    if (quadBuf && preeditQuadCount > 0) {
+        [enc setRenderPipelineState:_quadPipeline];
+        [enc setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+        [enc setVertexBuffer:quadBuf offset:(baseQuadCount * sizeof(MCQuadInstance)) atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:preeditQuadCount];
+    }
+
+    // Pass 4: Inline IME preedit glyphs
+    NSUInteger preeditGlyphCount = _glyphs.count - baseGlyphCount;
+    if (glyphBuf && preeditGlyphCount > 0) {
+        [enc setRenderPipelineState:_glyphPipeline];
+        [enc setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+        [enc setVertexBuffer:glyphBuf offset:(baseGlyphCount * sizeof(MCGlyphInstance)) atIndex:1];
+        [enc setFragmentTexture:_atlas.alphaTexture atIndex:0];
+        [enc setFragmentTexture:_atlas.colorTexture atIndex:1];
+        [enc setFragmentSamplerState:_sampler atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:preeditGlyphCount];
     }
 
     [enc endEncoding];

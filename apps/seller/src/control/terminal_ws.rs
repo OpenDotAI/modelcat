@@ -94,7 +94,10 @@ async fn handle_terminal_ws(
 ) {
     use crate::embedded_terminal::{TerminalEvent, TerminalStatus};
 
-    let mut sub = session.subscribe();
+    let s_sub = Arc::clone(&session);
+    let Ok(mut sub) = tokio::task::spawn_blocking(move || s_sub.subscribe()).await else {
+        return;
+    };
     let replay_bytes = sub.scrollback.len();
     let ready_payload = json!({
         "type": "ready",
@@ -160,10 +163,16 @@ async fn handle_terminal_ws(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Resync lagged client atomically under the vt_screen lock so buffered
-                        // chunks already present in the snapshot are never replayed twice.
-                        let (snap, fresh_rx, latest_status, cols, rows) =
-                            session.resync_scrollback_with_size();
+                        // Resync lagged client atomically under the vt_screen lock on a blocking thread
+                        // so buffered chunks already present in the snapshot are never replayed twice
+                        // and Tokio workers never block on 4000-line serialization.
+                        let s_resync = Arc::clone(&session);
+                        let Ok((snap, fresh_rx, latest_status, cols, rows)) =
+                            tokio::task::spawn_blocking(move || s_resync.resync_scrollback_with_size())
+                                .await
+                        else {
+                            break;
+                        };
                         sub.receiver = fresh_rx;
                         let replay_bytes = snap.len();
                         if socket
@@ -226,7 +235,11 @@ async fn handle_terminal_ws(
                                 }
                             }
                             Ok(ClientTerminalMsg::Resize { cols, rows, redraw }) => {
-                                let _ = session.resize_with_redraw(cols, rows, redraw);
+                                let s = Arc::clone(&session);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    s.resize_with_redraw(cols, rows, redraw)
+                                })
+                                .await;
                             }
                             Ok(ClientTerminalMsg::Ping) => {
                                 let _ = socket

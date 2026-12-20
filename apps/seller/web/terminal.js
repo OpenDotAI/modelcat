@@ -6288,7 +6288,8 @@
           y: roundCoord(Math.max(0, rect.top)),
           width: roundCoord(rect.width),
           height: roundCoord(rect.height),
-          focused: node.index === focusedSlotIdx
+          focused: node.index === focusedSlotIdx,
+          visible: true
         });
       }
       return slots;
@@ -6495,11 +6496,29 @@
             }
             return;
           }
+          if (action === "new_tab") {
+            actions.executeShortcutAction("new_terminal_tab", { sourceSessionId: sessionId });
+            return;
+          }
+          if (action.startsWith("tab_number:")) {
+            const tabIndex = Number.parseInt(action.slice("tab_number:".length), 10);
+            if (Number.isInteger(tabIndex)) {
+              actions.switchToTabByNumber(tabIndex);
+            }
+            return;
+          }
           if (action === "tab_number" || action === "switch_tab_n") {
             const rawIdx = ev.tabIndex ?? ev.tab_index ?? ev.number ?? ev.index;
             const tabIndex = typeof rawIdx === "number" ? rawIdx : Number(rawIdx);
             if (Number.isInteger(tabIndex)) {
               actions.switchToTabByNumber(tabIndex);
+            }
+            return;
+          }
+          if (action.startsWith("pane_dir:")) {
+            const rawDir = action.slice("pane_dir:".length).trim();
+            if (rawDir === "left" || rawDir === "right" || rawDir === "up" || rawDir === "down") {
+              actions.focusPaneInDirection(rawDir);
             }
             return;
           }
@@ -6525,7 +6544,7 @@
           return;
         }
         case "paste_image": {
-          const rawBase64 = typeof ev.base64 === "string" ? ev.base64 : typeof ev.dataBase64 === "string" ? ev.dataBase64 : typeof ev.data_base64 === "string" ? ev.data_base64 : "";
+          const rawBase64 = typeof ev.base64 === "string" ? ev.base64 : typeof ev.pngBase64 === "string" ? ev.pngBase64 : typeof ev.dataBase64 === "string" ? ev.dataBase64 : typeof ev.data_base64 === "string" ? ev.data_base64 : "";
           if (rawBase64) {
             const bytes = decodeBase64ToBytes(rawBase64);
             if (!bytes || bytes.byteLength === 0) {
@@ -12779,6 +12798,10 @@
           const targetId = actions.getFocusedSessionIdForPreview();
           const tab = targetId ? state.tabs.get(targetId) : null;
           if (!tab || tab.disposed) return;
+          if (actions.isNativeRendererActive()) {
+            focusTerminalEntry(tab);
+            return;
+          }
           requestGuestFrameFocus();
           const activeEl = document.activeElement;
           if (activeEl instanceof HTMLTextAreaElement && activeEl.classList.contains("xterm-helper-textarea") && tab.paneEl.contains(activeEl)) {

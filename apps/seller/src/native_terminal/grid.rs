@@ -429,15 +429,26 @@ impl TerminalGrid {
         viewport_row: usize,
         cmd_down: bool,
     ) -> bool {
+        self.update_hover_link_checked(viewport_col, viewport_row, cmd_down)
+            .0
+    }
+
+    /// Update hovered link state and return `(is_hovering_link, visual_state_changed)`.
+    pub fn update_hover_link_checked(
+        &mut self,
+        viewport_col: usize,
+        viewport_row: usize,
+        cmd_down: bool,
+    ) -> (bool, bool) {
         if !cmd_down {
-            let changed = self.hover_link.is_some();
-            self.hover_link = None;
-            return changed;
+            let changed = self.hover_link.take().is_some();
+            return (false, changed);
         }
         let detected = detect_link_at_viewport(&self.term, viewport_col, viewport_row);
         let has_link = detected.is_some();
+        let changed = self.hover_link != detected;
         self.hover_link = detected;
-        has_link
+        (has_link, changed)
     }
 
     pub fn clear_hover_link(&mut self) {

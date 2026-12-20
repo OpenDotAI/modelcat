@@ -6,7 +6,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 
 use super::ansi::{ChunkScanOutcome, PtyOutputTracker};
 use super::mode_state::TerminalModeState;
@@ -321,8 +321,10 @@ impl VtScreen {
         }
         let term_mode = *self.term.mode();
         let alt_screen = term_mode.contains(TermMode::ALT_SCREEN);
+        let alt_scroll = term_mode.contains(TermMode::ALTERNATE_SCROLL);
         let show_cursor = term_mode.contains(TermMode::SHOW_CURSOR);
         let line_wrap = term_mode.contains(TermMode::LINE_WRAP);
+        let cursor_style = self.term.cursor_style();
         let mode_preamble = self.build_mode_preamble(alt_screen);
 
         let grid = self.term.grid();
@@ -385,6 +387,18 @@ impl VtScreen {
 
         if !line_wrap {
             out.extend_from_slice(b"\x1b[?7l");
+        }
+        if alt_scroll {
+            out.extend_from_slice(b"\x1b[?1007h");
+        }
+        match cursor_style.shape {
+            CursorShape::Beam => {
+                out.extend_from_slice(if cursor_style.blinking { b"\x1b[5 q" } else { b"\x1b[6 q" });
+            }
+            CursorShape::Underline => {
+                out.extend_from_slice(if cursor_style.blinking { b"\x1b[3 q" } else { b"\x1b[4 q" });
+            }
+            _ => {}
         }
         if show_cursor {
             out.extend_from_slice(b"\x1b[?25h");

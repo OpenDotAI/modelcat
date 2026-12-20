@@ -21,6 +21,7 @@ typedef struct {
 
 @property (nonatomic, readonly) id<MTLTexture> alphaTexture;
 @property (nonatomic, readonly) id<MTLTexture> colorTexture;
+@property (nonatomic, readonly) uint64_t generation;
 @property (nonatomic, readonly) CGFloat fontSizePt;
 @property (nonatomic, readonly) CGFloat backingScale;
 @property (nonatomic, readonly) CGFloat cellWidthPt;

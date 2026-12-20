@@ -19,6 +19,7 @@ static const NSUInteger kGlyphPaddingPx = 2;
     id<MTLDevice> _device;
     id<MTLTexture> _alphaTexture;
     id<MTLTexture> _colorTexture;
+    uint64_t _generation;
 
     CTFontRef _fontRegular;
     CTFontRef _fontBold;
@@ -132,7 +133,7 @@ static BOOL isLikelyEmojiString(NSString *text) {
     if (_fontBoldItalic) { CFRelease(_fontBoldItalic); _fontBoldItalic = NULL; }
 }
 
-- (BOOL)allocateTextures {
+- (BOOL)allocateFreshTextures {
     MTLTextureDescriptor *alphaDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
                                                                                          width:kAlphaAtlasSize
                                                                                         height:kAlphaAtlasSize
@@ -143,8 +144,8 @@ static BOOL isLikelyEmojiString(NSString *text) {
 #else
     alphaDesc.storageMode = MTLStorageModeManaged;
 #endif
-    _alphaTexture = [_device newTextureWithDescriptor:alphaDesc];
-    if (!_alphaTexture) return NO;
+    id<MTLTexture> nextAlpha = [_device newTextureWithDescriptor:alphaDesc];
+    if (!nextAlpha) return NO;
 
     MTLTextureDescriptor *colorDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                          width:kColorAtlasSize
@@ -156,14 +157,45 @@ static BOOL isLikelyEmojiString(NSString *text) {
 #else
     colorDesc.storageMode = MTLStorageModeManaged;
 #endif
-    _colorTexture = [_device newTextureWithDescriptor:colorDesc];
-    if (!_colorTexture) return NO;
+    id<MTLTexture> nextColor = [_device newTextureWithDescriptor:colorDesc];
+    if (!nextColor) return NO;
 
-    [self resetAtlases];
+    // Zero-initialize fresh textures before swapping so in-flight GPU command buffers
+    // continue reading the previously retained textures without mid-frame corruption.
+    size_t alphaBytes = kAlphaAtlasSize * kAlphaAtlasSize;
+    void *zerosA = calloc(1, alphaBytes);
+    if (zerosA) {
+        [nextAlpha replaceRegion:MTLRegionMake2D(0, 0, kAlphaAtlasSize, kAlphaAtlasSize)
+                     mipmapLevel:0
+                       withBytes:zerosA
+                     bytesPerRow:kAlphaAtlasSize];
+        free(zerosA);
+    }
+
+    size_t colorBytes = kColorAtlasSize * kColorAtlasSize * 4;
+    void *zerosC = calloc(1, colorBytes);
+    if (zerosC) {
+        [nextColor replaceRegion:MTLRegionMake2D(0, 0, kColorAtlasSize, kColorAtlasSize)
+                     mipmapLevel:0
+                       withBytes:zerosC
+                     bytesPerRow:kColorAtlasSize * 4];
+        free(zerosC);
+    }
+
+    _alphaTexture = nextAlpha;
+    _colorTexture = nextColor;
     return YES;
 }
 
-- (void)resetAtlases {
+- (BOOL)allocateTextures {
+    if (![self allocateFreshTextures]) {
+        return NO;
+    }
+    [self resetAtlasesKeepFreshTextures];
+    return YES;
+}
+
+- (void)resetAtlasesKeepFreshTextures {
     [_cache removeAllObjects];
     _alphaCursorX = kGlyphPaddingPx;
     _alphaCursorY = kGlyphPaddingPx;
@@ -172,8 +204,19 @@ static BOOL isLikelyEmojiString(NSString *text) {
     _colorCursorX = kGlyphPaddingPx;
     _colorCursorY = kGlyphPaddingPx;
     _colorRowHeight = 0;
+    _generation += 1;
+}
 
-    // Zero clear both textures cleanly.
+- (void)resetAtlases {
+    // Allocate brand-new MTLTextures so any in-flight GPU frame still referencing the old
+    // textures renders cleanly, and bump `_generation` so MCMetalRenderer can rebuild the
+    // current frame's glyph list cleanly if an eviction occurred mid-frame.
+    if ([self allocateFreshTextures]) {
+        [self resetAtlasesKeepFreshTextures];
+        return;
+    }
+    // Fallback if texture allocation fails under extreme memory pressure.
+    [self resetAtlasesKeepFreshTextures];
     size_t alphaBytes = kAlphaAtlasSize * kAlphaAtlasSize;
     void *zerosA = calloc(1, alphaBytes);
     if (zerosA) {
@@ -183,7 +226,6 @@ static BOOL isLikelyEmojiString(NSString *text) {
                          bytesPerRow:kAlphaAtlasSize];
         free(zerosA);
     }
-
     size_t colorBytes = kColorAtlasSize * kColorAtlasSize * 4;
     void *zerosC = calloc(1, colorBytes);
     if (zerosC) {

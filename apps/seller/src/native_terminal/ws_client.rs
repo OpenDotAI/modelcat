@@ -27,8 +27,8 @@ pub enum WsOutbound {
 pub enum WsInbound {
     Connected,
     Disconnected,
-    Ready,
-    Reset,
+    Ready { expects_replay_done: bool },
+    Reset { expects_replay_done: bool },
     ReplayDone,
     Output(Vec<u8>),
     Exit(Option<i32>),
@@ -133,6 +133,7 @@ async fn run_ws_loop<F>(
     let mut last_cols = config.initial_cols.max(2);
     let mut last_rows = config.initial_rows.max(1);
     let mut use_ticket_fallback = false;
+    let mut has_connected_once = false;
 
     loop {
         let ticket = if use_ticket_fallback {
@@ -208,6 +209,14 @@ async fn run_ws_loop<F>(
             }
         };
 
+        if has_connected_once {
+            // Only clear the previous screen AFTER the reconnect actually succeeds so
+            // transient network drops never blank the user's visible terminal.
+            on_event(WsInbound::Reset {
+                expects_replay_done: false,
+            });
+        }
+        has_connected_once = true;
         on_event(WsInbound::Connected);
         let (mut sink, mut stream) = ws_stream.split();
 
@@ -284,8 +293,18 @@ async fn run_ws_loop<F>(
                         Some(Ok(WsMessage::Text(text))) => {
                             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
                                 match val.get("type").and_then(|v| v.as_str()) {
-                                    Some("ready") => on_event(WsInbound::Ready),
-                                    Some("reset") => on_event(WsInbound::Reset),
+                                    Some("ready") => {
+                                        let expects_replay_done = val.get("replay_bytes").is_some();
+                                        on_event(WsInbound::Ready {
+                                            expects_replay_done,
+                                        });
+                                    }
+                                    Some("reset") => {
+                                        let expects_replay_done = val.get("replay_bytes").is_some();
+                                        on_event(WsInbound::Reset {
+                                            expects_replay_done,
+                                        });
+                                    }
                                     Some("replay_done") => on_event(WsInbound::ReplayDone),
                                     Some("exit") => {
                                         let code = val
@@ -324,11 +343,10 @@ async fn run_ws_loop<F>(
             return;
         }
 
-        // Wait briefly before reconnecting; reset grid on next stream replay.
+        // Wait briefly before reconnecting; grid is reset only after reconnect succeeds.
         if wait_backoff_or_shutdown(&mut rx, &mut last_cols, &mut last_rows, backoff_ms).await {
             return;
         }
-        on_event(WsInbound::Reset);
         backoff_ms = (backoff_ms * 2).min(5_000);
     }
 }

@@ -145,6 +145,11 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
     [self setupHUD];
     [self updateHUDAppearance];
+    [self registerForDraggedTypes:@[
+        NSPasteboardTypeFileURL,
+        NSPasteboardTypePNG,
+        NSPasteboardTypeTIFF,
+    ]];
     [self recomputeGridAndNotify:NO];
     return self;
 }
@@ -195,6 +200,39 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     free(_extraBuf);
 }
 
+- (void)focusAppropriateResponder {
+    if (_destroyed || self.hidden || !self.window) return;
+    if (_searchVisible && _searchBar && !_searchBar.hidden && _searchField) {
+        [self.window makeFirstResponder:_searchField];
+    } else {
+        [self.window makeFirstResponder:self];
+    }
+}
+
+- (void)restoreWebViewFocusIfNeeded {
+    NSWindow *win = self.window;
+    if (!win) return;
+    NSResponder *fr = win.firstResponder;
+    BOOL ownsFocus = (fr == self) ||
+        (_searchField && (fr == _searchField || fr == _searchField.currentEditor));
+    if (!ownsFocus && [fr isKindOfClass:[NSView class]]) {
+        ownsFocus = [(NSView *)fr isDescendantOf:self];
+    }
+    if (!ownsFocus) return;
+
+    NSView *fallback = nil;
+    NSView *content = win.contentView;
+    if (content) {
+        for (NSView *sub in content.subviews) {
+            if (sub != self && ![sub isKindOfClass:[ModelCatMetalTerminalView class]] && !sub.hidden && sub.acceptsFirstResponder) {
+                fallback = sub;
+                break;
+            }
+        }
+    }
+    [win makeFirstResponder:fallback];
+}
+
 - (void)detachAndDestroy {
     if (_destroyed) return;
     _destroyed = YES;
@@ -210,9 +248,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         [_markedText setString:@""];
         [self.inputContext discardMarkedText];
     }
-    if (self.window && (self.window.firstResponder == self || self.window.firstResponder == _searchField.currentEditor)) {
-        [self.window makeFirstResponder:nil];
-    }
+    [self restoreWebViewFocusIfNeeded];
     [self removeFromSuperview];
 }
 
@@ -603,8 +639,18 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
 #pragma mark - Keyboard & Shortcuts
 
+- (void)discardMarkedTextIfNeeded {
+    if (_markedText.length > 0) {
+        [_markedText setString:@""];
+        _markedSelectedRange = NSMakeRange(NSNotFound, 0);
+        [self.inputContext discardMarkedText];
+        [self renderCurrentFrame];
+    }
+}
+
 - (void)emitShortcut:(NSString *)action {
     if (_destroyed || !_callbacks.on_shortcut || action.length == 0) return;
+    [self discardMarkedTextIfNeeded];
     NSData *data = [action dataUsingEncoding:NSUTF8StringEncoding];
     _callbacks.on_shortcut(_ctx, (const uint8_t *)data.bytes, data.length);
 }
@@ -628,10 +674,28 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         return NO;
     }
 
-    // Cmd+Shift+Enter -> toggle_zoom
-    if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && (kc == 36 || kc == 76)) {
-        [self emitShortcut:@"toggle_zoom"];
-        return YES;
+    // Cmd+Shift shortcuts -> toggle_zoom, quick_launch, split_down, prev_tab, next_tab
+    if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
+        if (kc == 36 || kc == 76) {
+            [self emitShortcut:@"toggle_zoom"];
+            return YES;
+        }
+        if ([chars isEqualToString:@"n"] || kc == 45) {
+            [self emitShortcut:@"quick_launch"];
+            return YES;
+        }
+        if ([chars isEqualToString:@"d"] || kc == 2) {
+            [self emitShortcut:@"split_down"];
+            return YES;
+        }
+        if ([chars isEqualToString:@"["] || [chars isEqualToString:@"{"] || kc == 33) {
+            [self emitShortcut:@"prev_tab"];
+            return YES;
+        }
+        if ([chars isEqualToString:@"]"] || [chars isEqualToString:@"}"] || kc == 30) {
+            [self emitShortcut:@"next_tab"];
+            return YES;
+        }
     }
 
     // Cmd+Option+Arrows -> pane navigation
@@ -646,14 +710,17 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     if (flags == NSEventModifierFlagCommand ||
         (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ([chars isEqualToString:@"+"] || [chars isEqualToString:@"="]))) {
         if ([chars isEqualToString:@"c"]) {
+            [self discardMarkedTextIfNeeded];
             if (_callbacks.on_copy_request) _callbacks.on_copy_request(_ctx);
             return YES;
         }
         if ([chars isEqualToString:@"v"]) {
+            [self discardMarkedTextIfNeeded];
             [self performSmartPaste];
             return YES;
         }
         if ([chars isEqualToString:@"f"]) {
+            [self discardMarkedTextIfNeeded];
             [self setSearchBarOpen:YES];
             return YES;
         }
@@ -661,8 +728,12 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
             [self emitShortcut:@"clear_terminal"];
             return YES;
         }
+        if ([chars isEqualToString:@"d"]) {
+            [self emitShortcut:@"split_right"];
+            return YES;
+        }
         if ([chars isEqualToString:@"t"]) {
-            [self emitShortcut:@"new_tab"];
+            [self emitShortcut:@"new_terminal_tab"];
             return YES;
         }
         if ([chars isEqualToString:@"w"]) {
@@ -762,22 +833,9 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         }
     }
 
-    // Option/Alt-modified ASCII keys (e.g., Option+[ -> Kitty \x1b[91;3u or Meta-[, Option+b/f/d)
-    if ((mods & MC_MOD_ALT) != 0 && (mods & MC_MOD_SUPER) == 0) {
-        NSString *raw = event.charactersIgnoringModifiers;
-        if (raw.length > 0) {
-            unichar ch = [raw characterAtIndex:0];
-            if (ch >= 0x20 && ch < 0x7F) {
-                if (_callbacks.on_key_event) {
-                    _callbacks.on_key_event(_ctx, MC_KEY_NONE, (uint32_t)ch, mods);
-                }
-                return;
-            }
-        }
-    }
-
-    // All normal typing & IME input (ASCII, Shift+symbols, Chinese Pinyin / WeType) flows through
-    // AppKit's NSTextInputClient pipeline (`interpretKeyEvents:` -> `setMarkedText:` / `insertText:`).
+    // All normal typing, macOS Option punctuation (`Option+[` -> `“`, dead keys), and IME input
+    // (Chinese Pinyin / WeType) flow through AppKit's NSTextInputClient pipeline
+    // (`interpretKeyEvents:` -> `setMarkedText:` / `insertText:`) matching `macOptionIsMeta: false`.
     _handledByInputClient = NO;
     [self interpretKeyEvents:@[event]];
 }
@@ -856,7 +914,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     if (_markedText.length > 0 && _markedSelectedRange.location != NSNotFound) {
         return _markedSelectedRange;
     }
-    return NSMakeRange(NSNotFound, 0);
+    return NSMakeRange(0, 0);
 }
 
 - (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
@@ -882,10 +940,10 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
 // Returns the exact screen-space rect of the active terminal cursor cell so macOS Pinyin / WeType
 // candidate bars track the terminal cursor accurately across splits & Retina displays!
-- (NSRect)firstRectForCharacterRange:(NSRange __unused)range
+- (NSRect)firstRectForCharacterRange:(NSRange)range
                          actualRange:(nullable NSRangePointer)actualRange {
     if (actualRange) {
-        *actualRange = NSMakeRange(0, 0);
+        *actualRange = range;
     }
     CGFloat cellW = _renderer ? _renderer.atlas.cellWidthPt : 8.0;
     CGFloat cellH = _renderer ? _renderer.atlas.cellHeightPt : 16.0;
@@ -895,10 +953,11 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     uint32_t col = _hasFrame ? _frame.cursor_col : 0;
     uint32_t row = _hasFrame ? _frame.cursor_row : 0;
 
-    CGFloat x = padL + (CGFloat)col * cellW;
+    CGFloat maxX = fmax(padL, self.bounds.size.width - cellW - padL);
+    CGFloat x = fmin(maxX, padL + (CGFloat)col * cellW);
     CGFloat yTop = padT + (CGFloat)row * cellH;
     // Convert top-down pixel offset to AppKit bottom-up view rect.
-    CGFloat yBottom = self.bounds.size.height - yTop - cellH;
+    CGFloat yBottom = fmax(0.0, self.bounds.size.height - yTop - cellH);
     NSRect localRect = NSMakeRect(x, yBottom, cellW, cellH);
 
     if (!self.window) {
@@ -948,6 +1007,103 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     if (key != MC_KEY_NONE) {
         _callbacks.on_key_event(_ctx, key, 0, mods);
     }
+}
+
+#pragma mark - Drag & Drop (Images & Files)
+
+static NSString *shellEscapePosixPath(NSString *path) {
+    if (path.length == 0) return @"''";
+    NSCharacterSet *safe = [NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./:@%+=,-"];
+    if ([path rangeOfCharacterFromSet:safe.invertedSet].location == NSNotFound) {
+        return path;
+    }
+    NSString *escaped = [path stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"];
+    return [NSString stringWithFormat:@"'%@'", escaped];
+}
+
+static BOOL isImageFileURL(NSURL *url) {
+    NSString *ext = url.pathExtension.lowercaseString;
+    if (ext.length == 0) return NO;
+    NSSet<NSString *> *imageExts = [NSSet setWithArray:@[
+        @"png", @"jpg", @"jpeg", @"gif", @"webp", @"bmp", @"tif", @"tiff", @"heic", @"heif"
+    ]];
+    return [imageExts containsObject:ext];
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if (_destroyed || self.hidden) return NSDragOperationNone;
+    NSPasteboard *pb = [sender draggingPasteboard];
+    if ([pb canReadObjectForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]
+        || [pb dataForType:NSPasteboardTypePNG] != nil
+        || [pb dataForType:NSPasteboardTypeTIFF] != nil) {
+        return NSDragOperationCopy;
+    }
+    return NSDragOperationNone;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    if (_destroyed || self.hidden) return NO;
+    if (self.window) {
+        [self.window makeFirstResponder:self];
+    }
+    NSPasteboard *pb = [sender draggingPasteboard];
+    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]]
+                                               options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (urls.count > 0) {
+        // Single image drop -> route through image paste/upload pipeline (works on Local & SSH Remote!).
+        if (urls.count == 1 && isImageFileURL(urls.firstObject) && _callbacks.on_paste_image) {
+            NSURL *imgUrl = urls.firstObject;
+            NSData *pngData = nil;
+            if ([imgUrl.pathExtension.lowercaseString isEqualToString:@"png"]) {
+                pngData = [NSData dataWithContentsOfURL:imgUrl];
+            } else {
+                NSImage *img = [[NSImage alloc] initWithContentsOfURL:imgUrl];
+                NSData *tiff = [img TIFFRepresentation];
+                if (tiff.length > 0) {
+                    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+                    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                }
+            }
+            if (pngData.length > 0) {
+                _callbacks.on_paste_image(_ctx, (const uint8_t *)pngData.bytes, pngData.length);
+                return YES;
+            }
+        }
+        // Non-image file(s) or multi-file drop -> shell-escape POSIX paths into PTY.
+        if (_callbacks.on_paste_text) {
+            NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:urls.count];
+            for (NSURL *u in urls) {
+                if (u.path.length > 0) {
+                    [parts addObject:shellEscapePosixPath(u.path)];
+                }
+            }
+            if (parts.count > 0) {
+                NSString *joined = [[parts componentsJoinedByString:@" "] stringByAppendingString:@" "];
+                NSData *utf8 = [joined dataUsingEncoding:NSUTF8StringEncoding];
+                if (utf8.length > 0) {
+                    _callbacks.on_paste_text(_ctx, (const uint8_t *)utf8.bytes, utf8.length);
+                    return YES;
+                }
+            }
+        }
+    }
+
+    if (_callbacks.on_paste_image) {
+        NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
+        if (!pngData) {
+            NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
+            if (tiffData.length > 0) {
+                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+                pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            }
+        }
+        if (pngData.length > 0) {
+            _callbacks.on_paste_image(_ctx, (const uint8_t *)pngData.bytes, pngData.length);
+            return YES;
+        }
+    }
+    return NO;
 }
 
 #pragma mark - Clipboard Smart Paste
@@ -1336,10 +1492,11 @@ void modelcat_metal_view_set_frame(
         }
         BOOL shouldHide = !visible || w <= 1.0 || h <= 1.0;
         if (view.hidden != shouldHide) {
+            if (shouldHide) {
+                [view restoreWebViewFocusIfNeeded];
+            }
             view.hidden = shouldHide;
-            if (shouldHide && view.window && view.window.firstResponder == view) {
-                [view.window makeFirstResponder:nil];
-            } else if (!shouldHide) {
+            if (!shouldHide) {
                 [view renderCurrentFrame];
             }
         }
@@ -1366,9 +1523,7 @@ void modelcat_metal_view_focus(void *view_ptr) {
     if (![NSThread isMainThread] || !view_ptr) return;
     @autoreleasepool {
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
-        if (!view.hidden && view.window) {
-            [view.window makeFirstResponder:view];
-        }
+        [view focusAppropriateResponder];
     }
 }
 
@@ -1376,9 +1531,7 @@ void modelcat_metal_view_unfocus(void *view_ptr) {
     if (![NSThread isMainThread] || !view_ptr) return;
     @autoreleasepool {
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
-        if (view.window && view.window.firstResponder == view) {
-            [view.window makeFirstResponder:nil];
-        }
+        [view restoreWebViewFocusIfNeeded];
     }
 }
 

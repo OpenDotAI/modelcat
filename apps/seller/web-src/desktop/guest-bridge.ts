@@ -68,10 +68,12 @@ import {
 } from './ssh-hosts';
 import { updateMenuBarTerminalCounts } from './menu-bar';
 import {
+    computeHostOverlayBlocked,
     detachAllNativeTerminals,
     handleGuestNativeTerminalAction,
     handleGuestNativeTerminalFocus,
     handleGuestNativeTerminalSync,
+    isHostNativeTerminalActive,
     sendNativeTerminalCapabilityToGuest,
     setHostTerminalRendererPref,
     syncHostNativeTerminalOverlayState,
@@ -168,9 +170,19 @@ export function focusGuestFrame(onFocused?: () => void): void {
     guest.inert = false;
     const stageMain = document.querySelector<HTMLElement>('.desktop-stage > main');
     if (stageMain) stageMain.hidden = true;
+    // When the native macOS Metal terminal is actively showing on the terminal page,
+    // avoid calling `guest.focus()` which would steal AppKit First Responder from the NSView.
+    if (isHostNativeTerminalActive() && getCurrentPage() === 'terminal' && !computeHostOverlayBlocked()) {
+        onFocused?.();
+        return;
+    }
     requestAnimationFrame(() => {
         if (!guest || !desktopState.guestReady || !usesGuest(getCurrentPage())) return;
         guest.inert = false;
+        if (isHostNativeTerminalActive() && getCurrentPage() === 'terminal' && !computeHostOverlayBlocked()) {
+            onFocused?.();
+            return;
+        }
         guest.focus({ preventScroll: true });
         try {
             guest.contentWindow?.focus?.();
