@@ -1083,3 +1083,186 @@ fn terminal_ws_ready_snapshot_replay_done_ordering_and_redraw_resize() {
             });
     });
 }
+
+#[test]
+fn terminal_ws_connect_mid_osc52_never_leaks_base64_tail() {
+    use crate::native_terminal::grid::TerminalGrid;
+    use crate::native_terminal::palette::ThemeKind;
+    use axum::body::Body;
+    use axum::http::Request;
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("modelcat-term-ws-mid-osc52", || {
+        let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = Arc::new(App::open().await.unwrap());
+                let r = router(Arc::clone(&app));
+
+                let create_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "tool": "shell",
+                                    "cwd": project_dir.display().to_string(),
+                                    "proxy_enabled": false,
+                                    "cols": 80,
+                                    "rows": 24
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(create_resp.status(), StatusCode::CREATED);
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                let sid = created["id"].as_str().unwrap().to_owned();
+                let sess = app.embedded_terminals.get_session(&sid).unwrap();
+
+                // Prepare a 24 KiB OSC 52 Base64 payload split into 4096-byte PTY chunks.
+                let b64_token = "V1NfT1NDNTJfTEVBS19HVUFSRF8wMTIzNDU2Nzg5";
+                let mut payload = Vec::with_capacity(26 * 1024);
+                payload.extend_from_slice(b"\x1b]52;c;");
+                while payload.len() < 24 * 1024 {
+                    payload.extend_from_slice(b64_token.as_bytes());
+                }
+                payload.push(0x07);
+                payload.extend_from_slice(b"WS_AFTER_OSC52_OK");
+                let chunks: Vec<Vec<u8>> = payload.chunks(4096).map(|c| c.to_vec()).collect();
+                assert!(chunks.len() >= 6);
+
+                // Inject initial prompt + first 2 chunks (leaving VT stream mid-OSC-52!).
+                sess.inject_test_output(b"\x1b[2J\x1b[4;1Hinput> ".to_vec());
+                sess.inject_test_output(chunks[0].clone());
+                sess.inject_test_output(chunks[1].clone());
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv_router = r.clone();
+                let srv = tokio::spawn(async move {
+                    let _ = axum::serve(
+                        listener,
+                        srv_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await;
+                });
+
+                let ticket = app.embedded_terminals.issue_ws_ticket(&sid).unwrap();
+                let ws_url = format!("ws://{addr}/api/terminal/sessions/{sid}/ws?ticket={ticket}");
+                let mut req = ws_url.into_client_request().unwrap();
+                req.headers_mut()
+                    .insert("origin", format!("http://{addr}").parse().unwrap());
+                let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+                let mut client_grid = TerminalGrid::new(80, 24, ThemeKind::Dark);
+                let mut saw_replay_done = false;
+
+                // Drain `ready`, binary snapshot, and `replay_done` before injecting the OSC 52 tail.
+                let replay_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !saw_replay_done && tokio::time::Instant::now() < replay_deadline {
+                    match tokio::time::timeout(std::time::Duration::from_millis(300), ws.next())
+                        .await
+                    {
+                        Ok(Some(Ok(TWsMsg::Binary(b)))) => {
+                            let ev = client_grid.feed(&b);
+                            assert!(
+                                ev.clipboard_writes.is_empty(),
+                                "snapshot replay must not emit clipboard writes"
+                            );
+                        }
+                        Ok(Some(Ok(TWsMsg::Text(t)))) => {
+                            let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                            if v["type"] == "replay_done" {
+                                saw_replay_done = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(saw_replay_done, "expected replay_done frame on WS connect");
+
+                // Now inject the remaining 4096-byte OSC 52 tail chunks + post-BEL marker!
+                for ch in &chunks[2..] {
+                    sess.inject_test_output(ch.clone());
+                }
+
+                let mut live_bytes = Vec::new();
+                let live_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while tokio::time::Instant::now() < live_deadline {
+                    match tokio::time::timeout(std::time::Duration::from_millis(200), ws.next())
+                        .await
+                    {
+                        Ok(Some(Ok(TWsMsg::Binary(b)))) => {
+                            let ev = client_grid.feed(&b);
+                            assert!(
+                                ev.clipboard_writes.is_empty(),
+                                "mid-OSC-52 live tail must never emit clipboard writes"
+                            );
+                            live_bytes.extend_from_slice(&b);
+                            if String::from_utf8_lossy(&live_bytes).contains("WS_AFTER_OSC52_OK") {
+                                break;
+                            }
+                        }
+                        Ok(Some(Ok(_))) => {}
+                        _ => {}
+                    }
+                }
+
+                let live_str = String::from_utf8_lossy(&live_bytes);
+                assert!(
+                    live_str.contains("WS_AFTER_OSC52_OK"),
+                    "expected WS_AFTER_OSC52_OK after aligned OSC 52 tail, got: {live_str:?}"
+                );
+                assert!(
+                    !live_str.contains(b64_token),
+                    "WS live stream must NOT forward orphaned OSC 52 Base64 bytes, got len={}",
+                    live_bytes.len()
+                );
+
+                let frame = client_grid.build_render_frame();
+                let mut rendered = String::new();
+                for r in 0..frame.rows as usize {
+                    let row: String = (0..frame.cols as usize)
+                        .filter_map(|c| char::from_u32(frame.cells[r * frame.cols as usize + c].codepoint))
+                        .collect();
+                    let trimmed = row.trim_end();
+                    if !trimmed.is_empty() {
+                        rendered.push_str(trimmed);
+                        rendered.push('\n');
+                    }
+                }
+                assert!(
+                    !rendered.contains(b64_token) && !rendered.contains("52;c;"),
+                    "rendered client grid must contain ZERO leaked OSC 52 Base64:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("input> WS_AFTER_OSC52_OK"),
+                    "expected cleanly rendered post-OSC52 text on row 4:\n{rendered}"
+                );
+
+                let _ = ws.close(None).await;
+                app.embedded_terminals.delete_session(&sid).unwrap();
+                srv.abort();
+            });
+    });
+}

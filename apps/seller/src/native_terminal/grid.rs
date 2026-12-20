@@ -18,6 +18,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{point_to_viewport, Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{CursorShape, Handler, Processor};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub const DEFAULT_SCROLLING_HISTORY: usize = 10_000;
 pub const MAX_OSC52_CLIPBOARD_BYTES: usize = 1024 * 1024;
@@ -154,10 +155,23 @@ impl TerminalGrid {
         }
     }
 
+    /// Flush any `?2026h` synchronized update buffer whose 150ms safety deadline has expired
+    /// so an unclosed BSU frame from a TUI can never freeze the native Metal viewport.
+    pub fn flush_expired_sync(&mut self) -> bool {
+        if let Some(deadline) = self.processor.sync_timeout().sync_timeout() {
+            if Instant::now() >= deadline {
+                self.processor.stop_sync(&mut self.term);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Feed raw PTY output bytes into the VT parser and collect emitted events
     /// (PTY protocol replies such as Kitty `? u`, DA1/DSR, OSC color replies, OSC 52 writes).
     pub fn feed(&mut self, bytes: &[u8]) -> FeedEvents {
         let was_scrolled_up = self.term.grid().display_offset() > 0 && !self.is_alt_screen();
+        let flushed_sync = self.flush_expired_sync();
         if !bytes.is_empty() {
             self.processor.advance(&mut self.term, bytes);
         }
@@ -178,13 +192,14 @@ impl TerminalGrid {
             }
         }
 
+        let had_output = !bytes.is_empty() || flushed_sync;
         if self.is_alt_screen() || self.term.grid().display_offset() == 0 {
             self.has_new_output_while_scrolled_up = false;
-        } else if was_scrolled_up && !bytes.is_empty() {
+        } else if was_scrolled_up && had_output {
             self.has_new_output_while_scrolled_up = true;
         }
 
-        if self.search.open && !self.search.query.is_empty() && !bytes.is_empty() {
+        if self.search.open && !self.search.query.is_empty() && had_output {
             self.search.recompute(&mut self.term, false);
         }
 
@@ -193,7 +208,7 @@ impl TerminalGrid {
             clipboard_writes: drained.clipboard_writes,
             title: drained.title,
             bell: drained.bell,
-            had_output: !bytes.is_empty(),
+            had_output,
         }
     }
 
@@ -224,6 +239,7 @@ impl TerminalGrid {
     pub fn resize(&mut self, cols: usize, rows: usize) -> bool {
         let cols = cols.max(2);
         let rows = rows.max(1);
+        self.flush_expired_sync();
         if cols == self.cols && rows == self.rows {
             return false;
         }

@@ -146,8 +146,10 @@ async fn handle_terminal_ws(
             ev = sub.receiver.recv() => {
                 match ev {
                     Ok(TerminalEvent::Output(bytes)) => {
-                        if socket.send(WsMessage::Binary(bytes)).await.is_err() {
-                            break;
+                        if let Some(aligned) = sub.filter_output(bytes) {
+                            if socket.send(WsMessage::Binary(aligned)).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     Ok(TerminalEvent::Exit(code)) => {
@@ -164,16 +166,22 @@ async fn handle_terminal_ws(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // Resync lagged client atomically under the vt_screen lock on a blocking thread
-                        // so buffered chunks already present in the snapshot are never replayed twice
-                        // and Tokio workers never block on 4000-line serialization.
+                        // so buffered chunks already present in the snapshot are never replayed twice,
+                        // in-flight escape/UTF-8 tails are cleanly aligned, and Tokio workers never
+                        // block on 4000-line serialization.
                         let s_resync = Arc::clone(&session);
-                        let Ok((snap, fresh_rx, latest_status, cols, rows)) =
+                        let Ok(resync) =
                             tokio::task::spawn_blocking(move || s_resync.resync_scrollback_with_size())
                                 .await
                         else {
                             break;
                         };
-                        sub.receiver = fresh_rx;
+                        sub.receiver = resync.receiver;
+                        sub.aligner = resync.aligner;
+                        let snap = resync.scrollback;
+                        let latest_status = resync.status;
+                        let cols = resync.cols;
+                        let rows = resync.rows;
                         let replay_bytes = snap.len();
                         if socket
                             .send(WsMessage::Text(

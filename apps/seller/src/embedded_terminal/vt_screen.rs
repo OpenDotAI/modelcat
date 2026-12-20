@@ -11,6 +11,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, R
 use super::ansi::{ChunkScanOutcome, PtyOutputTracker};
 use super::mode_state::TerminalModeState;
 use super::state_detect::clean_screen_line_untruncated;
+use super::stream_align::{StreamBoundaryState, StreamBoundaryTracker};
 
 /// Number of scrollback history rows retained on the server-side VT engine.
 pub const SERVER_VT_SCROLLBACK_LINES: usize = 4000;
@@ -124,6 +125,7 @@ pub(crate) struct VtScreen {
     processor: Processor,
     modes: TerminalModeState,
     output_tracker: PtyOutputTracker,
+    stream_boundary: StreamBoundaryTracker,
     cols: u16,
     rows: u16,
     has_received_output: bool,
@@ -148,10 +150,15 @@ impl VtScreen {
             processor: Processor::new(),
             modes: TerminalModeState::default(),
             output_tracker: PtyOutputTracker::default(),
+            stream_boundary: StreamBoundaryTracker::default(),
             cols,
             rows,
             has_received_output: false,
         }
+    }
+
+    pub(crate) fn stream_boundary_state(&self) -> StreamBoundaryState {
+        self.stream_boundary.state()
     }
 
     pub(crate) fn cols(&self) -> u16 {
@@ -210,11 +217,21 @@ impl VtScreen {
         }
     }
 
+    /// Flush any active (including unexpired) `?2026h` synchronized update buffer into `self.term`
+    /// so client snapshots include all screen mutations and cursor moves already received before
+    /// the snapshot cut point.
+    fn flush_active_sync(&mut self) {
+        if self.processor.sync_timeout().sync_timeout().is_some() {
+            self.processor.stop_sync(&mut self.term);
+        }
+    }
+
     pub(super) fn feed(&mut self, bytes: &[u8]) -> VtFeedOutcome {
         let scan = self.output_tracker.feed(bytes);
         if !bytes.is_empty() {
             self.has_received_output = true;
             self.modes.feed(bytes);
+            self.stream_boundary.feed(bytes);
             self.flush_expired_sync();
             self.processor.advance(&mut self.term, bytes);
         }
@@ -332,7 +349,7 @@ impl VtScreen {
     /// live terminal screen (plus scrollback history in normal screen), exact cursor
     /// position & visibility, and active terminal modes — never emitting historical OSC 52.
     pub(crate) fn serialize_ansi_snapshot(&mut self) -> Vec<u8> {
-        self.flush_expired_sync();
+        self.flush_active_sync();
         if !self.has_received_output {
             return Vec::new();
         }

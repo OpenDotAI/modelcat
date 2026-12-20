@@ -16,6 +16,7 @@ use super::state_detect::{
     BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS, RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS,
     WORKING_SPLIT_FRAME_COALESCE_MS,
 };
+use super::stream_align::StreamResyncAligner;
 use super::types::{
     TerminalError, TerminalEvent, TerminalSessionSummary, TerminalStatus, TerminalToolKind,
     KILL_GRACE_TIMEOUT,
@@ -178,6 +179,16 @@ pub struct TerminalSession {
     pub(super) exit_signal: (Mutex<bool>, Condvar),
 }
 
+/// Atomic resync snapshot + fresh broadcast receiver + mid-sequence stream aligner.
+pub struct TerminalResync {
+    pub scrollback: Vec<u8>,
+    pub receiver: broadcast::Receiver<TerminalEvent>,
+    pub status: TerminalStatus,
+    pub cols: u16,
+    pub rows: u16,
+    pub aligner: StreamResyncAligner,
+}
+
 /// Active subscription handle that decrements `active_subscribers` on drop.
 pub struct TerminalSubscription {
     session: Arc<TerminalSession>,
@@ -186,6 +197,15 @@ pub struct TerminalSubscription {
     pub rows: u16,
     pub status: TerminalStatus,
     pub receiver: broadcast::Receiver<TerminalEvent>,
+    pub aligner: StreamResyncAligner,
+}
+
+impl TerminalSubscription {
+    /// Filter a live output chunk through this subscription's mid-sequence resync aligner.
+    #[inline]
+    pub fn filter_output(&mut self, bytes: Vec<u8>) -> Option<Vec<u8>> {
+        self.aligner.filter(bytes)
+    }
 }
 
 impl Drop for TerminalSubscription {
@@ -269,29 +289,29 @@ impl TerminalSession {
     pub fn resync_scrollback(
         &self,
     ) -> (Vec<u8>, broadcast::Receiver<TerminalEvent>, TerminalStatus) {
-        let (snap, rx, status, _, _) = self.resync_scrollback_with_size();
-        (snap, rx, status)
+        let resync = self.resync_scrollback_with_size();
+        (resync.scrollback, resync.receiver, resync.status)
     }
 
     /// Atomically snapshot VT screen + scrollback alongside the live `(cols, rows)` dimensions
-    /// matching that exact snapshot.
-    pub(crate) fn resync_scrollback_with_size(
-        &self,
-    ) -> (
-        Vec<u8>,
-        broadcast::Receiver<TerminalEvent>,
-        TerminalStatus,
-        u16,
-        u16,
-    ) {
-        let (scrollback, cols, rows, receiver) = {
+    /// and a [`StreamResyncAligner`] matching that exact snapshot cut point.
+    pub(crate) fn resync_scrollback_with_size(&self) -> TerminalResync {
+        let (scrollback, cols, rows, receiver, aligner) = {
             let mut vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
             let rx = self.events.subscribe();
             let snap = vt.serialize_ansi_snapshot();
-            (snap, vt.cols(), vt.rows(), rx)
+            let aligner = StreamResyncAligner::new(vt.stream_boundary_state());
+            (snap, vt.cols(), vt.rows(), rx, aligner)
         };
         let status = self.meta.lock().unwrap_or_else(|e| e.into_inner()).status;
-        (scrollback, receiver, status, cols, rows)
+        TerminalResync {
+            scrollback,
+            receiver,
+            status,
+            cols,
+            rows,
+            aligner,
+        }
     }
 
     /// Snapshot rendered scrollback + visible screen lines (clean SGR text without terminal
@@ -312,13 +332,14 @@ impl TerminalSession {
     }
 
     /// Atomically snapshot VT screen + scrollback (with active modes) and subscribe to live
-    /// events without losing bytes.
+    /// events without losing bytes or splicing mid-sequence escape/UTF-8 tails.
     pub fn subscribe(self: &Arc<Self>) -> TerminalSubscription {
-        let (scrollback, cols, rows, receiver) = {
+        let (scrollback, cols, rows, receiver, aligner) = {
             let mut vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
             let rx = self.events.subscribe();
             let snap = vt.serialize_ansi_snapshot();
-            (snap, vt.cols(), vt.rows(), rx)
+            let aligner = StreamResyncAligner::new(vt.stream_boundary_state());
+            (snap, vt.cols(), vt.rows(), rx, aligner)
         };
         let status = {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,6 +354,7 @@ impl TerminalSession {
             rows,
             status,
             receiver,
+            aligner,
         }
     }
 
@@ -580,6 +602,11 @@ impl TerminalSession {
             .wait_timeout_while(guard, timeout, |done| !*done)
             .unwrap_or_else(|e| e.into_inner());
         *guard
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_test_output(&self, chunk: Vec<u8>) {
+        self.record_output(chunk);
     }
 
     pub(super) fn record_output(&self, chunk: Vec<u8>) {

@@ -434,3 +434,32 @@ fn server_vt_snapshot_to_client_metal_grid_round_trip_smoke() {
     assert!(client_grid.set_search_query("原生终端"));
     assert_eq!(client_grid.search_match_count(), 1);
 }
+
+#[test]
+fn grid_flushes_expired_synchronized_update_buffer() {
+    let mut grid = TerminalGrid::new(40, 4, ThemeKind::Dark);
+
+    // Begin ?2026h synchronized update without closing ?2026l.
+    let ev1 = grid.feed(b"\x1b[?2026hSYNC_FLUSH_OK");
+    assert!(ev1.had_output);
+    // While within the 150ms sync window, text is still buffered inside vte's sync buffer.
+    let buffered_frame = grid.build_render_frame();
+    assert_eq!(
+        buffered_frame.cells[0].codepoint, ' ' as u32,
+        "unclosed ?2026h frame should be buffered before 150ms timeout"
+    );
+
+    // Wait past vte's 150ms SYNC_UPDATE_TIMEOUT, then feed an empty slice (or next chunk).
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    let ev2 = grid.feed(b"");
+    assert!(
+        ev2.had_output,
+        "flushing an expired ?2026h sync buffer must report had_output=true"
+    );
+
+    let flushed_frame = grid.build_render_frame();
+    let row0: String = (0..13)
+        .filter_map(|c| char::from_u32(flushed_frame.cells[c].codepoint))
+        .collect();
+    assert_eq!(row0, "SYNC_FLUSH_OK");
+}

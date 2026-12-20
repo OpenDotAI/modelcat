@@ -35,6 +35,7 @@ mod pty_command;
 mod scrollback;
 mod session;
 mod state_detect;
+pub(crate) mod stream_align;
 mod types;
 pub(crate) mod vt_screen;
 
@@ -52,11 +53,14 @@ pub use pty_command::{resolve_pty_command, CliToolStatus};
 pub(crate) use pty_command::{detect_cli_tools, detect_codex_supports_no_daemon};
 #[cfg(test)]
 use pty_command::resolve_pty_command_with_path;
-pub use session::{RedrawNudgePlan, TerminalSession, TerminalSubscription, REDRAW_NUDGE_DELAY};
+pub use session::{
+    RedrawNudgePlan, TerminalResync, TerminalSession, TerminalSubscription, REDRAW_NUDGE_DELAY,
+};
 pub use state_detect::{
     is_active_working_line, is_blocked_prompt, is_differential_timer_tick_line,
     is_midline_differential_timer_fragment, sanitize_preview_line,
 };
+pub use stream_align::{StreamBoundaryState, StreamResyncAligner};
 pub use types::{
     CreateTerminalSpec, LaunchTargetOverride, ResolvedPtyCommand, TerminalError, TerminalEvent,
     TerminalProxyStatus, TerminalSessionSummary, TerminalStatus, TerminalToolKind, DEFAULT_COLS,
