@@ -3,7 +3,7 @@
  * Release workflow metadata helpers replacing inline Python blocks in .github/workflows/release.yml.
  *
  * Subcommands:
- *   version        Compute & validate release version from apps/seller/Cargo.toml
+ *   version        Resolve & validate release version from apps/seller/Cargo.toml (with tauri.conf.json parity check)
  *   release-notes  Generate release-notes.md from CHANGELOG.md and per-target metadata JSONs
  *   sha256sums     Generate release/SHA256SUMS for all release artifacts
  */
@@ -20,21 +20,44 @@ interface TargetMetadata {
 
 export function resolveReleaseVersion(options: {
   readonly cargoTomlPath?: string;
+  readonly tauriConfPath?: string;
   readonly requested?: string;
-  readonly runNumber?: string;
   readonly githubOutputPath?: string;
 }): string {
   const cargoTomlPath = options.cargoTomlPath ?? 'apps/seller/Cargo.toml';
+  const tauriConfPath =
+    options.tauriConfPath ??
+    (options.cargoTomlPath === undefined
+      ? 'apps/seller/tauri.conf.json'
+      : undefined);
+
   const cargoToml = fs.readFileSync(cargoTomlPath, 'utf8');
   const match = /^version = "([^"]+)"/m.exec(cargoToml);
   if (!match) {
     throw new Error(`Could not find version in ${cargoTomlPath}`);
   }
-  const base = match[1];
+  const base = match[1].trim();
+  if (!VERSION_REGEX.test(base)) {
+    throw new Error(`Invalid version in ${cargoTomlPath}: ${base}`);
+  }
+
+  if (tauriConfPath !== undefined) {
+    const tauriConf = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8')) as {
+      version?: unknown;
+    };
+    if (typeof tauriConf.version !== 'string' || !tauriConf.version.trim()) {
+      throw new Error(`Could not find version in ${tauriConfPath}`);
+    }
+    const tauriVersion = tauriConf.version.trim();
+    if (tauriVersion !== base) {
+      throw new Error(
+        `Version mismatch: ${cargoTomlPath} has "${base}" but ${tauriConfPath} has "${tauriVersion}"`,
+      );
+    }
+  }
+
   const requested = (options.requested ?? '').trim();
-  const runNumber = (options.runNumber ?? '1').trim();
-  const version =
-    requested || (runNumber === '1' ? base : `${base}-build.${runNumber}`);
+  const version = requested || base;
 
   if (!VERSION_REGEX.test(version)) {
     throw new Error(`Invalid version: ${version}`);
@@ -122,9 +145,9 @@ function main(): void {
     const { values } = parseArgs({
       args: rest,
       options: {
-        'cargo-toml': { type: 'string', default: 'apps/seller/Cargo.toml' },
+        'cargo-toml': { type: 'string' },
+        'tauri-conf': { type: 'string' },
         requested: { type: 'string' },
-        'run-number': { type: 'string' },
         'github-output': { type: 'string' },
       },
       strict: true,
@@ -132,8 +155,8 @@ function main(): void {
     });
     const version = resolveReleaseVersion({
       cargoTomlPath: values['cargo-toml'],
+      tauriConfPath: values['tauri-conf'],
       requested: values.requested ?? process.env.REQUESTED,
-      runNumber: values['run-number'] ?? process.env.GITHUB_RUN_NUMBER,
       githubOutputPath: values['github-output'] ?? process.env.GITHUB_OUTPUT,
     });
     process.stdout.write(`${version}\n`);

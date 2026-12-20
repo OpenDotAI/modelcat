@@ -181,20 +181,76 @@ describe('scripts end-to-end contracts', () => {
     }
   });
 
-  it('release-meta resolves version, generates release-notes and SHA256SUMS', () => {
+  it('release-meta resolves version, enforces Cargo/Tauri parity, generates release-notes and SHA256SUMS', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'modelcat-relmeta-'));
     try {
       const cargoToml = path.join(tmp, 'Cargo.toml');
+      const tauriConf = path.join(tmp, 'tauri.conf.json');
       const ghOut = path.join(tmp, 'github_output');
-      fs.writeFileSync(cargoToml, '[package]\nname = "modelcat"\nversion = "0.2.0"\n');
+      fs.writeFileSync(cargoToml, '[package]\nname = "modelcat"\nversion = "0.3.1"\n');
+      fs.writeFileSync(tauriConf, JSON.stringify({ productName: 'ModelCat', version: '0.3.1' }));
 
+      // Default: exact 3-part SemVer from Cargo.toml (no -build.<runNumber> suffix)
       const v1 = resolveReleaseVersion({
         cargoTomlPath: cargoToml,
-        runNumber: '42',
+        tauriConfPath: tauriConf,
         githubOutputPath: ghOut,
       });
-      assert.equal(v1, '0.2.0-build.42');
-      assert.equal(fs.readFileSync(ghOut, 'utf8'), 'version=0.2.0-build.42\n');
+      assert.equal(v1, '0.3.1');
+      assert.equal(fs.readFileSync(ghOut, 'utf8'), 'version=0.3.1\n');
+
+      // Explicit workflow_dispatch override (e.g. prerelease)
+      const vRc = resolveReleaseVersion({
+        cargoTomlPath: cargoToml,
+        tauriConfPath: tauriConf,
+        requested: ' 0.4.0-rc.1 ',
+      });
+      assert.equal(vRc, '0.4.0-rc.1');
+
+      // Invalid requested version rejected
+      for (const bad of ['v0.4.0', '0.4', '0.4.0.1', '0.4.0+meta', 'not-a-version']) {
+        assert.throws(
+          () =>
+            resolveReleaseVersion({
+              cargoTomlPath: cargoToml,
+              tauriConfPath: tauriConf,
+              requested: bad,
+            }),
+          /Invalid version/,
+        );
+      }
+
+      // Cargo.toml vs tauri.conf.json mismatch rejected
+      const mismatchedTauri = path.join(tmp, 'tauri-mismatch.conf.json');
+      fs.writeFileSync(mismatchedTauri, JSON.stringify({ productName: 'ModelCat', version: '0.3.0' }));
+      assert.throws(
+        () =>
+          resolveReleaseVersion({
+            cargoTomlPath: cargoToml,
+            tauriConfPath: mismatchedTauri,
+          }),
+        /Version mismatch/,
+      );
+
+      // Missing version in tauri.conf.json rejected
+      const emptyTauri = path.join(tmp, 'tauri-empty.conf.json');
+      fs.writeFileSync(emptyTauri, JSON.stringify({ productName: 'ModelCat' }));
+      assert.throws(
+        () =>
+          resolveReleaseVersion({
+            cargoTomlPath: cargoToml,
+            tauriConfPath: emptyTauri,
+          }),
+        /Could not find version/,
+      );
+
+      // Real repository Cargo.toml and tauri.conf.json stay in parity
+      const repoRoot = path.resolve(import.meta.dirname, '../..');
+      const repoVersion = resolveReleaseVersion({
+        cargoTomlPath: path.join(repoRoot, 'apps/seller/Cargo.toml'),
+        tauriConfPath: path.join(repoRoot, 'apps/seller/tauri.conf.json'),
+      });
+      assert.match(repoVersion, /^\d+\.\d+\.\d+$/);
 
       const relDir = path.join(tmp, 'release');
       fs.mkdirSync(relDir);
@@ -215,7 +271,7 @@ describe('scripts end-to-end contracts', () => {
         changelogPath: changelog,
         outputPath: notesOut,
       });
-      assert.ok(notes.includes('# ModelCat 0.2.0-build.42'));
+      assert.ok(notes.includes('# ModelCat 0.3.1'));
       assert.ok(notes.includes('- aarch64-apple-darwin: ad-hoc; not notarized'));
       assert.ok(notes.includes('Client source commit: `deadbeef`'));
 

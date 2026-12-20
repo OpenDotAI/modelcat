@@ -74,6 +74,10 @@ fn version_comparison_handles_modelcat_build_counter_and_semver() {
         "0.2.1",
         "0.2.1-build.1",
         "0.3.0",
+        "0.3.0-build.31",
+        "0.3.1-rc.1",
+        "0.3.1",
+        "0.3.2",
     ];
     for i in 0..ordered.len() {
         assert_eq!(

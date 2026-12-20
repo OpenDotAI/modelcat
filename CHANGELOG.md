@@ -1,5 +1,9 @@
 # ModelCat updates
 
+## 0.3.1 (2026-12-20)
+
+- **发布版本号切换为标准 3 段语义化版本（SemVer）**：正式发布版本号不再自动追加 `-build.<run_number>` 后缀，直接采用 `apps/seller/Cargo.toml` 中的标准 3 段版本号（如 `0.3.1`、`0.3.2`，仍支持通过 `workflow_dispatch` 手动指定预发布版本如 `0.4.0-rc.1`）；CI 发布前置校验新增 `Cargo.toml` 与 `tauri.conf.json` 版本一致性检查及重复 Tag 快速失败保护。
+
 ## 0.3.0-build.31 (2026-12-20)
 
 - **macOS 原生 Metal GPU 终端渲染引擎（默认开启）**：基于原生 AppKit / Metal 视图与 `alacritty_terminal` 构建，完整支持 `<NSTextInputClient>` 原生中文输入法与候选框定位、Kitty 键盘协议（`Shift+Enter` 等组合键直达）、多栏分屏、鼠标选区与滚动、OSC 52 写入与 OSC 8 / 路径点击预览；在「设置 → 通用」支持一键切换回网页兼容模式。
