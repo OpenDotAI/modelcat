@@ -320,15 +320,21 @@ fn is_standalone_spinner_glyph(ch: char) -> bool {
 /// and full status lines (`Generating · 4s`).
 pub fn is_differential_timer_tick_line(line: &str) -> bool {
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 16 {
+    if trimmed.is_empty() || trimmed.len() > 64 {
         return false;
     }
-    // Single spinner glyph alone (e.g. `⠋`, `⠙`, `◐`, `✳`).
+    // Single spinner glyph alone (e.g. `⠋`, `⠙`, `◐`, `✳`); fast-reject single ASCII chars like `"y"`.
     let mut chars = trimmed.chars();
     if let (Some(first), None) = (chars.next(), chars.next()) {
-        if is_standalone_spinner_glyph(first) {
-            return true;
-        }
+        return is_standalone_spinner_glyph(first);
+    }
+    // Fast-path: every remaining timer/clock tick MUST contain an ASCII digit.
+    // Eliminates heap allocations on high-rate non-digit PTY floods (e.g. `yes`).
+    if !trimmed.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if trimmed.chars().count() > 16 {
+        return false;
     }
     let inner = trimmed
         .trim_matches(|c: char| c.is_whitespace() || matches!(c, '·' | '•' | '(' | ')' | '[' | ']'))
@@ -343,28 +349,27 @@ pub fn is_differential_timer_tick_line(line: &str) -> bool {
     if is_single_unit_duration(&lower) {
         return true;
     }
-    // Support spaced multi-unit durations like `1m 04s` or `1h 02m 03s` (2–3 strictly decreasing units).
-    let parts: Vec<&str> = lower.split_whitespace().collect();
-    if parts.len() == 2 || parts.len() == 3 {
-        let mut last_rank = 0u8;
-        for part in &parts {
-            if !is_single_unit_duration(part) || part.contains(':') {
-                return false;
-            }
-            let rank = match part.as_bytes().last() {
-                Some(b'h') => 1,
-                Some(b'm') => 2,
-                Some(b's') => 3,
-                _ => return false,
-            };
-            if rank <= last_rank {
-                return false;
-            }
-            last_rank = rank;
+    // Support spaced multi-unit durations like `1m 04s` or `1h 02m 03s` (2–3 strictly decreasing units)
+    // without allocating a temporary Vec.
+    let mut parts_count = 0usize;
+    let mut last_rank = 0u8;
+    for part in lower.split_whitespace() {
+        parts_count += 1;
+        if parts_count > 3 || !is_single_unit_duration(part) || part.contains(':') {
+            return false;
         }
-        return true;
+        let rank = match part.as_bytes().last() {
+            Some(b'h') => 1,
+            Some(b'm') => 2,
+            Some(b's') => 3,
+            _ => return false,
+        };
+        if rank <= last_rank {
+            return false;
+        }
+        last_rank = rank;
     }
-    false
+    parts_count == 2 || parts_count == 3
 }
 
 fn strip_midline_leading_decor(mut s: &str) -> &str {

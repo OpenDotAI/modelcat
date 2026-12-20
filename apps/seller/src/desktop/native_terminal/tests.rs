@@ -2,7 +2,9 @@
 //! replay alignment, layout sync DTOs, smart paste classification, and
 //! post-resize clear-screen coalescing.
 
-use super::slot::{plan_pool_reconcile, PoolEntryMeta, SlotInner};
+use super::slot::{
+    compute_render_delay, plan_pool_reconcile, PoolEntryMeta, SlotInner, RENDER_MIN_INTERVAL,
+};
 use super::{
     NativeTerminalLayoutSync, NativeTerminalSlotRect, MAX_WARM_NATIVE_SESSIONS,
     RESIZE_HOLD_INITIAL_SETTLE_MS, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
@@ -575,4 +577,41 @@ fn smart_paste_classification_handles_finder_files_and_mixed_pasteboards() {
         SmartPasteAction::Text
     );
     assert_eq!(classify_smart_paste(&[], false, None), SmartPasteAction::None);
+}
+
+#[test]
+fn compute_render_delay_paces_bursts_at_120fps_and_renders_immediately_when_idle() {
+    let min_interval = RENDER_MIN_INTERVAL;
+    assert_eq!(min_interval, Duration::from_millis(8));
+    let t0 = Instant::now();
+
+    // First frame ever renders immediately (0ms).
+    assert_eq!(
+        compute_render_delay(None, t0, min_interval),
+        Duration::ZERO
+    );
+
+    // Burst right after a frame must wait the exact remaining budget to enforce 120 FPS cap.
+    assert_eq!(
+        compute_render_delay(Some(t0), t0, min_interval),
+        Duration::from_millis(8)
+    );
+    assert_eq!(
+        compute_render_delay(Some(t0), t0 + Duration::from_millis(3), min_interval),
+        Duration::from_millis(5)
+    );
+    assert_eq!(
+        compute_render_delay(Some(t0), t0 + Duration::from_millis(7), min_interval),
+        Duration::from_millis(1)
+    );
+
+    // Idle >= 8ms renders immediately (0ms latency for interactive typing).
+    assert_eq!(
+        compute_render_delay(Some(t0), t0 + Duration::from_millis(8), min_interval),
+        Duration::ZERO
+    );
+    assert_eq!(
+        compute_render_delay(Some(t0), t0 + Duration::from_millis(25), min_interval),
+        Duration::ZERO
+    );
 }

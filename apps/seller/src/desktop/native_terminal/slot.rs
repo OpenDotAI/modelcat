@@ -10,9 +10,26 @@ use channel_node::native_terminal::ws_client::{WsInbound, WsOutbound};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
+
+/// Minimum interval between scheduled background renders (8ms ~= 120 FPS ProMotion ceiling).
+/// Guarantees high-rate PTY bursts (e.g. `yes`) cannot saturate AppKit's main-thread event loop.
+pub(super) const RENDER_MIN_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Computes how long to defer the next scheduled render so bursts pace smoothly to `min_interval`
+/// while idle / interactive frames render with 0ms latency.
+pub(super) fn compute_render_delay(
+    last_render: Option<Instant>,
+    now: Instant,
+    min_interval: Duration,
+) -> Duration {
+    match last_render {
+        None => Duration::ZERO,
+        Some(prev) => min_interval.saturating_sub(now.saturating_duration_since(prev)),
+    }
+}
 
 #[cfg(target_os = "macos")]
 use channel_node::native_terminal::ffi::{
@@ -274,6 +291,7 @@ impl SlotInner {
 }
 
 pub(super) struct NativeSlot {
+    pub(super) self_weak: Weak<NativeSlot>,
     pub(super) session_id: String,
     pub(super) control_base_url: String,
     pub(super) control_token: String,
@@ -282,6 +300,8 @@ pub(super) struct NativeSlot {
     pub(super) ws_tx: tokio::sync::mpsc::UnboundedSender<WsOutbound>,
     pub(super) ws_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(super) render_scheduled: AtomicBool,
+    pub(super) render_dirty: AtomicBool,
+    pub(super) last_render_at: Mutex<Option<Instant>>,
     pub(super) last_render_seq: AtomicU64,
     pub(super) destroyed: AtomicBool,
     pub(super) last_activity_ms: AtomicU64,
@@ -376,28 +396,83 @@ impl NativeSlot {
         }
         #[cfg(target_os = "macos")]
         {
-            if self.render_scheduled.swap(true, Ordering::AcqRel) {
+            // SeqCst across `render_dirty` and `render_scheduled` guarantees on ARM64 that a
+            // concurrent producer cannot see `render_scheduled == true` while the main-thread
+            // finisher sees `render_dirty == false` (zero dropped final frames).
+            self.render_dirty.store(true, Ordering::SeqCst);
+            if self.render_scheduled.swap(true, Ordering::SeqCst) {
                 return;
             }
-            let slot = Arc::clone(self);
-            let _ = self.app.run_on_main_thread(move || {
-                slot.render_scheduled.store(false, Ordering::Release);
-                if slot.destroyed.load(Ordering::Acquire) {
-                    return;
-                }
-                let (view_ptr, frame) = {
-                    let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.view_ptr == 0 || !guard.visible {
+            let last_render = *self.last_render_at.lock().unwrap_or_else(|e| e.into_inner());
+            let delay = compute_render_delay(last_render, Instant::now(), RENDER_MIN_INTERVAL);
+            if delay.is_zero() {
+                self.dispatch_render_to_main_thread();
+            } else {
+                let slot = Arc::clone(self);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if slot.destroyed.load(Ordering::Acquire) {
+                        slot.render_scheduled.store(false, Ordering::SeqCst);
                         return;
                     }
-                    (guard.view_ptr, guard.grid.build_render_frame())
+                    slot.dispatch_render_to_main_thread();
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn dispatch_render_to_main_thread(self: &Arc<Self>) {
+        if self.destroyed.load(Ordering::Acquire) {
+            self.render_scheduled.store(false, Ordering::SeqCst);
+            return;
+        }
+        let slot = Arc::clone(self);
+        if self
+            .app
+            .run_on_main_thread(move || {
+                if slot.destroyed.load(Ordering::Acquire) {
+                    slot.render_scheduled.store(false, Ordering::SeqCst);
+                    return;
+                }
+                // Clear dirty BEFORE snapshotting so output arriving during snapshot/present
+                // sets `render_dirty = true` and schedules a paced follow-up frame.
+                slot.render_dirty.store(false, Ordering::SeqCst);
+                let frame_opt = {
+                    let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.view_ptr == 0 || !guard.visible {
+                        None
+                    } else {
+                        Some((guard.view_ptr, guard.grid.build_render_frame()))
+                    }
+                };
+                let Some((view_ptr, frame)) = frame_opt else {
+                    // Hidden/uninitialized view: release gate without spin-retrying (unhide draws).
+                    slot.render_scheduled.store(false, Ordering::SeqCst);
+                    return;
                 };
                 slot.last_render_seq.fetch_add(1, Ordering::Relaxed);
                 let ffi_frame = frame.as_ffi();
-                unsafe {
-                    modelcat_metal_view_update_frame(view_ptr as *mut std::ffi::c_void, &ffi_frame);
+                let presented = unsafe {
+                    modelcat_metal_view_update_frame(view_ptr as *mut std::ffi::c_void, &ffi_frame)
+                };
+                *slot.last_render_at.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Instant::now());
+                // Clear scheduled gate AFTER `modelcat_metal_view_update_frame` returns so bursts
+                // cannot queue overlapping main-thread closures while presenting.
+                slot.render_scheduled.store(false, Ordering::SeqCst);
+
+                if !slot.destroyed.load(Ordering::Acquire)
+                    && (slot.render_dirty.load(Ordering::SeqCst) || !presented)
+                {
+                    // `last_render_at` was just stamped, so `schedule_render()` will sleep ~8ms
+                    // on Tokio rather than re-entering `tao::handle_user_events` synchronously.
+                    slot.schedule_render();
                 }
-            });
+            })
+            .is_err()
+        {
+            self.render_scheduled.store(false, Ordering::SeqCst);
         }
     }
 
@@ -416,8 +491,14 @@ impl NativeSlot {
         };
         self.last_render_seq.fetch_add(1, Ordering::Relaxed);
         let ffi_frame = frame.as_ffi();
-        unsafe {
-            modelcat_metal_view_update_frame(view_ptr as *mut std::ffi::c_void, &ffi_frame);
+        let presented = unsafe {
+            modelcat_metal_view_update_frame(view_ptr as *mut std::ffi::c_void, &ffi_frame)
+        };
+        *self.last_render_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        if !presented {
+            if let Some(arc_self) = self.self_weak.upgrade() {
+                arc_self.schedule_render();
+            }
         }
     }
 
@@ -425,9 +506,9 @@ impl NativeSlot {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
-        let fx = {
+        let (fx, visible) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.apply_ws_inbound(msg)
+            (guard.apply_ws_inbound(msg), guard.visible)
         };
         for reply in fx.pty_writes {
             self.send_input(reply);
@@ -449,7 +530,7 @@ impl NativeSlot {
         } else if fx.emit_activity_throttled {
             self.emit_activity_throttled();
         }
-        if fx.schedule_render {
+        if fx.schedule_render && visible {
             self.schedule_render();
         }
     }

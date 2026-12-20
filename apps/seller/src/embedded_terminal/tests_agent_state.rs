@@ -1433,4 +1433,66 @@ fn agy_ellipsis_timer_fragments_truncated_footer_and_preview_chrome_edge_cases()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn is_differential_timer_tick_line_fast_path_rejects_non_digit_flood_and_keeps_spinners() {
+    // Non-digit flood lines (e.g. `yes`) must fast-reject cleanly.
+    for non_digit in ["y", "yes", "hello world", "abc def", "ok", "··", "()"] {
+        assert!(
+            !is_differential_timer_tick_line(non_digit),
+            "non-digit line must be rejected: {non_digit:?}"
+        );
+    }
+
+    // Standalone spinners (no digits) AND spaced/compound timers MUST still match.
+    for tick in [
+        "⠋",
+        "⠙",
+        "◐",
+        "✳",
+        "4s",
+        "1m04s",
+        "1m 04s",
+        "1h 02m 03s",
+        "00:12",
+        "⠋ 4s",
+    ] {
+        assert!(
+            is_differential_timer_tick_line(tick),
+            "timer/spinner tick must still match: {tick:?}"
+        );
+    }
+}
+
+#[test]
+fn pty_output_tracker_bounds_chunk_lines_under_yes_flood() {
+    use super::ansi::PtyOutputTracker;
+
+    let mut tracker = PtyOutputTracker::default();
+    let flood = "y\n".repeat(2048);
+    assert_eq!(flood.len(), 4096);
+    let outcome = tracker.feed(flood.as_bytes());
+    assert!(
+        outcome.chunk_lines.len() <= 128,
+        "4KB yes flood must keep chunk_lines bounded (got {})",
+        outcome.chunk_lines.len()
+    );
+    assert!(
+        outcome.chunk_lines.len() >= 64,
+        "chunk_lines must retain recent tail lines (got {})",
+        outcome.chunk_lines.len()
+    );
+    assert_eq!(outcome.last_line.as_deref(), Some("y"));
+    assert!(!outcome.has_differential_timer_tick);
+
+    // Verify tail order is preserved when lines are distinct (e.g. 300 numbered lines).
+    let mut tracker2 = PtyOutputTracker::default();
+    let mut numbered = String::new();
+    for i in 0..300 {
+        numbered.push_str(&format!("line-{i}\n"));
+    }
+    let out2 = tracker2.feed(numbered.as_bytes());
+    assert!(out2.chunk_lines.len() <= 128);
+    assert_eq!(out2.chunk_lines.last().map(String::as_str), Some("line-299"));
+}
+
 

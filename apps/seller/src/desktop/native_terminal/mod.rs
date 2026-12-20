@@ -249,7 +249,8 @@ async fn create_slot_on_macos(
     let (ws_tx_placeholder, mut pending_rx) =
         tokio::sync::mpsc::unbounded_channel::<WsOutbound>();
 
-    let slot = Arc::new(NativeSlot {
+    let slot = Arc::new_cyclic(|weak| NativeSlot {
+        self_weak: weak.clone(),
         session_id: rect.session_id.clone(),
         control_base_url: base_url.clone(),
         control_token: token.clone(),
@@ -278,6 +279,8 @@ async fn create_slot_on_macos(
         ws_tx: ws_tx_placeholder,
         ws_task: Mutex::new(None),
         render_scheduled: AtomicBool::new(false),
+        render_dirty: AtomicBool::new(false),
+        last_render_at: Mutex::new(None),
         last_render_seq: AtomicU64::new(0),
         destroyed: AtomicBool::new(false),
         last_activity_ms: AtomicU64::new(0),

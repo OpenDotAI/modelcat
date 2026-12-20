@@ -1,6 +1,7 @@
 #import "metal_renderer.h"
 #import <simd/simd.h>
 #import <math.h>
+#import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
 
@@ -379,7 +380,52 @@ static BOOL emitProceduralCellGlyph(
     return NO;
 }
 
-static const NSUInteger kMaxFramesInFlight = 3;
+// Cap in-flight GPU command buffers to 2 (strictly below CAMetalLayer's 3-drawable swapchain)
+// using a lock-free atomic counter retained by completion handlers. Unlike dispatch_semaphore_t,
+// an atomic counter never asserts/crashes on dealloc if a view is torn down while GPU work is active,
+// and never blocks the AppKit main thread inside [CAMetalLayer nextDrawable].
+static const int32_t kMaxFramesInFlight = 2;
+static const NSUInteger kRingBufferCount = 3;
+
+@interface MCInFlightCounter : NSObject {
+    _Atomic int32_t _count;
+    int32_t _limit;
+}
+- (instancetype)initWithLimit:(int32_t)limit;
+- (BOOL)tryAcquire;
+- (void)releaseOne;
+@end
+
+@implementation MCInFlightCounter
+
+- (instancetype)initWithLimit:(int32_t)limit {
+    self = [super init];
+    if (!self) return nil;
+    atomic_init(&_count, 0);
+    _limit = limit > 0 ? limit : 1;
+    return self;
+}
+
+- (BOOL)tryAcquire {
+    int32_t cur = atomic_load_explicit(&_count, memory_order_relaxed);
+    while (cur < _limit) {
+        if (atomic_compare_exchange_weak_explicit(
+                &_count,
+                &cur,
+                cur + 1,
+                memory_order_acq_rel,
+                memory_order_relaxed)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)releaseOne {
+    atomic_fetch_sub_explicit(&_count, 1, memory_order_release);
+}
+
+@end
 
 @interface MCMetalRenderer () {
     id<MTLDevice> _device;
@@ -389,8 +435,8 @@ static const NSUInteger kMaxFramesInFlight = 3;
     id<MTLSamplerState> _sampler;
     MCGlyphAtlas *_atlas;
 
-    // Triple-buffered vertex instance buffers + bounded semaphore prevent CPU/GPU data races.
-    dispatch_semaphore_t _inFlightSemaphore;
+    // Triple-buffered vertex instance buffers + lock-free non-blocking in-flight frame guard.
+    MCInFlightCounter *_inFlightCounter;
     NSUInteger _frameSlot;
     id<MTLBuffer> _quadBuffers[3];
     NSUInteger _quadBufferBytes[3];
@@ -485,7 +531,7 @@ static const NSUInteger kMaxFramesInFlight = 3;
     _atlas = [[MCGlyphAtlas alloc] initWithDevice:_device fontSizePt:fontSizePt backingScale:backingScale];
     if (!_atlas) return nil;
 
-    _inFlightSemaphore = dispatch_semaphore_create((long)kMaxFramesInFlight);
+    _inFlightCounter = [[MCInFlightCounter alloc] initWithLimit:kMaxFramesInFlight];
     _frameSlot = 0;
 
     return self;
@@ -535,6 +581,12 @@ static const NSUInteger kMaxFramesInFlight = 3;
     CGFloat drawableH = round(viewportPts.height * scale);
     if (drawableW < 2.0 || drawableH < 2.0) return NO;
 
+    // Non-blocking GPU backpressure guard BEFORE touching [layer nextDrawable] or building
+    // per-cell vertex arrays: keeps AppKit main thread 100% responsive under high-rate bursts.
+    if (![_inFlightCounter tryAcquire]) {
+        return NO;
+    }
+
     if (fabs(layer.contentsScale - scale) > 0.01) {
         layer.contentsScale = scale;
     }
@@ -546,6 +598,7 @@ static const NSUInteger kMaxFramesInFlight = 3;
 
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     if (!drawable) {
+        [_inFlightCounter releaseOne];
         return NO;
     }
 
@@ -775,17 +828,6 @@ static const NSUInteger kMaxFramesInFlight = 3;
         }
     }
 
-    // Acquire a triple-buffered ring slot (bounded 16ms wait so main thread never stalls on sleep/hide;
-    // falls back to transient buffers if all 3 GPU slots are still busy).
-    BOOL acquiredSlot = (dispatch_semaphore_wait(
-        _inFlightSemaphore,
-        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(16 * NSEC_PER_MSEC))
-    ) == 0);
-    NSUInteger slot = _frameSlot;
-    if (acquiredSlot) {
-        _frameSlot = (_frameSlot + 1) % kMaxFramesInFlight;
-    }
-
     // Encode Metal render pass
     MTLRenderPassDescriptor *passDesc = [MTLRenderPassDescriptor renderPassDescriptor];
     passDesc.colorAttachments[0].texture = drawable.texture;
@@ -795,22 +837,18 @@ static const NSUInteger kMaxFramesInFlight = 3;
 
     id<MTLCommandBuffer> cmdBuf = [_commandQueue commandBuffer];
     if (!cmdBuf) {
-        if (acquiredSlot) dispatch_semaphore_signal(_inFlightSemaphore);
+        [_inFlightCounter releaseOne];
         return NO;
-    }
-
-    if (acquiredSlot) {
-        dispatch_semaphore_t sem = _inFlightSemaphore;
-        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> __unused cb) {
-            dispatch_semaphore_signal(sem);
-        }];
     }
 
     id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:passDesc];
     if (!enc) {
-        if (acquiredSlot) dispatch_semaphore_signal(_inFlightSemaphore);
+        [_inFlightCounter releaseOne];
         return NO;
     }
+
+    NSUInteger slot = _frameSlot;
+    _frameSlot = (_frameSlot + 1) % kRingBufferCount;
 
     MCUniforms uniforms;
     uniforms.viewportSize = simd_make_float2((float)drawableW, (float)drawableH);
@@ -818,9 +856,7 @@ static const NSUInteger kMaxFramesInFlight = 3;
     id<MTLBuffer> quadBuf = nil;
     if (_quads.count > 0) {
         NSUInteger bytes = _quads.count * sizeof(MCQuadInstance);
-        quadBuf = acquiredSlot
-            ? [self ensureQuadBufferBytes:bytes forSlot:slot]
-            : [_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        quadBuf = [self ensureQuadBufferBytes:bytes forSlot:slot];
         if (quadBuf) {
             memcpy(quadBuf.contents, _quads.data, bytes);
         }
@@ -829,9 +865,7 @@ static const NSUInteger kMaxFramesInFlight = 3;
     id<MTLBuffer> glyphBuf = nil;
     if (_glyphs.count > 0) {
         NSUInteger bytes = _glyphs.count * sizeof(MCGlyphInstance);
-        glyphBuf = acquiredSlot
-            ? [self ensureGlyphBufferBytes:bytes forSlot:slot]
-            : [_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        glyphBuf = [self ensureGlyphBufferBytes:bytes forSlot:slot];
         if (glyphBuf) {
             memcpy(glyphBuf.contents, _glyphs.data, bytes);
         }
@@ -878,6 +912,10 @@ static const NSUInteger kMaxFramesInFlight = 3;
     }
 
     [enc endEncoding];
+    MCInFlightCounter *counter = _inFlightCounter;
+    [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> __unused cb) {
+        [counter releaseOne];
+    }];
     [cmdBuf presentDrawable:drawable];
     [cmdBuf commit];
     return YES;

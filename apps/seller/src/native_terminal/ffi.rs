@@ -220,7 +220,7 @@ extern "C" {
     pub fn modelcat_metal_view_update_frame(
         view_ptr: *mut c_void,
         frame: *const NativeTerminalFrame,
-    );
+    ) -> bool;
 
     pub fn modelcat_metal_view_set_search_open(view_ptr: *mut c_void, open: bool);
 

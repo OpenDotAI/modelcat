@@ -133,7 +133,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
                     callbacks:(const ModelCatTerminalCallbacks *)callbacks
                           ctx:(void *)ctx;
 
-- (void)applyFrame:(const ModelCatTerminalFrame *)frame;
+- (BOOL)applyFrame:(const ModelCatTerminalFrame *)frame;
 - (void)updateFontSize:(CGFloat)fontSizePt;
 - (void)updateThemeDark:(BOOL)isDark bgRGBA:(uint32_t)bgRGBA;
 - (void)setSearchBarOpen:(BOOL)open;
@@ -841,12 +841,12 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     }
 }
 
-- (void)applyFrame:(const ModelCatTerminalFrame *)frame {
-    if (_destroyed || !frame) return;
+- (BOOL)applyFrame:(const ModelCatTerminalFrame *)frame {
+    if (_destroyed || !frame) return NO;
 
     if (frame->cells_len > _cellsCap) {
         ModelCatTerminalCell *grown = (ModelCatTerminalCell *)realloc(_cellsBuf, frame->cells_len * sizeof(ModelCatTerminalCell));
-        if (!grown) return;
+        if (!grown) return NO;
         _cellsBuf = grown;
         _cellsCap = frame->cells_len;
     }
@@ -856,7 +856,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
     if (frame->extra_utf8_len > _extraCap) {
         uint8_t *grown = (uint8_t *)realloc(_extraBuf, frame->extra_utf8_len);
-        if (!grown) return;
+        if (!grown) return NO;
         _extraBuf = grown;
         _extraCap = frame->extra_utf8_len;
     }
@@ -875,14 +875,14 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     }
     [self updateScrollPillFromFrame];
     [self updateSearchCountFromFrame];
-    [self renderCurrentFrame];
+    return [self renderCurrentFrame];
 }
 
-- (void)renderCurrentFrame {
-    if (_destroyed || self.hidden || !_hasFrame || !_renderer) return;
-    if (self.bounds.size.width <= 1.0 || self.bounds.size.height <= 1.0) return;
+- (BOOL)renderCurrentFrame {
+    if (_destroyed || self.hidden || !_hasFrame || !_renderer) return NO;
+    if (self.bounds.size.width <= 1.0 || self.bounds.size.height <= 1.0) return NO;
     CAMetalLayer *metalLayer = (CAMetalLayer *)self.layer;
-    if (!metalLayer) return;
+    if (!metalLayer) return NO;
 
     CFTimeInterval renderStart = _showFpsHud ? CACurrentMediaTime() : 0.0;
     BOOL presented = [_renderer renderFrame:&_frame
@@ -900,6 +900,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         }
         _lastRenderMs = fmax(0.0, (renderEnd - renderStart) * 1000.0);
     }
+    return presented;
 }
 
 #pragma mark - Coordinate Helpers
@@ -1933,11 +1934,11 @@ void modelcat_metal_view_unfocus(void *view_ptr) {
     }
 }
 
-void modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFrame *frame) {
-    if (![NSThread isMainThread] || !view_ptr || !frame) return;
+bool modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFrame *frame) {
+    if (![NSThread isMainThread] || !view_ptr || !frame) return false;
     @autoreleasepool {
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
-        [view applyFrame:frame];
+        return [view applyFrame:frame] ? true : false;
     }
 }
 

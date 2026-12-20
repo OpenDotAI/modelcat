@@ -188,7 +188,7 @@ void modelcat_metal_view_focus(void *view_ptr);
 
 void modelcat_metal_view_unfocus(void *view_ptr);
 
-void modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFrame *frame);
+bool modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFrame *frame);
 
 void modelcat_metal_view_set_search_open(void *view_ptr, bool open);
 

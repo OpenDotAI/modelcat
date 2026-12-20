@@ -6,6 +6,17 @@ use super::state_detect::{
     RECENT_TAIL_LINE_LIMIT, ROLLING_TAIL_MAX_CHARS,
 };
 
+const CHUNK_LINES_HIGH_WATER: usize = 128;
+const CHUNK_LINES_KEEP_TAIL: usize = 64;
+
+fn push_bounded_chunk_line(chunk_lines: &mut Vec<String>, line: String) {
+    if chunk_lines.len() >= CHUNK_LINES_HIGH_WATER {
+        let drop_count = chunk_lines.len() - CHUNK_LINES_KEEP_TAIL;
+        chunk_lines.drain(..drop_count);
+    }
+    chunk_lines.push(line);
+}
+
 /// Stateful streaming PTY output stripper that extracts clean visible lines,
 /// maintains a ~512-char rolling tail, and detects terminal attention bells
 /// (outside-OSC BEL `\x07`, OSC 9, OSC 777).
@@ -280,7 +291,7 @@ impl PtyOutputTracker {
                 if self.is_current_line_timer_tick(&cur) {
                     has_differential_timer_tick = true;
                 } else {
-                    chunk_lines.push(cur);
+                    push_bounded_chunk_line(&mut chunk_lines, cur);
                 }
             }
         }
@@ -335,7 +346,7 @@ impl PtyOutputTracker {
                 if is_timer {
                     *has_differential_timer_tick = true;
                 } else {
-                    chunk_lines.push(clean);
+                    push_bounded_chunk_line(chunk_lines, clean);
                 }
             }
         }
