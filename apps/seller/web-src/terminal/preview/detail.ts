@@ -8,6 +8,7 @@ import {
     isAbortError,
     isClipboardImagePath,
     MAX_CLIPBOARD_IMAGE_BYTES,
+    sanitizePreviewFilePath,
     shellEscapePath,
     type LoadedPreviewPayload,
     type OpenFilePreviewOptions,
@@ -613,14 +614,17 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         const api = host.getApi();
         if (!api || host.isRemoteMode()) return;
 
+        const cleanPath = sanitizePreviewFilePath(rawPath);
+        if (!cleanPath) return;
+
         const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
-        const isClip = isClipboardImagePath(rawPath);
+        const isClip = isClipboardImagePath(cleanPath);
         detailReturnTab = isClip ? 'artifacts' : (opts?.returnTab ?? 'artifacts');
         currentDetailSessionId = sessionId;
 
         if (opts?.recordArtifact !== false && sessionId && detailReturnTab === 'artifacts') {
             deps.upsertSessionArtifact(sessionId, {
-                path: rawPath,
+                path: cleanPath,
                 baseCwd: baseCwd ?? host.getFocusedSessionCwd(),
                 source: isClip ? 'pasted' : 'output',
             });
@@ -641,7 +645,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         clearDownloadStatus();
         const cwd = baseCwd ?? host.getFocusedSessionCwd() ?? deps.getCurrentDir();
         currentFileCwd = cwd || null;
-        setDetailHeader(rawPath, basenameOf(rawPath), false);
+        setDetailHeader(cleanPath, basenameOf(cleanPath), false);
         if (modeActionsEl) modeActionsEl.replaceChildren();
         if (subbarEl) subbarEl.hidden = true;
         if (contentEl) {
@@ -652,7 +656,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         }
 
         const qs = new URLSearchParams();
-        qs.set('path', rawPath);
+        qs.set('path', cleanPath);
         if (cwd) qs.set('cwd', cwd);
 
         try {
@@ -665,7 +669,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
                     if (contentType.startsWith('image/')) {
                         const blob = await response.blob();
                         const rawHeaderPath = response.headers.get('x-modelcat-file-path') || '';
-                        let resolvedPath = rawPath;
+                        let resolvedPath = cleanPath;
                         if (rawHeaderPath) {
                             try {
                                 resolvedPath = decodeURIComponent(rawHeaderPath);
@@ -914,23 +918,21 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         );
     }
 
-    async function handleClipboardImageFile(file: File): Promise<void> {
+    const MAX_CLIPBOARD_UPLOAD_QUEUE = 8;
+    const clipboardUploadQueue: Array<{
+        file: File;
+        sessionId: string | null;
+        sessionCwd: string | null;
+        resolve: () => void;
+    }> = [];
+
+    async function processClipboardImageUpload(
+        file: File,
+        targetSessionId: string | null,
+        targetSessionCwd: string | null
+    ): Promise<void> {
         const api = host.getApi();
         if (!api || host.isRemoteMode() || !host.hasSessions()) return;
-        if (uploadingImage) return;
-        if (file.size <= 0) {
-            host.notify('剪贴板图片内容为空', 'error');
-            deps.refocusTerminalIfAppropriate();
-            return;
-        }
-        if (file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
-            host.notify('图片超过 15 MiB 限制，无法粘贴保存', 'error');
-            deps.refocusTerminalIfAppropriate();
-            return;
-        }
-        uploadingImage = true;
-        const targetSessionId = host.getFocusedSessionId();
-        const targetSessionCwd = host.getFocusedSessionCwd();
         deps.refocusTerminalIfAppropriate();
         try {
             const rawMime = (file.type || '').trim().toLowerCase();
@@ -950,6 +952,14 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
                         size: finalSize,
                         previewBlob: file,
                     });
+                }
+                const stillFocusedOnTarget = !targetSessionId || host.getFocusedSessionId() === targetSessionId;
+                if (!stillFocusedOnTarget) {
+                    // User switched to another session while upload was in flight: keep the saved
+                    // artifact on the originating session without injecting into the wrong tab or
+                    // showing a ghost paste-peek for a hidden session.
+                    host.notify('截图已保存至原会话产物栏');
+                    return;
                 }
                 host.insertInputToFocused(`${escaped} `);
                 host.scrollFocusedToBottom();
@@ -973,6 +983,50 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             }
         } catch (err: unknown) {
             host.notify(`保存截图失败：${errorMessageOf(err)}`, 'error');
+        }
+    }
+
+    async function handleClipboardImageFile(file: File): Promise<void> {
+        const api = host.getApi();
+        if (!api || host.isRemoteMode() || !host.hasSessions()) return;
+        if (file.size <= 0) {
+            host.notify('剪贴板图片内容为空', 'error');
+            deps.refocusTerminalIfAppropriate();
+            return;
+        }
+        if (file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+            host.notify('图片超过 15 MiB 限制，无法粘贴保存', 'error');
+            deps.refocusTerminalIfAppropriate();
+            return;
+        }
+        const originSessionId = host.getFocusedSessionId();
+        const originSessionCwd = host.getFocusedSessionCwd();
+        if (uploadingImage) {
+            if (clipboardUploadQueue.length >= MAX_CLIPBOARD_UPLOAD_QUEUE) {
+                host.notify('待上传图片队列已满，请稍后再粘贴', 'error');
+                deps.refocusTerminalIfAppropriate();
+                return;
+            }
+            return new Promise<void>(resolve => {
+                clipboardUploadQueue.push({
+                    file,
+                    sessionId: originSessionId,
+                    sessionCwd: originSessionCwd,
+                    resolve,
+                });
+            });
+        }
+        uploadingImage = true;
+        try {
+            await processClipboardImageUpload(file, originSessionId, originSessionCwd);
+            while (clipboardUploadQueue.length > 0) {
+                const next = clipboardUploadQueue.shift()!;
+                try {
+                    await processClipboardImageUpload(next.file, next.sessionId, next.sessionCwd);
+                } finally {
+                    next.resolve();
+                }
+            }
         } finally {
             uploadingImage = false;
             deps.refocusTerminalIfAppropriate();

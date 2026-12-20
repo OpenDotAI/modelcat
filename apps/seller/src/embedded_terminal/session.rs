@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -7,14 +7,19 @@ use chrono::{DateTime, Utc};
 use portable_pty::{ChildKiller, MasterPty, PtySize};
 use tokio::sync::broadcast;
 
+use super::artifacts::SessionArtifactRecord;
 use super::manager::{clamp_cols, clamp_rows};
 use super::state_detect::{
-    classify_screen_diff, diff_changed_screen_lines, extract_meaningful_preview_line,
-    is_active_working_line, is_blocked_prompt, is_terminal_protocol_report,
-    is_tui_footer_or_chrome_line, sanitize_preview_line, tail_has_active_working_indicator,
-    ScreenDiffKind, ACTIVE_WORKING_STALL_TIMEOUT_MS, AI_OUTPUT_BURST_VISIBLE_BYTES,
-    BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS, RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS,
-    WORKING_SPLIT_FRAME_COALESCE_MS,
+    classify_screen_diff, diff_changed_screen_lines, extract_meaningful_preview_line_for_tool,
+    is_active_working_line_for_tool, is_blocked_prompt, is_terminal_protocol_report,
+    is_tui_footer_or_chrome_line, sanitize_preview_line,
+    tail_has_active_working_indicator_for_tool, ScreenDiffKind, ACTIVE_WORKING_STALL_TIMEOUT_MS,
+    AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS,
+    RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS, WORKING_SPLIT_FRAME_COALESCE_MS,
+};
+use super::stream_align::StreamResyncAligner;
+use super::tool_indicators::{
+    tail_has_active_background_indicator, ACTIVE_BACKGROUND_TASK_STALL_TIMEOUT_MS,
 };
 use super::types::{
     TerminalError, TerminalEvent, TerminalSessionSummary, TerminalStatus, TerminalToolKind,
@@ -27,6 +32,10 @@ use super::vt_screen::VtScreen;
 pub const REDRAW_NUDGE_DELAY: Duration = Duration::from_millis(60);
 const REDRAW_NUDGE_COOLDOWN: Duration = Duration::from_secs(2);
 const REDRAW_NUDGE_STATE_SUPPRESS_MS: i64 = 900;
+const FLOOD_SCREEN_SCAN_MIN_INTERVAL_MS: i64 = 100;
+const FLOOD_SCREEN_SCAN_QUIET_RESET_MS: i64 = 250;
+const FLOOD_SCAN_BURST_GRACE_CHUNKS: u32 = 4;
+const FLOOD_SCAN_MIN_BYTES: u32 = 16 * 1024;
 
 /// Pending 1-column PTY resize bounce scheduled when reattaching to a running TUI at unchanged
 /// dimensions so macOS `TIOCSWINSZ` actually delivers a real column-change `SIGWINCH` /
@@ -52,6 +61,8 @@ pub(super) struct SessionMeta {
     pub(super) last_line: Option<String>,
     pub(super) active_working_indicator: bool,
     pub(super) last_working_indicator_at: Option<DateTime<Utc>>,
+    pub(super) active_background_task_indicator: bool,
+    pub(super) last_background_task_indicator_at: Option<DateTime<Utc>>,
     pub(super) prev_screen_lines: Vec<String>,
     pub(super) pending_sync_visible_bytes: usize,
     pub(super) pending_sync_had_erase: bool,
@@ -86,7 +97,7 @@ fn is_approval_option_or_hint_line(line: &str) -> bool {
         || lower.starts_with("press ")
 }
 
-fn find_active_blocked_line(lines: &[String]) -> Option<String> {
+fn find_active_blocked_line_for_tool(tool: TerminalToolKind, lines: &[String]) -> Option<String> {
     let tail_start = lines.len().saturating_sub(RECENT_TAIL_LINE_LIMIT);
     let tail = &lines[tail_start..];
     let pos = tail.iter().rposition(|l| is_blocked_prompt(l))?;
@@ -95,7 +106,7 @@ fn find_active_blocked_line(lines: &[String]) -> Option<String> {
     // (e.g. `? for shortcuts   Gemini 4 Neon · high`), NOT new work output or active spinners!
     if tail[pos + 1..].iter().all(|l| {
         is_approval_option_or_hint_line(l)
-            || (!is_active_working_line(l) && is_tui_footer_or_chrome_line(l))
+            || (!is_active_working_line_for_tool(tool, l) && is_tui_footer_or_chrome_line(l))
     }) {
         sanitize_preview_line(&tail[pos])
     } else {
@@ -131,13 +142,23 @@ fn compute_agent_state(
 
     // 3. Actively producing output, or visible screen tail still shows an explicit
     //    active-working indicator (e.g. `Generating · 8m27s`, `Running command...`,
-    //    `esc to cancel`, `1 subagent running`, Braille spinner) within the stall safety cap.
+    //    `esc to cancel`, Braille spinner) within the 2-minute stall safety cap, OR an
+    //    explicit tool-specific live background-agent / background-task indicator
+    //    (e.g. Agy `1 subagent · /agents`, Claude `1 background agent · ↓ to manage`,
+    //    Codex `1 background terminal` / `2 agents running`) within the 30-minute safety cap.
     let active_working_fresh = meta.active_working_indicator
         && meta.last_working_indicator_at.is_some_and(|ts| {
             now.signed_duration_since(ts).num_milliseconds().max(0)
                 < ACTIVE_WORKING_STALL_TIMEOUT_MS
         });
-    if meta.has_worked_since_ack && (since_output_ms < WORKING_SETTLE_MS || active_working_fresh) {
+    let active_background_fresh = meta.active_background_task_indicator
+        && meta.last_background_task_indicator_at.is_some_and(|ts| {
+            now.signed_duration_since(ts).num_milliseconds().max(0)
+                < ACTIVE_BACKGROUND_TASK_STALL_TIMEOUT_MS
+        });
+    if meta.has_worked_since_ack
+        && (since_output_ms < WORKING_SETTLE_MS || active_working_fresh || active_background_fresh)
+    {
         return "working";
     }
 
@@ -170,12 +191,29 @@ pub struct TerminalSession {
     pub(super) cols: AtomicU16,
     pub(super) rows: AtomicU16,
     pub(super) kitty_keyboard_active: AtomicBool,
+    /// Lock-free flood-scan throttling state (avoids touching `meta` before `vt_screen`,
+    /// preserving strict acyclic lock order `vt_screen -> meta`).
+    pub(super) last_screen_scan_ms: AtomicI64,
+    pub(super) flood_chunks_since_scan: AtomicU32,
+    pub(super) flood_bytes_since_scan: AtomicU32,
+    pub(super) already_working: AtomicBool,
+    pub(super) full_screen_scan_count: AtomicU64,
     pub(super) events: broadcast::Sender<TerminalEvent>,
     pub(super) pty_master: Mutex<Box<dyn MasterPty + Send>>,
     pub(super) pty_writer: Mutex<Option<Box<dyn Write + Send>>>,
     pub(super) child_killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     pub(super) exited: AtomicBool,
     pub(super) exit_signal: (Mutex<bool>, Condvar),
+}
+
+/// Atomic resync snapshot + fresh broadcast receiver + mid-sequence stream aligner.
+pub struct TerminalResync {
+    pub scrollback: Vec<u8>,
+    pub receiver: broadcast::Receiver<TerminalEvent>,
+    pub status: TerminalStatus,
+    pub cols: u16,
+    pub rows: u16,
+    pub aligner: StreamResyncAligner,
 }
 
 /// Active subscription handle that decrements `active_subscribers` on drop.
@@ -186,6 +224,15 @@ pub struct TerminalSubscription {
     pub rows: u16,
     pub status: TerminalStatus,
     pub receiver: broadcast::Receiver<TerminalEvent>,
+    pub aligner: StreamResyncAligner,
+}
+
+impl TerminalSubscription {
+    /// Filter a live output chunk through this subscription's mid-sequence resync aligner.
+    #[inline]
+    pub fn filter_output(&mut self, bytes: Vec<u8>) -> Option<Vec<u8>> {
+        self.aligner.filter(bytes)
+    }
 }
 
 impl Drop for TerminalSubscription {
@@ -250,6 +297,18 @@ impl TerminalSession {
         self.kitty_keyboard_active.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn full_screen_scan_count(&self) -> u64 {
+        self.full_screen_scan_count.load(Ordering::Acquire)
+    }
+
+    pub(super) fn reset_flood_scan_throttle(&self) {
+        self.last_screen_scan_ms.store(i64::MIN, Ordering::Release);
+        self.flood_chunks_since_scan.store(0, Ordering::Release);
+        self.flood_bytes_since_scan.store(0, Ordering::Release);
+        self.already_working.store(false, Ordering::Release);
+    }
+
     /// Mark session output as seen/acknowledged ("seen -> idle").
     pub fn acknowledge(&self) {
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -260,7 +319,10 @@ impl TerminalSession {
         meta.visible_bytes_since_input = 0;
         meta.active_working_indicator = false;
         meta.last_working_indicator_at = None;
+        meta.active_background_task_indicator = false;
+        meta.last_background_task_indicator_at = None;
         meta.unread_since = None;
+        self.reset_flood_scan_throttle();
     }
 
     /// Atomically snapshot current VT screen + scrollback (with active mode preamble) and
@@ -269,29 +331,29 @@ impl TerminalSession {
     pub fn resync_scrollback(
         &self,
     ) -> (Vec<u8>, broadcast::Receiver<TerminalEvent>, TerminalStatus) {
-        let (snap, rx, status, _, _) = self.resync_scrollback_with_size();
-        (snap, rx, status)
+        let resync = self.resync_scrollback_with_size();
+        (resync.scrollback, resync.receiver, resync.status)
     }
 
     /// Atomically snapshot VT screen + scrollback alongside the live `(cols, rows)` dimensions
-    /// matching that exact snapshot.
-    pub(crate) fn resync_scrollback_with_size(
-        &self,
-    ) -> (
-        Vec<u8>,
-        broadcast::Receiver<TerminalEvent>,
-        TerminalStatus,
-        u16,
-        u16,
-    ) {
-        let (scrollback, cols, rows, receiver) = {
+    /// and a [`StreamResyncAligner`] matching that exact snapshot cut point.
+    pub(crate) fn resync_scrollback_with_size(&self) -> TerminalResync {
+        let (scrollback, cols, rows, receiver, aligner) = {
             let mut vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
             let rx = self.events.subscribe();
             let snap = vt.serialize_ansi_snapshot();
-            (snap, vt.cols(), vt.rows(), rx)
+            let aligner = StreamResyncAligner::new(vt.stream_boundary_state());
+            (snap, vt.cols(), vt.rows(), rx, aligner)
         };
         let status = self.meta.lock().unwrap_or_else(|e| e.into_inner()).status;
-        (scrollback, receiver, status, cols, rows)
+        TerminalResync {
+            scrollback,
+            receiver,
+            status,
+            cols,
+            rows,
+            aligner,
+        }
     }
 
     /// Snapshot rendered scrollback + visible screen lines (clean SGR text without terminal
@@ -311,14 +373,25 @@ impl TerminalSession {
             .serialize_ansi_snapshot()
     }
 
+    /// Extract deduplicated session file artifacts (most-recent-first) from the server-side
+    /// VT grid (scrollback + visible rows), including OSC 8 `file://` links and soft-wrapped
+    /// plain-text file paths.
+    pub fn list_artifacts(&self) -> Vec<SessionArtifactRecord> {
+        self.vt_screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extract_artifacts()
+    }
+
     /// Atomically snapshot VT screen + scrollback (with active modes) and subscribe to live
-    /// events without losing bytes.
+    /// events without losing bytes or splicing mid-sequence escape/UTF-8 tails.
     pub fn subscribe(self: &Arc<Self>) -> TerminalSubscription {
-        let (scrollback, cols, rows, receiver) = {
+        let (scrollback, cols, rows, receiver, aligner) = {
             let mut vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
             let rx = self.events.subscribe();
             let snap = vt.serialize_ansi_snapshot();
-            (snap, vt.cols(), vt.rows(), rx)
+            let aligner = StreamResyncAligner::new(vt.stream_boundary_state());
+            (snap, vt.cols(), vt.rows(), rx, aligner)
         };
         let status = {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,6 +406,7 @@ impl TerminalSession {
             rows,
             status,
             receiver,
+            aligner,
         }
     }
 
@@ -361,6 +435,8 @@ impl TerminalSession {
             meta.acknowledged = true;
             meta.active_working_indicator = false;
             meta.last_working_indicator_at = None;
+            meta.active_background_task_indicator = false;
+            meta.last_background_task_indicator_at = None;
             if submits_turn {
                 meta.has_worked_since_ack = false;
                 meta.visible_bytes_since_input = 0;
@@ -373,6 +449,7 @@ impl TerminalSession {
                 meta.visible_bytes_since_input = 0;
             }
             meta.unread_since = None;
+            self.reset_flood_scan_throttle();
         }
 
         writer
@@ -582,16 +659,39 @@ impl TerminalSession {
         *guard
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_test_output(&self, chunk: Vec<u8>) {
+        self.record_output(chunk);
+    }
+
     pub(super) fn record_output(&self, chunk: Vec<u8>) {
         self.record_output_at(chunk, Utc::now());
     }
 
     pub(super) fn record_output_at(&self, chunk: Vec<u8>, now: DateTime<Utc>) {
+        // Decide lock-free whether we can skip full-screen agent-state extraction during
+        // sustained floods (e.g. `yes`). First `FLOOD_SCAN_BURST_GRACE_CHUNKS` chunks of any
+        // burst always scan, attention bells always force a scan inside `vt_screen`, and
+        // sustained floods still rescan every `FLOOD_SCREEN_SCAN_MIN_INTERVAL_MS`.
+        let now_ms = now.timestamp_millis();
+        let chunk_len_u32 = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+        let last_scan_ms = self.last_screen_scan_ms.load(Ordering::Acquire);
+        let burst_chunks = self.flood_chunks_since_scan.load(Ordering::Acquire);
+        let burst_bytes = self.flood_bytes_since_scan.load(Ordering::Acquire);
+        let is_already_working = self.already_working.load(Ordering::Acquire);
+        let within_scan_interval = last_scan_ms != i64::MIN
+            && now_ms >= last_scan_ms
+            && now_ms.saturating_sub(last_scan_ms) < FLOOD_SCREEN_SCAN_MIN_INTERVAL_MS;
+        let extract_screen = !(is_already_working
+            && within_scan_interval
+            && burst_chunks >= FLOOD_SCAN_BURST_GRACE_CHUNKS
+            && burst_bytes >= FLOOD_SCAN_MIN_BYTES);
+
         // Feed the real server-side VT emulator and broadcast atomically under `vt_screen`
         // lock (no nested locks, zero chunk clone, exact subscribe/resync synchronization).
         let outcome = {
             let mut vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
-            let outcome = vt.feed(&chunk);
+            let outcome = vt.feed_with_screen_extract(&chunk, extract_screen);
             let _ = self.events.send(TerminalEvent::Output(chunk));
             outcome
         };
@@ -600,6 +700,10 @@ impl TerminalSession {
 
         let scan = outcome.scan;
         let screen = outcome.screen;
+        let did_extract_screen = outcome.did_extract_screen;
+        if did_extract_screen {
+            self.full_screen_scan_count.fetch_add(1, Ordering::Relaxed);
+        }
 
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -622,6 +726,26 @@ impl TerminalSession {
             return;
         }
 
+        if !did_extract_screen {
+            let effective_visible_bytes = scan
+                .visible_bytes
+                .saturating_add(std::mem::take(&mut meta.pending_sync_visible_bytes));
+            let _ = std::mem::take(&mut meta.pending_sync_had_erase);
+            let _ = std::mem::take(&mut meta.pending_sync_timer_tick);
+            meta.pending_sync_chunk_lines.clear();
+            if effective_visible_bytes > 0 {
+                meta.last_output_at = now;
+                meta.input_after_last_output = false;
+                meta.visible_bytes_since_input = meta
+                    .visible_bytes_since_input
+                    .saturating_add(effective_visible_bytes);
+                if meta.active_subscribers == 0 && meta.unread_since.is_none() {
+                    meta.unread_since = Some(now);
+                }
+            }
+            return;
+        }
+
         let effective_visible_bytes = scan
             .visible_bytes
             .saturating_add(std::mem::take(&mut meta.pending_sync_visible_bytes));
@@ -636,8 +760,8 @@ impl TerminalSession {
         let changed_lines = diff_changed_screen_lines(&meta.prev_screen_lines, &screen.visible_lines);
         meta.prev_screen_lines = screen.visible_lines.clone();
 
-        let matched_blocked_line = find_active_blocked_line(&changed_lines)
-            .or_else(|| find_active_blocked_line(&effective_chunk_lines));
+        let matched_blocked_line = find_active_blocked_line_for_tool(self.tool_kind, &changed_lines)
+            .or_else(|| find_active_blocked_line_for_tool(self.tool_kind, &effective_chunk_lines));
         let screen_has_blocked = matched_blocked_line.is_some();
 
         let chunk_is_timer_only = !scan.attention_bell
@@ -655,7 +779,10 @@ impl TerminalSession {
         let chunk_is_non_substantive = chunk_is_timer_only || chunk_is_control_only;
 
         let had_input_before_chunk = meta.input_after_last_output;
-        if !chunk_is_non_substantive || (chunk_is_timer_only && meta.active_working_indicator) {
+        if !chunk_is_non_substantive
+            || (chunk_is_timer_only
+                && (meta.active_working_indicator || meta.active_background_task_indicator))
+        {
             meta.last_output_at = now;
             meta.input_after_last_output = false;
         }
@@ -663,43 +790,55 @@ impl TerminalSession {
         if let Some(blocked_line) = matched_blocked_line {
             meta.last_line = Some(blocked_line);
         } else if !chunk_is_non_substantive && !changed_lines.is_empty() {
-            let next_last_line = extract_meaningful_preview_line(&changed_lines).or_else(|| {
-                if meta.last_line.is_none()
-                    || (had_input_before_chunk
-                        && meta.last_line.as_deref().is_some_and(is_blocked_prompt))
-                {
-                    changed_lines
-                        .last()
-                        .and_then(|l| sanitize_preview_line(l))
-                } else {
-                    None
-                }
-            });
+            let next_last_line =
+                extract_meaningful_preview_line_for_tool(self.tool_kind, &changed_lines).or_else(
+                    || {
+                        if meta.last_line.is_none()
+                            || (had_input_before_chunk
+                                && meta.last_line.as_deref().is_some_and(is_blocked_prompt))
+                        {
+                            changed_lines
+                                .last()
+                                .and_then(|l| sanitize_preview_line(l))
+                        } else {
+                            None
+                        }
+                    },
+                );
             if next_last_line.is_some() {
                 meta.last_line = next_last_line;
             }
         } else if !chunk_is_non_substantive && meta.last_line.is_none() {
-            let fallback = extract_meaningful_preview_line(&screen.visible_lines)
-                .or_else(|| {
-                    screen
-                        .visible_lines
-                        .last()
-                        .and_then(|l| sanitize_preview_line(l))
-                })
-                .or(scan.last_line);
+            let fallback =
+                extract_meaningful_preview_line_for_tool(self.tool_kind, &screen.visible_lines)
+                    .or_else(|| {
+                        screen
+                            .visible_lines
+                            .last()
+                            .and_then(|l| sanitize_preview_line(l))
+                    })
+                    .or(scan.last_line);
             if fallback.is_some() {
                 meta.last_line = fallback;
             }
         }
 
-        let screen_tail_has_working =
-            !screen_has_blocked && tail_has_active_working_indicator(&screen.bottom_tail_lines);
+        let screen_tail_has_working = !screen_has_blocked
+            && tail_has_active_working_indicator_for_tool(self.tool_kind, &screen.bottom_tail_lines);
         let changed_has_working = !screen_has_blocked
             && !chunk_is_non_substantive
-            && tail_has_active_working_indicator(&changed_lines);
+            && tail_has_active_working_indicator_for_tool(self.tool_kind, &changed_lines);
+        let screen_tail_has_background = !screen_has_blocked
+            && tail_has_active_background_indicator(self.tool_kind, &screen.bottom_tail_lines);
+        let changed_has_background = !screen_has_blocked
+            && !chunk_is_non_substantive
+            && tail_has_active_background_indicator(self.tool_kind, &changed_lines);
         let can_track_working = self.tool_kind != TerminalToolKind::Shell || meta.command_armed;
         let since_working_ms = meta
             .last_working_indicator_at
+            .map(|ts| now.signed_duration_since(ts).num_milliseconds().max(0));
+        let since_background_ms = meta
+            .last_background_task_indicator_at
             .map(|ts| now.signed_duration_since(ts).num_milliseconds().max(0));
 
         if can_track_working
@@ -720,6 +859,25 @@ impl TerminalSession {
             }
         }
 
+        if can_track_working
+            && (changed_has_background
+                || (screen_tail_has_background
+                    && (!chunk_is_non_substantive || chunk_is_timer_only))
+                || (chunk_is_timer_only && meta.active_background_task_indicator))
+        {
+            meta.active_background_task_indicator = true;
+            meta.last_background_task_indicator_at = Some(now);
+        } else if meta.active_background_task_indicator {
+            if !screen_tail_has_background
+                && (!changed_lines.is_empty()
+                    || effective_had_erase
+                    || since_background_ms.is_some_and(|ms| ms >= WORKING_SPLIT_FRAME_COALESCE_MS))
+            {
+                meta.active_background_task_indicator = false;
+                meta.last_background_task_indicator_at = None;
+            }
+        }
+
         if scan.attention_bell {
             meta.attention_bell = true;
             meta.has_worked_since_ack = true;
@@ -733,7 +891,9 @@ impl TerminalSession {
             && !screen_tail_has_working
             && !screen_has_blocked
             && !scan.attention_bell;
-        let ignore_timer_burst = (chunk_is_timer_only && !meta.active_working_indicator)
+        let ignore_timer_burst = (chunk_is_timer_only
+            && !meta.active_working_indicator
+            && !meta.active_background_task_indicator)
             || chunk_is_control_only
             || suppress_redraw_state;
         if effective_visible_bytes > 0 && !ignore_timer_burst {
@@ -762,6 +922,30 @@ impl TerminalSession {
         if !ignore_timer_burst && meta.active_subscribers == 0 && meta.unread_since.is_none() {
             meta.unread_since = Some(now);
         }
+
+        // Sync lock-free flood throttle atomics after full-screen scan completes.
+        self.already_working
+            .store(meta.has_worked_since_ack, Ordering::Release);
+        self.last_screen_scan_ms.store(now_ms, Ordering::Release);
+        let quiet_reset = last_scan_ms == i64::MIN
+            || now_ms < last_scan_ms
+            || now_ms.saturating_sub(last_scan_ms) >= FLOOD_SCREEN_SCAN_QUIET_RESET_MS;
+        let (next_burst_chunks, next_burst_bytes) = if quiet_reset {
+            (1, chunk_len_u32.min(FLOOD_SCAN_MIN_BYTES))
+        } else {
+            (
+                burst_chunks
+                    .saturating_add(1)
+                    .min(FLOOD_SCAN_BURST_GRACE_CHUNKS),
+                burst_bytes
+                    .saturating_add(chunk_len_u32)
+                    .min(FLOOD_SCAN_MIN_BYTES),
+            )
+        };
+        self.flood_chunks_since_scan
+            .store(next_burst_chunks, Ordering::Release);
+        self.flood_bytes_since_scan
+            .store(next_burst_bytes, Ordering::Release);
     }
 
     pub(super) fn record_exit(&self, code: Option<i32>) {

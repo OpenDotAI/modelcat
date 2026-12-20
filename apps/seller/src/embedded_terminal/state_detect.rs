@@ -1,3 +1,8 @@
+use super::tool_indicators::{
+    is_active_background_parts_for_tool, is_live_background_footer_for_tool,
+};
+use super::types::TerminalToolKind;
+
 pub(super) const LAST_LINE_MAX_CHARS: usize = 120;
 pub(super) const ROLLING_TAIL_MAX_CHARS: usize = 512;
 pub(super) const RECENT_TAIL_LINE_LIMIT: usize = 6;
@@ -203,7 +208,7 @@ fn is_braille_or_wheel_spinner(ch: char) -> bool {
     )
 }
 
-fn is_leading_status_decor(ch: char) -> bool {
+pub(super) fn is_leading_status_decor(ch: char) -> bool {
     ch.is_whitespace()
         || is_braille_or_wheel_spinner(ch)
         || matches!(
@@ -292,7 +297,7 @@ fn is_duration_token(tok: &str) -> bool {
     has_seconds || segments >= 2
 }
 
-fn is_single_unit_duration(tok: &str) -> bool {
+pub(super) fn is_single_unit_duration(tok: &str) -> bool {
     if is_duration_token(tok) {
         return true;
     }
@@ -320,15 +325,21 @@ fn is_standalone_spinner_glyph(ch: char) -> bool {
 /// and full status lines (`Generating · 4s`).
 pub fn is_differential_timer_tick_line(line: &str) -> bool {
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 16 {
+    if trimmed.is_empty() || trimmed.len() > 64 {
         return false;
     }
-    // Single spinner glyph alone (e.g. `⠋`, `⠙`, `◐`, `✳`).
+    // Single spinner glyph alone (e.g. `⠋`, `⠙`, `◐`, `✳`); fast-reject single ASCII chars like `"y"`.
     let mut chars = trimmed.chars();
     if let (Some(first), None) = (chars.next(), chars.next()) {
-        if is_standalone_spinner_glyph(first) {
-            return true;
-        }
+        return is_standalone_spinner_glyph(first);
+    }
+    // Fast-path: every remaining timer/clock tick MUST contain an ASCII digit.
+    // Eliminates heap allocations on high-rate non-digit PTY floods (e.g. `yes`).
+    if !trimmed.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if trimmed.chars().count() > 16 {
+        return false;
     }
     let inner = trimmed
         .trim_matches(|c: char| c.is_whitespace() || matches!(c, '·' | '•' | '(' | ')' | '[' | ']'))
@@ -343,28 +354,27 @@ pub fn is_differential_timer_tick_line(line: &str) -> bool {
     if is_single_unit_duration(&lower) {
         return true;
     }
-    // Support spaced multi-unit durations like `1m 04s` or `1h 02m 03s` (2–3 strictly decreasing units).
-    let parts: Vec<&str> = lower.split_whitespace().collect();
-    if parts.len() == 2 || parts.len() == 3 {
-        let mut last_rank = 0u8;
-        for part in &parts {
-            if !is_single_unit_duration(part) || part.contains(':') {
-                return false;
-            }
-            let rank = match part.as_bytes().last() {
-                Some(b'h') => 1,
-                Some(b'm') => 2,
-                Some(b's') => 3,
-                _ => return false,
-            };
-            if rank <= last_rank {
-                return false;
-            }
-            last_rank = rank;
+    // Support spaced multi-unit durations like `1m 04s` or `1h 02m 03s` (2–3 strictly decreasing units)
+    // without allocating a temporary Vec.
+    let mut parts_count = 0usize;
+    let mut last_rank = 0u8;
+    for part in lower.split_whitespace() {
+        parts_count += 1;
+        if parts_count > 3 || !is_single_unit_duration(part) || part.contains(':') {
+            return false;
         }
-        return true;
+        let rank = match part.as_bytes().last() {
+            Some(b'h') => 1,
+            Some(b'm') => 2,
+            Some(b's') => 3,
+            _ => return false,
+        };
+        if rank <= last_rank {
+            return false;
+        }
+        last_rank = rank;
     }
-    false
+    parts_count == 2 || parts_count == 3
 }
 
 fn strip_midline_leading_decor(mut s: &str) -> &str {
@@ -590,7 +600,7 @@ pub fn is_midline_differential_timer_fragment(line: &str) -> bool {
     has_digit && has_timer_marker && !bytes.ends_with(b":") && !bytes.ends_with(b".")
 }
 
-fn has_elapsed_timer(lower: &str) -> bool {
+pub(super) fn has_elapsed_timer(lower: &str) -> bool {
     lower
         .split(|c: char| {
             c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '·' | '•' | '|' | ',' | ';')
@@ -636,7 +646,7 @@ fn starts_with_word(s: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
 }
 
-fn contains_word(haystack: &str, word: &str) -> bool {
+pub(super) fn contains_word(haystack: &str, word: &str) -> bool {
     for (idx, _) in haystack.match_indices(word) {
         let before_ok = haystack[..idx]
             .chars()
@@ -653,94 +663,12 @@ fn contains_word(haystack: &str, word: &str) -> bool {
     false
 }
 
-const SUBAGENT_DONE_WORDS: &[&str] = &[
-    "finished",
-    "completed",
-    "done",
-    "stopped",
-    "failed",
-    "exited",
-    "cancelled",
-    "canceled",
-    "took",
-    "ran",
-    "spawned",
-];
-
-/// Detect `agy`'s live subagent footer indicator (e.g. `· 1 subagent · /agents`,
-/// `· 2 subagents · /agents`, `? for shortcuts · Gemini 4 Neon · high · 1 subagent · /agents`),
-/// explicitly excluding `0 subagents` and historical spawn logs like
-/// `● Spawned 1 subagent (ctrl+o to expand)`.
-fn has_live_subagent_footer(lower: &str) -> bool {
-    let has_agents_cmd = lower.contains("/agents")
-        || lower.contains("/ag…")
-        || lower.contains("/age…")
-        || lower.contains("/agen…")
-        || lower.contains("/agent…")
-        || lower.contains("/ag...")
-        || lower.contains("/age...")
-        || lower.contains("/agen...")
-        || lower.contains("/agent...");
-    if !has_agents_cmd || !lower.contains("subagent") {
-        return false;
-    }
-    if SUBAGENT_DONE_WORDS.iter().any(|w| contains_word(lower, w)) {
-        return false;
-    }
-    let tokens: Vec<&str> = lower
-        .split(|c: char| {
-            c.is_whitespace() || matches!(c, '·' | '•' | '|' | '(' | ')' | '[' | ']' | ',')
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
-    for pair in tokens.windows(2) {
-        if matches!(pair[1], "subagent" | "subagents") {
-            if let Ok(count) = pair[0].parse::<u32>() {
-                if count >= 1 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+#[cfg(test)]
+pub(super) fn is_active_subagent_line(line: &str) -> bool {
+    super::tool_indicators::is_active_background_line_for_tool(TerminalToolKind::Agy, line)
 }
 
-fn has_zero_subagent_count(lower: &str) -> bool {
-    let tokens: Vec<&str> = lower
-        .split(|c: char| {
-            c.is_whitespace() || matches!(c, '·' | '•' | '|' | '(' | ')' | '[' | ']' | ',')
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
-    tokens
-        .windows(2)
-        .any(|pair| pair[0] == "0" && matches!(pair[1], "subagent" | "subagents"))
-}
-
-/// Detect `agy` active subagent status lines (`● Agent(self: ...) ... · 5m0s`, even >120 chars wide),
-/// excluding completed/finished/failed summaries.
-fn is_agy_active_agent_row(body: &str) -> bool {
-    if !body.starts_with("agent(") {
-        return false;
-    }
-    if SUBAGENT_DONE_WORDS.iter().any(|w| contains_word(body, w)) {
-        return false;
-    }
-    has_elapsed_timer(body)
-        || body.contains("...")
-        || body.contains('…')
-        || contains_word(body, "running")
-        || contains_word(body, "working")
-        || contains_word(body, "thinking")
-        || contains_word(body, "generating")
-}
-
-/// Case-insensitive matcher for active agent/subagent progress lines in `agy` / `claude` / `codex`
-/// TUIs (e.g. `Generating · 8m27s`, `Running command...`, `esc to cancel`, `1 subagent running`,
-/// `● Agent(...) ... · 5m0s`, `· 1 subagent · /agents`, Braille spinners) while avoiding false
-/// positives on normal completed prose such as `"Thought for 31.6s"`, `"0 subagents"`,
-/// `"● Spawned 1 subagent (ctrl+o to expand)"`, or `"I finished generating the report."`.
-pub fn is_active_working_line(line: &str) -> bool {
+fn is_active_working_line_impl(tool: Option<TerminalToolKind>, line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return false;
@@ -768,42 +696,23 @@ pub fn is_active_working_line(line: &str) -> bool {
     if has_active_cancel_hint(&lower) {
         return true;
     }
-    if has_live_subagent_footer(&lower) {
-        return true;
-    }
 
     let body = lower.trim_start_matches(is_leading_status_decor);
-    if body.is_empty() {
-        return false;
-    }
-
-    // Wide `agy` active subagent status rows (`● Agent(...) ... · 5m0s`, even >120 cols).
-    if is_agy_active_agent_row(body) {
+    let matches_background = match tool {
+        Some(t) => is_active_background_parts_for_tool(t, char_len, trimmed, &lower, body),
+        None => [
+            TerminalToolKind::Agy,
+            TerminalToolKind::Claude,
+            TerminalToolKind::Codex,
+        ]
+        .iter()
+        .any(|&t| is_active_background_parts_for_tool(t, char_len, trimmed, &lower, body)),
+    };
+    if matches_background {
         return true;
     }
-
-    if char_len > 240 {
+    if body.is_empty() || char_len > 240 {
         return false;
-    }
-
-    // Active subagent status lines (e.g. `1 subagent running`, `2 subagents running · 3m12s`,
-    // `Subagent working...`, `Waiting for subagent`), excluding completed/spawned/zero summaries.
-    if body.contains("subagent") {
-        if !has_zero_subagent_count(body)
-            && !SUBAGENT_DONE_WORDS.iter().any(|w| contains_word(body, w))
-            && (body.contains("subagent running")
-                || body.contains("subagents running")
-                || body.contains("subagent active")
-                || body.contains("subagents active")
-                || body.contains("subagent working")
-                || body.contains("subagents working")
-                || body.starts_with("waiting for ")
-                || body.contains("...")
-                || body.contains('…')
-                || has_elapsed_timer(body))
-        {
-            return true;
-        }
     }
 
     // Active progress headers (must start with a present-participle progress verb AND carry a
@@ -843,6 +752,21 @@ pub fn is_active_working_line(line: &str) -> bool {
     has_progress_cue
         && !ACTIVE_DONE_WORDS.iter().any(|w| contains_word(body, w))
         && ACTIVE_VERBS.iter().any(|verb| starts_with_word(body, verb))
+}
+
+/// Tool-aware case-insensitive matcher for active progress or background-agent lines.
+pub(super) fn is_active_working_line_for_tool(tool: TerminalToolKind, line: &str) -> bool {
+    is_active_working_line_impl(Some(tool), line)
+}
+
+/// Case-insensitive matcher for active agent/subagent progress lines across AI CLI TUIs
+/// (`agy` / `claude` / `codex`, e.g. `Generating · 8m27s`, `Running command...`, `esc to cancel`,
+/// `1 subagent running`, `● Agent(...) ... · 5m0s`, `· 1 subagent · /agents`, Braille spinners)
+/// while avoiding false positives on normal completed prose such as `"Thought for 31.6s"`,
+/// `"0 subagents"`, `"● Spawned 1 subagent (ctrl+o to expand)"`, or
+/// `"I finished generating the report."`.
+pub fn is_active_working_line(line: &str) -> bool {
+    is_active_working_line_impl(None, line)
 }
 
 fn is_bare_ellipsis_or_punct_fragment(trimmed: &str) -> bool {
@@ -900,6 +824,8 @@ pub(super) fn is_tui_footer_or_chrome_line(line: &str) -> bool {
         "enter to send",
         "enter to submit",
         "/agents",
+        "↓ to manage",
+        "↓ to view",
     ];
     if SHORTCUT_HINTS.iter().any(|pat| lower.contains(pat)) {
         return true;
@@ -942,9 +868,10 @@ pub(super) fn is_tui_footer_or_chrome_line(line: &str) -> bool {
 }
 
 /// Returns `true` for lines that should be skipped when selecting `last_line` for Toast
-/// summaries (TUI footer chrome, shortcut bars, bare prompts, bare ellipsis fragments),
-/// while keeping blocked prompts, real human-readable output, and meaningful status lines.
-pub(super) fn is_preview_chrome_line(line: &str) -> bool {
+/// summaries (TUI footer chrome, shortcut bars, live background footers, bare prompts, bare
+/// ellipsis fragments), while keeping blocked prompts, real human-readable output, and
+/// meaningful status lines.
+pub(super) fn is_preview_chrome_line_for_tool(tool: TerminalToolKind, line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return true;
@@ -960,7 +887,7 @@ pub(super) fn is_preview_chrome_line(line: &str) -> bool {
     let lower = trimmed.to_lowercase();
     if lower.contains("? for shortcuts")
         || lower.contains("/agents")
-        || has_live_subagent_footer(&lower)
+        || is_live_background_footer_for_tool(tool, &lower)
     {
         return true;
     }
@@ -970,8 +897,9 @@ pub(super) fn is_preview_chrome_line(line: &str) -> bool {
         return true;
     }
     // Non-footer active working lines (e.g. `Generating · 0m01s`, `● Agent(...) · 5m11s`,
-    // `Running command...`) are meaningful status previews even though they contain ` · `.
-    if is_active_working_line(trimmed) {
+    // `Running command...`, `2 agents running`) are meaningful status previews even though
+    // they contain ` · `.
+    if is_active_working_line_for_tool(tool, trimmed) {
         return false;
     }
     // Transcript rows (`● ...`) are substantive previews, never chrome.
@@ -1008,6 +936,11 @@ pub(super) fn is_preview_chrome_line(line: &str) -> bool {
     if PREVIEW_CHROME_HINTS.iter().any(|pat| lower.contains(pat)) {
         return true;
     }
+    if tool != TerminalToolKind::Shell
+        && (lower.contains("↓ to manage") || lower.contains("↓ to view"))
+    {
+        return true;
+    }
     // Model/status footer bar like `Gemini 4 Neon · medium   ~/proj` or `Claude Sonnet · high`,
     // without rejecting shell paths (`/Users/creek/proj`), `git diff --stat` pipes (`a.rs | 10 +-`),
     // or prose mentioning `tokens`.
@@ -1030,6 +963,11 @@ pub(super) fn is_preview_chrome_line(line: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+pub(super) fn is_preview_chrome_line(line: &str) -> bool {
+    is_preview_chrome_line_for_tool(TerminalToolKind::Agy, line)
 }
 
 fn is_pure_cancel_hint_line(lower: &str) -> bool {
@@ -1060,22 +998,28 @@ fn is_pure_cancel_hint_line(lower: &str) -> bool {
 }
 
 /// Extract the best human-readable preview line from a slice of rendered lines (scanning
-/// bottom-up), skipping TUI footer chrome (`? for shortcuts`, `Gemini 4 Neon · high · /agents`,
+/// bottom-up), skipping TUI footer chrome (`? for shortcuts`, live background footers,
 /// bare prompts, bare ellipsis fragments) and truncating safely to `LAST_LINE_MAX_CHARS`.
-pub(super) fn extract_meaningful_preview_line(lines: &[String]) -> Option<String> {
+pub(super) fn extract_meaningful_preview_line_for_tool(
+    tool: TerminalToolKind,
+    lines: &[String],
+) -> Option<String> {
     lines
         .iter()
         .rev()
-        .find(|line| !is_preview_chrome_line(line))
+        .find(|line| !is_preview_chrome_line_for_tool(tool, line))
         .and_then(|line| sanitize_preview_line(line))
 }
 
 /// Scan the bottom of a visible line window (`<= RECENT_TAIL_LINE_LIMIT` lines) to determine
-/// whether an active working indicator is currently live (possibly sitting 1–4 lines above
-/// TUI footer chrome), stopping as soon as substantive non-working output supersedes it.
-pub(super) fn tail_has_active_working_indicator(lines: &[String]) -> bool {
+/// whether an active working indicator for `tool` is currently live (possibly sitting 1–4 lines
+/// above TUI footer chrome), stopping as soon as substantive non-working output supersedes it.
+pub(super) fn tail_has_active_working_indicator_for_tool(
+    tool: TerminalToolKind,
+    lines: &[String],
+) -> bool {
     for line in lines.iter().rev().take(RECENT_TAIL_LINE_LIMIT) {
-        if is_active_working_line(line) {
+        if is_active_working_line_for_tool(tool, line) {
             return true;
         }
         if !is_tui_footer_or_chrome_line(line) {

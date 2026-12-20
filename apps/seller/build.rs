@@ -16,6 +16,8 @@ fn main() {
                 "src/native_terminal/macos/glyph_atlas.m",
                 "src/native_terminal/macos/metal_renderer.h",
                 "src/native_terminal/macos/metal_renderer.m",
+                "src/native_terminal/macos/paste_peek_view.h",
+                "src/native_terminal/macos/paste_peek_view.m",
                 "src/native_terminal/macos/metal_terminal_view.m",
             ];
             for path in &metal_files {
@@ -26,6 +28,7 @@ fn main() {
                 .include("src/native_terminal/macos")
                 .file("src/native_terminal/macos/glyph_atlas.m")
                 .file("src/native_terminal/macos/metal_renderer.m")
+                .file("src/native_terminal/macos/paste_peek_view.m")
                 .file("src/native_terminal/macos/metal_terminal_view.m")
                 .flag("-fobjc-arc")
                 .flag("-Wno-deprecated-declarations")

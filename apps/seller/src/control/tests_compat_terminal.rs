@@ -1083,3 +1083,546 @@ fn terminal_ws_ready_snapshot_replay_done_ordering_and_redraw_resize() {
             });
     });
 }
+
+#[test]
+fn terminal_ws_connect_mid_osc52_never_leaks_base64_tail() {
+    use crate::native_terminal::grid::TerminalGrid;
+    use crate::native_terminal::palette::ThemeKind;
+    use axum::body::Body;
+    use axum::http::Request;
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("modelcat-term-ws-mid-osc52", || {
+        let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = Arc::new(App::open().await.unwrap());
+                let r = router(Arc::clone(&app));
+
+                let create_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "tool": "shell",
+                                    "cwd": project_dir.display().to_string(),
+                                    "proxy_enabled": false,
+                                    "cols": 80,
+                                    "rows": 24
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(create_resp.status(), StatusCode::CREATED);
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                let sid = created["id"].as_str().unwrap().to_owned();
+                let sess = app.embedded_terminals.get_session(&sid).unwrap();
+
+                // Prepare a 24 KiB OSC 52 Base64 payload split into 4096-byte PTY chunks.
+                let b64_token = "V1NfT1NDNTJfTEVBS19HVUFSRF8wMTIzNDU2Nzg5";
+                let mut payload = Vec::with_capacity(26 * 1024);
+                payload.extend_from_slice(b"\x1b]52;c;");
+                while payload.len() < 24 * 1024 {
+                    payload.extend_from_slice(b64_token.as_bytes());
+                }
+                payload.push(0x07);
+                payload.extend_from_slice(b"WS_AFTER_OSC52_OK");
+                let chunks: Vec<Vec<u8>> = payload.chunks(4096).map(|c| c.to_vec()).collect();
+                assert!(chunks.len() >= 6);
+
+                // Inject initial prompt + first 2 chunks (leaving VT stream mid-OSC-52!).
+                sess.inject_test_output(b"\x1b[2J\x1b[4;1Hinput> ".to_vec());
+                sess.inject_test_output(chunks[0].clone());
+                sess.inject_test_output(chunks[1].clone());
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv_router = r.clone();
+                let srv = tokio::spawn(async move {
+                    let _ = axum::serve(
+                        listener,
+                        srv_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await;
+                });
+
+                let ticket = app.embedded_terminals.issue_ws_ticket(&sid).unwrap();
+                let ws_url = format!("ws://{addr}/api/terminal/sessions/{sid}/ws?ticket={ticket}");
+                let mut req = ws_url.into_client_request().unwrap();
+                req.headers_mut()
+                    .insert("origin", format!("http://{addr}").parse().unwrap());
+                let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+                let mut client_grid = TerminalGrid::new(80, 24, ThemeKind::Dark);
+                let mut saw_replay_done = false;
+
+                // Drain `ready`, binary snapshot, and `replay_done` before injecting the OSC 52 tail.
+                let replay_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !saw_replay_done && tokio::time::Instant::now() < replay_deadline {
+                    match tokio::time::timeout(std::time::Duration::from_millis(300), ws.next())
+                        .await
+                    {
+                        Ok(Some(Ok(TWsMsg::Binary(b)))) => {
+                            let ev = client_grid.feed(&b);
+                            assert!(
+                                ev.clipboard_writes.is_empty(),
+                                "snapshot replay must not emit clipboard writes"
+                            );
+                        }
+                        Ok(Some(Ok(TWsMsg::Text(t)))) => {
+                            let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                            if v["type"] == "replay_done" {
+                                saw_replay_done = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(saw_replay_done, "expected replay_done frame on WS connect");
+
+                // Now inject the remaining 4096-byte OSC 52 tail chunks + post-BEL marker!
+                for ch in &chunks[2..] {
+                    sess.inject_test_output(ch.clone());
+                }
+
+                let mut live_bytes = Vec::new();
+                let live_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while tokio::time::Instant::now() < live_deadline {
+                    match tokio::time::timeout(std::time::Duration::from_millis(200), ws.next())
+                        .await
+                    {
+                        Ok(Some(Ok(TWsMsg::Binary(b)))) => {
+                            let ev = client_grid.feed(&b);
+                            assert!(
+                                ev.clipboard_writes.is_empty(),
+                                "mid-OSC-52 live tail must never emit clipboard writes"
+                            );
+                            live_bytes.extend_from_slice(&b);
+                            if String::from_utf8_lossy(&live_bytes).contains("WS_AFTER_OSC52_OK") {
+                                break;
+                            }
+                        }
+                        Ok(Some(Ok(_))) => {}
+                        _ => {}
+                    }
+                }
+
+                let live_str = String::from_utf8_lossy(&live_bytes);
+                assert!(
+                    live_str.contains("WS_AFTER_OSC52_OK"),
+                    "expected WS_AFTER_OSC52_OK after aligned OSC 52 tail, got: {live_str:?}"
+                );
+                assert!(
+                    !live_str.contains(b64_token),
+                    "WS live stream must NOT forward orphaned OSC 52 Base64 bytes, got len={}",
+                    live_bytes.len()
+                );
+
+                let frame = client_grid.build_render_frame();
+                let mut rendered = String::new();
+                for r in 0..frame.rows as usize {
+                    let row: String = (0..frame.cols as usize)
+                        .filter_map(|c| char::from_u32(frame.cells[r * frame.cols as usize + c].codepoint))
+                        .collect();
+                    let trimmed = row.trim_end();
+                    if !trimmed.is_empty() {
+                        rendered.push_str(trimmed);
+                        rendered.push('\n');
+                    }
+                }
+                assert!(
+                    !rendered.contains(b64_token) && !rendered.contains("52;c;"),
+                    "rendered client grid must contain ZERO leaked OSC 52 Base64:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("input> WS_AFTER_OSC52_OK"),
+                    "expected cleanly rendered post-OSC52 text on row 4:\n{rendered}"
+                );
+
+                let _ = ws.close(None).await;
+                app.embedded_terminals.delete_session(&sid).unwrap();
+                srv.abort();
+            });
+    });
+}
+
+#[test]
+fn terminal_sessions_artifacts_endpoint_enforces_security_404_and_extracts_live_vt_artifacts() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("modelcat-term-artifacts-api", || {
+        let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = Arc::new(App::open().await.unwrap());
+                let r = router(Arc::clone(&app));
+
+                // 1) Spawn a narrow 80-col shell session to also exercise soft-wrapping!
+                let create_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "tool": "shell",
+                                    "cwd": project_dir.display().to_string(),
+                                    "proxy_enabled": false,
+                                    "cols": 80,
+                                    "rows": 24
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(create_resp.status(), StatusCode::CREATED);
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                let sid = created["id"].as_str().unwrap().to_owned();
+
+                // 2) Auth check (401 without bearer token)
+                let unauth = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/terminal/sessions/{sid}/artifacts"))
+                            .header("host", "127.0.0.1:19701")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+                // 3) Local boundary checks (403 on remote host, forwarded header, non-loopback peer)
+                let remote_host = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/terminal/sessions/{sid}/artifacts"))
+                            .header("host", "remote.example.com:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(remote_host.status(), StatusCode::FORBIDDEN);
+
+                let mut non_loopback_req = Request::builder()
+                    .uri(format!("/api/terminal/sessions/{sid}/artifacts"))
+                    .header("host", "127.0.0.1:19701")
+                    .header("authorization", format!("Bearer {}", app.token))
+                    .body(Body::empty())
+                    .unwrap();
+                non_loopback_req
+                    .extensions_mut()
+                    .insert(axum::extract::ConnectInfo(
+                        "192.168.1.50:54321".parse::<std::net::SocketAddr>().unwrap(),
+                    ));
+                let non_loopback = r.clone().oneshot(non_loopback_req).await.unwrap();
+                assert_eq!(non_loopback.status(), StatusCode::FORBIDDEN);
+
+                // 4) Nonexistent session ID -> 404
+                let missing = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/terminal/sessions/does-not-exist/artifacts")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+                // 5) Print real-world wrapped paths + OSC 8 file:// hyperlink with #L35-L56 via PTY!
+                let cmd = concat!(
+                    "printf '",
+                    "\\033]8;;file:///Users/bytedance/proj/classification/dal/internal/modelhttp/limit.go#L35-L56\\033\\\\",
+                    "limit.go:35-56",
+                    "\\033]8;;\\033\\\\\\n",
+                    "已有的模型实例配额限流：classification/dal/model_limiter/limiter.go、",
+                    "classification/dal/model_limiter/window.lua\\n",
+                    "trustlayer/docs/plans/2026-09-21-moderatev2-tpm-limit/spec.md ARTIFACT_READY\\n'"
+                );
+                let send_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("/api/terminal/sessions/{sid}/input"))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({ "data": cmd, "press_enter": true }).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(send_resp.status(), StatusCode::OK);
+
+                // Poll GET /api/terminal/sessions/{id}/artifacts until PTY finishes printing.
+                let mut payload = Value::Null;
+                let deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while tokio::time::Instant::now() < deadline {
+                    let resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/sessions/{sid}/artifacts"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(
+                        resp.headers().get("cache-control").unwrap(),
+                        "no-store"
+                    );
+                    let body: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let found_paths: Vec<&str> = body["artifacts"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item["path"].as_str())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if found_paths.contains(&"trustlayer/docs/plans/2026-09-21-moderatev2-tpm-limit/spec.md")
+                        && found_paths.contains(&"classification/dal/model_limiter/window.lua")
+                        && found_paths.contains(&"/Users/bytedance/proj/classification/dal/internal/modelhttp/limit.go")
+                    {
+                        payload = body;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                }
+
+                assert_eq!(payload["session_id"], sid, "payload={payload}");
+                assert_eq!(payload["cwd"], project_dir.display().to_string());
+                let items = payload["artifacts"].as_array().expect("artifacts array");
+                let spec_item = items
+                    .iter()
+                    .find(|i| i["path"] == "trustlayer/docs/plans/2026-09-21-moderatev2-tpm-limit/spec.md")
+                    .expect("spec.md artifact");
+                assert_eq!(spec_item["name"], "spec.md");
+                assert_eq!(spec_item["base_cwd"], project_dir.display().to_string());
+                assert_eq!(spec_item["source"], "output");
+                assert_eq!(spec_item["kind"], "markdown");
+
+                let osc8_item = items
+                    .iter()
+                    .find(|i| i["path"] == "/Users/bytedance/proj/classification/dal/internal/modelhttp/limit.go")
+                    .expect("osc8 limit.go artifact with #L35-L56 stripped");
+                assert_eq!(osc8_item["name"], "limit.go");
+                assert_eq!(osc8_item["kind"], "text");
+
+                app.embedded_terminals.delete_session(&sid).unwrap();
+            });
+    });
+}
+
+#[test]
+fn terminal_ws_coalesces_burst_output_preserves_exit_and_accepts_concurrent_input() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+
+    crate::testenv::with_temp_data_dir("embedded-terminal-ws-coalesce-input", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = App::open_for_mode(false).await.unwrap();
+                let project_dir = app.data_dir_path().join("term-ws-coalesce");
+                std::fs::create_dir_all(&project_dir).unwrap();
+                let r = router(Arc::clone(&app));
+
+                // Spawn a session that floods lines until it receives `STOP` (or Ctrl+C),
+                // then emits a final marker and exits with code 0.
+                let spec = crate::embedded_terminal::CreateTerminalSpec {
+                    tool_kind: crate::embedded_terminal::TerminalToolKind::Shell,
+                    cwd: project_dir.clone(),
+                    title: Some("ws-coalesce-test".into()),
+                    cols: 80,
+                    rows: 24,
+                    model_id: None,
+                    cross_pool_auto: false,
+                    pinned_canonical_id: None,
+                    launch_override: None,
+                    skip_permissions: false,
+                    extra_args: vec![],
+                    proxy_enabled: false,
+                    proxy_url: None,
+                    proxy_tier: None,
+                    proxy_region: None,
+                    base_url: String::new(),
+                    api_key: String::new(),
+                };
+                let resolved = crate::embedded_terminal::ResolvedPtyCommand {
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "stty -echo 2>/dev/null; printf 'READY\\n'; read line; i=0; while [ $i -lt 40 ]; do printf 'BURST_%02d_PAYLOAD_LINE\\n' $i; i=$((i+1)); done; printf 'FINAL_DONE\\n'; exit 0".into(),
+                    ],
+                    cwd: project_dir.clone(),
+                    env_set: std::collections::BTreeMap::new(),
+                    env_remove: vec![],
+                };
+                let created = app
+                    .embedded_terminals
+                    .create_session_with_command(spec, resolved)
+                    .unwrap();
+                let sid = created.id.clone();
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv_router = r.clone();
+                let srv = tokio::spawn(async move {
+                    let _ = axum::serve(
+                        listener,
+                        srv_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await;
+                });
+
+                let ticket = app.embedded_terminals.issue_ws_ticket(&sid).unwrap();
+                let ws_url = format!("ws://{addr}/api/terminal/sessions/{sid}/ws?ticket={ticket}");
+                let mut req = ws_url.into_client_request().unwrap();
+                req.headers_mut()
+                    .insert("origin", format!("http://{addr}").parse().unwrap());
+                let (mut ws_stream, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+                // Drain ready + initial replay_done.
+                let mut saw_replay_done = false;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !saw_replay_done && tokio::time::Instant::now() < deadline {
+                    if let Ok(Some(Ok(TWsMsg::Text(t)))) = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        ws_stream.next(),
+                    )
+                    .await
+                    {
+                        if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                            if v["type"] == "replay_done" {
+                                saw_replay_done = true;
+                            }
+                        }
+                    }
+                }
+                assert!(saw_replay_done, "must complete initial replay_done");
+
+                // Send Ping + Input concurrently and verify Pong, all burst output, AND Exit(0) arrive cleanly!
+                ws_stream
+                    .send(TWsMsg::Text(json!({ "type": "ping" }).to_string()))
+                    .await
+                    .unwrap();
+                ws_stream
+                    .send(TWsMsg::Text(
+                        json!({ "type": "input", "data": "go\n" }).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let mut captured = Vec::new();
+                let mut saw_pong = false;
+                let mut exit_code: Option<Option<i64>> = None;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while (exit_code.is_none()
+                    || !saw_pong
+                    || !String::from_utf8_lossy(&captured).contains("FINAL_DONE"))
+                    && tokio::time::Instant::now() < deadline
+                {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        ws_stream.next(),
+                    )
+                    .await
+                    {
+                        Ok(Some(Ok(TWsMsg::Binary(b)))) => captured.extend_from_slice(&b),
+                        Ok(Some(Ok(TWsMsg::Text(t)))) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                                if v["type"] == "pong" {
+                                    saw_pong = true;
+                                } else if v["type"] == "exit" {
+                                    exit_code = Some(v["code"].as_i64());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let text = String::from_utf8_lossy(&captured);
+                assert!(saw_pong, "split reader->writer ctrl channel must deliver pong");
+                assert!(
+                    text.contains("BURST_00_PAYLOAD_LINE") && text.contains("BURST_39_PAYLOAD_LINE"),
+                    "coalesced burst output must preserve all lines; got len={}",
+                    text.len()
+                );
+                assert!(
+                    text.contains("FINAL_DONE"),
+                    "final output before exit must not be dropped during coalescing"
+                );
+                assert_eq!(
+                    exit_code,
+                    Some(Some(0)),
+                    "Exit event following coalesced burst output must never be lost"
+                );
+
+                let _ = ws_stream.close(None).await;
+                srv.abort();
+                let _ = app.embedded_terminals.delete_session(&sid);
+            });
+    });
+}

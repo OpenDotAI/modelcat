@@ -74,6 +74,20 @@ export interface TerminalFilesStatResponse {
     existing?: TerminalFileStatItem[];
 }
 
+export interface ServerSessionArtifactRecord {
+    path: string;
+    name?: string;
+    base_cwd?: string | null;
+    source?: string;
+    kind?: string;
+}
+
+export interface TerminalSessionArtifactsResponse {
+    session_id?: string;
+    cwd?: string | null;
+    artifacts?: ServerSessionArtifactRecord[];
+}
+
 export type LoadedPreviewPayload =
     | {
         mode: 'image';
@@ -108,6 +122,16 @@ export interface TerminalPreviewHost {
     scrollFocusedToBottom: () => void;
     onDrawerGeometryStart: (pinBottom?: boolean) => void;
     onDrawerGeometryChange: (forceResize: boolean, pinBottom?: boolean) => void;
+    isNativeRendererActive?: () => boolean;
+    showNativePastePeek?: (payload: {
+        peekId: number;
+        sessionId: string | null;
+        imageBase64: string;
+        title: string;
+        meta: string;
+        isDark: boolean;
+    }) => boolean;
+    dismissNativePastePeek?: (sessionId?: string | null) => void;
 }
 
 export interface TerminalPreviewController {
@@ -122,10 +146,12 @@ export interface TerminalPreviewController {
     onFocusedSessionChanged: (sessionId: string | null, cwd: string | null) => void;
     onSessionClosed: (sessionId: string) => void;
     recordTerminalOutputLine: (sessionId: string, strippedLine: string, cwd: string | null) => void;
+    onNativeSessionActivity?: (sessionId?: string | null) => void;
     syncRemoteMode: (isRemote: boolean) => void;
     syncHasSessions: (hasSessions: boolean) => void;
     onWorkspaceHide: () => void;
     handleClipboardImageFile: (file: File) => Promise<void>;
+    handleNativePastePeekAction?: (action: string, sessionId?: string | null, peekId?: number) => void;
 }
 
 export interface DetectedPathMatch {
@@ -330,14 +356,42 @@ export function isAbortError(err: unknown): boolean {
     );
 }
 
-function stripTrailingPunctuationAndLocation(token: string): string {
-    let clean = token.replace(/[.,;!?)\]}'"`>]+$/g, '');
-    // Strip optional :line or :line:col suffix from compiler/grep output (e.g. src/app.ts:42:10)
-    const locMatch = clean.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
-    if (locMatch && locMatch[1]) {
-        clean = locMatch[1];
+function stripColonLocationSuffix(rawPath: string): string {
+    const trimmed = String(rawPath || '').trim();
+    if (!trimmed) return '';
+    const lastSlash = trimmed.lastIndexOf('/');
+    const dirPart = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : '';
+    let base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+    // Strip trailing :line, :line:col, :line-end, :line:col-end:col, :line:col-end, :line-end:col
+    base = base.replace(/^(.+?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/, '$1');
+    return dirPart + base;
+}
+
+export function stripFileLocationSuffix(rawPath: string): string {
+    const trimmed = String(rawPath || '').trim();
+    if (!trimmed) return '';
+    const lastSlash = trimmed.lastIndexOf('/');
+    const dirPart = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : '';
+    let base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+    // Strip trailing line/column anchor after filename only (never touching directory names like /issue#42/shot.png)
+    // Supports #L35, #L35-L56, #L35C1, #L35C1-L56C20, #L35:10, #L35:10-L56:20, #35, #35-56 (leaves prose anchors like #overview intact)
+    base = base.replace(/^(.+?)#(?:[Ll]\d+(?:[Cc:]\d+)?(?:-[Ll]?\d+(?:[Cc:]\d+)?)?|\d+(?:-\d+)?)$/, '$1');
+    return stripColonLocationSuffix(dirPart + base);
+}
+
+export function sanitizePreviewFilePath(rawPath: string): string {
+    const trimmed = String(rawPath || '').trim();
+    if (!trimmed) return '';
+    if (/^file:\/\//i.test(trimmed)) {
+        const decoded = decodeLocalFileUri(trimmed);
+        if (decoded) return decoded;
     }
-    return clean;
+    return stripFileLocationSuffix(trimmed);
+}
+
+function stripTrailingPunctuationAndLocation(token: string): string {
+    const clean = token.replace(/[.,;:!?)\]}'"`>\u3001\u3002\uff0c\uff1b\uff09\u3011\u300b]+$/g, '');
+    return stripFileLocationSuffix(clean);
 }
 
 function isPreviewablePathCandidate(rawToken: string, textBefore: string): string | null {
@@ -394,10 +448,9 @@ export function decodeLocalFileUri(rawUri: string): string | null {
     if (!decoded || decoded.includes('\0') || !decoded.startsWith('/')) {
         return null;
     }
-    const locMatch = decoded.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
-    if (locMatch && locMatch[1]) {
-        decoded = locMatch[1];
-    }
+    // URL.pathname already excluded real `#fragment` and `?query`; only strip `:line[:col]`
+    // after percent-decoding so percent-encoded literal `#42` (e.g. `ticket%2342`) stays intact.
+    decoded = stripColonLocationSuffix(decoded);
     const normalized = normalizePosixPath(decoded);
     if (!normalized || normalized === '/') return null;
     return normalized;
@@ -844,9 +897,16 @@ export function createTerminalFileLinkProvider(
 export function hasImageExtension(nameOrPath: string): boolean {
     const trimmed = nameOrPath.trim().replace(/^['"]|['"]$/g, '');
     if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) return false;
-    const withoutQuery = trimmed.split(/[?#]/, 1)[0] || '';
-    const ext = extensionOf(withoutQuery);
+    const isUrl = /^(?:https?|file):\/\//i.test(trimmed);
+    const candidate = isUrl ? (trimmed.split(/[?#]/, 1)[0] || '') : trimmed;
+    const ext = extensionOf(candidate);
     return Boolean(ext && IMAGE_EXTENSIONS.has(ext));
+}
+
+export function isSingleHttpUrl(raw: string): boolean {
+    const trimmed = raw.trim();
+    if (!trimmed || /\s/.test(trimmed)) return false;
+    return /^https?:\/\/[^\s]+$/i.test(trimmed);
 }
 
 export function isNonImageFileEntry(file: File): boolean {
@@ -920,7 +980,9 @@ export function extractClipboardImageFile(clipboardData: DataTransfer | null): F
     if (plainText) {
         // Guard against macOS Finder non-image file copies (e.g. notes.pdf, archive.zip, README.md)
         // and rich-text copies where the OS synthesizes a file-icon PNG alongside text/plain.
-        if (!hasImageExtension(plainText)) {
+        // Allow image filenames (Finder image copies) and single http(s):// image URLs
+        // (browser/chat Copy Image populating both image/* and the source URL).
+        if (!hasImageExtension(plainText) && !isSingleHttpUrl(plainText)) {
             return null;
         }
         if (imageFile.name && !hasImageExtension(imageFile.name)) {

@@ -137,13 +137,13 @@ export function createPreviewResizerController(deps: PreviewResizerDeps): Previe
             if (activeDragPointerId !== null) {
                 finishDrag();
             }
-            host.onDrawerGeometryStart(false);
             activeDragPointerId = ev.pointerId;
             dragStartX = ev.clientX;
             dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
             dragCurrentWidth = dragStartWidth;
             resizerEl.dataset.dragging = 'true';
             host.workspaceBodyEl.dataset.previewResizing = 'true';
+            host.onDrawerGeometryStart(false);
             window.addEventListener('pointermove', onWindowPointerMove);
             window.addEventListener('pointerup', finishDrag);
             window.addEventListener('pointercancel', finishDrag);

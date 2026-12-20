@@ -9,8 +9,13 @@ use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 
 use super::ansi::{ChunkScanOutcome, PtyOutputTracker};
+use super::artifacts::{
+    extract_session_artifacts_from_term, SessionArtifactRecord, DEFAULT_ARTIFACT_MAX_ITEMS,
+    DEFAULT_ARTIFACT_SCAN_LOGICAL_LINES,
+};
 use super::mode_state::TerminalModeState;
-use super::state_detect::clean_screen_line_untruncated;
+use super::state_detect::{clean_screen_line_untruncated, is_blocked_prompt};
+use super::stream_align::{StreamBoundaryState, StreamBoundaryTracker};
 
 /// Number of scrollback history rows retained on the server-side VT engine.
 pub const SERVER_VT_SCROLLBACK_LINES: usize = 4000;
@@ -109,6 +114,7 @@ pub(super) struct RenderedScreenState {
 pub(super) struct VtFeedOutcome {
     pub(super) scan: ChunkScanOutcome,
     pub(super) screen: RenderedScreenState,
+    pub(super) did_extract_screen: bool,
     pub(super) kitty_keyboard_active: bool,
 }
 
@@ -124,6 +130,7 @@ pub(crate) struct VtScreen {
     processor: Processor,
     modes: TerminalModeState,
     output_tracker: PtyOutputTracker,
+    stream_boundary: StreamBoundaryTracker,
     cols: u16,
     rows: u16,
     has_received_output: bool,
@@ -148,10 +155,15 @@ impl VtScreen {
             processor: Processor::new(),
             modes: TerminalModeState::default(),
             output_tracker: PtyOutputTracker::default(),
+            stream_boundary: StreamBoundaryTracker::default(),
             cols,
             rows,
             has_received_output: false,
         }
+    }
+
+    pub(crate) fn stream_boundary_state(&self) -> StreamBoundaryState {
+        self.stream_boundary.state()
     }
 
     pub(crate) fn cols(&self) -> u16 {
@@ -210,19 +222,51 @@ impl VtScreen {
         }
     }
 
+    /// Flush any active (including unexpired) `?2026h` synchronized update buffer into `self.term`
+    /// so client snapshots include all screen mutations and cursor moves already received before
+    /// the snapshot cut point.
+    fn flush_active_sync(&mut self) {
+        if self.processor.sync_timeout().sync_timeout().is_some() {
+            self.processor.stop_sync(&mut self.term);
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn feed(&mut self, bytes: &[u8]) -> VtFeedOutcome {
+        self.feed_with_screen_extract(bytes, true)
+    }
+
+    pub(super) fn feed_with_screen_extract(
+        &mut self,
+        bytes: &[u8],
+        extract_screen: bool,
+    ) -> VtFeedOutcome {
         let scan = self.output_tracker.feed(bytes);
         if !bytes.is_empty() {
             self.has_received_output = true;
             self.modes.feed(bytes);
+            self.stream_boundary.feed(bytes);
             self.flush_expired_sync();
             self.processor.advance(&mut self.term, bytes);
         }
-        let screen = self.extract_screen_state();
+        // Attention bells or interactive blocked prompts ALWAYS force a full screen scan so
+        // approval dialogs are never deferred even during a sustained output flood.
+        let prompt_hint = scan.last_line.as_deref().is_some_and(is_blocked_prompt);
+        let do_extract = extract_screen || scan.attention_bell || prompt_hint;
+        let screen = if do_extract {
+            self.extract_screen_state()
+        } else {
+            RenderedScreenState {
+                visible_lines: Vec::new(),
+                bottom_tail_lines: Vec::new(),
+                sync_pending: self.processor.sync_timeout().sync_timeout().is_some(),
+            }
+        };
         let kitty_keyboard_active = self.kitty_keyboard_active();
         VtFeedOutcome {
             scan,
             screen,
+            did_extract_screen: do_extract,
             kitty_keyboard_active,
         }
     }
@@ -332,7 +376,7 @@ impl VtScreen {
     /// live terminal screen (plus scrollback history in normal screen), exact cursor
     /// position & visibility, and active terminal modes — never emitting historical OSC 52.
     pub(crate) fn serialize_ansi_snapshot(&mut self) -> Vec<u8> {
-        self.flush_expired_sync();
+        self.flush_active_sync();
         if !self.has_received_output {
             return Vec::new();
         }
@@ -451,6 +495,21 @@ impl VtScreen {
         let mut out = Vec::with_capacity(2048);
         serialize_line_range(grid, first_line, last_non_empty as i32, cols, &mut out);
         out
+    }
+
+    /// Extract deduplicated session file artifacts (most-recent-first) directly from the
+    /// live VT grid (scrollback + visible rows), joining `WRAPLINE` soft-wrapped rows and
+    /// reading both OSC 8 `file://` hyperlinks and plain-text file paths.
+    pub(crate) fn extract_artifacts(&mut self) -> Vec<SessionArtifactRecord> {
+        self.flush_expired_sync();
+        if !self.has_received_output {
+            return Vec::new();
+        }
+        extract_session_artifacts_from_term(
+            &self.term,
+            DEFAULT_ARTIFACT_SCAN_LOGICAL_LINES,
+            DEFAULT_ARTIFACT_MAX_ITEMS,
+        )
     }
 
     fn build_mode_preamble(&self, alt_screen: bool) -> Vec<u8> {

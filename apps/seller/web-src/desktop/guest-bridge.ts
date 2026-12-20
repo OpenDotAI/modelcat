@@ -75,6 +75,7 @@ import {
     handleGuestNativeTerminalSync,
     isHostNativeTerminalActive,
     sendNativeTerminalCapabilityToGuest,
+    setHostTerminalFpsHudEnabled,
     setHostTerminalRendererPref,
     syncHostNativeTerminalOverlayState,
 } from './native-terminal';
@@ -536,6 +537,11 @@ export function initGuestBridge(): void {
             detachAllNativeTerminals();
         } else if (desktopState.guestReady && message?.type === 'native-terminal-renderer-pref') {
             setHostTerminalRendererPref(message.renderer, { notifyGuest: false });
+        } else if (
+            desktopState.guestReady
+            && (message?.type === 'terminal-fps-hud-toggle' || message?.type === 'terminal-fps-hud-pref')
+        ) {
+            setHostTerminalFpsHudEnabled(Boolean(message.enabled), { notifyGuest: false });
         } else if (desktopState.guestReady && message?.type === 'terminal-font-size') {
             shortcutsState.terminalFontSize = clampTerminalFontSize(message.fontSize);
             saveTerminalFontSize(shortcutsState.terminalFontSize);

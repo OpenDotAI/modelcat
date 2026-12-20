@@ -103,7 +103,17 @@ export interface NativeTerminalSyncPayload {
     overlayBlocked: boolean;
     theme: 'dark' | 'light';
     fontSize: number;
+    liveResizing?: boolean;
     slots: NativeTerminalSlotRect[];
+    activeSessionIds?: string[];
+}
+
+export interface NativePastePeekPayload {
+    peekId: number;
+    imageBase64: string;
+    title: string;
+    meta: string;
+    isDark: boolean;
 }
 
 export type NativeTerminalActionKind =
@@ -113,7 +123,9 @@ export type NativeTerminalActionKind =
     | 'zoom_reset'
     | 'find'
     | 'scroll_to_bottom'
-    | 'input';
+    | 'input'
+    | 'show_paste_peek'
+    | 'dismiss_paste_peek';
 
 export interface NativeTerminalActionPayload {
     slotId?: string;
@@ -121,6 +133,7 @@ export interface NativeTerminalActionPayload {
     action: NativeTerminalActionKind;
     fontSize?: number;
     data?: string;
+    pastePeek?: NativePastePeekPayload;
 }
 
 export interface TerminalWsOutgoingMessage {
@@ -210,6 +223,15 @@ export interface TabEntry {
     outputDecoder: TextDecoder;
     outputLineBuf: string;
     outputLineFlushTimer: number;
+    pendingWriteChunks: Array<{ bytes: Uint8Array; hasVisible: boolean }>;
+    pendingWriteBytes: number;
+    inFlightWriteBytes: number;
+    writeFlushHandle: number;
+    writeFlushUsesTimeout: boolean;
+    writeEpoch: number;
+    writeDrainWaiters: Array<() => void>;
+    artifactScanWindowStart: number;
+    artifactScanWindowBytes: number;
     exitNoticeShown: boolean;
     unread: boolean;
     disposed: boolean;
@@ -479,6 +501,7 @@ export interface TerminalState {
     rendererMenuSepEl: HTMLDivElement | null;
     rendererMenuHeadingEl: HTMLDivElement | null;
     rendererOptionButtons: Map<TerminalRendererPreference, HTMLButtonElement>;
+    fpsHudMenuBtn: HTMLButtonElement | null;
     previewController: TerminalPreviewController | null;
     quickLaunchOpen: boolean;
     quickLaunchTargetSlotIndex: number | null;
@@ -495,6 +518,7 @@ export interface TerminalState {
     hasSeededInitialAgentStates: boolean;
     settleBlockedSyncTimer: number;
     settleDoneSyncTimer: number;
+    lastSettleScheduleAt: number;
     attentionToastTimer: number;
     attentionToastSessionId: string | null;
     jumpPaletteOpen: boolean;
@@ -681,7 +705,11 @@ export interface TerminalActions {
     isNativeRendererActive: () => boolean;
     getFocusedNativeSlotId: () => string | null;
     isNativeOverlayBlocked: () => boolean;
-    setNativeTerminalCapability: (supported: boolean, incomingPref?: TerminalRendererPreference) => void;
+    setNativeTerminalCapability: (
+        supported: boolean,
+        incomingPref?: TerminalRendererPreference,
+        incomingShowFpsHud?: boolean
+    ) => void;
     setNativeRendererPreference: (rawPref: unknown, opts?: { notifyHost?: boolean }) => void;
     reconcileNativeRendererMode: () => void;
     observeNativeSlotBodies: () => void;
@@ -690,6 +718,13 @@ export interface TerminalActions {
     sendNativeTerminalAction: (payload: NativeTerminalActionPayload) => boolean;
     detachNativeTerminals: () => void;
     handleNativeTerminalEvent: (rawEvent: unknown) => void;
+
+    // Debug FPS HUD (Web compatibility mode & synced toggle)
+    isTerminalFpsHudEnabled: () => boolean;
+    setTerminalFpsHudEnabled: (enabled: boolean, opts?: { notifyHost?: boolean }) => void;
+    toggleTerminalFpsHud: (opts?: { notifyHost?: boolean }) => void;
+    syncWebFpsHud: () => void;
+    detachTabWebFpsHud: (sessionId: string) => void;
 }
 
 export interface TerminalContext {

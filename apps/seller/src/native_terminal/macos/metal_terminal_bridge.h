@@ -42,6 +42,12 @@ extern "C" {
 #define MC_MOUSE_BTN_MIDDLE 1u
 #define MC_MOUSE_BTN_RIGHT  2u
 
+// Smart paste classification results (must match Rust PASTE_ACTION_* constants)
+#define MC_PASTE_ACTION_NONE       0u
+#define MC_PASTE_ACTION_IMAGE_FILE 1u
+#define MC_PASTE_ACTION_IMAGE_DATA 2u
+#define MC_PASTE_ACTION_TEXT       3u
+
 // Modifier bitflags (must match Rust src/native_terminal/input.rs)
 #define MC_MOD_SHIFT (1u << 0)
 #define MC_MOD_ALT   (1u << 1)
@@ -138,6 +144,16 @@ typedef struct {
     void (*on_scroll_to_bottom)(void *ctx);
     void (*on_link_click)(void *ctx, uint32_t col, uint32_t row);
     uint8_t (*on_link_hover)(void *ctx, uint32_t col, uint32_t row, uint8_t cmd_down);
+    void (*on_paste_peek_action)(void *ctx, uint64_t peek_id, const uint8_t *action_utf8, size_t len);
+    uint8_t (*on_classify_paste)(
+        void *ctx,
+        size_t file_url_count,
+        const uint8_t *single_file_url_utf8,
+        size_t single_file_url_len,
+        uint8_t has_image_data,
+        const uint8_t *text_utf8,
+        size_t text_len
+    );
 } ModelCatTerminalCallbacks;
 
 void *modelcat_metal_view_create(
@@ -160,7 +176,8 @@ void modelcat_metal_view_set_frame(
     double y,
     double w,
     double h,
-    bool visible
+    bool visible,
+    bool live_resizing
 );
 
 void modelcat_metal_view_set_font_size(void *view_ptr, double font_size);
@@ -171,13 +188,29 @@ void modelcat_metal_view_focus(void *view_ptr);
 
 void modelcat_metal_view_unfocus(void *view_ptr);
 
-void modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFrame *frame);
+bool modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFrame *frame);
 
 void modelcat_metal_view_set_search_open(void *view_ptr, bool open);
+
+void modelcat_metal_view_set_show_fps(void *view_ptr, bool show);
 
 void modelcat_metal_view_get_grid_size(void *view_ptr, uint32_t *out_cols, uint32_t *out_rows);
 
 void modelcat_metal_view_trigger_paste(void *view_ptr);
+
+void modelcat_metal_view_show_paste_peek(
+    void *view_ptr,
+    uint64_t peek_id,
+    const uint8_t *image_bytes,
+    size_t image_len,
+    const uint8_t *title_utf8,
+    size_t title_len,
+    const uint8_t *meta_utf8,
+    size_t meta_len,
+    bool is_dark
+);
+
+void modelcat_metal_view_dismiss_paste_peek(void *view_ptr);
 
 bool modelcat_metal_view_copy_utf8(const uint8_t *utf8, size_t len);
 

@@ -1,11 +1,27 @@
 #import "metal_terminal_bridge.h"
 #import "metal_renderer.h"
+#import "paste_peek_view.h"
 #import <AppKit/AppKit.h>
-#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
+
+static const NSUInteger kFpsRingCapacity = 256;
+static const CFTimeInterval kFpsWindowSeconds = 1.0;
+static const NSTimeInterval kFpsRefreshInterval = 0.25;
+
+@interface MCFpsHudView : NSVisualEffectView
+@end
+
+@implementation MCFpsHudView
+
+- (NSView *)hitTest:(NSPoint __unused)point {
+    return nil;
+}
+
+@end
 
 static uint8_t modifiersFromEventFlags(NSEventModifierFlags flags) {
     uint8_t mods = 0;
@@ -73,6 +89,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     uint32_t _lastRows;
     BOOL _isDark;
     uint32_t _bgRGBA;
+    BOOL _suppressLayoutRender;
 
     // Mouse / drag / scroll state
     NSTrackingArea *_trackingArea;
@@ -95,6 +112,18 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     NSButton *_searchNextBtn;
     NSButton *_searchCloseBtn;
     BOOL _searchVisible;
+
+    ModelCatPastePeekView *_pastePeek;
+
+    // Debug FPS HUD overlay
+    MCFpsHudView *_fpsHud;
+    NSTextField *_fpsHudLabel;
+    BOOL _showFpsHud;
+    NSTimer *_fpsHudTimer;
+    double _fpsTimestamps[256];
+    NSUInteger _fpsWriteIndex;
+    NSUInteger _fpsCount;
+    double _lastRenderMs;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect
@@ -104,10 +133,20 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
                     callbacks:(const ModelCatTerminalCallbacks *)callbacks
                           ctx:(void *)ctx;
 
-- (void)applyFrame:(const ModelCatTerminalFrame *)frame;
+- (BOOL)applyFrame:(const ModelCatTerminalFrame *)frame;
 - (void)updateFontSize:(CGFloat)fontSizePt;
 - (void)updateThemeDark:(BOOL)isDark bgRGBA:(uint32_t)bgRGBA;
 - (void)setSearchBarOpen:(BOOL)open;
+- (void)showPastePeekWithId:(uint64_t)peekId
+                  imageData:(NSData *)imageData
+                      title:(NSString *)title
+                       meta:(NSString *)meta
+                     isDark:(BOOL)isDark;
+- (void)dismissPastePeekNotify:(BOOL)notify;
+- (void)setShowFpsHud:(BOOL)show;
+- (void)syncFpsHudVisibility;
+- (void)syncLayerBackgroundColor;
+- (void)setFrameSuppressingRender:(NSRect)frame;
 - (void)getGridCols:(uint32_t *)outCols rows:(uint32_t *)outRows;
 - (void)performSmartPaste;
 - (void)detachAndDestroy;
@@ -147,6 +186,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
     [self setupHUD];
     [self updateHUDAppearance];
+    [self syncLayerBackgroundColor];
     [self registerForDraggedTypes:@[
         NSPasteboardTypeFileURL,
         NSPasteboardTypePNG,
@@ -161,6 +201,11 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
     layer.presentsWithTransaction = NO;
+    // Pin drawable to visual top-left (NSView.isFlipped == NO => kCAGravityTopLeft anchors
+    // to maxY/minX) and clip overflow so drawer/splitter resizes never squish the previous
+    // drawable horizontally for 1 vsync before the resized Metal frame commits.
+    layer.contentsGravity = kCAGravityTopLeft;
+    layer.masksToBounds = YES;
     return layer;
 }
 
@@ -198,6 +243,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
 - (void)dealloc {
     [self stopAutoScrollTimer];
+    [self stopFpsHudTimer];
     free(_cellsBuf);
     free(_extraBuf);
 }
@@ -242,6 +288,8 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     _ctx = NULL;
 
     [self stopAutoScrollTimer];
+    [self dismissPastePeekNotify:NO];
+    [self stopFpsHudTimer];
     if (_trackingArea) {
         [self removeTrackingArea:_trackingArea];
         _trackingArea = nil;
@@ -328,17 +376,39 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     [_searchBar addSubview:_searchCloseBtn];
 
     [self addSubview:_searchBar];
+
+    // 3. Top-right debug FPS HUD pill (click-through, hidden by default)
+    _fpsHud = [[MCFpsHudView alloc] initWithFrame:NSMakeRect(0, 0, 128, 22)];
+    _fpsHud.material = NSVisualEffectMaterialHUDWindow;
+    _fpsHud.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    _fpsHud.state = NSVisualEffectStateActive;
+    _fpsHud.wantsLayer = YES;
+    _fpsHud.layer.cornerRadius = 11.0;
+    _fpsHud.layer.masksToBounds = YES;
+    _fpsHud.layer.borderWidth = 0.5;
+    _fpsHud.hidden = YES;
+
+    _fpsHudLabel = [NSTextField labelWithString:@"原生 0 FPS"];
+    _fpsHudLabel.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+    _fpsHudLabel.alignment = NSTextAlignmentCenter;
+    _fpsHudLabel.lineBreakMode = NSLineBreakByClipping;
+    _fpsHudLabel.frame = NSMakeRect(9, 3, 110, 16);
+    [_fpsHud addSubview:_fpsHudLabel];
+
+    [self addSubview:_fpsHud];
 }
 
 - (void)updateHUDAppearance {
     NSAppearance *appearance = [NSAppearance appearanceNamed:_isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
     _scrollPill.appearance = appearance;
     _searchBar.appearance = appearance;
+    _fpsHud.appearance = appearance;
     CGColorRef border = _isDark
         ? [NSColor colorWithWhite:1.0 alpha:0.14].CGColor
         : [NSColor colorWithWhite:0.0 alpha:0.12].CGColor;
     _scrollPill.layer.borderColor = border;
     _searchBar.layer.borderColor = border;
+    _fpsHud.layer.borderColor = border;
     NSColor *textColor = _isDark ? [NSColor colorWithWhite:0.92 alpha:1.0] : [NSColor colorWithWhite:0.14 alpha:1.0];
     NSColor *mutedColor = _isDark ? [NSColor colorWithWhite:0.65 alpha:1.0] : [NSColor colorWithWhite:0.42 alpha:1.0];
     _scrollPillButton.contentTintColor = textColor;
@@ -347,6 +417,31 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     _searchPrevBtn.contentTintColor = textColor;
     _searchNextBtn.contentTintColor = textColor;
     _searchCloseBtn.contentTintColor = mutedColor;
+    if (_pastePeek) {
+        [_pastePeek updateAppearanceDark:_isDark];
+    }
+    _fpsHudLabel.textColor = textColor;
+}
+
+- (void)layoutFpsHud {
+    if (!_fpsHud || !_fpsHudLabel) return;
+    NSRect b = self.bounds;
+    [_fpsHudLabel sizeToFit];
+    CGSize textSize = _fpsHudLabel.frame.size;
+    CGFloat hudH = 22.0;
+    CGFloat hudW = ceil(fmax(72.0, textSize.width + 18.0));
+    CGFloat searchBarH = 34.0;
+    CGFloat topMargin = _searchVisible ? (10.0 + searchBarH + 8.0) : 10.0;
+    CGFloat hudX = fmax(10.0, b.size.width - hudW - 12.0);
+    CGFloat hudY = fmax(8.0, b.size.height - hudH - topMargin);
+    _fpsHud.frame = NSMakeRect(hudX, hudY, hudW, hudH);
+    CGFloat labelH = ceil(textSize.height);
+    _fpsHudLabel.frame = NSMakeRect(
+        9.0,
+        floor((hudH - labelH) * 0.5),
+        hudW - 18.0,
+        labelH
+    );
 }
 
 - (void)layoutHUD {
@@ -373,14 +468,178 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         barW,
         barH
     );
+
+    // Bottom-right floating paste-peek card (above Metal layer, clear of scroll pill if visible)
+    if (_pastePeek) {
+        CGFloat bottomMargin = (_scrollPill && !_scrollPill.hidden) ? 50.0 : 16.0;
+        CGFloat topMargin = (_searchVisible && _searchBar && !_searchBar.hidden) ? 52.0 : 16.0;
+        CGFloat maxW = fmax(168.0, b.size.width - 24.0);
+        CGFloat maxH = fmax(104.0, b.size.height - bottomMargin - topMargin);
+        NSSize sz = [_pastePeek preferredSizeForMaxWidth:maxW maxHeight:maxH];
+        CGFloat px = fmax(8.0, b.size.width - sz.width - 16.0);
+        CGFloat py = fmin(fmax(8.0, bottomMargin), fmax(8.0, b.size.height - sz.height - 8.0));
+        _pastePeek.frame = NSMakeRect(px, py, sz.width, sz.height);
+    }
+
+    [self layoutFpsHud];
+}
+
+- (void)showPastePeekWithId:(uint64_t)peekId
+                  imageData:(NSData *)imageData
+                      title:(NSString *)title
+                       meta:(NSString *)meta
+                     isDark:(BOOL)isDark {
+    if (_destroyed || imageData.length == 0) return;
+    [self dismissPastePeekNotify:NO];
+    __weak ModelCatMetalTerminalView *weakSelf = self;
+    __block __weak ModelCatPastePeekView *weakCard = nil;
+    ModelCatPastePeekView *card = [[ModelCatPastePeekView alloc]
+        initWithImageData:imageData
+                    title:title
+                     meta:meta
+                   isDark:isDark
+                 onAction:^(NSString *action) {
+        ModelCatMetalTerminalView *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        ModelCatPastePeekView *resolvedCard = weakCard;
+        if (resolvedCard && strongSelf->_pastePeek == resolvedCard) {
+            strongSelf->_pastePeek = nil;
+        }
+        if (strongSelf->_destroyed || !strongSelf->_callbacks.on_paste_peek_action || action.length == 0) {
+            return;
+        }
+        NSData *utf8 = [action dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8.length > 0) {
+            strongSelf->_callbacks.on_paste_peek_action(
+                strongSelf->_ctx,
+                peekId,
+                (const uint8_t *)utf8.bytes,
+                utf8.length
+            );
+        }
+    }];
+    weakCard = card;
+    _pastePeek = card;
+    [self addSubview:card positioned:NSWindowAbove relativeTo:nil];
+    [self layoutHUD];
+}
+
+- (void)dismissPastePeekNotify:(BOOL)notify {
+    if (!_pastePeek) return;
+    ModelCatPastePeekView *card = _pastePeek;
+    _pastePeek = nil;
+    [card invalidateAndDismissNotify:notify];
+}
+
+- (void)resetFpsStats {
+    _fpsWriteIndex = 0;
+    _fpsCount = 0;
+    _lastRenderMs = 0.0;
+}
+
+- (void)stopFpsHudTimer {
+    if (_fpsHudTimer) {
+        [_fpsHudTimer invalidate];
+        _fpsHudTimer = nil;
+    }
+}
+
+- (void)startFpsHudTimerIfNeeded {
+    if (_destroyed || !_showFpsHud || self.hidden) {
+        [self stopFpsHudTimer];
+        return;
+    }
+    if (_fpsHudTimer) return;
+    __weak typeof(self) weakSelf = self;
+    _fpsHudTimer = [NSTimer timerWithTimeInterval:kFpsRefreshInterval
+                                          repeats:YES
+                                            block:^(NSTimer *timer) {
+        ModelCatMetalTerminalView *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_destroyed || !strongSelf->_showFpsHud || strongSelf.hidden) {
+            [timer invalidate];
+            if (strongSelf && strongSelf->_fpsHudTimer == timer) {
+                strongSelf->_fpsHudTimer = nil;
+            }
+            return;
+        }
+        [strongSelf refreshFpsHudLabel];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_fpsHudTimer forMode:NSRunLoopCommonModes];
+}
+
+- (NSInteger)screenMaxFramesPerSecond {
+    NSScreen *screen = self.window.screen ?: [NSScreen mainScreen];
+    if (!screen) return 0;
+    if (@available(macOS 12.0, *)) {
+        return screen.maximumFramesPerSecond;
+    }
+    return 0;
+}
+
+- (void)refreshFpsHudLabel {
+    if (!_showFpsHud || !_fpsHud || !_fpsHudLabel) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval cutoff = now - kFpsWindowSeconds;
+    NSUInteger fps = 0;
+    for (NSUInteger i = 0; i < _fpsCount; i++) {
+        if (_fpsTimestamps[i] >= cutoff) {
+            fps += 1;
+        }
+    }
+    NSInteger maxHz = [self screenMaxFramesPerSecond];
+    NSString *nextText = nil;
+    if (maxHz > 0) {
+        nextText = fps > 0
+            ? [NSString stringWithFormat:@"原生 %lu/%ld FPS %.1fms", (unsigned long)fps, (long)maxHz, _lastRenderMs]
+            : [NSString stringWithFormat:@"原生 0/%ld FPS", (long)maxHz];
+    } else {
+        nextText = fps > 0
+            ? [NSString stringWithFormat:@"原生 %lu FPS %.1fms", (unsigned long)fps, _lastRenderMs]
+            : @"原生 0 FPS";
+    }
+    if (![_fpsHudLabel.stringValue isEqualToString:nextText]) {
+        _fpsHudLabel.stringValue = nextText;
+        [self layoutFpsHud];
+    }
+}
+
+- (void)syncFpsHudVisibility {
+    if (!_fpsHud) return;
+    if (_destroyed || !_showFpsHud || self.hidden) {
+        [self stopFpsHudTimer];
+        [self resetFpsStats];
+        _fpsHud.hidden = YES;
+        return;
+    }
+    _fpsHud.hidden = NO;
+    [self refreshFpsHudLabel];
+    [self layoutFpsHud];
+    [self startFpsHudTimerIfNeeded];
+}
+
+- (void)setShowFpsHud:(BOOL)show {
+    if (_destroyed) return;
+    BOOL next = show ? YES : NO;
+    if (_showFpsHud == next) {
+        [self syncFpsHudVisibility];
+        return;
+    }
+    _showFpsHud = next;
+    [self resetFpsStats];
+    [self syncFpsHudVisibility];
 }
 
 - (void)updateScrollPillFromFrame {
     if (!_hasFrame) {
+        BOOL wasVisible = !_scrollPill.hidden;
         _scrollPill.hidden = YES;
+        if (wasVisible && _pastePeek) {
+            [self layoutHUD];
+        }
         return;
     }
     BOOL show = (_frame.display_offset > 0) && (_frame.alt_screen == 0);
+    BOOL visibilityChanged = (_scrollPill.hidden != !show);
     _scrollPill.hidden = !show;
     if (show) {
         BOOL hasNew = (_frame.has_new_output != 0);
@@ -389,7 +648,11 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
             _scrollPillDot.hidden = !hasNew;
             _scrollPillButton.title = hasNew ? @"↓ 有新输出" : @"↓ 回到底部";
             [self layoutHUD];
+            return;
         }
+    }
+    if (visibilityChanged && _pastePeek) {
+        [self layoutHUD];
     }
 }
 
@@ -508,9 +771,30 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     [self renderCurrentFrame];
 }
 
+- (void)syncLayerBackgroundColor {
+    CALayer *layer = self.layer;
+    if (!layer) return;
+    CGFloat r = (CGFloat)((_bgRGBA >> 24) & 0xFFu) / 255.0;
+    CGFloat g = (CGFloat)((_bgRGBA >> 16) & 0xFFu) / 255.0;
+    CGFloat b = (CGFloat)((_bgRGBA >> 8) & 0xFFu) / 255.0;
+    CGFloat a = (CGFloat)(_bgRGBA & 0xFFu) / 255.0;
+    NSColor *bg = [NSColor colorWithSRGBRed:r green:g blue:b alpha:(a > 0.0 ? a : 1.0)];
+    layer.backgroundColor = bg.CGColor;
+}
+
+- (void)setFrameSuppressingRender:(NSRect)frame {
+    BOOL prev = _suppressLayoutRender;
+    _suppressLayoutRender = YES;
+    self.frame = frame;
+    _suppressLayoutRender = prev;
+}
+
 - (void)setFrame:(NSRect)frame {
     [super setFrame:frame];
     [self layoutHUD];
+    if (_suppressLayoutRender) {
+        return;
+    }
     [self recomputeGridAndNotify:YES];
     [self renderCurrentFrame];
 }
@@ -529,12 +813,15 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 }
 
 - (void)recomputeGridAndNotify:(BOOL)notify {
+    if (self.bounds.size.width <= 10.0 || self.bounds.size.height <= 10.0) {
+        return;
+    }
     uint32_t cols = 80, rows = 24;
     [self getGridCols:&cols rows:&rows];
     if (cols != _lastCols || rows != _lastRows) {
         _lastCols = cols;
         _lastRows = rows;
-        if (notify && !_destroyed && _callbacks.on_resize && self.bounds.size.width > 10.0 && self.bounds.size.height > 10.0) {
+        if (notify && !_destroyed && _callbacks.on_resize) {
             _callbacks.on_resize(_ctx, cols, rows);
         }
     }
@@ -550,6 +837,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 - (void)updateThemeDark:(BOOL)isDark bgRGBA:(uint32_t)bgRGBA {
     _isDark = isDark;
     _bgRGBA = bgRGBA;
+    [self syncLayerBackgroundColor];
     [self updateHUDAppearance];
     if (_hasFrame) {
         _frame.is_dark = isDark ? 1 : 0;
@@ -558,12 +846,12 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     }
 }
 
-- (void)applyFrame:(const ModelCatTerminalFrame *)frame {
-    if (_destroyed || !frame) return;
+- (BOOL)applyFrame:(const ModelCatTerminalFrame *)frame {
+    if (_destroyed || !frame) return NO;
 
     if (frame->cells_len > _cellsCap) {
         ModelCatTerminalCell *grown = (ModelCatTerminalCell *)realloc(_cellsBuf, frame->cells_len * sizeof(ModelCatTerminalCell));
-        if (!grown) return;
+        if (!grown) return NO;
         _cellsBuf = grown;
         _cellsCap = frame->cells_len;
     }
@@ -573,7 +861,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
     if (frame->extra_utf8_len > _extraCap) {
         uint8_t *grown = (uint8_t *)realloc(_extraBuf, frame->extra_utf8_len);
-        if (!grown) return;
+        if (!grown) return NO;
         _extraBuf = grown;
         _extraCap = frame->extra_utf8_len;
     }
@@ -592,21 +880,32 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     }
     [self updateScrollPillFromFrame];
     [self updateSearchCountFromFrame];
-    [self renderCurrentFrame];
+    return [self renderCurrentFrame];
 }
 
-- (void)renderCurrentFrame {
-    if (_destroyed || self.hidden || !_hasFrame || !_renderer) return;
-    if (self.bounds.size.width <= 1.0 || self.bounds.size.height <= 1.0) return;
+- (BOOL)renderCurrentFrame {
+    if (_destroyed || self.hidden || !_hasFrame || !_renderer) return NO;
+    if (self.bounds.size.width <= 1.0 || self.bounds.size.height <= 1.0) return NO;
     CAMetalLayer *metalLayer = (CAMetalLayer *)self.layer;
-    if (!metalLayer) return;
+    if (!metalLayer) return NO;
 
-    [_renderer renderFrame:&_frame
-                   toLayer:metalLayer
-                markedText:_markedText.length > 0 ? _markedText : nil
-          markedSelectedAt:_markedSelectedRange
-               viewportPts:self.bounds.size
-              backingScale:[self effectiveBackingScale]];
+    CFTimeInterval renderStart = _showFpsHud ? CACurrentMediaTime() : 0.0;
+    BOOL presented = [_renderer renderFrame:&_frame
+                                    toLayer:metalLayer
+                                 markedText:_markedText.length > 0 ? _markedText : nil
+                           markedSelectedAt:_markedSelectedRange
+                                viewportPts:self.bounds.size
+                               backingScale:[self effectiveBackingScale]];
+    if (_showFpsHud && presented) {
+        CFTimeInterval renderEnd = CACurrentMediaTime();
+        _fpsTimestamps[_fpsWriteIndex] = renderEnd;
+        _fpsWriteIndex = (_fpsWriteIndex + 1) % kFpsRingCapacity;
+        if (_fpsCount < kFpsRingCapacity) {
+            _fpsCount += 1;
+        }
+        _lastRenderMs = fmax(0.0, (renderEnd - renderStart) * 1000.0);
+    }
+    return presented;
 }
 
 #pragma mark - Coordinate Helpers
@@ -700,8 +999,9 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         }
     }
 
-    // Cmd+Option+Arrows -> pane navigation
+    // Cmd+Option+Arrows -> pane navigation, Cmd+Option+F -> toggle FPS HUD
     if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagOption)) {
+        if (kc == 3 || [chars isEqualToString:@"f"]) { [self emitShortcut:@"toggle_fps_hud"]; return YES; }
         if (kc == 123) { [self emitShortcut:@"pane_dir:left"]; return YES; }
         if (kc == 124) { [self emitShortcut:@"pane_dir:right"]; return YES; }
         if (kc == 126) { [self emitShortcut:@"pane_dir:up"]; return YES; }
@@ -1033,6 +1333,61 @@ static BOOL isImageFileURL(NSURL *url) {
     return [imageExts containsObject:ext];
 }
 
+static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
+    if (trimmed.length == 0) return NO;
+    if ([trimmed rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound) {
+        return NO;
+    }
+    NSString *lower = trimmed.lowercaseString;
+    if (([lower hasPrefix:@"http://"] && trimmed.length > 7)
+        || ([lower hasPrefix:@"https://"] && trimmed.length > 8)) {
+        return YES;
+    }
+    NSString *unquoted = [trimmed stringByTrimmingCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"\"'"]];
+    NSString *unquotedLower = unquoted.lowercaseString;
+    NSString *candidate = unquoted;
+    if ([unquotedLower hasPrefix:@"file://"]) {
+        NSRange qRange = [unquoted rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"?#"]];
+        if (qRange.location != NSNotFound) {
+            candidate = [unquoted substringToIndex:qRange.location];
+        }
+    }
+    NSURL *fakeUrl = [NSURL fileURLWithPath:candidate];
+    return isImageFileURL(fakeUrl);
+}
+
+- (nullable NSData *)pngDataFromImageFileURL:(NSURL *)imgUrl {
+    if (!imgUrl) return nil;
+    if ([imgUrl.pathExtension.lowercaseString isEqualToString:@"png"]) {
+        NSData *raw = [NSData dataWithContentsOfURL:imgUrl];
+        if (raw.length > 0) return raw;
+    }
+    NSImage *img = [[NSImage alloc] initWithContentsOfURL:imgUrl];
+    NSData *tiff = [img TIFFRepresentation];
+    if (tiff.length > 0) {
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+        if (rep) {
+            return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        }
+    }
+    return nil;
+}
+
+- (nullable NSData *)pngDataFromPasteboard:(NSPasteboard *)pb {
+    if (!pb) return nil;
+    NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
+    if (pngData.length > 0) return pngData;
+    NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
+    if (tiffData.length > 0) {
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+        if (rep) {
+            return [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        }
+    }
+    return nil;
+}
+
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
     if (_destroyed || self.hidden) return NSDragOperationNone;
     NSPasteboard *pb = [sender draggingPasteboard];
@@ -1055,18 +1410,7 @@ static BOOL isImageFileURL(NSURL *url) {
     if (urls.count > 0) {
         // Single image drop -> route through image paste/upload pipeline (works on Local & SSH Remote!).
         if (urls.count == 1 && isImageFileURL(urls.firstObject) && _callbacks.on_paste_image) {
-            NSURL *imgUrl = urls.firstObject;
-            NSData *pngData = nil;
-            if ([imgUrl.pathExtension.lowercaseString isEqualToString:@"png"]) {
-                pngData = [NSData dataWithContentsOfURL:imgUrl];
-            } else {
-                NSImage *img = [[NSImage alloc] initWithContentsOfURL:imgUrl];
-                NSData *tiff = [img TIFFRepresentation];
-                if (tiff.length > 0) {
-                    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
-                    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-                }
-            }
+            NSData *pngData = [self pngDataFromImageFileURL:urls.firstObject];
             if (pngData.length > 0) {
                 _callbacks.on_paste_image(_ctx, (const uint8_t *)pngData.bytes, pngData.length);
                 return YES;
@@ -1115,30 +1459,70 @@ static BOOL isImageFileURL(NSURL *url) {
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
     if (!pb) return;
 
-    // Prefer text when a string is on the clipboard unless only an image is present,
-    // EXCEPT when screenshot/copied image is explicitly in pasteboard without text!
+    NSArray<NSURL *> *fileUrls = [pb readObjectsForClasses:@[[NSURL class]]
+                                                   options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
     NSString *text = [pb stringForType:NSPasteboardTypeString];
-    if (text.length > 0 && _callbacks.on_paste_text) {
-        NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
-        if (utf8.length > 0) {
-            _callbacks.on_paste_text(_ctx, (const uint8_t *)utf8.bytes, utf8.length);
+    BOOL hasImageData = ([pb availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]] != nil);
+
+    uint8_t action = MC_PASTE_ACTION_NONE;
+    if (_callbacks.on_classify_paste) {
+        NSData *singleUrlUtf8 = (fileUrls.count == 1 && fileUrls.firstObject.path.length > 0)
+            ? [fileUrls.firstObject.path dataUsingEncoding:NSUTF8StringEncoding]
+            : nil;
+        NSData *textUtf8 = text.length > 0 ? [text dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        action = _callbacks.on_classify_paste(
+            _ctx,
+            (size_t)fileUrls.count,
+            singleUrlUtf8 ? (const uint8_t *)singleUrlUtf8.bytes : NULL,
+            singleUrlUtf8 ? singleUrlUtf8.length : 0,
+            hasImageData ? 1u : 0u,
+            textUtf8 ? (const uint8_t *)textUtf8.bytes : NULL,
+            textUtf8 ? textUtf8.length : 0
+        );
+    } else if (fileUrls.count > 0) {
+        if (fileUrls.count == 1 && isImageFileURL(fileUrls.firstObject)) {
+            action = MC_PASTE_ACTION_IMAGE_FILE;
+        } else if (text.length > 0) {
+            action = MC_PASTE_ACTION_TEXT;
+        }
+    } else if (hasImageData) {
+        NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        if (trimmed.length == 0 || isSingleHttpUrlOrImageFilename(trimmed)) {
+            action = MC_PASTE_ACTION_IMAGE_DATA;
+        } else if (text.length > 0) {
+            action = MC_PASTE_ACTION_TEXT;
+        }
+    } else if (text.length > 0) {
+        action = MC_PASTE_ACTION_TEXT;
+    }
+
+    if (action == MC_PASTE_ACTION_IMAGE_FILE && fileUrls.count == 1 && _callbacks.on_paste_image) {
+        NSData *pngData = [self pngDataFromImageFileURL:fileUrls.firstObject];
+        if (pngData.length > 0) {
+            _callbacks.on_paste_image(_ctx, (const uint8_t *)pngData.bytes, pngData.length);
             return;
+        }
+        // Fall through to text if image file could not be read.
+        if (text.length > 0) {
+            action = MC_PASTE_ACTION_TEXT;
         }
     }
 
-    if (_callbacks.on_paste_image) {
-        NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
-        if (!pngData) {
-            NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
-            if (tiffData.length > 0) {
-                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
-                if (rep) {
-                    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-                }
-            }
-        }
+    if (action == MC_PASTE_ACTION_IMAGE_DATA && _callbacks.on_paste_image) {
+        NSData *pngData = [self pngDataFromPasteboard:pb];
         if (pngData.length > 0) {
             _callbacks.on_paste_image(_ctx, (const uint8_t *)pngData.bytes, pngData.length);
+            return;
+        }
+        if (text.length > 0) {
+            action = MC_PASTE_ACTION_TEXT;
+        }
+    }
+
+    if (action == MC_PASTE_ACTION_TEXT && text.length > 0 && _callbacks.on_paste_text) {
+        NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8.length > 0) {
+            _callbacks.on_paste_text(_ctx, (const uint8_t *)utf8.bytes, utf8.length);
         }
     }
 }
@@ -1485,27 +1869,40 @@ void modelcat_metal_view_set_frame(
     double y,
     double w,
     double h,
-    bool visible
+    bool visible,
+    bool live_resizing
 ) {
     if (![NSThread isMainThread] || !view_ptr) {
         return;
     }
     @autoreleasepool {
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        BOOL shouldHide = !visible || w <= 1.0 || h <= 1.0;
+        if (shouldHide) {
+            if (!view.hidden) {
+                [view restoreWebViewFocusIfNeeded];
+                view.hidden = YES;
+            }
+            [view syncFpsHudVisibility];
+            // Keep view.frame intact while hidden so warm pooled tabs do not reset grid dims
+            // or trigger a spurious resize/redraw when switching back to the same pane size.
+            return;
+        }
+        [view syncLayerBackgroundColor];
         NSRect nextFrame = NSMakeRect(x, y, fmax(0.0, w), fmax(0.0, h));
         if (!NSEqualRects(view.frame, nextFrame)) {
-            view.frame = nextFrame;
+            [view setFrameSuppressingRender:nextFrame];
         }
-        BOOL shouldHide = !visible || w <= 1.0 || h <= 1.0;
-        if (view.hidden != shouldHide) {
-            if (shouldHide) {
-                [view restoreWebViewFocusIfNeeded];
-            }
-            view.hidden = shouldHide;
-            if (!shouldHide) {
-                [view recomputeGridAndNotify:YES];
-                [view renderCurrentFrame];
-            }
+        if (view.hidden) {
+            view.hidden = NO;
+            [view syncFpsHudVisibility];
+        }
+        if (!live_resizing) {
+            // Recompute grid cols/rows ONCE and notify Rust `on_resize` if changed.
+            // Do not call `renderCurrentFrame` here: `host_native_terminal_sync_layout`
+            // (or `on_resize`) performs the single final present on the main thread,
+            // eliminating back-to-back `nextDrawable` storms.
+            [view recomputeGridAndNotify:YES];
         }
     }
 }
@@ -1542,11 +1939,11 @@ void modelcat_metal_view_unfocus(void *view_ptr) {
     }
 }
 
-void modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFrame *frame) {
-    if (![NSThread isMainThread] || !view_ptr || !frame) return;
+bool modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFrame *frame) {
+    if (![NSThread isMainThread] || !view_ptr || !frame) return false;
     @autoreleasepool {
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
-        [view applyFrame:frame];
+        return [view applyFrame:frame] ? true : false;
     }
 }
 
@@ -1555,6 +1952,14 @@ void modelcat_metal_view_set_search_open(void *view_ptr, bool open) {
     @autoreleasepool {
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
         [view setSearchBarOpen:(open ? YES : NO)];
+    }
+}
+
+void modelcat_metal_view_set_show_fps(void *view_ptr, bool show) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view setShowFpsHud:(show ? YES : NO)];
     }
 }
 
@@ -1575,6 +1980,43 @@ void modelcat_metal_view_trigger_paste(void *view_ptr) {
     @autoreleasepool {
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
         [view performSmartPaste];
+    }
+}
+
+void modelcat_metal_view_show_paste_peek(
+    void *view_ptr,
+    uint64_t peek_id,
+    const uint8_t *image_bytes,
+    size_t image_len,
+    const uint8_t *title_utf8,
+    size_t title_len,
+    const uint8_t *meta_utf8,
+    size_t meta_len,
+    bool is_dark
+) {
+    if (![NSThread isMainThread] || !view_ptr || !image_bytes || image_len == 0) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        NSData *imgData = [NSData dataWithBytes:image_bytes length:image_len];
+        NSString *title = (title_utf8 && title_len > 0)
+            ? [[NSString alloc] initWithBytes:title_utf8 length:title_len encoding:NSUTF8StringEncoding]
+            : @"";
+        NSString *meta = (meta_utf8 && meta_len > 0)
+            ? [[NSString alloc] initWithBytes:meta_utf8 length:meta_len encoding:NSUTF8StringEncoding]
+            : @"";
+        [view showPastePeekWithId:peek_id
+                        imageData:imgData
+                            title:title ?: @""
+                             meta:meta ?: @""
+                           isDark:(is_dark ? YES : NO)];
+    }
+}
+
+void modelcat_metal_view_dismiss_paste_peek(void *view_ptr) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view dismissPastePeekNotify:NO];
     }
 }
 

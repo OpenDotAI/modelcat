@@ -1126,3 +1126,175 @@ fn vt_screen_snapshot_eliminates_1mib_differential_ink_smear_and_roundtrips_sgr_
     mgr.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn subscribe_and_resync_mid_osc52_and_active_sync_never_leak_base64() {
+    use crate::native_terminal::grid::TerminalGrid;
+    use crate::native_terminal::palette::ThemeKind;
+
+    fn render_grid_text(grid: &TerminalGrid) -> String {
+        let frame = grid.build_render_frame();
+        let mut out = String::new();
+        for r in 0..frame.rows as usize {
+            let mut row = String::new();
+            for c in 0..frame.cols as usize {
+                let cell = frame.cells[r * frame.cols as usize + c];
+                if let Some(ch) = char::from_u32(cell.codepoint) {
+                    row.push(ch);
+                }
+            }
+            let trimmed = row.trim_end();
+            if !trimmed.is_empty() {
+                out.push_str(trimmed);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    let dir = temp_dir("osc52-mid-resync");
+    let mgr = EmbeddedTerminalManager::new();
+    let mut spec = base_spec(&dir, TerminalToolKind::Agy);
+    spec.cols = 80;
+    spec.rows = 24;
+    let created = mgr
+        .create_session_with_command(
+            spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let session = mgr.get_session(&created.id).unwrap();
+
+    // 1) Initial prompt rendered in row 3, col 9 ("prompt> ")
+    session.record_output(b"\x1b[2J\x1b[1;1HHeader line\x1b[3;1Hprompt> ".to_vec());
+
+    // Build a 24 KiB OSC 52 clipboard Base64 payload split into exact 4096-byte chunks
+    // (mirroring `run_pty_reader_loop`'s 4096-byte PTY read buffer).
+    let b64_marker = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5";
+    let mut osc52_stream = Vec::with_capacity(26 * 1024);
+    osc52_stream.extend_from_slice(b"\x1b]52;c;");
+    while osc52_stream.len() < 24 * 1024 {
+        osc52_stream.extend_from_slice(b64_marker.as_bytes());
+    }
+    osc52_stream.push(0x07);
+    osc52_stream.extend_from_slice(b"CLEAN_AFTER_OSC52");
+
+    let chunks: Vec<Vec<u8>> = osc52_stream.chunks(4096).map(|c| c.to_vec()).collect();
+    assert!(chunks.len() >= 6, "expected >= 6 4096-byte chunks");
+
+    // Feed first 2 chunks (in the middle of OSC 52 Base64!)
+    session.record_output(chunks[0].clone());
+    session.record_output(chunks[1].clone());
+
+    // Client A connects (`subscribe()`) mid-OSC-52!
+    let mut sub_a = session.subscribe();
+    assert!(!sub_a.aligner.is_aligned(), "sub_a must start unaligned mid-OSC-52");
+    assert!(
+        !String::from_utf8_lossy(&sub_a.scrollback).contains("QUJDREVGR0hJ"),
+        "snapshot must never include OSC 52 Base64"
+    );
+
+    // Feed chunk 2, then Client B performs a lagged resync (`resync_scrollback_with_size()`) mid-OSC-52!
+    session.record_output(chunks[2].clone());
+    let mut resync_b = session.resync_scrollback_with_size();
+    assert!(
+        !resync_b.aligner.is_aligned(),
+        "resync_b must start unaligned mid-OSC-52"
+    );
+
+    // Feed the remaining chunks (including `\x07CLEAN_AFTER_OSC52`)
+    for ch in &chunks[3..] {
+        session.record_output(ch.clone());
+    }
+
+    // Replay into two independent Native Metal `TerminalGrid` instances
+    let mut grid_a = TerminalGrid::new(80, 24, ThemeKind::Dark);
+    let ev_a0 = grid_a.feed(&sub_a.scrollback);
+    assert!(ev_a0.clipboard_writes.is_empty());
+    while let Ok(TerminalEvent::Output(bytes)) = sub_a.receiver.try_recv() {
+        if let Some(filtered) = sub_a.filter_output(bytes) {
+            let ev = grid_a.feed(&filtered);
+            assert!(
+                ev.clipboard_writes.is_empty(),
+                "orphaned partial OSC 52 must NEVER emit a clipboard write"
+            );
+        }
+    }
+    assert!(sub_a.aligner.is_aligned());
+
+    let mut grid_b = TerminalGrid::new(80, 24, ThemeKind::Dark);
+    let ev_b0 = grid_b.feed(&resync_b.scrollback);
+    assert!(ev_b0.clipboard_writes.is_empty());
+    while let Ok(TerminalEvent::Output(bytes)) = resync_b.receiver.try_recv() {
+        if let Some(filtered) = resync_b.aligner.filter(bytes) {
+            let ev = grid_b.feed(&filtered);
+            assert!(
+                ev.clipboard_writes.is_empty(),
+                "orphaned partial OSC 52 after resync must NEVER emit a clipboard write"
+            );
+        }
+    }
+    assert!(resync_b.aligner.is_aligned());
+
+    for (label, grid) in [("subscribe", &grid_a), ("resync", &grid_b)] {
+        let screen = render_grid_text(grid);
+        assert!(
+            !screen.contains("QUJDREVGR0hJ") && !screen.contains("52;c;"),
+            "{label}: leaked OSC 52 Base64 onto screen:\n{screen}"
+        );
+        assert!(
+            screen.contains("Header line") && screen.contains("prompt> CLEAN_AFTER_OSC52"),
+            "{label}: expected clean post-OSC52 text at cursor, got:\n{screen}"
+        );
+        let frame = grid.build_render_frame();
+        assert_eq!(frame.cursor_row, 2, "{label}: cursor row mismatch");
+        assert_eq!(
+            frame.cursor_col,
+            ("prompt> CLEAN_AFTER_OSC52").len() as u32,
+            "{label}: cursor col mismatch"
+        );
+    }
+
+    // 2) Active `?2026h` synchronized update containing a cursor move + text + split OSC 52:
+    //    `subscribe()` must flush the active sync frame into the snapshot so the cursor move
+    //    & text before the cut point are preserved, while the aligner absorbs the OSC 52 tail!
+    session.record_output(
+        b"\x1b[?2026h\x1b[5;1H\x1b[2KSYNC_PREFIX: \x1b]52;c;U0VDUkVUX0JBU0U2NA==".to_vec(),
+    );
+    let mut sub_sync = session.subscribe();
+    assert!(!sub_sync.aligner.is_aligned());
+    session.record_output(b"TU9SRV9CQVNFNjQ=\x07SYNC_SUFFIX\x1b[?2026l".to_vec());
+
+    let mut grid_sync = TerminalGrid::new(80, 24, ThemeKind::Dark);
+    let _ = grid_sync.feed(&sub_sync.scrollback);
+    while let Ok(TerminalEvent::Output(bytes)) = sub_sync.receiver.try_recv() {
+        if let Some(filtered) = sub_sync.filter_output(bytes) {
+            let ev = grid_sync.feed(&filtered);
+            assert!(ev.clipboard_writes.is_empty());
+        }
+    }
+    assert!(sub_sync.aligner.is_aligned());
+    let sync_screen = render_grid_text(&grid_sync);
+    assert!(
+        !sync_screen.contains("U0VDUkVU") && !sync_screen.contains("TU9SRV9C"),
+        "active sync + split OSC 52 must never leak Base64:\n{sync_screen}"
+    );
+    assert!(
+        sync_screen.contains("SYNC_PREFIX: SYNC_SUFFIX"),
+        "active sync frame cursor+prefix must join cleanly with post-OSC52 suffix:\n{sync_screen}"
+    );
+    let sync_frame = grid_sync.build_render_frame();
+    assert_eq!(sync_frame.cursor_row, 4);
+    assert_eq!(sync_frame.cursor_col, ("SYNC_PREFIX: SYNC_SUFFIX").len() as u32);
+
+    drop(sub_a);
+    drop(sub_sync);
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}

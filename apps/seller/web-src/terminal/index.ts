@@ -20,6 +20,7 @@ import {
     type ShortcutActionId,
 } from '../shortcuts';
 import { createTerminalPreviewController } from './preview/index';
+import { cancelActiveSplitterDrag } from './splitters';
 import {
     dumpImeTrace,
     registerImeTraceFlushHandler,
@@ -46,6 +47,7 @@ import {
     writeTerminalDefaultProxyPref,
     xtermTheme,
 } from './utils';
+import { isToggleFpsHudShortcut, registerFpsHud } from './fps-hud';
 import { registerGeometry } from './geometry';
 import { registerNativeBridge } from './native-bridge';
 import { registerProxyPopover } from './proxy-popover';
@@ -185,6 +187,7 @@ export function initTerminal(): void {
         rendererMenuSepEl: null,
         rendererMenuHeadingEl: null,
         rendererOptionButtons: new Map(),
+        fpsHudMenuBtn: null,
         previewController: null,
         quickLaunchOpen: false,
         quickLaunchTargetSlotIndex: null,
@@ -201,6 +204,7 @@ export function initTerminal(): void {
         hasSeededInitialAgentStates: false,
         settleBlockedSyncTimer: 0,
         settleDoneSyncTimer: 0,
+        lastSettleScheduleAt: 0,
         attentionToastTimer: 0,
         attentionToastSessionId: null,
         jumpPaletteOpen: false,
@@ -734,6 +738,7 @@ export function initTerminal(): void {
 
     // --- Register all domain controllers ---
     registerNativeBridge(ctx);
+    registerFpsHud(ctx);
     registerGeometry(ctx);
     registerProxyPopover(ctx);
     registerWsController(ctx);
@@ -772,6 +777,14 @@ export function initTerminal(): void {
             ev.stopPropagation();
             if (!ev.repeat) {
                 void flushImeTrace('shortcut', true);
+            }
+            return;
+        }
+        if (state.isPageVisible && !ev.defaultPrevented && isToggleFpsHudShortcut(ev, state.isMac)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+                actions.toggleTerminalFpsHud?.({ notifyHost: true });
             }
             return;
         }
@@ -1141,6 +1154,32 @@ export function initTerminal(): void {
                 actions.applyPostGeometryPinAndFit(forceResize, pinBottom);
                 actions.scheduleNativeLayoutSync({ immediate: true });
             },
+            isNativeRendererActive: () => actions.isNativeRendererActive(),
+            showNativePastePeek: payload => {
+                if (!actions.isNativeRendererActive()) return false;
+                const slotIdx = payload.sessionId ? state.slotSessionIds.indexOf(payload.sessionId) : -1;
+                return actions.sendNativeTerminalAction({
+                    slotId: slotIdx >= 0 ? `slot-${slotIdx}` : (actions.getFocusedNativeSlotId() ?? undefined),
+                    sessionId: payload.sessionId ?? undefined,
+                    action: 'show_paste_peek',
+                    pastePeek: {
+                        peekId: payload.peekId,
+                        imageBase64: payload.imageBase64,
+                        title: payload.title,
+                        meta: payload.meta,
+                        isDark: payload.isDark,
+                    },
+                });
+            },
+            dismissNativePastePeek: sessionId => {
+                if (!actions.isNativeRendererActive()) return;
+                const slotIdx = sessionId ? state.slotSessionIds.indexOf(sessionId) : -1;
+                actions.sendNativeTerminalAction({
+                    slotId: slotIdx >= 0 ? `slot-${slotIdx}` : (actions.getFocusedNativeSlotId() ?? undefined),
+                    sessionId: sessionId ?? undefined,
+                    action: 'dismiss_paste_peek',
+                });
+            },
         });
     }
 
@@ -1218,11 +1257,18 @@ export function initTerminal(): void {
         isNativeRendererActive(): boolean {
             return actions.isNativeRendererActive();
         },
-        setNativeTerminalCapability(supported: boolean, rendererPref?: 'native' | 'web'): void {
-            actions.setNativeTerminalCapability(supported, rendererPref);
+        setNativeTerminalCapability(
+            supported: boolean,
+            rendererPref?: 'native' | 'web',
+            showFpsHud?: boolean
+        ): void {
+            actions.setNativeTerminalCapability(supported, rendererPref, showFpsHud);
         },
         setNativeRendererPreference(pref: 'native' | 'web', opts?: { notifyHost?: boolean }): void {
             actions.setNativeRendererPreference(pref, opts);
+        },
+        setTerminalFpsHudEnabled(enabled: boolean): void {
+            actions.setTerminalFpsHudEnabled(enabled);
         },
         handleNativeTerminalEvent(event: unknown): void {
             actions.handleNativeTerminalEvent(event);
@@ -1239,6 +1285,7 @@ export function initTerminal(): void {
             actions.dismissAttentionToastIfDisplayed();
             actions.syncTabStreams();
             actions.scheduleNativeLayoutSync({ immediate: true, force: true });
+            actions.syncWebFpsHud?.();
             const currentTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
             if (currentTab && !currentTab.disconnected && dom.statusBannerEl?.dataset.tone === 'error') {
                 setBanner('');
@@ -1256,13 +1303,15 @@ export function initTerminal(): void {
         },
         onHide(): void {
             finishStuckTerminalSelection();
+            cancelActiveSplitterDrag();
             state.isPageVisible = false;
+            state.previewController?.onWorkspaceHide();
             actions.scheduleNativeLayoutSync({ immediate: true });
+            actions.syncWebFpsHud?.();
             actions.closeQuickLaunch(false);
             actions.closeJumpPalette(false);
             actions.closeProxyPopover(false);
             actions.closeLayoutMenu(false);
-            state.previewController?.onWorkspaceHide();
             const activeTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
             const activeEl = document.activeElement;
             if (activeEl instanceof HTMLElement && root.contains(activeEl)) {

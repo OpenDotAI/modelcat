@@ -7,7 +7,10 @@ use super::input::{
     encode_key_event, encode_mouse_event, encode_paste, MouseButton, MouseEventKind, KEY_ENTER,
     KEY_ESCAPE, KEY_NONE, KEY_UP, MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
-use super::links::{find_file_path_at_offset, find_url_at_offset, LinkTarget};
+use super::links::{
+    classify_osc8_uri, extract_file_paths_in_line, find_file_path_at_offset, find_url_at_offset,
+    strip_line_col_suffix, LinkTarget,
+};
 use super::palette::{pack_rgba, ThemeKind};
 use super::selection::SelectionKind;
 use super::ws_client::build_terminal_ws_url;
@@ -433,4 +436,225 @@ fn server_vt_snapshot_to_client_metal_grid_round_trip_smoke() {
     // Search round-trip on replayed content
     assert!(client_grid.set_search_query("原生终端"));
     assert_eq!(client_grid.search_match_count(), 1);
+}
+
+#[test]
+fn grid_flushes_expired_synchronized_update_buffer() {
+    let mut grid = TerminalGrid::new(40, 4, ThemeKind::Dark);
+
+    // Begin ?2026h synchronized update without closing ?2026l.
+    let ev1 = grid.feed(b"\x1b[?2026hSYNC_FLUSH_OK");
+    assert!(ev1.had_output);
+    // While within the 150ms sync window, text is still buffered inside vte's sync buffer.
+    let buffered_frame = grid.build_render_frame();
+    assert_eq!(
+        buffered_frame.cells[0].codepoint, ' ' as u32,
+        "unclosed ?2026h frame should be buffered before 150ms timeout"
+    );
+
+    // Wait past vte's 150ms SYNC_UPDATE_TIMEOUT, then feed an empty slice (or next chunk).
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    let ev2 = grid.feed(b"");
+    assert!(
+        ev2.had_output,
+        "flushing an expired ?2026h sync buffer must report had_output=true"
+    );
+
+    let flushed_frame = grid.build_render_frame();
+    let row0: String = (0..13)
+        .filter_map(|c| char::from_u32(flushed_frame.cells[c].codepoint))
+        .collect();
+    assert_eq!(row0, "SYNC_FLUSH_OK");
+}
+
+#[test]
+fn classify_osc8_uri_strips_fragments_queries_and_line_suffixes() {
+    assert_eq!(
+        classify_osc8_uri(
+            "file:///Users/bytedance/proj/classification/dal/internal/modelhttp/limit.go#L35-L56"
+        ),
+        Some(LinkTarget::File(
+            "/Users/bytedance/proj/classification/dal/internal/modelhttp/limit.go".into()
+        ))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go#L35"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go?foo=bar"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go?foo=bar#L35-L56"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go:35-56"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go:35:10"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file:///Users/bytedance/proj/limit.go:35:10-56:20"),
+        Some(LinkTarget::File("/Users/bytedance/proj/limit.go".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("file://localhost/tmp/a%20b.rs#L10-L20"),
+        Some(LinkTarget::File("/tmp/a b.rs".into()))
+    );
+    assert_eq!(
+        classify_osc8_uri("FILE://LOCALHOST/tmp//sub/../a%20b.rs?x=1#L10"),
+        Some(LinkTarget::File("/tmp/a b.rs".into()))
+    );
+    // Percent-encoded literal `#` in filename stays intact while trailing `#L5` fragment is stripped.
+    assert_eq!(
+        classify_osc8_uri("file:///tmp/note%231.md#L5"),
+        Some(LinkTarget::File("/tmp/note#1.md".into()))
+    );
+    // Reject null bytes, remote hosts, and bare root.
+    assert_eq!(classify_osc8_uri("file:///tmp/evil%00.rs"), None);
+    assert_eq!(classify_osc8_uri("file://evil.example.com/etc/passwd"), None);
+    assert_eq!(classify_osc8_uri("file:///"), None);
+    // HTTP(S) URLs remain LinkTarget::Url.
+    assert_eq!(
+        classify_osc8_uri("https://modelcat.dev/docs#install"),
+        Some(LinkTarget::Url("https://modelcat.dev/docs#install".into()))
+    );
+}
+
+#[test]
+fn strip_line_col_suffix_handles_colon_and_hash_ranges() {
+    let cases = [
+        ("src/limit.go:35", "src/limit.go"),
+        ("src/limit.go:35:10", "src/limit.go"),
+        ("src/limit.go:35-56", "src/limit.go"),
+        ("src/limit.go:35:10-56:20", "src/limit.go"),
+        ("src/limit.go:35:10-56", "src/limit.go"),
+        ("src/limit.go:35-56:20", "src/limit.go"),
+        ("src/limit.go#L35", "src/limit.go"),
+        ("src/limit.go#L35-L56", "src/limit.go"),
+        ("src/limit.go#L35C1", "src/limit.go"),
+        ("src/limit.go#L35C1-L56C20", "src/limit.go"),
+        ("src/limit.go#35", "src/limit.go"),
+        ("src/limit.go#35-56", "src/limit.go"),
+        ("README.md#overview", "README.md#overview"),
+        ("src/limit.go", "src/limit.go"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            strip_line_col_suffix(input),
+            expected,
+            "strip_line_col_suffix({input:?})"
+        );
+    }
+}
+
+#[test]
+fn find_file_path_at_offset_supports_ranges_anchors_and_cjk_punctuation() {
+    let line = "已有的：classification/dal/internal/modelhttp/limit.go:35-56、classification/dal/model_limiter/window.lua#L10-L20）";
+    let offset_colon = line.find("limit.go").unwrap();
+    let hit1 = find_file_path_at_offset(line, offset_colon).expect("colon range path");
+    assert_eq!(hit1.2, "classification/dal/internal/modelhttp/limit.go:35-56");
+
+    let offset_hash = line.find("window.lua").unwrap();
+    let hit2 = find_file_path_at_offset(line, offset_hash).expect("hash range path");
+    assert_eq!(hit2.2, "classification/dal/model_limiter/window.lua#L10-L20");
+}
+
+#[test]
+fn extract_file_paths_in_line_matches_real_world_cjk_lines_without_false_positives() {
+    let line1 = "已有的模型实例配额限流：classification/dal/model_limiter/limiter.go、classification/dal/model_limiter/window.lua、classification/dal/tcc/model_rate_limit.go 及调用点 classification/dal/internal/modelhttp/limit.go:35-56 — 在发往下游模型 HTTP";
+    let line2 = "trustlayer/internal/domain/tpm/limiter.go 与 trustlayer/internal/domain/tpm/redis_lua.go（对应设计文档 trustlayer/docs/plans/2026-09-21-moderatev2-tpm-limit/spec.md）";
+
+    let mut all = extract_file_paths_in_line(line1);
+    all.extend(extract_file_paths_in_line(line2));
+
+    assert_eq!(
+        all,
+        vec![
+            "classification/dal/model_limiter/limiter.go",
+            "classification/dal/model_limiter/window.lua",
+            "classification/dal/tcc/model_rate_limit.go",
+            "classification/dal/internal/modelhttp/limit.go",
+            "trustlayer/internal/domain/tpm/limiter.go",
+            "trustlayer/internal/domain/tpm/redis_lua.go",
+            "trustlayer/docs/plans/2026-09-21-moderatev2-tpm-limit/spec.md",
+        ]
+    );
+
+    // Quoted spaces, /Volumes/<Name>/..., ~/..., ./..., ../..., inline file:// URI
+    let mixed = concat!(
+        "检查 \"/Volumes/Lexar SSD/My Notes/test.md\"、",
+        "/Volumes/Lexar SSD/Dev/modelcat/repo/apps/seller/src/desktop.rs:42:5、",
+        "~/Projects/app/main.rs#L9-L15、",
+        "./scripts/deploy.sh、../config/settings.yaml、",
+        "file:///Users/bytedance/proj/a%20b.go#L35-L56"
+    );
+    assert_eq!(
+        extract_file_paths_in_line(mixed),
+        vec![
+            "/Volumes/Lexar SSD/My Notes/test.md",
+            "/Volumes/Lexar SSD/Dev/modelcat/repo/apps/seller/src/desktop.rs",
+            "~/Projects/app/main.rs",
+            "./scripts/deploy.sh",
+            "../config/settings.yaml",
+            "/Users/bytedance/proj/a b.go",
+        ]
+    );
+
+    // False positive checks: URLs, versions, decimals, emails, dotted identifiers, HTTP/1.1, read/write
+    let noise = "See https://example.com/a/b.go http://127.0.0.1:8080/api/v1/x.json v0.3.1 12.3s 0.5ms user@foo.com foo.bar obj.method HTTP/1.1 read/write 2026/09/21 console.log";
+    assert!(
+        extract_file_paths_in_line(noise).is_empty(),
+        "unexpected false positives: {:?}",
+        extract_file_paths_in_line(noise)
+    );
+}
+
+#[test]
+fn search_recompute_throttles_under_rapid_flood_and_flushes_on_interval_or_step() {
+    use super::grid::SEARCH_RECOMPUTE_MIN_INTERVAL;
+    use std::time::{Duration, Instant};
+
+    let mut grid = TerminalGrid::new(40, 10, ThemeKind::Dark);
+    grid.feed(b"needle initial\r\n");
+    assert!(grid.set_search_query("needle"));
+    assert_eq!(grid.search_match_count(), 1);
+    assert!(!grid.is_search_dirty());
+
+    let t0 = Instant::now();
+    // Rapid burst of 20 chunks within 20ms (< 150ms): must defer search recompute and mark dirty.
+    for i in 0..20u64 {
+        grid.feed_at(b"needle burst\r\n", t0 + Duration::from_millis(i));
+    }
+    assert!(
+        grid.is_search_dirty(),
+        "rapid flood with open search must defer recompute and mark search_dirty"
+    );
+    assert_eq!(
+        grid.search_match_count(),
+        1,
+        "deferred flood chunks inside 150ms window must not rescan on every chunk"
+    );
+    assert!(
+        !grid.flush_search_if_due_at(t0 + Duration::from_millis(50)),
+        "flush_search_if_due_at before interval must remain throttled"
+    );
+
+    // Once the 150ms interval elapses, flush_search_if_due_at recomputes all 21 matches cleanly.
+    assert!(grid.flush_search_if_due_at(t0 + SEARCH_RECOMPUTE_MIN_INTERVAL + Duration::from_millis(1)));
+    assert!(!grid.is_search_dirty());
+    assert_eq!(grid.search_match_count(), 21);
+
+    // Explicit user stepping (`search_next`) must flush immediately even inside the throttle window.
+    let t1 = t0 + SEARCH_RECOMPUTE_MIN_INTERVAL + Duration::from_millis(5);
+    grid.feed_at(b"needle latest\r\n", t1);
+    assert!(grid.is_search_dirty());
+    assert_eq!(grid.search_match_count(), 21);
+    assert!(grid.search_next());
+    assert!(!grid.is_search_dirty());
+    assert_eq!(grid.search_match_count(), 22);
 }

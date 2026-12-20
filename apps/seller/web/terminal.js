@@ -724,13 +724,36 @@
       err && typeof err === "object" && "name" in err && err.name === "AbortError"
     );
   }
-  function stripTrailingPunctuationAndLocation(token) {
-    let clean = token.replace(/[.,;!?)\]}'"`>]+$/g, "");
-    const locMatch = clean.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
-    if (locMatch && locMatch[1]) {
-      clean = locMatch[1];
+  function stripColonLocationSuffix(rawPath) {
+    const trimmed = String(rawPath || "").trim();
+    if (!trimmed) return "";
+    const lastSlash = trimmed.lastIndexOf("/");
+    const dirPart = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : "";
+    let base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+    base = base.replace(/^(.+?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/, "$1");
+    return dirPart + base;
+  }
+  function stripFileLocationSuffix(rawPath) {
+    const trimmed = String(rawPath || "").trim();
+    if (!trimmed) return "";
+    const lastSlash = trimmed.lastIndexOf("/");
+    const dirPart = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : "";
+    let base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+    base = base.replace(/^(.+?)#(?:[Ll]\d+(?:[Cc:]\d+)?(?:-[Ll]?\d+(?:[Cc:]\d+)?)?|\d+(?:-\d+)?)$/, "$1");
+    return stripColonLocationSuffix(dirPart + base);
+  }
+  function sanitizePreviewFilePath(rawPath) {
+    const trimmed = String(rawPath || "").trim();
+    if (!trimmed) return "";
+    if (/^file:\/\//i.test(trimmed)) {
+      const decoded = decodeLocalFileUri(trimmed);
+      if (decoded) return decoded;
     }
-    return clean;
+    return stripFileLocationSuffix(trimmed);
+  }
+  function stripTrailingPunctuationAndLocation(token) {
+    const clean = token.replace(/[.,;:!?)\]}'"`>\u3001\u3002\uff0c\uff1b\uff09\u3011\u300b]+$/g, "");
+    return stripFileLocationSuffix(clean);
   }
   function isPreviewablePathCandidate(rawToken, textBefore) {
     if (!rawToken || rawToken.includes("://")) return null;
@@ -778,10 +801,7 @@
     if (!decoded || decoded.includes("\0") || !decoded.startsWith("/")) {
       return null;
     }
-    const locMatch = decoded.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
-    if (locMatch && locMatch[1]) {
-      decoded = locMatch[1];
-    }
+    decoded = stripColonLocationSuffix(decoded);
     const normalized = normalizePosixPath(decoded);
     if (!normalized || normalized === "/") return null;
     return normalized;
@@ -1121,9 +1141,15 @@
   function hasImageExtension(nameOrPath) {
     const trimmed = nameOrPath.trim().replace(/^['"]|['"]$/g, "");
     if (!trimmed || trimmed.includes("\n") || trimmed.includes("\r")) return false;
-    const withoutQuery = trimmed.split(/[?#]/, 1)[0] || "";
-    const ext = extensionOf(withoutQuery);
+    const isUrl = /^(?:https?|file):\/\//i.test(trimmed);
+    const candidate = isUrl ? trimmed.split(/[?#]/, 1)[0] || "" : trimmed;
+    const ext = extensionOf(candidate);
     return Boolean(ext && IMAGE_EXTENSIONS.has(ext));
+  }
+  function isSingleHttpUrl(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed || /\s/.test(trimmed)) return false;
+    return /^https?:\/\/[^\s]+$/i.test(trimmed);
   }
   function isNonImageFileEntry(file) {
     const type = (file.type || "").trim().toLowerCase();
@@ -1189,7 +1215,7 @@
     if (!imageFile) return null;
     const plainText = (clipboardData.getData("text/plain") || "").trim();
     if (plainText) {
-      if (!hasImageExtension(plainText)) {
+      if (!hasImageExtension(plainText) && !isSingleHttpUrl(plainText)) {
         return null;
       }
       if (imageFile.name && !hasImageExtension(imageFile.name)) {
@@ -2770,13 +2796,15 @@
     async function loadFilePreview(rawPath, baseCwd, opts) {
       const api = host.getApi();
       if (!api || host.isRemoteMode()) return;
+      const cleanPath = sanitizePreviewFilePath(rawPath);
+      if (!cleanPath) return;
       const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
-      const isClip = isClipboardImagePath(rawPath);
+      const isClip = isClipboardImagePath(cleanPath);
       detailReturnTab = isClip ? "artifacts" : opts?.returnTab ?? "artifacts";
       currentDetailSessionId = sessionId;
       if (opts?.recordArtifact !== false && sessionId && detailReturnTab === "artifacts") {
         deps.upsertSessionArtifact(sessionId, {
-          path: rawPath,
+          path: cleanPath,
           baseCwd: baseCwd ?? host.getFocusedSessionCwd(),
           source: isClip ? "pasted" : "output"
         });
@@ -2795,7 +2823,7 @@
       clearDownloadStatus();
       const cwd = baseCwd ?? host.getFocusedSessionCwd() ?? deps.getCurrentDir();
       currentFileCwd = cwd || null;
-      setDetailHeader(rawPath, basenameOf(rawPath), false);
+      setDetailHeader(cleanPath, basenameOf(cleanPath), false);
       if (modeActionsEl) modeActionsEl.replaceChildren();
       if (subbarEl) subbarEl.hidden = true;
       if (contentEl) {
@@ -2805,7 +2833,7 @@
         contentEl.replaceChildren(loading);
       }
       const qs = new URLSearchParams();
-      qs.set("path", rawPath);
+      qs.set("path", cleanPath);
       if (cwd) qs.set("cwd", cwd);
       try {
         const payload = await api(
@@ -2817,7 +2845,7 @@
             if (contentType.startsWith("image/")) {
               const blob = await response.blob();
               const rawHeaderPath = response.headers.get("x-modelcat-file-path") || "";
-              let resolvedPath = rawPath;
+              let resolvedPath = cleanPath;
               if (rawHeaderPath) {
                 try {
                   resolvedPath = decodeURIComponent(rawHeaderPath);
@@ -3046,23 +3074,11 @@
         sessionId
       );
     }
-    async function handleClipboardImageFile(file) {
+    const MAX_CLIPBOARD_UPLOAD_QUEUE = 8;
+    const clipboardUploadQueue = [];
+    async function processClipboardImageUpload(file, targetSessionId, targetSessionCwd) {
       const api = host.getApi();
       if (!api || host.isRemoteMode() || !host.hasSessions()) return;
-      if (uploadingImage) return;
-      if (file.size <= 0) {
-        host.notify("剪贴板图片内容为空", "error");
-        deps.refocusTerminalIfAppropriate();
-        return;
-      }
-      if (file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
-        host.notify("图片超过 15 MiB 限制，无法粘贴保存", "error");
-        deps.refocusTerminalIfAppropriate();
-        return;
-      }
-      uploadingImage = true;
-      const targetSessionId = host.getFocusedSessionId();
-      const targetSessionCwd = host.getFocusedSessionCwd();
       deps.refocusTerminalIfAppropriate();
       try {
         const rawMime = (file.type || "").trim().toLowerCase();
@@ -3080,6 +3096,11 @@
               size: finalSize,
               previewBlob: file
             });
+          }
+          const stillFocusedOnTarget = !targetSessionId || host.getFocusedSessionId() === targetSessionId;
+          if (!stillFocusedOnTarget) {
+            host.notify("截图已保存至原会话产物栏");
+            return;
           }
           host.insertInputToFocused(`${escaped} `);
           host.scrollFocusedToBottom();
@@ -3103,6 +3124,49 @@
         }
       } catch (err) {
         host.notify(`保存截图失败：${errorMessageOf(err)}`, "error");
+      }
+    }
+    async function handleClipboardImageFile(file) {
+      const api = host.getApi();
+      if (!api || host.isRemoteMode() || !host.hasSessions()) return;
+      if (file.size <= 0) {
+        host.notify("剪贴板图片内容为空", "error");
+        deps.refocusTerminalIfAppropriate();
+        return;
+      }
+      if (file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+        host.notify("图片超过 15 MiB 限制，无法粘贴保存", "error");
+        deps.refocusTerminalIfAppropriate();
+        return;
+      }
+      const originSessionId = host.getFocusedSessionId();
+      const originSessionCwd = host.getFocusedSessionCwd();
+      if (uploadingImage) {
+        if (clipboardUploadQueue.length >= MAX_CLIPBOARD_UPLOAD_QUEUE) {
+          host.notify("待上传图片队列已满，请稍后再粘贴", "error");
+          deps.refocusTerminalIfAppropriate();
+          return;
+        }
+        return new Promise((resolve) => {
+          clipboardUploadQueue.push({
+            file,
+            sessionId: originSessionId,
+            sessionCwd: originSessionCwd,
+            resolve
+          });
+        });
+      }
+      uploadingImage = true;
+      try {
+        await processClipboardImageUpload(file, originSessionId, originSessionCwd);
+        while (clipboardUploadQueue.length > 0) {
+          const next = clipboardUploadQueue.shift();
+          try {
+            await processClipboardImageUpload(next.file, next.sessionId, next.sessionCwd);
+          } finally {
+            next.resolve();
+          }
+        }
       } finally {
         uploadingImage = false;
         deps.refocusTerminalIfAppropriate();
@@ -3131,9 +3195,424 @@
     };
   }
 
+  // terminal/types.ts
+  var LAYOUT_PRESETS = [
+    { id: "1x1", label: "单屏", cols: 1, rows: 1, dimText: "1×1" },
+    { id: "1x2", label: "左右双屏", cols: 2, rows: 1, dimText: "1×2" },
+    { id: "2x1", label: "上下双屏", cols: 1, rows: 2, dimText: "2×1" },
+    { id: "2x2", label: "四宫格", cols: 2, rows: 2, dimText: "2×2" },
+    { id: "2x3", label: "六宫格", cols: 3, rows: 2, dimText: "2×3" },
+    { id: "3x3", label: "九宫格", cols: 3, rows: 3, dimText: "3×3" }
+  ];
+  var LAYOUT_PRESET_MAP = {
+    "1x1": LAYOUT_PRESETS[0],
+    "1x2": LAYOUT_PRESETS[1],
+    "2x1": LAYOUT_PRESETS[2],
+    "2x2": LAYOUT_PRESETS[3],
+    "2x3": LAYOUT_PRESETS[4],
+    "3x3": LAYOUT_PRESETS[5]
+  };
+  var SLOT_ICONS = {
+    collapse: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 4v16M15 9l-3 3 3 3"/></svg>',
+    chevronRight: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6"/></svg>',
+    chevronLeft: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m15 6-6 6 6 6"/></svg>',
+    chevronDown: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg>',
+    chevronUp: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 15 6-6 6 6"/></svg>',
+    expand: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6m0-6-7 7M4 14v6h6m-6 0 7-7"/></svg>',
+    restore: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 10h-6V4m0 6 7-7M4 14h6v6m0-6-7 7"/></svg>',
+    restart: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 9a8 8 0 1 1 1 8M5 4v5h5"/><path d="m11 9 5 3-5 3V9Z"/></svg>',
+    clear: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M7 12h10M10 17h4"/></svg>',
+    close: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+    plus: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>',
+    play: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7L8 5Z"/></svg>',
+    check: '<svg class="term-layout-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12 4 4L19 6"/></svg>'
+  };
+  var STORAGE_TERMINAL_DEFAULT_PROXY_KEY = "modelcat.terminal.defaultProxy";
+  var LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = "modelcat.launcher.useFixedEgress";
+  var LEGACY_STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
+  var STORAGE_LAYOUT_KEY = "modelcat.terminal.layout.v1";
+  var TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
+  var TERM_LINE_HEIGHT = 1.28;
+  var TERM_PANE_PAD_X = 32;
+  var TERM_PANE_PAD_Y = 20;
+  var TERM_MULTIPANE_PAD_X = 20;
+  var TERM_MULTIPANE_PAD_Y = 12;
+  var TERM_SLOT_HEAD_HEIGHT = 26;
+  var TERM_CHROME_HEIGHT = 64;
+  var MIN_PANE_WIDTH_PX = 140;
+  var MIN_PANE_HEIGHT_PX = 100;
+  var MIN_COL_WEIGHT = 0.14;
+  var MIN_ROW_WEIGHT = 0.15;
+  var TERM_SLOT_DRAG_MIME = "application/x-modelcat-term-slot";
+  var TERM_WORKSPACE_TAB_DRAG_MIME = "application/x-modelcat-term-workspace-tab";
+  var CLOSE_SHORTCUT_DEDUP_MS = 150;
+  var PIN_BOTTOM_WINDOW_MS = 1200;
+  var WS_CONNECT_TIMEOUT_MS = 6e3;
+
+  // terminal/utils.ts
+  function isLayoutPresetId(value) {
+    return typeof value === "string" && Object.prototype.hasOwnProperty.call(LAYOUT_PRESET_MAP, value);
+  }
+  function smallestPresetForSessionCount(occupiedCount, current) {
+    if (occupiedCount <= 1) return "1x1";
+    if (occupiedCount <= 2) return current === "2x1" ? "2x1" : "1x2";
+    if (occupiedCount <= 4) return "2x2";
+    if (occupiedCount <= 6) return "2x3";
+    return "3x3";
+  }
+  function equalWeights(count) {
+    const safeCount = Math.max(1, Math.floor(count));
+    const unit = 1 / safeCount;
+    return Array.from({ length: safeCount }, () => unit);
+  }
+  function normalizeWeights(raw, count, minWeight) {
+    const safeCount = Math.max(1, Math.floor(count));
+    if (safeCount === 1) return [1];
+    if (!Array.isArray(raw) || raw.length !== safeCount) {
+      return equalWeights(safeCount);
+    }
+    const nums = raw.map((v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : NaN);
+    if (nums.some((v) => !Number.isFinite(v))) {
+      return equalWeights(safeCount);
+    }
+    const sum = nums.reduce((acc, v) => acc + v, 0);
+    if (!Number.isFinite(sum) || sum <= 0) {
+      return equalWeights(safeCount);
+    }
+    const normalized = nums.map((v) => v / sum);
+    const maxMin = Math.min(minWeight, 1 / (safeCount + 0.5));
+    const clamped = normalized.map((v) => Math.max(maxMin, v));
+    const clampedSum = clamped.reduce((acc, v) => acc + v, 0);
+    if (!Number.isFinite(clampedSum) || clampedSum <= 0) {
+      return equalWeights(safeCount);
+    }
+    return clamped.map((v) => v / clampedSum);
+  }
+  function clampNumber(value, min, max) {
+    if (max < min) return min;
+    return Math.min(max, Math.max(min, value));
+  }
+  function presetGridSvg(cols, rows) {
+    const x = 2;
+    const y = 2.5;
+    const w = 14;
+    const h = 13;
+    const lines = [];
+    for (let c = 1; c < cols; c++) {
+      const lx = (x + w * c / cols).toFixed(2);
+      lines.push(`<line x1="${lx}" y1="${y}" x2="${lx}" y2="${y + h}"/>`);
+    }
+    for (let r = 1; r < rows; r++) {
+      const ly = (y + h * r / rows).toFixed(2);
+      lines.push(`<line x1="${x}" y1="${ly}" x2="${x + w}" y2="${ly}"/>`);
+    }
+    return `<svg class="term-layout-glyph" viewBox="0 0 18 18" aria-hidden="true" focusable="false"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="2"/>` + lines.join("") + "</svg>";
+  }
+  function asApiError(err) {
+    if (err && typeof err === "object") {
+      return err;
+    }
+    return { message: String(err) };
+  }
+  function errorMessage(err) {
+    const info = asApiError(err);
+    return info.message || String(err);
+  }
+  var colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  function getColorSchemeMediaQuery() {
+    return colorSchemeQuery;
+  }
+  function isDarkThemeActive() {
+    const explicit = document.documentElement.dataset.theme;
+    if (explicit === "dark") return true;
+    if (explicit === "light") return false;
+    return colorSchemeQuery.matches;
+  }
+  function xtermTheme() {
+    if (isDarkThemeActive()) {
+      return {
+        background: "#141618",
+        foreground: "#e7e9eb",
+        cursor: "#efede8",
+        cursorAccent: "#141618",
+        selectionBackground: "rgba(137, 174, 222, 0.30)",
+        black: "#24272b",
+        red: "#f08b82",
+        green: "#7bca9c",
+        yellow: "#e4bc72",
+        blue: "#89add2",
+        magenta: "#cfa2e6",
+        cyan: "#7ac7d1",
+        white: "#d9d8d4",
+        brightBlack: "#767b82",
+        brightRed: "#f5a8a1",
+        brightGreen: "#99d9b4",
+        brightYellow: "#edd093",
+        brightBlue: "#a8c6e6",
+        brightMagenta: "#dfbcef",
+        brightCyan: "#9ad8e0",
+        brightWhite: "#f5f4f1"
+      };
+    }
+    return {
+      background: "#f8f9fa",
+      foreground: "#23272c",
+      cursor: "#292825",
+      cursorAccent: "#f8f9fa",
+      selectionBackground: "rgba(52, 93, 145, 0.20)",
+      black: "#23272c",
+      red: "#ae3933",
+      green: "#286947",
+      yellow: "#86580e",
+      blue: "#285c99",
+      magenta: "#7a457e",
+      cyan: "#216773",
+      white: "#d6d4ce",
+      brightBlack: "#606772",
+      brightRed: "#c64b44",
+      brightGreen: "#338058",
+      brightYellow: "#9f6b17",
+      brightBlue: "#3970b2",
+      brightMagenta: "#935898",
+      brightCyan: "#2c808e",
+      brightWhite: "#ffffff"
+    };
+  }
+  function toolBadgeText(toolKind) {
+    if (toolKind === "codex") return "Codex";
+    if (toolKind === "claude") return "Claude";
+    if (toolKind === "agy") return "Antigravity";
+    return "Shell";
+  }
+  function pathBasename(dir) {
+    const clean = String(dir || "").replace(/\/+$/, "");
+    if (!clean) return "/";
+    const parts = clean.split("/");
+    return parts[parts.length - 1] || clean;
+  }
+  function shortenHomePath(dir) {
+    const raw = String(dir || "").trim();
+    if (!raw) return "—";
+    const replaced = raw.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
+    return replaced || raw;
+  }
+  function effectiveAgentState(s) {
+    const statusLower = String(s.status || "").trim().toLowerCase();
+    const rawState = String(s.agent_state || "").trim().toLowerCase();
+    if (statusLower === "exited" || rawState === "exited") return "exited";
+    if (rawState === "blocked") return "blocked";
+    if (rawState === "working") return "working";
+    if (rawState === "done") return "done";
+    if (rawState === "idle") return "idle";
+    return s.unread_since ? "done" : "idle";
+  }
+  function agentStateLabel(state) {
+    switch (state) {
+      case "blocked":
+        return "待确认";
+      case "working":
+        return "运行中";
+      case "done":
+        return "已完成";
+      case "exited":
+        return "已退出";
+      case "idle":
+      default:
+        return "空闲";
+    }
+  }
+  function agentStatePillText(state) {
+    switch (state) {
+      case "blocked":
+        return "待确认";
+      case "done":
+        return "已完成";
+      case "working":
+        return "运行中";
+      case "exited":
+        return "已退出";
+      case "idle":
+      default:
+        return "";
+    }
+  }
+  function agentStatePriority(state) {
+    switch (state) {
+      case "blocked":
+        return 0;
+      case "done":
+        return 1;
+      case "working":
+        return 2;
+      case "idle":
+        return 3;
+      case "exited":
+      default:
+        return 4;
+    }
+  }
+  function formatProxyBadge(s, _compact = false) {
+    if (s.proxy_enabled) {
+      const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : "";
+      const text = region ? `${region} 分流` : "固定出口";
+      const title = "当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为本机直连并重启";
+      return { text, mode: "proxy", title };
+    }
+    return {
+      text: "本机直连",
+      mode: "direct",
+      title: "当前会话为本机直连，点击可切换为代理分流并重启"
+    };
+  }
+  function isTerminalProtocolReport(chunk) {
+    if (!chunk || chunk.charCodeAt(0) !== 27) return false;
+    if (chunk === "\x1B[I" || chunk === "\x1B[O" || chunk === "\x1B[0n") return true;
+    if (/^\x1b\[<\d+;\d+;\d+[Mm]$/.test(chunk)) return true;
+    if (/^\x1b\[[?>]?\d+(?:;\d+)*[Rc]$/.test(chunk)) return true;
+    if (/^\x1b\[\??\d+(?:;\d+)*\$y$/.test(chunk)) return true;
+    if (/^\x1b\](?:4|10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\)$/.test(chunk)) return true;
+    return false;
+  }
+  function wsUrlForSession(id, ticket) {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const basePath = window.MODELCAT_BASE_PATH || "";
+    return `${proto}//${location.host}${basePath}/api/terminal/sessions/${encodeURIComponent(id)}/ws?ticket=${encodeURIComponent(ticket)}`;
+  }
+  var utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+  function utf8ByteLength(str) {
+    return utf8Encoder ? utf8Encoder.encode(str).length : str.length;
+  }
+  function readTerminalDefaultProxyPref() {
+    try {
+      const raw = (localStorage.getItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY) || "").trim().toLowerCase();
+      if (raw === "1" || raw === "true") return true;
+      if (raw === "0" || raw === "false") return false;
+      const legacyUse = (localStorage.getItem(LEGACY_STORAGE_USE_FIXED_EGRESS_KEY) || "").trim().toLowerCase();
+      if (legacyUse === "1" || legacyUse === "true") return true;
+      if (legacyUse === "0" || legacyUse === "false") return false;
+      const legacyEmb = (localStorage.getItem(LEGACY_STORAGE_EMBEDDED_PROXY_KEY) || "").trim().toLowerCase();
+      return legacyEmb === "1" || legacyEmb === "true";
+    } catch {
+      return false;
+    }
+  }
+  function writeTerminalDefaultProxyPref(enabled) {
+    try {
+      localStorage.setItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY, enabled ? "1" : "0");
+    } catch {
+    }
+  }
+  function isProxyStatusAvailable(status) {
+    if (!status) return false;
+    const available = Boolean(status.available || status.ready);
+    const reason = String(status.egress_reason || "").trim().toLowerCase();
+    const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
+    return available && !hasPolicyBlock;
+  }
+  function isProxyStatusRunning(status) {
+    if (!status) return false;
+    const reason = String(status.egress_reason || "").trim().toLowerCase();
+    const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
+    return status.running === true && !hasPolicyBlock;
+  }
+  function isProxyUnavailableError(err) {
+    const info = asApiError(err);
+    return info.code === "proxy_unavailable" || Boolean(info.egress_reason);
+  }
+  function parseOutputTimestampMs(s) {
+    if (!s.last_output_at) return 0;
+    const parsed = Date.parse(s.last_output_at);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  function isNonXtermEditableElement(el) {
+    if (!el) return false;
+    if (el.closest(".xterm")) return false;
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+      return true;
+    }
+    return Boolean(el instanceof HTMLElement && el.isContentEditable);
+  }
+  function sessionPollSignature(s) {
+    return [
+      s.id,
+      s.status ?? "",
+      s.agent_state ?? "",
+      s.last_line ?? "",
+      s.exit_code ?? "",
+      s.title ?? "",
+      s.unread_since ?? "",
+      s.last_output_at ?? "",
+      s.kitty_keyboard_active ? "1" : "0",
+      s.proxy_enabled ? "1" : "0",
+      s.proxy_region ?? "",
+      s.proxy_tier ?? ""
+    ].join("");
+  }
+
   // terminal/preview/paste-peek.ts
   var PASTE_PEEK_AUTO_DISMISS_MS = 7e3;
   var PASTE_PEEK_LEAVE_GRACE_MS = 2500;
+  var NATIVE_PEEK_DIM_PROBE_TIMEOUT_MS = 160;
+  function blobToBase64(blob) {
+    if (typeof FileReader !== "undefined") {
+      return new Promise((resolve) => {
+        try {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const result = typeof reader.result === "string" ? reader.result : "";
+            const commaIdx = result.indexOf(",");
+            resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+          };
+          reader.onerror = () => resolve("");
+          reader.readAsDataURL(blob);
+        } catch {
+          resolve("");
+        }
+      });
+    }
+    if (typeof blob.arrayBuffer === "function") {
+      return blob.arrayBuffer().then((buf) => {
+        const bytes = new Uint8Array(buf);
+        let binary = "";
+        const chunkSize = 32768;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+        }
+        return btoa(binary);
+      }).catch(() => "");
+    }
+    return Promise.resolve("");
+  }
+  function probeImageDimensions(blob) {
+    if (typeof Image === "undefined" || typeof URL?.createObjectURL !== "function") {
+      return Promise.resolve({ width: 0, height: 0 });
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let objUrl = "";
+      try {
+        objUrl = URL.createObjectURL(blob);
+      } catch {
+        resolve({ width: 0, height: 0 });
+        return;
+      }
+      const img = new Image();
+      const finish = (width, height) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        try {
+          URL.revokeObjectURL(objUrl);
+        } catch {
+        }
+        resolve({ width, height });
+      };
+      const timer = window.setTimeout(() => finish(0, 0), NATIVE_PEEK_DIM_PROBE_TIMEOUT_MS);
+      img.onload = () => finish(img.naturalWidth || 0, img.naturalHeight || 0);
+      img.onerror = () => finish(0, 0);
+      img.src = objUrl;
+    });
+  }
   function createPastePeekController(deps) {
     const {
       host,
@@ -3149,6 +3628,9 @@
     let peekTimer = 0;
     let peekHovered = false;
     let peekFocused = false;
+    let nativePeekActive = false;
+    let nativePeekSeq = 0;
+    let nativePeekState = null;
     let standaloneLightboxUrl = null;
     let standaloneLightboxPath = "";
     let standaloneLightboxSessionId = null;
@@ -3184,7 +3666,14 @@
       clearPeekTimer();
       peekHovered = false;
       peekFocused = false;
+      const prevSessionId = nativePeekState?.sessionId ?? peekSessionId;
       peekSessionId = null;
+      nativePeekSeq += 1;
+      if (nativePeekActive) {
+        nativePeekActive = false;
+        nativePeekState = null;
+        host.dismissNativePastePeek?.(prevSessionId);
+      }
       if (peekEl) {
         peekEl.remove();
         peekEl = null;
@@ -3196,6 +3685,45 @@
         }
       }
       peekObjectUrl = null;
+    }
+    function handleNativePastePeekAction(action, actionSessionId, actionPeekId) {
+      const current = nativePeekState;
+      if (!current) return;
+      if (typeof actionPeekId === "number" && actionPeekId > 0 && actionPeekId !== current.peekId) {
+        return;
+      }
+      if (actionSessionId && current.sessionId && actionSessionId !== current.sessionId) {
+        return;
+      }
+      const normalized = action.trim().toLowerCase();
+      if (normalized !== "fullscreen" && normalized !== "drawer" && normalized !== "dismiss") {
+        return;
+      }
+      nativePeekSeq += 1;
+      nativePeekActive = false;
+      nativePeekState = null;
+      peekSessionId = null;
+      if (normalized === "fullscreen") {
+        revokeStandaloneLightboxUrl();
+        const lbUrl = URL.createObjectURL(current.blob);
+        standaloneLightboxUrl = lbUrl;
+        standaloneLightboxPath = current.saved.path;
+        standaloneLightboxSessionId = current.sessionId;
+        lightbox.open(lbUrl, current.displayName, current.width, current.height);
+        if (!lightbox.isOpen()) {
+          revokeStandaloneLightboxUrl();
+        }
+        return;
+      }
+      if (normalized === "drawer") {
+        showLocalImagePreview(current.saved, current.blob, {
+          sessionId: current.sessionId,
+          pinBottom: true
+        });
+        refocusTerminalIfAppropriate();
+        return;
+      }
+      refocusTerminalIfAppropriate();
     }
     function schedulePeekDismiss(delayMs) {
       clearPeekTimer();
@@ -3219,6 +3747,59 @@
       dismissPastePeek();
       const displayName = saved.name || basenameOf(saved.path);
       const finalSize = Number.isFinite(saved.size) && saved.size > 0 ? saved.size : blob.size;
+      if (host.isNativeRendererActive?.() && host.showNativePastePeek) {
+        const seq = ++nativePeekSeq;
+        const nextState = {
+          peekId: seq,
+          saved,
+          blob,
+          displayName,
+          sessionId,
+          width: 0,
+          height: 0
+        };
+        nativePeekActive = true;
+        nativePeekState = nextState;
+        peekSessionId = sessionId;
+        void Promise.all([blobToBase64(blob), probeImageDimensions(blob)]).then(([imageBase64, dims]) => {
+          if (seq !== nativePeekSeq || !nativePeekActive || nativePeekState !== nextState || !host.isPageVisible() || host.isRemoteMode() || !host.hasSessions() || !host.isNativeRendererActive?.()) {
+            return;
+          }
+          if (!imageBase64) {
+            nativePeekActive = false;
+            nativePeekState = null;
+            peekSessionId = null;
+            return;
+          }
+          if (dims.width > 0 && dims.height > 0) {
+            nextState.width = dims.width;
+            nextState.height = dims.height;
+            updateArtifactDimensions(sessionId, saved.path, dims.width, dims.height);
+          }
+          const metaParts = [];
+          if (dims.width > 0 && dims.height > 0) {
+            metaParts.push(`${dims.width} × ${dims.height}`);
+          }
+          if (finalSize > 0) {
+            metaParts.push(formatFileSize(finalSize));
+          }
+          const meta = metaParts.length > 0 ? metaParts.join("  ") : "剪贴板图片";
+          const sent = host.showNativePastePeek?.({
+            peekId: seq,
+            sessionId,
+            imageBase64,
+            title: displayName,
+            meta,
+            isDark: isDarkThemeActive()
+          });
+          if (!sent) {
+            nativePeekActive = false;
+            nativePeekState = null;
+            peekSessionId = null;
+          }
+        });
+        return;
+      }
       const objUrl = URL.createObjectURL(blob);
       peekObjectUrl = objUrl;
       peekSessionId = sessionId;
@@ -3352,6 +3933,7 @@
     return {
       showPastePeek,
       dismissPastePeek,
+      handleNativePastePeekAction,
       getPeekSessionId: () => peekSessionId,
       getStandaloneLightboxPath: () => standaloneLightboxPath,
       getStandaloneLightboxSessionId: () => standaloneLightboxSessionId,
@@ -3461,13 +4043,13 @@
         if (activeDragPointerId !== null) {
           finishDrag();
         }
-        host.onDrawerGeometryStart(false);
         activeDragPointerId = ev.pointerId;
         dragStartX = ev.clientX;
         dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
         dragCurrentWidth = dragStartWidth;
         resizerEl.dataset.dragging = "true";
         host.workspaceBodyEl.dataset.previewResizing = "true";
+        host.onDrawerGeometryStart(false);
         window.addEventListener("pointermove", onWindowPointerMove);
         window.addEventListener("pointerup", finishDrag);
         window.addEventListener("pointercancel", finishDrag);
@@ -3540,9 +4122,143 @@
     let browserError = "";
     let browserSeq = 0;
     let browserAbort = null;
+    let artifactsSeq = 0;
+    let artifactsAbort = null;
+    let nativeActivityRefreshTimer = 0;
     const sessionArtifacts = /* @__PURE__ */ new Map();
     const pendingArtifactBatches = /* @__PURE__ */ new Map();
     const closedSessionIds = /* @__PURE__ */ new Set();
+    function clearNativeActivityRefreshTimer() {
+      if (nativeActivityRefreshTimer) {
+        window.clearTimeout(nativeActivityRefreshTimer);
+        nativeActivityRefreshTimer = 0;
+      }
+    }
+    function abortArtifactsSync() {
+      clearNativeActivityRefreshTimer();
+      artifactsAbort?.abort();
+      artifactsAbort = null;
+      artifactsSeq += 1;
+    }
+    function normalizeServerArtifactKind(rawKind, resolvedPath) {
+      if (rawKind === "image" || rawKind === "markdown" || rawKind === "text" || rawKind === "binary") {
+        return rawKind;
+      }
+      return kindForPath(resolvedPath);
+    }
+    function mergeServerArtifacts(sessionId, records, serverCwd) {
+      if (!sessionId || closedSessionIds.has(sessionId)) return;
+      const existing = sessionArtifacts.get(sessionId) ?? [];
+      const pastedItems = [];
+      const existingOutputById = /* @__PURE__ */ new Map();
+      const pastedIds = /* @__PURE__ */ new Set();
+      const pastedNames = /* @__PURE__ */ new Set();
+      for (const item of existing) {
+        if (item.source === "pasted") {
+          pastedItems.push(item);
+          pastedIds.add(item.id);
+          pastedNames.add(item.name);
+        } else {
+          existingOutputById.set(item.id, item);
+        }
+      }
+      const now = Date.now();
+      const serverOutputItems = [];
+      const seenOutputIds = /* @__PURE__ */ new Set();
+      for (let idx = 0; idx < records.length; idx++) {
+        const rec = records[idx];
+        if (!rec || typeof rec.path !== "string") continue;
+        const cleanRaw = sanitizePreviewFilePath(rec.path);
+        if (!cleanRaw) continue;
+        const baseCwd = typeof rec.base_cwd === "string" && rec.base_cwd.trim() ? rec.base_cwd.trim() : serverCwd || host.getFocusedSessionCwd() || null;
+        const resolvedPath = resolveArtifactPath(cleanRaw, baseCwd);
+        if (!resolvedPath || isNoisyOutputArtifactPath(resolvedPath)) continue;
+        const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : basenameOf(resolvedPath);
+        const isClip = isClipboardImagePath(resolvedPath);
+        const isBare = !cleanRaw.includes("/");
+        if (pastedIds.has(resolvedPath) || isClip && pastedNames.has(name) || isBare && pastedNames.has(name)) {
+          continue;
+        }
+        if (seenOutputIds.has(resolvedPath)) continue;
+        seenOutputIds.add(resolvedPath);
+        const prev = existingOutputById.get(resolvedPath);
+        serverOutputItems.push({
+          id: resolvedPath,
+          path: resolvedPath,
+          baseCwd: baseCwd ?? prev?.baseCwd ?? null,
+          name: name || prev?.name || basenameOf(resolvedPath),
+          kind: normalizeServerArtifactKind(rec.kind, resolvedPath),
+          source: isClip ? "pasted" : "output",
+          size: prev?.size,
+          width: prev?.width,
+          height: prev?.height,
+          previewBlob: prev?.previewBlob,
+          createdAt: prev?.createdAt ?? Math.max(1, now - idx)
+        });
+      }
+      const remainingLocalOutputs = [];
+      for (const item of existing) {
+        if (item.source === "pasted") continue;
+        if (seenOutputIds.has(item.id)) continue;
+        remainingLocalOutputs.push(item);
+      }
+      const merged = [...pastedItems, ...serverOutputItems, ...remainingLocalOutputs];
+      while (merged.length > MAX_ARTIFACTS_PER_SESSION) {
+        const evicted = merged.pop();
+        if (evicted) {
+          evicted.previewBlob = void 0;
+        }
+      }
+      sessionArtifacts.set(sessionId, merged);
+      if (host.getFocusedSessionId() === sessionId) {
+        syncArtifactsCountBadge();
+        if (isDrawerOpen() && getViewMode() === "browser" && browserTab === "artifacts") {
+          renderArtifactsList();
+        }
+      }
+    }
+    async function syncServerArtifacts(targetSessionId) {
+      const sessionId = targetSessionId ?? host.getFocusedSessionId();
+      if (!sessionId || closedSessionIds.has(sessionId) || host.isRemoteMode()) return;
+      const api = host.getApi();
+      if (!api) return;
+      artifactsAbort?.abort();
+      const controller = new AbortController();
+      artifactsAbort = controller;
+      const seq = ++artifactsSeq;
+      try {
+        const resp = await api(
+          `/api/terminal/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+          void 0,
+          controller.signal
+        );
+        if (seq !== artifactsSeq || closedSessionIds.has(sessionId)) return;
+        const list = Array.isArray(resp?.artifacts) ? resp.artifacts : [];
+        const serverCwd = typeof resp?.cwd === "string" && resp.cwd.trim() ? resp.cwd.trim() : null;
+        mergeServerArtifacts(sessionId, list, serverCwd);
+      } catch {
+      } finally {
+        if (artifactsAbort === controller) {
+          artifactsAbort = null;
+        }
+      }
+    }
+    function onNativeSessionActivity(sessionId) {
+      if (host.isRemoteMode() || !isDrawerOpen() || getViewMode() !== "browser" || browserTab !== "artifacts") {
+        return;
+      }
+      const focusedId = host.getFocusedSessionId();
+      if (!focusedId) return;
+      if (sessionId && sessionId !== focusedId) return;
+      if (nativeActivityRefreshTimer) return;
+      nativeActivityRefreshTimer = window.setTimeout(() => {
+        nativeActivityRefreshTimer = 0;
+        if (!isDrawerOpen() || getViewMode() !== "browser" || browserTab !== "artifacts") return;
+        const currentFocused = host.getFocusedSessionId();
+        if (!currentFocused) return;
+        void syncServerArtifacts(currentFocused);
+      }, 500);
+    }
     function getFocusedArtifacts() {
       const sid = host.getFocusedSessionId();
       if (!sid) return [];
@@ -3667,7 +4383,11 @@
       syncBrowserModeUi();
       if (next === "artifacts") {
         renderArtifactsList();
+        if (isDrawerOpen()) {
+          void syncServerArtifacts();
+        }
       } else {
+        abortArtifactsSync();
         const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
         if (opts?.forceLoadWorkspace || !dirEntries.length || !currentDir || followSessionCwd && target && target !== currentDir) {
           void loadDirectory(target);
@@ -4031,15 +4751,22 @@
       renderArtifactsList,
       renderWorkspaceList,
       loadDirectory,
-      abortBrowserLoad: () => browserAbort?.abort(),
+      abortBrowserLoad: () => {
+        browserAbort?.abort();
+        abortArtifactsSync();
+      },
       upsertSessionArtifact,
       updateArtifactDimensions,
       recordTerminalOutputLine,
+      syncServerArtifacts,
+      onNativeSessionActivity,
       onFocusedSessionChanged(cwd) {
+        abortArtifactsSync();
         syncArtifactsCountBadge();
         if (!isDrawerOpen() || getViewMode() !== "browser") return;
         if (browserTab === "artifacts") {
           renderArtifactsList();
+          void syncServerArtifacts();
           return;
         }
         if (followSessionCwd && cwd && cwd !== currentDir) {
@@ -4048,6 +4775,9 @@
       },
       onSessionClosed(sessionId) {
         closedSessionIds.add(sessionId);
+        if (host.getFocusedSessionId() === sessionId) {
+          abortArtifactsSync();
+        }
         const batch = pendingArtifactBatches.get(sessionId);
         if (batch) {
           window.clearTimeout(batch.timer);
@@ -4069,6 +4799,7 @@
         syncBrowserModeUi();
         if (browserTab === "artifacts") {
           renderArtifactsList();
+          void syncServerArtifacts();
         } else {
           const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
           if (!wasOpen || forceRefresh || target !== currentDir || !dirEntries.length) {
@@ -4081,6 +4812,7 @@
       refreshOnHasSessions() {
         if (browserTab === "artifacts") {
           renderArtifactsList();
+          void syncServerArtifacts();
         } else if (!dirEntries.length) {
           const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
           void loadDirectory(target);
@@ -4500,6 +5232,7 @@
         artifacts.onSessionClosed(sessionId);
       },
       recordTerminalOutputLine: (sessionId, strippedLine, cwd) => artifacts.recordTerminalOutputLine(sessionId, strippedLine, cwd),
+      onNativeSessionActivity: (sessionId) => artifacts.onNativeSessionActivity(sessionId),
       syncRemoteMode(isRemote) {
         if (isRemote) {
           pastePeek.dismissPastePeek();
@@ -4536,8 +5269,239 @@
         artifacts.abortBrowserLoad();
         detail.abortDetailLoad();
       },
-      handleClipboardImageFile: (file) => detail.handleClipboardImageFile(file)
+      handleClipboardImageFile: (file) => detail.handleClipboardImageFile(file),
+      handleNativePastePeekAction: (action, sessionId, peekId) => pastePeek.handleNativePastePeekAction(action, sessionId, peekId)
     };
+  }
+
+  // terminal/splitters.ts
+  function applyGridTrackTemplates(ctx) {
+    const { dom, state, actions } = ctx;
+    const def = actions.currentPresetDef();
+    if (def.cols * def.rows <= 1) {
+      dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
+      dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
+      return;
+    }
+    if (state.zoomedSlotIndex !== null) {
+      dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
+      dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
+      return;
+    }
+    const colTracks = [];
+    for (let c = 0; c < def.cols; c++) {
+      if (actions.isColumnCollapsed(c)) {
+        colTracks.push("34px");
+      } else {
+        const w = state.colWeights[c] ?? 1 / def.cols;
+        colTracks.push(`minmax(0, ${(w * 100).toFixed(4)}fr)`);
+      }
+      if (c < def.cols - 1) colTracks.push("1px");
+    }
+    const rowTracks = [];
+    for (let r = 0; r < def.rows; r++) {
+      if (actions.isRowCollapsed(r)) {
+        rowTracks.push("32px");
+      } else {
+        const h = state.rowWeights[r] ?? 1 / def.rows;
+        rowTracks.push(`minmax(0, ${(h * 100).toFixed(4)}fr)`);
+      }
+      if (r < def.rows - 1) rowTracks.push("1px");
+    }
+    dom.stageEl.style.gridTemplateColumns = colTracks.join(" ");
+    dom.stageEl.style.gridTemplateRows = rowTracks.join(" ");
+  }
+  function resetWeightsToEqual(ctx) {
+    const { state, actions } = ctx;
+    actions.captureDisplayedBottomState(false);
+    const def = actions.currentPresetDef();
+    state.colWeights = equalWeights(def.cols);
+    state.rowWeights = equalWeights(def.rows);
+    actions.syncActiveWorkspaceFromState();
+    actions.persistLayout();
+    applyGridTrackTemplates(ctx);
+    actions.renderLayoutMenuState();
+    if (state.isPageVisible) {
+      requestAnimationFrame(() => actions.applyPostGeometryPinAndFit(true, false));
+    }
+  }
+  var activeSplitterDragCanceller = null;
+  function cancelActiveSplitterDrag() {
+    activeSplitterDragCanceller?.();
+  }
+  function attachSplitterEvents(ctx, splitter) {
+    const { dom, state, actions } = ctx;
+    splitter.el.addEventListener("dblclick", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      resetWeightsToEqual(ctx);
+    });
+    splitter.el.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || state.zoomedSlotIndex !== null) return;
+      if ((splitter.kind === "col" || splitter.kind === "corner") && (actions.isColumnCollapsed(splitter.colIndex) || actions.isColumnCollapsed(splitter.colIndex + 1))) {
+        return;
+      }
+      if ((splitter.kind === "row" || splitter.kind === "corner") && (actions.isRowCollapsed(splitter.rowIndex) || actions.isRowCollapsed(splitter.rowIndex + 1))) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      const def = actions.currentPresetDef();
+      const stageRect = dom.stageEl.getBoundingClientRect();
+      const availW = Math.max(1, stageRect.width - Math.max(0, def.cols - 1));
+      const availH = Math.max(1, stageRect.height - Math.max(0, def.rows - 1));
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const startCols = [...state.colWeights];
+      const startRows = [...state.rowWeights];
+      const pointerId = ev.pointerId;
+      try {
+        splitter.el.setPointerCapture(pointerId);
+      } catch {
+      }
+      actions.captureDisplayedBottomState(false);
+      dom.stageEl.dataset.resizing = "true";
+      splitter.el.dataset.dragging = "true";
+      document.documentElement.dataset.termResizing = splitter.kind;
+      let dragFinished = false;
+      const onPointerMove = (moveEv) => {
+        if (dragFinished) return;
+        let changed = false;
+        if (splitter.kind === "col" || splitter.kind === "corner") {
+          const idx = splitter.colIndex;
+          if (idx >= 0 && idx + 1 < startCols.length) {
+            const pairSum = startCols[idx] + startCols[idx + 1];
+            const minPxFrac = MIN_PANE_WIDTH_PX / availW;
+            const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_COL_WEIGHT, minPxFrac));
+            const deltaFrac = (moveEv.clientX - startX) / availW;
+            const nextA = clampNumber(startCols[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
+            const nextB = pairSum - nextA;
+            state.colWeights[idx] = nextA;
+            state.colWeights[idx + 1] = nextB;
+            changed = true;
+          }
+        }
+        if (splitter.kind === "row" || splitter.kind === "corner") {
+          const idx = splitter.rowIndex;
+          if (idx >= 0 && idx + 1 < startRows.length) {
+            const pairSum = startRows[idx] + startRows[idx + 1];
+            const minPxFrac = MIN_PANE_HEIGHT_PX / availH;
+            const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_ROW_WEIGHT, minPxFrac));
+            const deltaFrac = (moveEv.clientY - startY) / availH;
+            const nextA = clampNumber(startRows[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
+            const nextB = pairSum - nextA;
+            state.rowWeights[idx] = nextA;
+            state.rowWeights[idx + 1] = nextB;
+            changed = true;
+          }
+        }
+        if (changed) {
+          applyGridTrackTemplates(ctx);
+          actions.scheduleNativeLayoutSync();
+          for (const sid of actions.displayedSessionIds()) {
+            const tab = state.tabs.get(sid);
+            if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
+              actions.pinTabToBottom(tab);
+            }
+          }
+        }
+      };
+      const finishSplitterDrag = () => {
+        if (dragFinished) return;
+        dragFinished = true;
+        if (activeSplitterDragCanceller === finishSplitterDrag) {
+          activeSplitterDragCanceller = null;
+        }
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", finishSplitterDrag);
+        window.removeEventListener("pointercancel", finishSplitterDrag);
+        window.removeEventListener("blur", finishSplitterDrag);
+        splitter.el.removeEventListener("lostpointercapture", finishSplitterDrag);
+        try {
+          if (splitter.el.hasPointerCapture?.(pointerId)) {
+            splitter.el.releasePointerCapture(pointerId);
+          }
+        } catch {
+        }
+        delete dom.stageEl.dataset.resizing;
+        delete splitter.el.dataset.dragging;
+        delete document.documentElement.dataset.termResizing;
+        actions.syncActiveWorkspaceFromState();
+        actions.persistLayout();
+        actions.renderLayoutMenuState();
+        actions.applyPostGeometryPinAndFit(true, false);
+        actions.scheduleNativeLayoutSync({ immediate: true });
+      };
+      activeSplitterDragCanceller = finishSplitterDrag;
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", finishSplitterDrag);
+      window.addEventListener("pointercancel", finishSplitterDrag);
+      window.addEventListener("blur", finishSplitterDrag);
+      splitter.el.addEventListener("lostpointercapture", finishSplitterDrag);
+    });
+  }
+  function rebuildGridSplitters(ctx, cols, rows) {
+    cancelActiveSplitterDrag();
+    const { dom, state } = ctx;
+    for (const oldSplitter of state.splitterNodes) {
+      oldSplitter.el.remove();
+    }
+    state.splitterNodes = [];
+    state.builtGridCols = cols;
+    state.builtGridRows = rows;
+    if (cols * rows <= 1) return;
+    const splitterFrag = document.createDocumentFragment();
+    for (let c = 0; c < cols - 1; c++) {
+      const el = document.createElement("div");
+      el.className = "term-splitter term-splitter-col";
+      el.setAttribute("role", "separator");
+      el.setAttribute("aria-orientation", "vertical");
+      el.setAttribute("aria-label", "拖动调整左右窗格宽度，双击重置比例");
+      el.title = "拖动调整宽度，双击重置比例";
+      el.dataset.splitterKind = "col";
+      el.dataset.splitterIndex = String(c);
+      el.style.gridColumn = String(c * 2 + 2);
+      el.style.gridRow = `1 / ${rows * 2}`;
+      const sNode = { kind: "col", colIndex: c, rowIndex: -1, el };
+      attachSplitterEvents(ctx, sNode);
+      state.splitterNodes.push(sNode);
+      splitterFrag.append(el);
+    }
+    for (let r = 0; r < rows - 1; r++) {
+      const el = document.createElement("div");
+      el.className = "term-splitter term-splitter-row";
+      el.setAttribute("role", "separator");
+      el.setAttribute("aria-orientation", "horizontal");
+      el.setAttribute("aria-label", "拖动调整上下窗格高度，双击重置比例");
+      el.title = "拖动调整高度，双击重置比例";
+      el.dataset.splitterKind = "row";
+      el.dataset.splitterIndex = String(r);
+      el.style.gridColumn = `1 / ${cols * 2}`;
+      el.style.gridRow = String(r * 2 + 2);
+      const sNode = { kind: "row", colIndex: -1, rowIndex: r, el };
+      attachSplitterEvents(ctx, sNode);
+      state.splitterNodes.push(sNode);
+      splitterFrag.append(el);
+    }
+    for (let r = 0; r < rows - 1; r++) {
+      for (let c = 0; c < cols - 1; c++) {
+        const el = document.createElement("div");
+        el.className = "term-splitter term-splitter-corner";
+        el.setAttribute("role", "separator");
+        el.setAttribute("aria-label", "拖动同时调整行列比例，双击重置比例");
+        el.title = "拖动调整行列比例，双击重置比例";
+        el.dataset.splitterKind = "corner";
+        el.dataset.splitterCol = String(c);
+        el.dataset.splitterRow = String(r);
+        el.style.gridColumn = String(c * 2 + 2);
+        el.style.gridRow = String(r * 2 + 2);
+        const sNode = { kind: "corner", colIndex: c, rowIndex: r, el };
+        attachSplitterEvents(ctx, sNode);
+        state.splitterNodes.push(sNode);
+        splitterFrag.append(el);
+      }
+    }
+    dom.stageEl.append(splitterFrag);
   }
 
   // terminal/ime.ts
@@ -5240,358 +6204,243 @@
     };
   }
 
-  // terminal/types.ts
-  var LAYOUT_PRESETS = [
-    { id: "1x1", label: "单屏", cols: 1, rows: 1, dimText: "1×1" },
-    { id: "1x2", label: "左右双屏", cols: 2, rows: 1, dimText: "1×2" },
-    { id: "2x1", label: "上下双屏", cols: 1, rows: 2, dimText: "2×1" },
-    { id: "2x2", label: "四宫格", cols: 2, rows: 2, dimText: "2×2" },
-    { id: "2x3", label: "六宫格", cols: 3, rows: 2, dimText: "2×3" },
-    { id: "3x3", label: "九宫格", cols: 3, rows: 3, dimText: "3×3" }
-  ];
-  var LAYOUT_PRESET_MAP = {
-    "1x1": LAYOUT_PRESETS[0],
-    "1x2": LAYOUT_PRESETS[1],
-    "2x1": LAYOUT_PRESETS[2],
-    "2x2": LAYOUT_PRESETS[3],
-    "2x3": LAYOUT_PRESETS[4],
-    "3x3": LAYOUT_PRESETS[5]
+  // terminal/fps-hud.ts
+  var TERMINAL_FPS_HUD_STORAGE_KEY = "modelcat_terminal_fps_hud_v1";
+  var DEFAULT_FPS_WINDOW_MS = 1e3;
+  var DEFAULT_FPS_REFRESH_MS = 250;
+  function formatWebFpsHudText(fps) {
+    const safeFps = Number.isFinite(fps) && fps > 0 ? Math.round(fps) : 0;
+    return `网页 ${safeFps} FPS`;
+  }
+  function isToggleFpsHudShortcut(ev, isMac) {
+    const modMatches = isMac ? ev.metaKey && ev.altKey && !ev.ctrlKey && !ev.shiftKey : ev.ctrlKey && ev.altKey && !ev.metaKey && !ev.shiftKey;
+    if (!modMatches) return false;
+    return ev.code === "KeyF" || typeof ev.key === "string" && ev.key.toLowerCase() === "f";
+  }
+  var SlidingWindowFpsCounter = class {
+    windowMs;
+    timestamps = [];
+    head = 0;
+    constructor(windowMs = DEFAULT_FPS_WINDOW_MS) {
+      this.windowMs = Math.max(1, windowMs);
+    }
+    recordFrame(nowMs) {
+      if (!Number.isFinite(nowMs)) return;
+      this.timestamps.push(nowMs);
+      this.prune(nowMs);
+    }
+    getFps(nowMs) {
+      if (!Number.isFinite(nowMs)) return 0;
+      this.prune(nowMs);
+      return this.timestamps.length - this.head;
+    }
+    reset() {
+      this.timestamps.length = 0;
+      this.head = 0;
+    }
+    prune(nowMs) {
+      const cutoff = nowMs - this.windowMs;
+      while (this.head < this.timestamps.length && this.timestamps[this.head] < cutoff) {
+        this.head += 1;
+      }
+      if (this.head > 64 && this.head * 2 >= this.timestamps.length) {
+        this.timestamps.splice(0, this.head);
+        this.head = 0;
+      }
+    }
   };
-  var SLOT_ICONS = {
-    collapse: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 4v16M15 9l-3 3 3 3"/></svg>',
-    chevronRight: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6"/></svg>',
-    chevronLeft: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m15 6-6 6 6 6"/></svg>',
-    chevronDown: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg>',
-    chevronUp: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m6 15 6-6 6 6"/></svg>',
-    expand: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6m0-6-7 7M4 14v6h6m-6 0 7-7"/></svg>',
-    restore: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 10h-6V4m0 6 7-7M4 14h6v6m0-6-7 7"/></svg>',
-    restart: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 9a8 8 0 1 1 1 8M5 4v5h5"/><path d="m11 9 5 3-5 3V9Z"/></svg>',
-    clear: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M7 12h10M10 17h4"/></svg>',
-    close: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6 6 18"/></svg>',
-    plus: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>',
-    play: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7L8 5Z"/></svg>',
-    check: '<svg class="term-layout-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12 4 4L19 6"/></svg>'
+  var CoalescedFrameFpsTracker = class {
+    counter;
+    scheduler;
+    pendingRafId = 0;
+    dirtyInCurrentFrame = false;
+    constructor(scheduler, windowMs = DEFAULT_FPS_WINDOW_MS) {
+      this.counter = new SlidingWindowFpsCounter(windowMs);
+      this.scheduler = scheduler;
+    }
+    notifyRender() {
+      this.dirtyInCurrentFrame = true;
+      if (this.pendingRafId !== 0) return;
+      this.pendingRafId = this.scheduler.requestFrame(() => {
+        this.pendingRafId = 0;
+        if (!this.dirtyInCurrentFrame) return;
+        this.dirtyInCurrentFrame = false;
+        this.counter.recordFrame(this.scheduler.now());
+      });
+    }
+    getFps(nowMs = this.scheduler.now()) {
+      return this.counter.getFps(nowMs);
+    }
+    format(nowMs = this.scheduler.now()) {
+      return formatWebFpsHudText(this.getFps(nowMs));
+    }
+    reset() {
+      if (this.pendingRafId !== 0) {
+        this.scheduler.cancelFrame(this.pendingRafId);
+        this.pendingRafId = 0;
+      }
+      this.dirtyInCurrentFrame = false;
+      this.counter.reset();
+    }
   };
-  var STORAGE_TERMINAL_DEFAULT_PROXY_KEY = "modelcat.terminal.defaultProxy";
-  var LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = "modelcat.launcher.useFixedEgress";
-  var LEGACY_STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
-  var STORAGE_LAYOUT_KEY = "modelcat.terminal.layout.v1";
-  var TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
-  var TERM_LINE_HEIGHT = 1.28;
-  var TERM_PANE_PAD_X = 32;
-  var TERM_PANE_PAD_Y = 20;
-  var TERM_MULTIPANE_PAD_X = 20;
-  var TERM_MULTIPANE_PAD_Y = 12;
-  var TERM_SLOT_HEAD_HEIGHT = 26;
-  var TERM_CHROME_HEIGHT = 64;
-  var MIN_PANE_WIDTH_PX = 140;
-  var MIN_PANE_HEIGHT_PX = 100;
-  var MIN_COL_WEIGHT = 0.14;
-  var MIN_ROW_WEIGHT = 0.15;
-  var TERM_SLOT_DRAG_MIME = "application/x-modelcat-term-slot";
-  var TERM_WORKSPACE_TAB_DRAG_MIME = "application/x-modelcat-term-workspace-tab";
-  var CLOSE_SHORTCUT_DEDUP_MS = 150;
-  var PIN_BOTTOM_WINDOW_MS = 1200;
-  var WS_CONNECT_TIMEOUT_MS = 6e3;
-
-  // terminal/utils.ts
-  function isLayoutPresetId(value) {
-    return typeof value === "string" && Object.prototype.hasOwnProperty.call(LAYOUT_PRESET_MAP, value);
-  }
-  function smallestPresetForSessionCount(occupiedCount, current) {
-    if (occupiedCount <= 1) return "1x1";
-    if (occupiedCount <= 2) return current === "2x1" ? "2x1" : "1x2";
-    if (occupiedCount <= 4) return "2x2";
-    if (occupiedCount <= 6) return "2x3";
-    return "3x3";
-  }
-  function equalWeights(count) {
-    const safeCount = Math.max(1, Math.floor(count));
-    const unit = 1 / safeCount;
-    return Array.from({ length: safeCount }, () => unit);
-  }
-  function normalizeWeights(raw, count, minWeight) {
-    const safeCount = Math.max(1, Math.floor(count));
-    if (safeCount === 1) return [1];
-    if (!Array.isArray(raw) || raw.length !== safeCount) {
-      return equalWeights(safeCount);
-    }
-    const nums = raw.map((v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : NaN);
-    if (nums.some((v) => !Number.isFinite(v))) {
-      return equalWeights(safeCount);
-    }
-    const sum = nums.reduce((acc, v) => acc + v, 0);
-    if (!Number.isFinite(sum) || sum <= 0) {
-      return equalWeights(safeCount);
-    }
-    const normalized = nums.map((v) => v / sum);
-    const maxMin = Math.min(minWeight, 1 / (safeCount + 0.5));
-    const clamped = normalized.map((v) => Math.max(maxMin, v));
-    const clampedSum = clamped.reduce((acc, v) => acc + v, 0);
-    if (!Number.isFinite(clampedSum) || clampedSum <= 0) {
-      return equalWeights(safeCount);
-    }
-    return clamped.map((v) => v / clampedSum);
-  }
-  function clampNumber(value, min, max) {
-    if (max < min) return min;
-    return Math.min(max, Math.max(min, value));
-  }
-  function presetGridSvg(cols, rows) {
-    const x = 2;
-    const y = 2.5;
-    const w = 14;
-    const h = 13;
-    const lines = [];
-    for (let c = 1; c < cols; c++) {
-      const lx = (x + w * c / cols).toFixed(2);
-      lines.push(`<line x1="${lx}" y1="${y}" x2="${lx}" y2="${y + h}"/>`);
-    }
-    for (let r = 1; r < rows; r++) {
-      const ly = (y + h * r / rows).toFixed(2);
-      lines.push(`<line x1="${x}" y1="${ly}" x2="${x + w}" y2="${ly}"/>`);
-    }
-    return `<svg class="term-layout-glyph" viewBox="0 0 18 18" aria-hidden="true" focusable="false"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="2"/>` + lines.join("") + "</svg>";
-  }
-  function asApiError(err) {
-    if (err && typeof err === "object") {
-      return err;
-    }
-    return { message: String(err) };
-  }
-  function errorMessage(err) {
-    const info = asApiError(err);
-    return info.message || String(err);
-  }
-  var colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
-  function getColorSchemeMediaQuery() {
-    return colorSchemeQuery;
-  }
-  function isDarkThemeActive() {
-    const explicit = document.documentElement.dataset.theme;
-    if (explicit === "dark") return true;
-    if (explicit === "light") return false;
-    return colorSchemeQuery.matches;
-  }
-  function xtermTheme() {
-    if (isDarkThemeActive()) {
-      return {
-        background: "#141618",
-        foreground: "#e7e9eb",
-        cursor: "#efede8",
-        cursorAccent: "#141618",
-        selectionBackground: "rgba(137, 174, 222, 0.30)",
-        black: "#24272b",
-        red: "#f08b82",
-        green: "#7bca9c",
-        yellow: "#e4bc72",
-        blue: "#89add2",
-        magenta: "#cfa2e6",
-        cyan: "#7ac7d1",
-        white: "#d9d8d4",
-        brightBlack: "#767b82",
-        brightRed: "#f5a8a1",
-        brightGreen: "#99d9b4",
-        brightYellow: "#edd093",
-        brightBlue: "#a8c6e6",
-        brightMagenta: "#dfbcef",
-        brightCyan: "#9ad8e0",
-        brightWhite: "#f5f4f1"
-      };
-    }
-    return {
-      background: "#f8f9fa",
-      foreground: "#23272c",
-      cursor: "#292825",
-      cursorAccent: "#f8f9fa",
-      selectionBackground: "rgba(52, 93, 145, 0.20)",
-      black: "#23272c",
-      red: "#ae3933",
-      green: "#286947",
-      yellow: "#86580e",
-      blue: "#285c99",
-      magenta: "#7a457e",
-      cyan: "#216773",
-      white: "#d6d4ce",
-      brightBlack: "#606772",
-      brightRed: "#c64b44",
-      brightGreen: "#338058",
-      brightYellow: "#9f6b17",
-      brightBlue: "#3970b2",
-      brightMagenta: "#935898",
-      brightCyan: "#2c808e",
-      brightWhite: "#ffffff"
-    };
-  }
-  function toolBadgeText(toolKind) {
-    if (toolKind === "codex") return "Codex";
-    if (toolKind === "claude") return "Claude";
-    if (toolKind === "agy") return "Antigravity";
-    return "Shell";
-  }
-  function pathBasename(dir) {
-    const clean = String(dir || "").replace(/\/+$/, "");
-    if (!clean) return "/";
-    const parts = clean.split("/");
-    return parts[parts.length - 1] || clean;
-  }
-  function shortenHomePath(dir) {
-    const raw = String(dir || "").trim();
-    if (!raw) return "—";
-    const replaced = raw.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
-    return replaced || raw;
-  }
-  function effectiveAgentState(s) {
-    const statusLower = String(s.status || "").trim().toLowerCase();
-    const rawState = String(s.agent_state || "").trim().toLowerCase();
-    if (statusLower === "exited" || rawState === "exited") return "exited";
-    if (rawState === "blocked") return "blocked";
-    if (rawState === "working") return "working";
-    if (rawState === "done") return "done";
-    if (rawState === "idle") return "idle";
-    return s.unread_since ? "done" : "idle";
-  }
-  function agentStateLabel(state) {
-    switch (state) {
-      case "blocked":
-        return "待确认";
-      case "working":
-        return "运行中";
-      case "done":
-        return "已完成";
-      case "exited":
-        return "已退出";
-      case "idle":
-      default:
-        return "空闲";
-    }
-  }
-  function agentStatePillText(state) {
-    switch (state) {
-      case "blocked":
-        return "待确认";
-      case "done":
-        return "已完成";
-      case "working":
-        return "运行中";
-      case "exited":
-        return "已退出";
-      case "idle":
-      default:
-        return "";
-    }
-  }
-  function agentStatePriority(state) {
-    switch (state) {
-      case "blocked":
-        return 0;
-      case "done":
-        return 1;
-      case "working":
-        return 2;
-      case "idle":
-        return 3;
-      case "exited":
-      default:
-        return 4;
-    }
-  }
-  function formatProxyBadge(s, _compact = false) {
-    if (s.proxy_enabled) {
-      const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : "";
-      const text = region ? `${region} 分流` : "固定出口";
-      const title = "当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为本机直连并重启";
-      return { text, mode: "proxy", title };
-    }
-    return {
-      text: "本机直连",
-      mode: "direct",
-      title: "当前会话为本机直连，点击可切换为代理分流并重启"
-    };
-  }
-  function isTerminalProtocolReport(chunk) {
-    if (!chunk || chunk.charCodeAt(0) !== 27) return false;
-    if (chunk === "\x1B[I" || chunk === "\x1B[O" || chunk === "\x1B[0n") return true;
-    if (/^\x1b\[<\d+;\d+;\d+[Mm]$/.test(chunk)) return true;
-    if (/^\x1b\[[?>]?\d+(?:;\d+)*[Rc]$/.test(chunk)) return true;
-    if (/^\x1b\[\??\d+(?:;\d+)*\$y$/.test(chunk)) return true;
-    if (/^\x1b\](?:4|10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\)$/.test(chunk)) return true;
-    return false;
-  }
-  function wsUrlForSession(id, ticket) {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const basePath = window.MODELCAT_BASE_PATH || "";
-    return `${proto}//${location.host}${basePath}/api/terminal/sessions/${encodeURIComponent(id)}/ws?ticket=${encodeURIComponent(ticket)}`;
-  }
-  var utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
-  function utf8ByteLength(str) {
-    return utf8Encoder ? utf8Encoder.encode(str).length : str.length;
-  }
-  function readTerminalDefaultProxyPref() {
+  function readStandaloneFpsHudPref() {
     try {
-      const raw = (localStorage.getItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY) || "").trim().toLowerCase();
-      if (raw === "1" || raw === "true") return true;
-      if (raw === "0" || raw === "false") return false;
-      const legacyUse = (localStorage.getItem(LEGACY_STORAGE_USE_FIXED_EGRESS_KEY) || "").trim().toLowerCase();
-      if (legacyUse === "1" || legacyUse === "true") return true;
-      if (legacyUse === "0" || legacyUse === "false") return false;
-      const legacyEmb = (localStorage.getItem(LEGACY_STORAGE_EMBEDDED_PROXY_KEY) || "").trim().toLowerCase();
-      return legacyEmb === "1" || legacyEmb === "true";
+      if (typeof window === "undefined" || window.self !== window.top) {
+        return false;
+      }
+      return localStorage.getItem(TERMINAL_FPS_HUD_STORAGE_KEY) === "true";
     } catch {
       return false;
     }
   }
-  function writeTerminalDefaultProxyPref(enabled) {
-    try {
-      localStorage.setItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY, enabled ? "1" : "0");
-    } catch {
+  function registerFpsHud(ctx) {
+    const { state, actions } = ctx;
+    let showFpsHud = readStandaloneFpsHudPref();
+    let refreshTimer = 0;
+    const attachments = /* @__PURE__ */ new Map();
+    const browserScheduler = {
+      now: () => performance.now(),
+      requestFrame: (cb) => window.requestAnimationFrame(() => cb()),
+      cancelFrame: (id) => window.cancelAnimationFrame(id)
+    };
+    function stopRefreshTimer() {
+      if (refreshTimer) {
+        window.clearInterval(refreshTimer);
+        refreshTimer = 0;
+      }
     }
-  }
-  function isProxyStatusAvailable(status) {
-    if (!status) return false;
-    const available = Boolean(status.available || status.ready);
-    const reason = String(status.egress_reason || "").trim().toLowerCase();
-    const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
-    return available && !hasPolicyBlock;
-  }
-  function isProxyStatusRunning(status) {
-    if (!status) return false;
-    const reason = String(status.egress_reason || "").trim().toLowerCase();
-    const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
-    return status.running === true && !hasPolicyBlock;
-  }
-  function isProxyUnavailableError(err) {
-    const info = asApiError(err);
-    return info.code === "proxy_unavailable" || Boolean(info.egress_reason);
-  }
-  function parseOutputTimestampMs(s) {
-    if (!s.last_output_at) return 0;
-    const parsed = Date.parse(s.last_output_at);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  function isNonXtermEditableElement(el) {
-    if (!el) return false;
-    if (el.closest(".xterm")) return false;
-    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
-      return true;
+    function detachTabWebFpsHud(sessionId) {
+      const att = attachments.get(sessionId);
+      if (!att) return;
+      attachments.delete(sessionId);
+      att.tracker.reset();
+      try {
+        att.renderDisposable?.dispose();
+      } catch {
+      }
+      att.pillEl.remove();
+      if (attachments.size === 0) {
+        stopRefreshTimer();
+      }
     }
-    return Boolean(el instanceof HTMLElement && el.isContentEditable);
-  }
-  function sessionPollSignature(s) {
-    return [
-      s.id,
-      s.status ?? "",
-      s.agent_state ?? "",
-      s.last_line ?? "",
-      s.exit_code ?? "",
-      s.title ?? "",
-      s.unread_since ?? "",
-      s.last_output_at ?? "",
-      s.kitty_keyboard_active ? "1" : "0",
-      s.proxy_enabled ? "1" : "0",
-      s.proxy_region ?? "",
-      s.proxy_tier ?? ""
-    ].join("");
+    function detachAllWebFpsHuds() {
+      for (const sid of Array.from(attachments.keys())) {
+        detachTabWebFpsHud(sid);
+      }
+      stopRefreshTimer();
+    }
+    function refreshAllPills() {
+      if (attachments.size === 0) {
+        stopRefreshTimer();
+        return;
+      }
+      const nowMs = browserScheduler.now();
+      for (const [sid, att] of attachments.entries()) {
+        if (att.tab.disposed || !att.pillEl.isConnected) {
+          detachTabWebFpsHud(sid);
+          continue;
+        }
+        const nextText = att.tracker.format(nowMs);
+        if (nextText !== att.lastText) {
+          att.lastText = nextText;
+          att.pillEl.textContent = nextText;
+        }
+      }
+    }
+    function ensureRefreshTimer() {
+      if (refreshTimer || attachments.size === 0) return;
+      refreshTimer = window.setInterval(refreshAllPills, DEFAULT_FPS_REFRESH_MS);
+    }
+    function attachTabWebFpsHud(tab) {
+      const existing = attachments.get(tab.id);
+      if (existing) {
+        if (existing.tab === tab && existing.pillEl.parentElement === tab.paneEl) {
+          return;
+        }
+        detachTabWebFpsHud(tab.id);
+      }
+      if (tab.disposed || !tab.term) return;
+      const tracker = new CoalescedFrameFpsTracker(browserScheduler, DEFAULT_FPS_WINDOW_MS);
+      const renderDisposable = tab.term.onRender?.(() => {
+        tracker.notifyRender();
+      }) ?? null;
+      const pillEl = document.createElement("div");
+      pillEl.className = "term-fps-hud";
+      pillEl.setAttribute("aria-hidden", "true");
+      const initialText = formatWebFpsHudText(0);
+      pillEl.textContent = initialText;
+      tab.paneEl.append(pillEl);
+      attachments.set(tab.id, {
+        tab,
+        tracker,
+        renderDisposable,
+        pillEl,
+        lastText: initialText
+      });
+    }
+    function isWebFpsHudActive() {
+      const windowVisible = typeof actions.isWindowVisible === "function" ? actions.isWindowVisible() : !document.hidden;
+      return Boolean(
+        showFpsHud && !actions.isNativeRendererActive() && !state.remoteMode && state.isPageVisible && windowVisible
+      );
+    }
+    function syncWebFpsHud() {
+      if (!isWebFpsHudActive()) {
+        detachAllWebFpsHuds();
+        return;
+      }
+      const displayedIds = new Set(actions.displayedSessionIds());
+      for (const sid of Array.from(attachments.keys())) {
+        const tab = state.tabs.get(sid);
+        if (!displayedIds.has(sid) || !tab || tab.disposed || !tab.term) {
+          detachTabWebFpsHud(sid);
+        }
+      }
+      for (const sid of displayedIds) {
+        const tab = state.tabs.get(sid);
+        if (!tab || tab.disposed || !tab.term) continue;
+        attachTabWebFpsHud(tab);
+      }
+      if (attachments.size > 0) {
+        ensureRefreshTimer();
+      } else {
+        stopRefreshTimer();
+      }
+    }
+    function writeStandaloneFpsHudPref(enabled) {
+      try {
+        if (typeof window !== "undefined" && window.self === window.top) {
+          localStorage.setItem(TERMINAL_FPS_HUD_STORAGE_KEY, enabled ? "true" : "false");
+        }
+      } catch {
+      }
+    }
+    function notifyHostFpsHudToggle(enabled) {
+      if (typeof window !== "undefined" && window.parent && window.parent !== window && typeof window.parent.postMessage === "function") {
+        window.parent.postMessage({ type: "terminal-fps-hud-toggle", enabled }, "*");
+      }
+    }
+    function isTerminalFpsHudEnabled() {
+      return showFpsHud;
+    }
+    function setTerminalFpsHudEnabled(enabled, opts = {}) {
+      const next = Boolean(enabled);
+      showFpsHud = next;
+      writeStandaloneFpsHudPref(next);
+      if (opts.notifyHost) {
+        notifyHostFpsHudToggle(next);
+      }
+      syncWebFpsHud();
+      actions.renderLayoutMenuState?.();
+    }
+    function toggleTerminalFpsHud(opts = {}) {
+      setTerminalFpsHudEnabled(!showFpsHud, opts);
+    }
+    actions.isTerminalFpsHudEnabled = isTerminalFpsHudEnabled;
+    actions.setTerminalFpsHudEnabled = setTerminalFpsHudEnabled;
+    actions.toggleTerminalFpsHud = toggleTerminalFpsHud;
+    actions.syncWebFpsHud = syncWebFpsHud;
+    actions.detachTabWebFpsHud = detachTabWebFpsHud;
   }
 
   // terminal/geometry.ts
@@ -6765,12 +7614,17 @@
     function flushNativeLayoutSync(force = false) {
       if (!isNativeRendererActive()) return;
       const overlayBlocked = isNativeOverlayBlocked();
+      const liveResizing = Boolean(
+        dom.workspaceBodyEl?.dataset.previewResizing === "true" || dom.stageEl.dataset.resizing === "true"
+      );
       const payload = {
         enabled: true,
         overlayBlocked,
         theme: isDarkThemeActive() ? "dark" : "light",
         fontSize: state.currentTermFontSize,
-        slots: collectVisibleNativeSlots()
+        liveResizing,
+        slots: collectVisibleNativeSlots(),
+        activeSessionIds: [...state.sessionsOrder]
       };
       const key = JSON.stringify(payload);
       if (!force && key === lastSentSyncKey) return;
@@ -6853,6 +7707,7 @@
         delete dom.stageEl.dataset.nativeRenderer;
       }
       actions.renderLayoutMenuState?.();
+      actions.syncWebFpsHud?.();
       if (nextActive === nativeActive) {
         if (nextActive) {
           observeNativeSlotBodies();
@@ -6889,12 +7744,15 @@
         }
       }
     }
-    function setNativeTerminalCapability(supported, incomingPref) {
+    function setNativeTerminalCapability(supported, incomingPref, incomingShowFpsHud) {
       nativeSupported = Boolean(supported);
       const normalized = normalizeRendererPref(incomingPref);
       if (normalized) {
         rendererPref = normalized;
         writeStoredRendererPref(normalized);
+      }
+      if (typeof incomingShowFpsHud === "boolean") {
+        actions.setTerminalFpsHudEnabled?.(incomingShowFpsHud);
       }
       reconcileNativeRendererMode();
     }
@@ -7000,6 +7858,10 @@
             }
             return;
           }
+          if (action === "toggle_fps_hud") {
+            actions.toggleTerminalFpsHud?.({ notifyHost: true });
+            return;
+          }
           if (action === "find") {
             const slotId = getFocusedNativeSlotId();
             sendNativeTerminalAction({
@@ -7040,8 +7902,19 @@
           }
           return;
         }
+        case "paste_peek_action": {
+          const action = typeof ev.action === "string" ? ev.action.trim().toLowerCase() : "";
+          if (!action) return;
+          const rawSessionId = typeof ev.sessionId === "string" ? ev.sessionId : typeof ev.session_id === "string" ? ev.session_id : null;
+          const rawPeekId = ev.peekId ?? ev.peek_id;
+          const peekId = typeof rawPeekId === "number" && Number.isFinite(rawPeekId) ? rawPeekId : void 0;
+          state.previewController?.handleNativePastePeekAction?.(action, rawSessionId, peekId);
+          return;
+        }
         case "session_activity": {
+          const rawSessionId = typeof ev.sessionId === "string" ? ev.sessionId : typeof ev.session_id === "string" ? ev.session_id : null;
           scheduleSessionActivitySync();
+          state.previewController?.onNativeSessionActivity?.(rawSessionId);
           return;
         }
       }
@@ -7109,13 +7982,16 @@
       if (msg.type === "native-terminal-capability") {
         setNativeTerminalCapability(
           Boolean(msg.supported),
-          normalizeRendererPref(msg.renderer) ?? void 0
+          normalizeRendererPref(msg.renderer) ?? void 0,
+          typeof msg.showFpsHud === "boolean" ? msg.showFpsHud : void 0
         );
       } else if (msg.type === "native-terminal-renderer") {
         const next = normalizeRendererPref(msg.renderer);
         if (next) {
           setNativeRendererPreference(next, { notifyHost: false });
         }
+      } else if (msg.type === "terminal-fps-hud") {
+        actions.setTerminalFpsHudEnabled?.(Boolean(msg.enabled));
       } else if (msg.type === "native-terminal-event") {
         handleNativeTerminalEvent(msg.event);
       }
@@ -7577,6 +8453,12 @@
   var REPLAY_READY_FALLBACK_MS = 1500;
   var REPLAY_DONE_FALLBACK_MS = 3e3;
   var REPLAY_DONE_FALLBACK_MAX_MS = 12e3;
+  var MAX_WRITE_BATCH_BYTES = 128 * 1024;
+  var MAX_INFLIGHT_WRITE_BYTES = 256 * 1024;
+  var MAX_PENDING_WRITE_BYTES = 8 * 1024 * 1024;
+  var ARTIFACT_SCAN_WINDOW_MS = 250;
+  var ARTIFACT_SCAN_FLOOD_BYTES = 64 * 1024;
+  var SETTLE_SYNC_THROTTLE_MS = 100;
   function replayDoneFallbackMs(replayBytes) {
     if (!Number.isFinite(replayBytes) || replayBytes <= 0) return REPLAY_DONE_FALLBACK_MS;
     const scaled = REPLAY_DONE_FALLBACK_MS + Math.ceil(replayBytes / 32768) * 1e3;
@@ -7664,6 +8546,11 @@
     }
     function scheduleOutputSettleSync() {
       if (!state.api || state.remoteMode) return;
+      const now = performance.now();
+      if (state.settleBlockedSyncTimer && state.settleDoneSyncTimer && now - state.lastSettleScheduleAt < SETTLE_SYNC_THROTTLE_MS) {
+        return;
+      }
+      state.lastSettleScheduleAt = now;
       window.clearTimeout(state.settleBlockedSyncTimer);
       state.settleBlockedSyncTimer = window.setTimeout(() => {
         state.settleBlockedSyncTimer = 0;
@@ -7674,6 +8561,163 @@
         state.settleDoneSyncTimer = 0;
         void actions.syncSessionsFromServer(true);
       }, 1900);
+    }
+    function cancelWriteFlush(tab) {
+      if (!tab.writeFlushHandle) return;
+      if (tab.writeFlushUsesTimeout) {
+        window.clearTimeout(tab.writeFlushHandle);
+      } else {
+        window.cancelAnimationFrame(tab.writeFlushHandle);
+      }
+      tab.writeFlushHandle = 0;
+      tab.writeFlushUsesTimeout = false;
+    }
+    function clearPendingWrites(tab) {
+      cancelWriteFlush(tab);
+      tab.writeEpoch += 1;
+      tab.pendingWriteChunks.length = 0;
+      tab.pendingWriteBytes = 0;
+      tab.inFlightWriteBytes = 0;
+      tab.writeDrainWaiters.length = 0;
+    }
+    function dequeueWriteBatch(tab) {
+      if (tab.pendingWriteChunks.length === 0) return null;
+      const first = tab.pendingWriteChunks[0];
+      if (first.bytes.length > MAX_WRITE_BATCH_BYTES) {
+        const slice = first.bytes.subarray(0, MAX_WRITE_BATCH_BYTES);
+        first.bytes = first.bytes.subarray(MAX_WRITE_BATCH_BYTES);
+        tab.pendingWriteBytes = Math.max(0, tab.pendingWriteBytes - slice.length);
+        return { bytes: slice, hasVisible: first.hasVisible };
+      }
+      if (tab.pendingWriteChunks.length === 1) {
+        tab.pendingWriteChunks.shift();
+        tab.pendingWriteBytes = 0;
+        return first;
+      }
+      let batchLen = 0;
+      let takeCount = 0;
+      let hasVisible = false;
+      while (takeCount < tab.pendingWriteChunks.length) {
+        const item = tab.pendingWriteChunks[takeCount];
+        if (takeCount > 0 && batchLen + item.bytes.length > MAX_WRITE_BATCH_BYTES) {
+          break;
+        }
+        batchLen += item.bytes.length;
+        if (item.hasVisible) hasVisible = true;
+        takeCount += 1;
+      }
+      const taken = tab.pendingWriteChunks.splice(0, takeCount);
+      tab.pendingWriteBytes = Math.max(0, tab.pendingWriteBytes - batchLen);
+      if (taken.length === 1) {
+        return taken[0];
+      }
+      const merged = new Uint8Array(batchLen);
+      let offset = 0;
+      for (const item of taken) {
+        merged.set(item.bytes, offset);
+        offset += item.bytes.length;
+      }
+      return { bytes: merged, hasVisible };
+    }
+    function scheduleWriteFlush(tab) {
+      if (tab.disposed || !tab.term || tab.writeFlushHandle) return;
+      if (tab.pendingWriteChunks.length === 0 && tab.writeDrainWaiters.length === 0) return;
+      if (tab.pendingWriteChunks.length > 0 && tab.inFlightWriteBytes >= MAX_INFLIGHT_WRITE_BYTES) return;
+      if (document.hidden || !state.isPageVisible) {
+        tab.writeFlushUsesTimeout = true;
+        tab.writeFlushHandle = window.setTimeout(() => {
+          tab.writeFlushHandle = 0;
+          tab.writeFlushUsesTimeout = false;
+          flushPendingWrites(tab);
+        }, 0);
+      } else {
+        tab.writeFlushUsesTimeout = false;
+        tab.writeFlushHandle = window.requestAnimationFrame(() => {
+          tab.writeFlushHandle = 0;
+          tab.writeFlushUsesTimeout = false;
+          flushPendingWrites(tab);
+        });
+      }
+    }
+    function flushWriteDrainWaiters(tab) {
+      if (tab.disposed || !tab.term || tab.pendingWriteChunks.length > 0 || tab.writeDrainWaiters.length === 0) {
+        return;
+      }
+      const waiters = tab.writeDrainWaiters.splice(0, tab.writeDrainWaiters.length);
+      const epoch = tab.writeEpoch;
+      tab.term.write("", () => {
+        if (tab.disposed || tab.writeEpoch !== epoch) return;
+        for (const fn of waiters) {
+          fn();
+        }
+      });
+    }
+    function flushPendingWrites(tab) {
+      if (tab.disposed || !tab.term) return;
+      if (tab.pendingWriteChunks.length === 0) {
+        flushWriteDrainWaiters(tab);
+        return;
+      }
+      if (tab.inFlightWriteBytes >= MAX_INFLIGHT_WRITE_BYTES) return;
+      const batch = dequeueWriteBatch(tab);
+      if (!batch) {
+        flushWriteDrainWaiters(tab);
+        return;
+      }
+      const beforeBuf = tab.term.buffer?.active;
+      const beforeBaseY = beforeBuf?.baseY ?? 0;
+      const beforeViewportY = beforeBuf?.viewportY ?? 0;
+      const wasNotAtBottomBeforeWrite = Boolean(
+        !tab.awaitingReplay && tab.pinBottomUntil <= performance.now() && beforeBuf && beforeBuf.type !== "alternate" && beforeBaseY > beforeViewportY
+      );
+      const batchLen = batch.bytes.length;
+      const hasVisibleOutput = batch.hasVisible;
+      const epoch = tab.writeEpoch;
+      tab.inFlightWriteBytes += batchLen;
+      tab.term.write(batch.bytes, () => {
+        if (tab.disposed || !tab.term || tab.writeEpoch !== epoch) return;
+        tab.inFlightWriteBytes = Math.max(0, tab.inFlightWriteBytes - batchLen);
+        if (tab.pinBottomUntil > performance.now()) {
+          actions.pinTabToBottom(tab);
+        }
+        const afterBuf = tab.term.buffer?.active;
+        const isNormalAfter = afterBuf?.type !== "alternate";
+        const scrolledUpAfter = Boolean(
+          afterBuf && isNormalAfter && !actions.isTerminalAtBottom(tab.term, 2)
+        );
+        if (wasNotAtBottomBeforeWrite && scrolledUpAfter && !tab.awaitingReplay && tab.pinBottomUntil <= performance.now() && (hasVisibleOutput || (afterBuf ? afterBuf.baseY > beforeBaseY : false))) {
+          tab.scrollToBottomHasNewOutput = true;
+        }
+        actions.syncScrollToBottomButton(tab);
+        if (tab.pendingWriteChunks.length > 0) {
+          scheduleWriteFlush(tab);
+        } else if (tab.writeDrainWaiters.length > 0) {
+          flushWriteDrainWaiters(tab);
+        }
+      });
+      if (tab.pendingWriteChunks.length === 0 && tab.writeDrainWaiters.length > 0) {
+        flushWriteDrainWaiters(tab);
+      } else if (tab.pendingWriteChunks.length > 0 && tab.inFlightWriteBytes < MAX_INFLIGHT_WRITE_BYTES) {
+        scheduleWriteFlush(tab);
+      }
+    }
+    function afterQueuedWritesFlushed(tab, cb) {
+      if (tab.disposed) return;
+      if (!tab.term) {
+        cb();
+        return;
+      }
+      if (tab.pendingWriteChunks.length === 0) {
+        const epoch = tab.writeEpoch;
+        tab.term.write("", () => {
+          if (!tab.disposed && tab.writeEpoch === epoch) cb();
+        });
+        return;
+      }
+      tab.writeDrainWaiters.push(cb);
+      if (tab.inFlightWriteBytes < MAX_INFLIGHT_WRITE_BYTES) {
+        scheduleWriteFlush(tab);
+      }
     }
     function sendWsJson(tab, payload) {
       if (tab?.ws && tab.ws.readyState === WebSocket.OPEN) {
@@ -7791,6 +8835,7 @@
       window.clearTimeout(tab.stableOpenTimer);
       tab.stableOpenTimer = 0;
       cancelPendingReplay(tab);
+      clearPendingWrites(tab);
       tab.suspended = true;
       if (tab.ws) {
         const ws = tab.ws;
@@ -7870,6 +8915,8 @@
       tab.outputLineFlushTimer = 0;
       tab.outputLineBuf = "";
       tab.outputDecoder = new TextDecoder("utf-8", { fatal: false });
+      tab.artifactScanWindowStart = 0;
+      tab.artifactScanWindowBytes = 0;
     }
     async function connectTabWs(tab) {
       if (!state.api || tab.disposed || tab.connecting || !shouldStreamTab(tab)) return;
@@ -7928,6 +8975,7 @@
           tab.awaitingReplay = true;
           tab.replayHadBytes = false;
           if (tab.hasConnectedOnce && tab.term) {
+            clearPendingWrites(tab);
             tab.term.reset();
             actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
             alignTermToServerDims(tab, tab.session.cols, tab.session.rows);
@@ -7958,35 +9006,55 @@
             if (bytes.length > 0) {
               tab.outputBytes += bytes.length;
               scheduleOutputSettleSync();
-              const decoded = tab.outputDecoder.decode(bytes, { stream: true });
-              if (decoded) {
-                if (KITTY_KEYBOARD_ENABLE_RE.test(decoded)) {
-                  tab.kittyKeyboardActive = true;
+              if (tab.pendingWriteBytes + bytes.length > MAX_PENDING_WRITE_BYTES) {
+                clearPendingWrites(tab);
+                resetTabOutputScanner(tab);
+                tab.reconnectAttempts = 0;
+                try {
+                  ws.close();
+                } catch {
                 }
-                feedTabOutputForArtifacts(tab, decoded);
+                return;
               }
-              const beforeBuf = tab.term?.buffer?.active;
-              const beforeBaseY = beforeBuf?.baseY ?? 0;
-              const beforeViewportY = beforeBuf?.viewportY ?? 0;
-              const wasNotAtBottomBeforeWrite = Boolean(
-                tab.term && !tab.awaitingReplay && tab.pinBottomUntil <= performance.now() && beforeBuf && beforeBuf.type !== "alternate" && beforeBaseY > beforeViewportY
-              );
-              const hasVisibleOutput = Boolean(decoded && stripAnsiForPathScan(decoded).trim().length > 0);
-              tab.term?.write(bytes, () => {
-                if (tab.disposed || !tab.term) return;
-                if (tab.pinBottomUntil > performance.now()) {
-                  actions.pinTabToBottom(tab);
+              const nowMs = performance.now();
+              if (nowMs - tab.artifactScanWindowStart >= ARTIFACT_SCAN_WINDOW_MS) {
+                tab.artifactScanWindowStart = nowMs;
+                tab.artifactScanWindowBytes = 0;
+              }
+              tab.artifactScanWindowBytes += bytes.length;
+              const isFlooding = tab.artifactScanWindowBytes > ARTIFACT_SCAN_FLOOD_BYTES;
+              let hasVisibleOutput = isFlooding;
+              if (!isFlooding) {
+                const decoded = tab.outputDecoder.decode(bytes, { stream: true });
+                if (decoded) {
+                  if (!tab.kittyKeyboardActive && KITTY_KEYBOARD_ENABLE_RE.test(decoded)) {
+                    tab.kittyKeyboardActive = true;
+                  }
+                  feedTabOutputForArtifacts(tab, decoded);
+                  hasVisibleOutput = stripAnsiForPathScan(decoded).trim().length > 0;
                 }
-                const afterBuf = tab.term.buffer?.active;
-                const isNormalAfter = afterBuf?.type !== "alternate";
-                const scrolledUpAfter = Boolean(
-                  afterBuf && isNormalAfter && !actions.isTerminalAtBottom(tab.term, 2)
-                );
-                if (wasNotAtBottomBeforeWrite && scrolledUpAfter && !tab.awaitingReplay && tab.pinBottomUntil <= performance.now() && (hasVisibleOutput || (afterBuf ? afterBuf.baseY > beforeBaseY : false))) {
-                  tab.scrollToBottomHasNewOutput = true;
+              } else {
+                if (tab.outputLineBuf) {
+                  tab.outputLineBuf = "";
+                  window.clearTimeout(tab.outputLineFlushTimer);
+                  tab.outputLineFlushTimer = 0;
                 }
-                actions.syncScrollToBottomButton(tab);
-              });
+                if (!tab.kittyKeyboardActive && bytes.length <= 8192) {
+                  const decoded = tab.outputDecoder.decode(bytes, { stream: true });
+                  if (decoded && KITTY_KEYBOARD_ENABLE_RE.test(decoded)) {
+                    tab.kittyKeyboardActive = true;
+                  }
+                }
+              }
+              if (tab.term) {
+                tab.pendingWriteChunks.push({ bytes, hasVisible: hasVisibleOutput });
+                tab.pendingWriteBytes += bytes.length;
+                if (tab.inFlightWriteBytes === 0 && !tab.writeFlushHandle && tab.pendingWriteChunks.length === 1 && bytes.length <= MAX_WRITE_BATCH_BYTES) {
+                  flushPendingWrites(tab);
+                } else {
+                  scheduleWriteFlush(tab);
+                }
+              }
               if (!state.isPageVisible || !actions.isWindowVisible() || !actions.isTabDisplayed(tab.id)) {
                 if (!tab.unread) {
                   tab.unread = true;
@@ -8009,6 +9077,7 @@
               const resetSeq = ++tab.replaySeq;
               tab.outputBytes = 0;
               resetTabOutputScanner(tab);
+              clearPendingWrites(tab);
               tab.exitNoticeShown = false;
               tab.term?.reset();
               actions.syncScrollToBottomButton(tab, { clearNewOutput: true });
@@ -8062,28 +9131,29 @@
               if (!tab.awaitingReplay) return;
               const doneSeq = tab.replaySeq;
               const shouldRedraw = tab.replayHadBytes || tab.outputBytes > 0;
-              if (tab.term) {
-                tab.term.write("", () => {
-                  finishReplayAndFit(tab, doneSeq, shouldRedraw);
-                });
-              } else {
+              afterQueuedWritesFlushed(tab, () => {
                 finishReplayAndFit(tab, doneSeq, shouldRedraw);
-              }
+              });
             } else if (msg?.type === "exit") {
               tab.session.status = "exited";
               tab.session.agent_state = "exited";
               tab.session.exit_code = msg.code ?? null;
               tab.pendingRedrawOnFit = false;
               state.prevAgentStates.set(tab.id, "exited");
+              const exitCode = msg.code ?? null;
               if (tab.awaitingReplay) {
                 const exitSeq = tab.replaySeq;
-                if (tab.term) {
-                  tab.term.write("", () => finishReplayAndFit(tab, exitSeq, false));
-                } else {
+                afterQueuedWritesFlushed(tab, () => {
                   finishReplayAndFit(tab, exitSeq, false);
-                }
+                  writeExitNotice(tab, exitCode);
+                });
+              } else if (tab.pendingWriteChunks.length > 0) {
+                afterQueuedWritesFlushed(tab, () => {
+                  writeExitNotice(tab, exitCode);
+                });
+              } else {
+                writeExitNotice(tab, exitCode);
               }
-              writeExitNotice(tab, msg.code ?? null);
               actions.renderTabBar();
               actions.renderSlotHeaders();
               actions.emitBadgeUpdate();
@@ -8248,6 +9318,15 @@
         outputDecoder: new TextDecoder("utf-8", { fatal: false }),
         outputLineBuf: "",
         outputLineFlushTimer: 0,
+        pendingWriteChunks: [],
+        pendingWriteBytes: 0,
+        inFlightWriteBytes: 0,
+        writeFlushHandle: 0,
+        writeFlushUsesTimeout: false,
+        writeEpoch: 0,
+        writeDrainWaiters: [],
+        artifactScanWindowStart: 0,
+        artifactScanWindowBytes: 0,
         exitNoticeShown: false,
         unread: Boolean(session.unread_since) && (!state.isPageVisible || !actions.isTabDisplayed(session.id)),
         disposed: false
@@ -8293,6 +9372,14 @@
             ev.stopPropagation();
             if (!ev.repeat) {
               void actions.flushImeTrace("shortcut", true);
+            }
+            return false;
+          }
+          if (ev.type === "keydown" && isToggleFpsHudShortcut(ev, state.isMac)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              actions.toggleTerminalFpsHud?.({ notifyHost: true });
             }
             return false;
           }
@@ -8513,12 +9600,14 @@
       const tab = state.tabs.get(id);
       if (!tab) return;
       tab.disposed = true;
+      actions.detachTabWebFpsHud?.(id);
       window.clearTimeout(tab.wsConnectTimer);
       tab.wsConnectTimer = 0;
       window.clearTimeout(tab.reconnectTimer);
       window.clearTimeout(tab.stableOpenTimer);
       window.clearTimeout(tab.outputLineFlushTimer);
       cancelPendingReplay(tab);
+      clearPendingWrites(tab);
       tab.outputLineFlushTimer = 0;
       tab.outputLineBuf = "";
       tab.imeController?.dispose();
@@ -8554,227 +9643,6 @@
     actions.syncTabStreams = syncTabStreams;
     actions.connectTabWs = connectTabWs;
     actions.disposeTab = disposeTab;
-  }
-
-  // terminal/splitters.ts
-  function applyGridTrackTemplates(ctx) {
-    const { dom, state, actions } = ctx;
-    const def = actions.currentPresetDef();
-    if (def.cols * def.rows <= 1) {
-      dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
-      dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
-      return;
-    }
-    if (state.zoomedSlotIndex !== null) {
-      dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
-      dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
-      return;
-    }
-    const colTracks = [];
-    for (let c = 0; c < def.cols; c++) {
-      if (actions.isColumnCollapsed(c)) {
-        colTracks.push("34px");
-      } else {
-        const w = state.colWeights[c] ?? 1 / def.cols;
-        colTracks.push(`minmax(0, ${(w * 100).toFixed(4)}fr)`);
-      }
-      if (c < def.cols - 1) colTracks.push("1px");
-    }
-    const rowTracks = [];
-    for (let r = 0; r < def.rows; r++) {
-      if (actions.isRowCollapsed(r)) {
-        rowTracks.push("32px");
-      } else {
-        const h = state.rowWeights[r] ?? 1 / def.rows;
-        rowTracks.push(`minmax(0, ${(h * 100).toFixed(4)}fr)`);
-      }
-      if (r < def.rows - 1) rowTracks.push("1px");
-    }
-    dom.stageEl.style.gridTemplateColumns = colTracks.join(" ");
-    dom.stageEl.style.gridTemplateRows = rowTracks.join(" ");
-  }
-  function resetWeightsToEqual(ctx) {
-    const { state, actions } = ctx;
-    actions.captureDisplayedBottomState(false);
-    const def = actions.currentPresetDef();
-    state.colWeights = equalWeights(def.cols);
-    state.rowWeights = equalWeights(def.rows);
-    actions.syncActiveWorkspaceFromState();
-    actions.persistLayout();
-    applyGridTrackTemplates(ctx);
-    actions.renderLayoutMenuState();
-    if (state.isPageVisible) {
-      requestAnimationFrame(() => actions.applyPostGeometryPinAndFit(true, false));
-    }
-  }
-  function attachSplitterEvents(ctx, splitter) {
-    const { dom, state, actions } = ctx;
-    splitter.el.addEventListener("dblclick", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      resetWeightsToEqual(ctx);
-    });
-    splitter.el.addEventListener("pointerdown", (ev) => {
-      if (ev.button !== 0 || state.zoomedSlotIndex !== null) return;
-      if ((splitter.kind === "col" || splitter.kind === "corner") && (actions.isColumnCollapsed(splitter.colIndex) || actions.isColumnCollapsed(splitter.colIndex + 1))) {
-        return;
-      }
-      if ((splitter.kind === "row" || splitter.kind === "corner") && (actions.isRowCollapsed(splitter.rowIndex) || actions.isRowCollapsed(splitter.rowIndex + 1))) {
-        return;
-      }
-      ev.preventDefault();
-      ev.stopPropagation();
-      const def = actions.currentPresetDef();
-      const stageRect = dom.stageEl.getBoundingClientRect();
-      const availW = Math.max(1, stageRect.width - Math.max(0, def.cols - 1));
-      const availH = Math.max(1, stageRect.height - Math.max(0, def.rows - 1));
-      const startX = ev.clientX;
-      const startY = ev.clientY;
-      const startCols = [...state.colWeights];
-      const startRows = [...state.rowWeights];
-      const pointerId = ev.pointerId;
-      try {
-        splitter.el.setPointerCapture(pointerId);
-      } catch {
-      }
-      actions.captureDisplayedBottomState(false);
-      dom.stageEl.dataset.resizing = "true";
-      splitter.el.dataset.dragging = "true";
-      document.documentElement.dataset.termResizing = splitter.kind;
-      let dragFinished = false;
-      const onPointerMove = (moveEv) => {
-        if (dragFinished) return;
-        let changed = false;
-        if (splitter.kind === "col" || splitter.kind === "corner") {
-          const idx = splitter.colIndex;
-          if (idx >= 0 && idx + 1 < startCols.length) {
-            const pairSum = startCols[idx] + startCols[idx + 1];
-            const minPxFrac = MIN_PANE_WIDTH_PX / availW;
-            const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_COL_WEIGHT, minPxFrac));
-            const deltaFrac = (moveEv.clientX - startX) / availW;
-            const nextA = clampNumber(startCols[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
-            const nextB = pairSum - nextA;
-            state.colWeights[idx] = nextA;
-            state.colWeights[idx + 1] = nextB;
-            changed = true;
-          }
-        }
-        if (splitter.kind === "row" || splitter.kind === "corner") {
-          const idx = splitter.rowIndex;
-          if (idx >= 0 && idx + 1 < startRows.length) {
-            const pairSum = startRows[idx] + startRows[idx + 1];
-            const minPxFrac = MIN_PANE_HEIGHT_PX / availH;
-            const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_ROW_WEIGHT, minPxFrac));
-            const deltaFrac = (moveEv.clientY - startY) / availH;
-            const nextA = clampNumber(startRows[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
-            const nextB = pairSum - nextA;
-            state.rowWeights[idx] = nextA;
-            state.rowWeights[idx + 1] = nextB;
-            changed = true;
-          }
-        }
-        if (changed) {
-          applyGridTrackTemplates(ctx);
-          actions.scheduleNativeLayoutSync();
-          for (const sid of actions.displayedSessionIds()) {
-            const tab = state.tabs.get(sid);
-            if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
-              actions.pinTabToBottom(tab);
-            }
-          }
-        }
-      };
-      const finishSplitterDrag = () => {
-        if (dragFinished) return;
-        dragFinished = true;
-        window.removeEventListener("pointermove", onPointerMove);
-        window.removeEventListener("pointerup", finishSplitterDrag);
-        window.removeEventListener("pointercancel", finishSplitterDrag);
-        window.removeEventListener("blur", finishSplitterDrag);
-        splitter.el.removeEventListener("lostpointercapture", finishSplitterDrag);
-        try {
-          if (splitter.el.hasPointerCapture?.(pointerId)) {
-            splitter.el.releasePointerCapture(pointerId);
-          }
-        } catch {
-        }
-        delete dom.stageEl.dataset.resizing;
-        delete splitter.el.dataset.dragging;
-        delete document.documentElement.dataset.termResizing;
-        actions.syncActiveWorkspaceFromState();
-        actions.persistLayout();
-        actions.renderLayoutMenuState();
-        actions.applyPostGeometryPinAndFit(true, false);
-        actions.scheduleNativeLayoutSync({ immediate: true });
-      };
-      window.addEventListener("pointermove", onPointerMove);
-      window.addEventListener("pointerup", finishSplitterDrag);
-      window.addEventListener("pointercancel", finishSplitterDrag);
-      window.addEventListener("blur", finishSplitterDrag);
-      splitter.el.addEventListener("lostpointercapture", finishSplitterDrag);
-    });
-  }
-  function rebuildGridSplitters(ctx, cols, rows) {
-    const { dom, state } = ctx;
-    for (const oldSplitter of state.splitterNodes) {
-      oldSplitter.el.remove();
-    }
-    state.splitterNodes = [];
-    state.builtGridCols = cols;
-    state.builtGridRows = rows;
-    if (cols * rows <= 1) return;
-    const splitterFrag = document.createDocumentFragment();
-    for (let c = 0; c < cols - 1; c++) {
-      const el = document.createElement("div");
-      el.className = "term-splitter term-splitter-col";
-      el.setAttribute("role", "separator");
-      el.setAttribute("aria-orientation", "vertical");
-      el.setAttribute("aria-label", "拖动调整左右窗格宽度，双击重置比例");
-      el.title = "拖动调整宽度，双击重置比例";
-      el.dataset.splitterKind = "col";
-      el.dataset.splitterIndex = String(c);
-      el.style.gridColumn = String(c * 2 + 2);
-      el.style.gridRow = `1 / ${rows * 2}`;
-      const sNode = { kind: "col", colIndex: c, rowIndex: -1, el };
-      attachSplitterEvents(ctx, sNode);
-      state.splitterNodes.push(sNode);
-      splitterFrag.append(el);
-    }
-    for (let r = 0; r < rows - 1; r++) {
-      const el = document.createElement("div");
-      el.className = "term-splitter term-splitter-row";
-      el.setAttribute("role", "separator");
-      el.setAttribute("aria-orientation", "horizontal");
-      el.setAttribute("aria-label", "拖动调整上下窗格高度，双击重置比例");
-      el.title = "拖动调整高度，双击重置比例";
-      el.dataset.splitterKind = "row";
-      el.dataset.splitterIndex = String(r);
-      el.style.gridColumn = `1 / ${cols * 2}`;
-      el.style.gridRow = String(r * 2 + 2);
-      const sNode = { kind: "row", colIndex: -1, rowIndex: r, el };
-      attachSplitterEvents(ctx, sNode);
-      state.splitterNodes.push(sNode);
-      splitterFrag.append(el);
-    }
-    for (let r = 0; r < rows - 1; r++) {
-      for (let c = 0; c < cols - 1; c++) {
-        const el = document.createElement("div");
-        el.className = "term-splitter term-splitter-corner";
-        el.setAttribute("role", "separator");
-        el.setAttribute("aria-label", "拖动同时调整行列比例，双击重置比例");
-        el.title = "拖动调整行列比例，双击重置比例";
-        el.dataset.splitterKind = "corner";
-        el.dataset.splitterCol = String(c);
-        el.dataset.splitterRow = String(r);
-        el.style.gridColumn = String(c * 2 + 2);
-        el.style.gridRow = String(r * 2 + 2);
-        const sNode = { kind: "corner", colIndex: c, rowIndex: r, el };
-        attachSplitterEvents(ctx, sNode);
-        state.splitterNodes.push(sNode);
-        splitterFrag.append(el);
-      }
-    }
-    dom.stageEl.append(splitterFrag);
   }
 
   // terminal/slots.ts
@@ -9261,11 +10129,17 @@
     }
   }
   function parkTabPane(ctx, tab) {
-    const { dom } = ctx;
+    const { dom, actions } = ctx;
     if (tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== dom.parkingEl) {
-      const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
-      if (viewportEl) {
-        tab.savedScrollTop = viewportEl.scrollTop;
+      const atBottom = actions.isTerminalAtBottom(tab.term, 2);
+      tab.wasAtBottomBeforeGeometry = atBottom;
+      if (atBottom) {
+        tab.savedScrollTop = null;
+      } else {
+        const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
+        if (viewportEl) {
+          tab.savedScrollTop = viewportEl.scrollTop;
+        }
       }
     }
     if (tab.paneEl.parentElement !== dom.parkingEl) {
@@ -9275,15 +10149,39 @@
   }
   function mountTabPaneIntoSlot(tab, bodyEl) {
     const wasHidden = tab.paneEl.hidden || tab.paneEl.parentElement !== bodyEl;
+    if (tab.paneEl.isConnected && !tab.paneEl.hidden && tab.paneEl.parentElement !== null && tab.paneEl.parentElement !== bodyEl) {
+      const buf = tab.term?.buffer?.active;
+      const atBottom = !buf || buf.baseY - buf.viewportY <= 2;
+      tab.wasAtBottomBeforeGeometry = atBottom;
+      if (atBottom) {
+        tab.savedScrollTop = null;
+      } else {
+        const prevViewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
+        if (prevViewportEl) {
+          tab.savedScrollTop = prevViewportEl.scrollTop;
+        }
+      }
+    }
     if (tab.paneEl.parentElement !== bodyEl) {
       bodyEl.append(tab.paneEl);
     }
     tab.paneEl.hidden = false;
-    if (wasHidden && !tab.wasAtBottomBeforeGeometry && tab.savedScrollTop !== null && tab.pinBottomUntil <= performance.now()) {
+    if (wasHidden) {
+      const core = tab.term?._core;
+      core?.viewport?.syncScrollArea?.(true);
       const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
-      if (viewportEl) {
+      const buf = tab.term?.buffer?.active;
+      const termAtBottom = !buf || buf.baseY - buf.viewportY <= 2;
+      const shouldBeAtBottom = tab.wasAtBottomBeforeGeometry || tab.pinBottomUntil > performance.now() || tab.savedScrollTop === null && termAtBottom;
+      if (shouldBeAtBottom) {
+        tab.term?.scrollToBottom();
+        if (viewportEl) {
+          viewportEl.scrollTop = viewportEl.scrollHeight;
+        }
+      } else if (viewportEl && tab.savedScrollTop !== null) {
         viewportEl.scrollTop = tab.savedScrollTop;
       }
+      core?.viewport?.syncScrollArea?.(true);
     }
   }
   function collapseSlot(ctx, slotIdx) {
@@ -9393,6 +10291,7 @@
     if (indexA < 0 || indexB < 0 || indexA >= state.slotSessionIds.length || indexB >= state.slotSessionIds.length) {
       return;
     }
+    actions.captureDisplayedBottomState(false);
     const temp = state.slotSessionIds[indexA];
     state.slotSessionIds[indexA] = state.slotSessionIds[indexB];
     state.slotSessionIds[indexB] = temp;
@@ -9567,6 +10466,7 @@
           }
         }
         actions.scheduleNativeLayoutSync();
+        actions.syncWebFpsHud?.();
         return;
       }
       const desiredBySlot = /* @__PURE__ */ new Map();
@@ -9612,6 +10512,7 @@
       }
       boundRenderSlotHeaders();
       actions.scheduleNativeLayoutSync();
+      actions.syncWebFpsHud?.();
     }
     function syncActiveFromFocusedSlot() {
       const count = actions.slotCount();
@@ -9626,6 +10527,7 @@
     }
     function assignSessionToSlot(slotIdx, sessionId, focusTerm = true) {
       if (!state.tabs.has(sessionId)) return;
+      actions.captureDisplayedBottomState(false);
       actions.syncActiveWorkspaceFromState();
       const count = actions.slotCount();
       const target = clampNumber(slotIdx, 0, Math.max(0, count - 1));
@@ -10476,6 +11378,12 @@
         btn.setAttribute("aria-checked", String(selected));
         btn.dataset.selected = String(selected);
       }
+      if (state.fpsHudMenuBtn) {
+        const fpsEnabled = actions.isTerminalFpsHudEnabled?.() ?? false;
+        state.fpsHudMenuBtn.setAttribute("aria-checked", String(fpsEnabled));
+        state.fpsHudMenuBtn.dataset.active = String(fpsEnabled);
+        state.fpsHudMenuBtn.dataset.selected = String(fpsEnabled);
+      }
     }
     function buildLayoutMenu() {
       if (!dom.layoutMenuEl) return;
@@ -10548,6 +11456,27 @@
         state.rendererOptionButtons.set(choice.id, btn);
         frag.append(btn);
       }
+      const fpsSep = document.createElement("div");
+      fpsSep.id = "term-fps-hud-menu-sep";
+      fpsSep.className = "term-layout-menu-sep";
+      fpsSep.setAttribute("role", "separator");
+      frag.append(fpsSep);
+      const fpsBtn = document.createElement("button");
+      fpsBtn.type = "button";
+      fpsBtn.id = "term-fps-hud-toggle";
+      fpsBtn.className = "term-layout-option term-fps-hud-option";
+      fpsBtn.setAttribute("role", "menuitemcheckbox");
+      fpsBtn.setAttribute("aria-checked", "false");
+      fpsBtn.dataset.active = "false";
+      fpsBtn.dataset.selected = "false";
+      const fpsShortcutHint = state.isMac ? "⌘⌥F" : "Ctrl+Alt+F";
+      fpsBtn.innerHTML = `<span class="term-layout-option-label">显示刷新帧率</span><span class="term-layout-option-dim">${fpsShortcutHint}</span><span class="term-layout-option-check" aria-hidden="true">${SLOT_ICONS.check}</span>`;
+      fpsBtn.addEventListener("click", () => {
+        actions.toggleTerminalFpsHud?.({ notifyHost: true });
+        closeLayoutMenu(false);
+      });
+      state.fpsHudMenuBtn = fpsBtn;
+      frag.append(fpsBtn);
       dom.layoutMenuEl.replaceChildren(frag);
       renderLayoutMenuState();
     }
@@ -11835,6 +12764,7 @@
       syncPolling();
       actions.syncTabStreams();
       actions.scheduleNativeLayoutSync({ immediate: true });
+      actions.syncWebFpsHud?.();
     }
     async function syncSessionsFromServer(fromPoll = false) {
       if (!state.api || state.remoteMode) return;
@@ -12740,6 +13670,7 @@
       rendererMenuSepEl: null,
       rendererMenuHeadingEl: null,
       rendererOptionButtons: /* @__PURE__ */ new Map(),
+      fpsHudMenuBtn: null,
       previewController: null,
       quickLaunchOpen: false,
       quickLaunchTargetSlotIndex: null,
@@ -12756,6 +13687,7 @@
       hasSeededInitialAgentStates: false,
       settleBlockedSyncTimer: 0,
       settleDoneSyncTimer: 0,
+      lastSettleScheduleAt: 0,
       attentionToastTimer: 0,
       attentionToastSessionId: null,
       jumpPaletteOpen: false,
@@ -13225,6 +14157,7 @@
     actions.switchToTabByNumber = switchToTabByNumber;
     actions.cycleTerminalTab = cycleTerminalTab;
     registerNativeBridge(ctx);
+    registerFpsHud(ctx);
     registerGeometry(ctx);
     registerProxyPopover(ctx);
     registerWsController(ctx);
@@ -13251,6 +14184,14 @@
         ev.stopPropagation();
         if (!ev.repeat) {
           void flushImeTrace("shortcut", true);
+        }
+        return;
+      }
+      if (state.isPageVisible && !ev.defaultPrevented && isToggleFpsHudShortcut(ev, state.isMac)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.repeat) {
+          actions.toggleTerminalFpsHud?.({ notifyHost: true });
         }
         return;
       }
@@ -13545,6 +14486,32 @@
           if (!state.isPageVisible) return;
           actions.applyPostGeometryPinAndFit(forceResize, pinBottom);
           actions.scheduleNativeLayoutSync({ immediate: true });
+        },
+        isNativeRendererActive: () => actions.isNativeRendererActive(),
+        showNativePastePeek: (payload) => {
+          if (!actions.isNativeRendererActive()) return false;
+          const slotIdx = payload.sessionId ? state.slotSessionIds.indexOf(payload.sessionId) : -1;
+          return actions.sendNativeTerminalAction({
+            slotId: slotIdx >= 0 ? `slot-${slotIdx}` : actions.getFocusedNativeSlotId() ?? void 0,
+            sessionId: payload.sessionId ?? void 0,
+            action: "show_paste_peek",
+            pastePeek: {
+              peekId: payload.peekId,
+              imageBase64: payload.imageBase64,
+              title: payload.title,
+              meta: payload.meta,
+              isDark: payload.isDark
+            }
+          });
+        },
+        dismissNativePastePeek: (sessionId) => {
+          if (!actions.isNativeRendererActive()) return;
+          const slotIdx = sessionId ? state.slotSessionIds.indexOf(sessionId) : -1;
+          actions.sendNativeTerminalAction({
+            slotId: slotIdx >= 0 ? `slot-${slotIdx}` : actions.getFocusedNativeSlotId() ?? void 0,
+            sessionId: sessionId ?? void 0,
+            action: "dismiss_paste_peek"
+          });
         }
       });
     }
@@ -13618,11 +14585,14 @@
       isNativeRendererActive() {
         return actions.isNativeRendererActive();
       },
-      setNativeTerminalCapability(supported, rendererPref) {
-        actions.setNativeTerminalCapability(supported, rendererPref);
+      setNativeTerminalCapability(supported, rendererPref, showFpsHud) {
+        actions.setNativeTerminalCapability(supported, rendererPref, showFpsHud);
       },
       setNativeRendererPreference(pref, opts) {
         actions.setNativeRendererPreference(pref, opts);
+      },
+      setTerminalFpsHudEnabled(enabled) {
+        actions.setTerminalFpsHudEnabled(enabled);
       },
       handleNativeTerminalEvent(event) {
         actions.handleNativeTerminalEvent(event);
@@ -13639,6 +14609,7 @@
         actions.dismissAttentionToastIfDisplayed();
         actions.syncTabStreams();
         actions.scheduleNativeLayoutSync({ immediate: true, force: true });
+        actions.syncWebFpsHud?.();
         const currentTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
         if (currentTab && !currentTab.disconnected && dom.statusBannerEl?.dataset.tone === "error") {
           setBanner("");
@@ -13656,13 +14627,15 @@
       },
       onHide() {
         finishStuckTerminalSelection();
+        cancelActiveSplitterDrag();
         state.isPageVisible = false;
+        state.previewController?.onWorkspaceHide();
         actions.scheduleNativeLayoutSync({ immediate: true });
+        actions.syncWebFpsHud?.();
         actions.closeQuickLaunch(false);
         actions.closeJumpPalette(false);
         actions.closeProxyPopover(false);
         actions.closeLayoutMenu(false);
-        state.previewController?.onWorkspaceHide();
         const activeTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
         const activeEl = document.activeElement;
         if (activeEl instanceof HTMLElement && root.contains(activeEl)) {

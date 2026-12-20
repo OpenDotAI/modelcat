@@ -21,7 +21,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)updateFontSizePt:(CGFloat)fontSizePt backingScale:(CGFloat)backingScale;
 
-- (void)renderFrame:(const ModelCatTerminalFrame *)frame
+- (BOOL)renderFrame:(const ModelCatTerminalFrame *)frame
             toLayer:(CAMetalLayer *)layer
          markedText:(nullable NSString *)markedText
    markedSelectedAt:(NSRange)markedSelectedRange

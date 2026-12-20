@@ -1270,7 +1270,7 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
       const localFrame = page.frames().find((f) => f.url().startsWith(localOrigin));
       assert.ok(localFrame, 'expected local guest iframe');
 
-      // Verify host sent native-terminal-capability { supported: true, renderer: 'native' } to guest
+      // Verify host sent native-terminal-capability { supported: true, renderer: 'native', showFpsHud: false } to guest
       const guestReceivedCap = await localFrame.evaluate(() => {
         const msgs = (window as unknown as { __receivedHostMessages: Array<Record<string, unknown>> }).__receivedHostMessages;
         return msgs.find((m) => m.type === 'native-terminal-capability') ?? null;
@@ -1279,6 +1279,7 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
         type: 'native-terminal-capability',
         supported: true,
         renderer: 'native',
+        showFpsHud: false,
       });
 
       // Guest sends iframe-local slot rect (10, 20, 500, 400) -> host must translate by guest.getBoundingClientRect()
@@ -1393,6 +1394,38 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
       assert.equal(settingsRowState.titleText, '终端渲染引擎');
       assert.equal(settingsRowState.nativeChecked, true);
       assert.equal(settingsRowState.latestBlocked, true, 'navigating to Settings must block native overlay');
+
+      // Toggle FPS HUD inside collapsed 高级设置 -> persists, notifies guest, and syncs showFpsHud to native host
+      await page.click('#host-advanced-panel > summary');
+      await page.click('#terminal-fps-hud');
+      const afterFpsOn = await page.evaluate(() => {
+        const toggle = document.getElementById('terminal-fps-hud') as HTMLInputElement;
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        const latestSync = m.syncCalls[m.syncCalls.length - 1] as (NativeSyncPayload & { showFpsHud?: boolean }) | undefined;
+        return {
+          checked: toggle.checked,
+          stored: localStorage.getItem('modelcat_terminal_fps_hud_v1'),
+          latestShowFpsHud: latestSync?.showFpsHud,
+        };
+      });
+      assert.equal(afterFpsOn.checked, true);
+      assert.equal(afterFpsOn.stored, 'true');
+      assert.equal(afterFpsOn.latestShowFpsHud, true);
+
+      const guestSawFpsOn = await sshFrame.evaluate(() => {
+        const msgs = (window as unknown as { __receivedHostMessages: Array<Record<string, unknown>> }).__receivedHostMessages;
+        return msgs.some((m) => m.type === 'terminal-fps-hud' && m.enabled === true);
+      });
+      assert.equal(guestSawFpsOn, true);
+
+      // Guest toggles FPS HUD back off (e.g. via layout menu or Cmd+Option+F) -> syncs back to Settings & localStorage
+      await sshFrame.evaluate(() => {
+        window.parent.postMessage({ type: 'terminal-fps-hud-toggle', enabled: false }, '*');
+      });
+      await page.waitForFunction(() => {
+        const toggle = document.getElementById('terminal-fps-hud') as HTMLInputElement | null;
+        return Boolean(toggle && !toggle.checked && localStorage.getItem('modelcat_terminal_fps_hud_v1') === 'false');
+      });
 
       // Toggle to web in Desktop Settings -> detaches native terminals & notifies guest!
       await page.click('#native-terminal-renderer input[value="web"]');

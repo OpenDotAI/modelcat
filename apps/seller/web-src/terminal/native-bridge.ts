@@ -208,12 +208,18 @@ export function registerNativeBridge(ctx: TerminalContext): void {
     function flushNativeLayoutSync(force = false): void {
         if (!isNativeRendererActive()) return;
         const overlayBlocked = isNativeOverlayBlocked();
+        const liveResizing = Boolean(
+            dom.workspaceBodyEl?.dataset.previewResizing === 'true'
+            || dom.stageEl.dataset.resizing === 'true'
+        );
         const payload: NativeTerminalSyncPayload = {
             enabled: true,
             overlayBlocked,
             theme: isDarkThemeActive() ? 'dark' : 'light',
             fontSize: state.currentTermFontSize,
+            liveResizing,
             slots: collectVisibleNativeSlots(),
+            activeSessionIds: [...state.sessionsOrder],
         };
         const key = JSON.stringify(payload);
         if (!force && key === lastSentSyncKey) return;
@@ -302,6 +308,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             delete dom.stageEl.dataset.nativeRenderer;
         }
         actions.renderLayoutMenuState?.();
+        actions.syncWebFpsHud?.();
 
         if (nextActive === nativeActive) {
             if (nextActive) {
@@ -343,13 +350,17 @@ export function registerNativeBridge(ctx: TerminalContext): void {
 
     function setNativeTerminalCapability(
         supported: boolean,
-        incomingPref?: TerminalRendererPreference
+        incomingPref?: TerminalRendererPreference,
+        incomingShowFpsHud?: boolean
     ): void {
         nativeSupported = Boolean(supported);
         const normalized = normalizeRendererPref(incomingPref);
         if (normalized) {
             rendererPref = normalized;
             writeStoredRendererPref(normalized);
+        }
+        if (typeof incomingShowFpsHud === 'boolean') {
+            actions.setTerminalFpsHudEnabled?.(incomingShowFpsHud);
         }
         reconcileNativeRendererMode();
     }
@@ -472,6 +483,10 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                     }
                     return;
                 }
+                if (action === 'toggle_fps_hud') {
+                    actions.toggleTerminalFpsHud?.({ notifyHost: true });
+                    return;
+                }
                 if (action === 'find') {
                     const slotId = getFocusedNativeSlotId();
                     sendNativeTerminalAction({
@@ -523,8 +538,25 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                 }
                 return;
             }
+            case 'paste_peek_action': {
+                const action = typeof ev.action === 'string' ? ev.action.trim().toLowerCase() : '';
+                if (!action) return;
+                const rawSessionId = typeof ev.sessionId === 'string'
+                    ? ev.sessionId
+                    : (typeof ev.session_id === 'string' ? ev.session_id : null);
+                const rawPeekId = ev.peekId ?? ev.peek_id;
+                const peekId = typeof rawPeekId === 'number' && Number.isFinite(rawPeekId)
+                    ? rawPeekId
+                    : undefined;
+                state.previewController?.handleNativePastePeekAction?.(action, rawSessionId, peekId);
+                return;
+            }
             case 'session_activity': {
+                const rawSessionId = typeof ev.sessionId === 'string'
+                    ? ev.sessionId
+                    : (typeof ev.session_id === 'string' ? ev.session_id : null);
                 scheduleSessionActivitySync();
+                state.previewController?.onNativeSessionActivity?.(rawSessionId);
                 return;
             }
         }
@@ -600,13 +632,16 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         if (msg.type === 'native-terminal-capability') {
             setNativeTerminalCapability(
                 Boolean(msg.supported),
-                normalizeRendererPref(msg.renderer) ?? undefined
+                normalizeRendererPref(msg.renderer) ?? undefined,
+                typeof msg.showFpsHud === 'boolean' ? msg.showFpsHud : undefined
             );
         } else if (msg.type === 'native-terminal-renderer') {
             const next = normalizeRendererPref(msg.renderer);
             if (next) {
                 setNativeRendererPreference(next, { notifyHost: false });
             }
+        } else if (msg.type === 'terminal-fps-hud') {
+            actions.setTerminalFpsHudEnabled?.(Boolean(msg.enabled));
         } else if (msg.type === 'native-terminal-event') {
             handleNativeTerminalEvent(msg.event);
         }

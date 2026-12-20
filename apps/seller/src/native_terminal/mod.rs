@@ -18,6 +18,102 @@ use std::path::PathBuf;
 
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 15 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SmartPasteAction {
+    None = 0,
+    ImageFile = 1,
+    ImageData = 2,
+    Text = 3,
+}
+
+const NATIVE_IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif",
+];
+
+/// Returns true if `raw` ends with a supported macOS bitmap image file extension.
+/// Only strips `?query`/`#fragment` for URL strings (`http://`, `https://`, `file://`),
+/// preserving literal `#` and `?` characters in local POSIX paths like `/Users/me/issue#42/shot.png`.
+pub fn is_image_file_path(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let lower_prefix = trimmed.to_ascii_lowercase();
+    let is_url = lower_prefix.starts_with("http://")
+        || lower_prefix.starts_with("https://")
+        || lower_prefix.starts_with("file://");
+    let candidate = if is_url {
+        trimmed.split(['?', '#']).next().unwrap_or("")
+    } else {
+        trimmed
+    };
+    let base = candidate.rsplit('/').next().unwrap_or(candidate);
+    let Some((_, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty() {
+        return false;
+    }
+    let lower = ext.to_ascii_lowercase();
+    NATIVE_IMAGE_EXTENSIONS.contains(&lower.as_str())
+}
+
+/// Returns true if `raw` is a single `http://` or `https://` URL with no whitespace.
+pub fn is_single_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("http://") && trimmed.len() > "http://".len())
+        || (lower.starts_with("https://") && trimmed.len() > "https://".len())
+}
+
+/// Classify a macOS `NSPasteboard` smart-paste operation so Finder image copies,
+/// screenshots, and browser/chat mixed-pasteboard images upload cleanly while
+/// Finder non-image files (`.pdf`, `.zip`, `.md`) and copied multi-word rich text
+/// never upload synthesized icons or bitmap renditions.
+pub fn classify_smart_paste(
+    file_urls: &[&str],
+    has_image_data: bool,
+    plain_text: Option<&str>,
+) -> SmartPasteAction {
+    let text = plain_text.unwrap_or("");
+    let trimmed = text.trim();
+
+    // 1. File URLs on pasteboard take precedence so Finder copies of image files
+    //    load the full-res file, and Finder copies of non-image files (or multi-file
+    //    selections) NEVER upload Finder's synthesized file-icon TIFF/PNG.
+    if !file_urls.is_empty() {
+        if file_urls.len() == 1 && is_image_file_path(file_urls[0]) {
+            return SmartPasteAction::ImageFile;
+        }
+        return if !text.is_empty() {
+            SmartPasteAction::Text
+        } else {
+            SmartPasteAction::None
+        };
+    }
+
+    // 2. Direct PNG/TIFF image data (screenshots, Preview, Chrome/Feishu/WeChat Copy Image).
+    if has_image_data {
+        let text_is_just_image_ref = trimmed.is_empty()
+            || (!trimmed.chars().any(char::is_whitespace)
+                && (is_single_http_url(trimmed) || is_image_file_path(trimmed)));
+        if text_is_just_image_ref {
+            return SmartPasteAction::ImageData;
+        }
+    }
+
+    // 3. Fallback to plain text paste.
+    if !text.is_empty() {
+        SmartPasteAction::Text
+    } else {
+        SmartPasteAction::None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppKitRect {
     pub x: f64,

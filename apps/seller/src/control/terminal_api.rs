@@ -625,6 +625,53 @@ pub(super) async fn terminal_sessions_scrollback(
         .into_response()
 }
 
+pub(super) async fn terminal_sessions_artifacts(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
+        return resp;
+    }
+    let Some(session) = app.embedded_terminals.get_session(&id) else {
+        return terminal_error_response(crate::embedded_terminal::TerminalError::NotFound(
+            "未找到指定的终端会话".into(),
+        ));
+    };
+    let session_id = session.id.clone();
+    let cwd = session.cwd.clone();
+    let session_for_scan = Arc::clone(&session);
+    match tokio::task::spawn_blocking(move || session_for_scan.list_artifacts()).await {
+        Ok(records) => {
+            let artifacts: Vec<serde_json::Value> = records
+                .into_iter()
+                .map(|item| {
+                    json!({
+                        "path": item.path,
+                        "name": item.name,
+                        "base_cwd": cwd,
+                        "source": item.source,
+                        "kind": item.kind,
+                    })
+                })
+                .collect();
+            (
+                [("cache-control", "no-store")],
+                Json(json!({
+                    "session_id": session_id,
+                    "cwd": cwd,
+                    "artifacts": artifacts,
+                })),
+            )
+                .into_response()
+        }
+        Err(join_err) => terminal_error_response(crate::embedded_terminal::TerminalError::Io(
+            format!("读取终端产物列表失败：{join_err}"),
+        )),
+    }
+}
+
 const TERMINAL_DIRECT_INPUT_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(serde::Deserialize)]

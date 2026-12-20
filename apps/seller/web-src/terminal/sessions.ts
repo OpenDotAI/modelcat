@@ -116,6 +116,7 @@ export function registerSessions(ctx: TerminalContext): void {
         syncPolling();
         actions.syncTabStreams();
         actions.scheduleNativeLayoutSync({ immediate: true });
+        actions.syncWebFpsHud?.();
     }
 
     async function syncSessionsFromServer(fromPoll = false): Promise<void> {

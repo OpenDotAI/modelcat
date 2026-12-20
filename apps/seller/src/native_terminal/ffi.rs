@@ -36,6 +36,12 @@ pub const MOUSE_BTN_LEFT: u8 = 0;
 pub const MOUSE_BTN_MIDDLE: u8 = 1;
 pub const MOUSE_BTN_RIGHT: u8 = 2;
 
+// Smart paste classification results (must match MC_PASTE_ACTION_* constants).
+pub const PASTE_ACTION_NONE: u8 = 0;
+pub const PASTE_ACTION_IMAGE_FILE: u8 = 1;
+pub const PASTE_ACTION_IMAGE_DATA: u8 = 2;
+pub const PASTE_ACTION_TEXT: u8 = 3;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeTerminalCell {
@@ -105,6 +111,19 @@ pub struct NativeTerminalCallbacks {
     pub on_scroll_to_bottom: Option<extern "C" fn(ctx: *mut c_void)>,
     pub on_link_click: Option<extern "C" fn(ctx: *mut c_void, col: u32, row: u32)>,
     pub on_link_hover: Option<extern "C" fn(ctx: *mut c_void, col: u32, row: u32, cmd_down: u8) -> u8>,
+    pub on_paste_peek_action:
+        Option<extern "C" fn(ctx: *mut c_void, peek_id: u64, action_utf8: *const u8, len: usize)>,
+    pub on_classify_paste: Option<
+        extern "C" fn(
+            ctx: *mut c_void,
+            file_url_count: usize,
+            single_file_url_utf8: *const u8,
+            single_file_url_len: usize,
+            has_image_data: u8,
+            text_utf8: *const u8,
+            text_len: usize,
+        ) -> u8,
+    >,
 }
 
 /// Owned snapshot backing a `NativeTerminalFrame` pointer safely during an FFI call.
@@ -187,6 +206,7 @@ extern "C" {
         w: f64,
         h: f64,
         visible: bool,
+        live_resizing: bool,
     );
 
     pub fn modelcat_metal_view_set_font_size(view_ptr: *mut c_void, font_size: f64);
@@ -200,9 +220,11 @@ extern "C" {
     pub fn modelcat_metal_view_update_frame(
         view_ptr: *mut c_void,
         frame: *const NativeTerminalFrame,
-    );
+    ) -> bool;
 
     pub fn modelcat_metal_view_set_search_open(view_ptr: *mut c_void, open: bool);
+
+    pub fn modelcat_metal_view_set_show_fps(view_ptr: *mut c_void, show: bool);
 
     pub fn modelcat_metal_view_get_grid_size(
         view_ptr: *mut c_void,
@@ -211,6 +233,20 @@ extern "C" {
     );
 
     pub fn modelcat_metal_view_trigger_paste(view_ptr: *mut c_void);
+
+    pub fn modelcat_metal_view_show_paste_peek(
+        view_ptr: *mut c_void,
+        peek_id: u64,
+        image_bytes: *const u8,
+        image_len: usize,
+        title_utf8: *const u8,
+        title_len: usize,
+        meta_utf8: *const u8,
+        meta_len: usize,
+        is_dark: bool,
+    );
+
+    pub fn modelcat_metal_view_dismiss_paste_peek(view_ptr: *mut c_void);
 
     pub fn modelcat_metal_view_copy_utf8(utf8: *const u8, len: usize) -> bool;
 
