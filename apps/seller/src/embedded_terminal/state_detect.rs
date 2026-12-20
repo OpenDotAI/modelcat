@@ -76,8 +76,9 @@ pub(super) fn is_box_border_char(ch: char) -> bool {
 }
 
 /// Clean a single visible terminal line by stripping control chars, outer TUI box borders,
-/// collapsing internal whitespace runs, and truncating safely on a UTF-8 char boundary.
-pub fn sanitize_preview_line(raw: &str) -> Option<String> {
+/// and collapsing internal whitespace runs, WITHOUT preview length truncation so wide
+/// rendered screen rows (e.g. >120-col `● Agent(...) ... · 5m11s`) remain intact for matching.
+pub(super) fn clean_screen_line_untruncated(raw: &str) -> Option<String> {
     let trimmed_outer = raw
         .trim_matches(|ch: char| ch.is_whitespace() || ch.is_control() || matches!(ch, '│' | '┃' | '║'));
     if trimmed_outer.is_empty() {
@@ -108,11 +109,19 @@ pub fn sanitize_preview_line(raw: &str) -> Option<String> {
     }
     let clean = collapsed.trim();
     if clean.is_empty() {
-        return None;
+        None
+    } else {
+        Some(clean.to_owned())
     }
+}
+
+/// Clean a single visible terminal line by stripping control chars, outer TUI box borders,
+/// collapsing internal whitespace runs, and truncating safely on a UTF-8 char boundary.
+pub fn sanitize_preview_line(raw: &str) -> Option<String> {
+    let clean = clean_screen_line_untruncated(raw)?;
     let char_count = clean.chars().count();
     if char_count <= LAST_LINE_MAX_CHARS {
-        Some(clean.to_owned())
+        Some(clean)
     } else {
         let mut truncated: String = clean.chars().take(LAST_LINE_MAX_CHARS - 1).collect();
         truncated.push('…');
@@ -597,24 +606,99 @@ fn contains_word(haystack: &str, word: &str) -> bool {
     false
 }
 
+const SUBAGENT_DONE_WORDS: &[&str] = &[
+    "finished",
+    "completed",
+    "done",
+    "stopped",
+    "failed",
+    "exited",
+    "cancelled",
+    "canceled",
+    "took",
+    "ran",
+    "spawned",
+];
+
+/// Detect `agy`'s live subagent footer indicator (e.g. `· 1 subagent · /agents`,
+/// `· 2 subagents · /agents`, `? for shortcuts · Gemini 4 Neon · high · 1 subagent · /agents`),
+/// explicitly excluding `0 subagents` and historical spawn logs like
+/// `● Spawned 1 subagent (ctrl+o to expand)`.
+fn has_live_subagent_footer(lower: &str) -> bool {
+    if !lower.contains("/agents") || !lower.contains("subagent") {
+        return false;
+    }
+    if SUBAGENT_DONE_WORDS.iter().any(|w| contains_word(lower, w)) {
+        return false;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '·' | '•' | '|' | '(' | ')' | '[' | ']' | ',')
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    for pair in tokens.windows(2) {
+        if matches!(pair[1], "subagent" | "subagents") {
+            if let Ok(count) = pair[0].parse::<u32>() {
+                if count >= 1 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_zero_subagent_count(lower: &str) -> bool {
+    let tokens: Vec<&str> = lower
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '·' | '•' | '|' | '(' | ')' | '[' | ']' | ',')
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens
+        .windows(2)
+        .any(|pair| pair[0] == "0" && matches!(pair[1], "subagent" | "subagents"))
+}
+
+/// Detect `agy` active subagent status lines (`● Agent(self: ...) ... · 5m0s`, even >120 chars wide),
+/// excluding completed/finished/failed summaries.
+fn is_agy_active_agent_row(body: &str) -> bool {
+    if !body.starts_with("agent(") {
+        return false;
+    }
+    if SUBAGENT_DONE_WORDS.iter().any(|w| contains_word(body, w)) {
+        return false;
+    }
+    has_elapsed_timer(body)
+        || body.contains("...")
+        || body.contains('…')
+        || contains_word(body, "running")
+        || contains_word(body, "working")
+        || contains_word(body, "thinking")
+        || contains_word(body, "generating")
+}
+
 /// Case-insensitive matcher for active agent/subagent progress lines in `agy` / `claude` / `codex`
 /// TUIs (e.g. `Generating · 8m27s`, `Running command...`, `esc to cancel`, `1 subagent running`,
-/// Braille spinners) while avoiding false positives on normal completed prose such as
-/// `"Thought for 31.6s"` or `"I finished generating the report."`.
+/// `● Agent(...) ... · 5m0s`, `· 1 subagent · /agents`, Braille spinners) while avoiding false
+/// positives on normal completed prose such as `"Thought for 31.6s"`, `"0 subagents"`,
+/// `"● Spawned 1 subagent (ctrl+o to expand)"`, or `"I finished generating the report."`.
 pub fn is_active_working_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return false;
     }
     let char_len = trimmed.chars().count();
-    if char_len > LAST_LINE_MAX_CHARS || is_blocked_prompt(trimmed) {
+    if char_len > 512 || is_blocked_prompt(trimmed) {
         return false;
     }
-    // Active Braille / quarter-circle spinner prefix on a short status line.
-    if trimmed
-        .chars()
-        .next()
-        .is_some_and(is_braille_or_wheel_spinner)
+    // Active Braille / quarter-circle spinner prefix on a status line.
+    if char_len <= 240
+        && trimmed
+            .chars()
+            .next()
+            .is_some_and(is_braille_or_wheel_spinner)
     {
         let after = trimmed.trim_start_matches(|c: char| {
             is_braille_or_wheel_spinner(c) || c.is_whitespace()
@@ -628,8 +712,8 @@ pub fn is_active_working_line(line: &str) -> bool {
     if has_active_cancel_hint(&lower) {
         return true;
     }
-    if char_len > 100 {
-        return false;
+    if has_live_subagent_footer(&lower) {
+        return true;
     }
 
     let body = lower.trim_start_matches(is_leading_status_decor);
@@ -637,22 +721,20 @@ pub fn is_active_working_line(line: &str) -> bool {
         return false;
     }
 
+    // Wide `agy` active subagent status rows (`● Agent(...) ... · 5m0s`, even >120 cols).
+    if is_agy_active_agent_row(body) {
+        return true;
+    }
+
+    if char_len > 240 {
+        return false;
+    }
+
     // Active subagent status lines (e.g. `1 subagent running`, `2 subagents running · 3m12s`,
-    // `Subagent working...`, `Waiting for subagent`), excluding completed summaries.
+    // `Subagent working...`, `Waiting for subagent`), excluding completed/spawned/zero summaries.
     if body.contains("subagent") {
-        const SUBAGENT_DONE_WORDS: &[&str] = &[
-            "finished",
-            "completed",
-            "done",
-            "stopped",
-            "failed",
-            "exited",
-            "cancelled",
-            "canceled",
-            "took",
-            "ran",
-        ];
-        if !SUBAGENT_DONE_WORDS.iter().any(|w| contains_word(body, w))
+        if !has_zero_subagent_count(body)
+            && !SUBAGENT_DONE_WORDS.iter().any(|w| contains_word(body, w))
             && (body.contains("subagent running")
                 || body.contains("subagents running")
                 || body.contains("subagent active")
@@ -707,6 +789,13 @@ pub fn is_active_working_line(line: &str) -> bool {
         && ACTIVE_VERBS.iter().any(|verb| starts_with_word(body, verb))
 }
 
+fn is_bare_ellipsis_or_punct_fragment(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && trimmed.chars().all(|c| {
+            c.is_whitespace() || matches!(c, '.' | '…' | '·' | '•' | '-' | '—' | '–' | '|' | '/')
+        })
+}
+
 /// Detect TUI footer / input-chrome lines that frequently render below an active working
 /// spinner or `esc to cancel` hint (e.g. `Gemini 4 Neon · medium   ~/proj`, `>`, `? for shortcuts`)
 /// without matching substantive completed prose.
@@ -716,6 +805,9 @@ pub(super) fn is_tui_footer_or_chrome_line(line: &str) -> bool {
         return true;
     }
     if matches!(trimmed, ">" | "❯" | "›" | "»" | "$" | "%") {
+        return true;
+    }
+    if is_bare_ellipsis_or_punct_fragment(trimmed) {
         return true;
     }
     let lower = trimmed.to_lowercase();
@@ -747,6 +839,7 @@ pub(super) fn is_tui_footer_or_chrome_line(line: &str) -> bool {
         "tab to ",
         "enter to send",
         "enter to submit",
+        "/agents",
     ];
     if SHORTCUT_HINTS.iter().any(|pat| lower.contains(pat)) {
         return true;
@@ -788,6 +881,80 @@ pub(super) fn is_tui_footer_or_chrome_line(line: &str) -> bool {
     STATUS_BAR_MARKERS.iter().any(|pat| lower.contains(pat))
 }
 
+/// Returns `true` for lines that should be skipped when selecting `last_line` for Toast
+/// summaries (TUI footer chrome, shortcut bars, bare prompts, bare ellipsis fragments),
+/// while keeping blocked prompts, real human-readable output, and meaningful status lines.
+pub(super) fn is_preview_chrome_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_blocked_prompt(trimmed) {
+        return false;
+    }
+    if matches!(trimmed, ">" | "❯" | "›" | "»" | "$" | "%")
+        || is_bare_ellipsis_or_punct_fragment(trimmed)
+    {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.contains("? for shortcuts")
+        || lower.contains("/agents")
+        || has_live_subagent_footer(&lower)
+    {
+        return true;
+    }
+    // Pure cancel-hint footer lines (`esc to cancel`, `esc to interrupt · ctrl+t to hide`)
+    // should yield to real human-readable status/output lines above them in Toast summaries.
+    if is_pure_cancel_hint_line(&lower) {
+        return true;
+    }
+    // Non-footer active working lines (e.g. `Generating · 0m01s`, `● Agent(...) · 5m11s`,
+    // `Running command...`) are meaningful status previews even though they contain ` · `.
+    if is_active_working_line(trimmed) {
+        return false;
+    }
+    is_tui_footer_or_chrome_line(trimmed)
+}
+
+fn is_pure_cancel_hint_line(lower: &str) -> bool {
+    if !has_active_cancel_hint(lower) {
+        return false;
+    }
+    const HINTS: &[&str] = &[
+        "press esc to cancel",
+        "press esc to interrupt",
+        "esc to cancel",
+        "esc to interrupt",
+        "ctrl+c to interrupt",
+        "ctrl-c to interrupt",
+        "ctrl+c to cancel",
+        "ctrl-c to cancel",
+    ];
+    let stripped = lower
+        .split(|c: char| matches!(c, '·' | '•' | '|'))
+        .map(str::trim)
+        .filter(|seg| {
+            !seg.is_empty()
+                && !HINTS.iter().any(|h| *seg == *h)
+                && !seg.starts_with("ctrl+")
+                && !seg.starts_with("ctrl-")
+        })
+        .count();
+    stripped == 0
+}
+
+/// Extract the best human-readable preview line from a slice of rendered lines (scanning
+/// bottom-up), skipping TUI footer chrome (`? for shortcuts`, `Gemini 4 Neon · high · /agents`,
+/// bare prompts, bare ellipsis fragments) and truncating safely to `LAST_LINE_MAX_CHARS`.
+pub(super) fn extract_meaningful_preview_line(lines: &[String]) -> Option<String> {
+    lines
+        .iter()
+        .rev()
+        .find(|line| !is_preview_chrome_line(line))
+        .and_then(|line| sanitize_preview_line(line))
+}
+
 /// Scan the bottom of a visible line window (`<= RECENT_TAIL_LINE_LIMIT` lines) to determine
 /// whether an active working indicator is currently live (possibly sitting 1–4 lines above
 /// TUI footer chrome), stopping as soon as substantive non-working output supersedes it.
@@ -801,6 +968,170 @@ pub(super) fn tail_has_active_working_indicator(lines: &[String]) -> bool {
         }
     }
     false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScreenDiffKind {
+    Unchanged,
+    TimerOnly,
+    Substantive,
+}
+
+fn is_percentage_token(tok: &str) -> bool {
+    let Some(num) = tok.strip_suffix('%') else {
+        return false;
+    };
+    if num.is_empty() || num.len() > 5 || num.ends_with('.') {
+        return false;
+    }
+    let mut dots = 0usize;
+    let mut has_digit = false;
+    for b in num.bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if b == b'.' && dots == 0 {
+            dots += 1;
+        } else {
+            return false;
+        }
+    }
+    has_digit
+}
+
+/// Normalize volatile timer/duration/percentage/spinner tokens in a rendered screen line
+/// so in-place TUI timer ticks (e.g. `● Agent(...) · 5m10s` -> `5m11s`, `59s` -> `1m 00s`,
+/// `⠋ Thinking · 12s` -> `⠙ Thinking · 13s`) compare equal without masking real text changes.
+pub(super) fn normalize_volatile_timers_and_spinners(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut last_was_timer = false;
+    let mut pending_spaces = String::new();
+
+    while let Some(&ch) = chars.peek() {
+        if is_standalone_spinner_glyph(ch) {
+            chars.next();
+            if !pending_spaces.is_empty() {
+                out.push_str(&pending_spaces);
+                pending_spaces.clear();
+            }
+            out.push_str("<S>");
+            last_was_timer = false;
+            continue;
+        }
+        if ch.is_whitespace() {
+            chars.next();
+            pending_spaces.push(' ');
+            continue;
+        }
+        if matches!(ch, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',' | ';') {
+            chars.next();
+            if !pending_spaces.is_empty() {
+                out.push_str(&pending_spaces);
+                pending_spaces.clear();
+            }
+            out.push(ch);
+            last_was_timer = false;
+            continue;
+        }
+
+        let mut tok = String::new();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace()
+                || is_standalone_spinner_glyph(c)
+                || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',' | ';')
+            {
+                break;
+            }
+            tok.push(c);
+            chars.next();
+        }
+
+        let lower = tok.to_ascii_lowercase();
+        if is_single_unit_duration(&lower) {
+            // Collapse adjacent space-separated duration units (e.g. `1m 00s` -> `<T>`)
+            // so rollovers like `59s` -> `1m 00s` normalize identically.
+            if !last_was_timer {
+                if !pending_spaces.is_empty() {
+                    out.push_str(&pending_spaces);
+                }
+                out.push_str("<T>");
+                last_was_timer = true;
+            }
+            pending_spaces.clear();
+        } else if is_percentage_token(&lower) {
+            if !pending_spaces.is_empty() {
+                out.push_str(&pending_spaces);
+                pending_spaces.clear();
+            }
+            out.push_str("<P>");
+            last_was_timer = false;
+        } else {
+            if !pending_spaces.is_empty() {
+                out.push_str(&pending_spaces);
+                pending_spaces.clear();
+            }
+            out.push_str(&tok);
+            last_was_timer = false;
+        }
+    }
+
+    out
+}
+
+/// Classify the difference between the previous and current rendered visible screen lines.
+pub(super) fn classify_screen_diff(prev: &[String], curr: &[String]) -> ScreenDiffKind {
+    if prev == curr {
+        return ScreenDiffKind::Unchanged;
+    }
+    if prev.len() == curr.len() {
+        let mut any_diff = false;
+        let mut all_timer_only = true;
+        for (p, c) in prev.iter().zip(curr.iter()) {
+            if p != c {
+                any_diff = true;
+                if normalize_volatile_timers_and_spinners(p)
+                    != normalize_volatile_timers_and_spinners(c)
+                {
+                    all_timer_only = false;
+                    break;
+                }
+            }
+        }
+        if any_diff && all_timer_only {
+            return ScreenDiffKind::TimerOnly;
+        }
+    }
+    ScreenDiffKind::Substantive
+}
+
+/// Compute the lines newly added or modified on the rendered visible screen, accounting for
+/// vertical scrolling (suffix of `prev` matching prefix of `curr`) so scrolling up by 1 line
+/// to print `> ` yields `[">"]` rather than marking every shifted row above it as changed.
+pub(super) fn diff_changed_screen_lines(prev: &[String], curr: &[String]) -> Vec<String> {
+    if prev == curr {
+        return Vec::new();
+    }
+    if prev.is_empty() {
+        return curr.to_vec();
+    }
+    // Check if a non-empty suffix of `prev` equals a prefix of `curr` (append or scroll-up).
+    for skip in 0..prev.len() {
+        let overlap = prev.len() - skip;
+        if overlap <= curr.len() && prev[skip..] == curr[..overlap] {
+            return curr[overlap..].to_vec();
+        }
+    }
+    // In-place update / full redraw: collect lines whose slot changed.
+    curr.iter()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            if prev.get(idx) != Some(line) {
+                Some(line.clone())
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Detect automated terminal emulator protocol replies (`xterm.js` FocusIn/FocusOut,

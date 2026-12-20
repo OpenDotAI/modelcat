@@ -1,20 +1,19 @@
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use portable_pty::{ChildKiller, MasterPty, PtySize};
 use tokio::sync::broadcast;
 
-use super::ansi::PtyOutputTracker;
 use super::manager::{clamp_cols, clamp_rows};
-use super::scrollback::ScrollbackBuffer;
 use super::state_detect::{
-    is_blocked_prompt, is_terminal_protocol_report, tail_has_active_working_indicator,
-    ACTIVE_WORKING_STALL_TIMEOUT_MS, AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS,
-    POST_INPUT_ECHO_GUARD_MS, RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS,
-    WORKING_SPLIT_FRAME_COALESCE_MS,
+    classify_screen_diff, diff_changed_screen_lines, extract_meaningful_preview_line,
+    is_blocked_prompt, is_terminal_protocol_report, sanitize_preview_line,
+    tail_has_active_working_indicator, ScreenDiffKind, ACTIVE_WORKING_STALL_TIMEOUT_MS,
+    AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS,
+    RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS, WORKING_SPLIT_FRAME_COALESCE_MS,
 };
 use super::types::{
     TerminalError, TerminalEvent, TerminalSessionSummary, TerminalStatus, TerminalToolKind,
@@ -22,6 +21,9 @@ use super::types::{
 };
 #[cfg(unix)]
 use super::types::{kill, SIGKILL, SIGTERM};
+use super::vt_screen::VtScreen;
+
+const REDRAW_NUDGE_COOLDOWN: Duration = Duration::from_secs(2);
 
 pub(super) struct SessionMeta {
     pub(super) status: TerminalStatus,
@@ -36,7 +38,8 @@ pub(super) struct SessionMeta {
     pub(super) last_line: Option<String>,
     pub(super) active_working_indicator: bool,
     pub(super) last_working_indicator_at: Option<DateTime<Utc>>,
-    pub(super) output_tracker: PtyOutputTracker,
+    pub(super) prev_screen_lines: Vec<String>,
+    pub(super) last_redraw_nudge_at: Option<Instant>,
     pub(super) unread_since: Option<DateTime<Utc>>,
     pub(super) active_subscribers: usize,
 }
@@ -104,7 +107,9 @@ pub struct TerminalSession {
     pub proxy_region: Option<String>,
     pub(super) child_pid: Option<u32>,
     pub(super) meta: Mutex<SessionMeta>,
-    pub(super) scrollback: Mutex<ScrollbackBuffer>,
+    pub(super) vt_screen: Mutex<VtScreen>,
+    pub(super) cols: AtomicU16,
+    pub(super) rows: AtomicU16,
     pub(super) kitty_keyboard_active: AtomicBool,
     pub(super) events: broadcast::Sender<TerminalEvent>,
     pub(super) pty_master: Mutex<Box<dyn MasterPty + Send>>,
@@ -118,6 +123,8 @@ pub struct TerminalSession {
 pub struct TerminalSubscription {
     session: Arc<TerminalSession>,
     pub scrollback: Vec<u8>,
+    pub cols: u16,
+    pub rows: u16,
     pub status: TerminalStatus,
     pub receiver: broadcast::Receiver<TerminalEvent>,
 }
@@ -167,7 +174,17 @@ impl TerminalSession {
             unread_since: meta.unread_since.map(|dt| dt.to_rfc3339()),
             last_line: meta.last_line.clone(),
             kitty_keyboard_active: self.kitty_keyboard_active(),
+            cols: self.cols(),
+            rows: self.rows(),
         }
+    }
+
+    pub fn cols(&self) -> u16 {
+        self.cols.load(Ordering::Acquire)
+    }
+
+    pub fn rows(&self) -> u16 {
+        self.rows.load(Ordering::Acquire)
     }
 
     pub fn kitty_keyboard_active(&self) -> bool {
@@ -187,44 +204,62 @@ impl TerminalSession {
         meta.unread_since = None;
     }
 
-    /// Atomically snapshot current 512 KiB scrollback buffer (with active mode preamble) and
-    /// subscribe a fresh broadcast receiver under the same scrollback lock so lagged clients
+    /// Atomically snapshot current VT screen + scrollback (with active mode preamble) and
+    /// subscribe a fresh broadcast receiver under the same `vt_screen` lock so lagged clients
     /// never replay buffered chunks twice or lose boot-time terminal modes.
     pub fn resync_scrollback(
         &self,
     ) -> (Vec<u8>, broadcast::Receiver<TerminalEvent>, TerminalStatus) {
-        let (scrollback, receiver) = {
-            let sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
+        let (snap, rx, status, _, _) = self.resync_scrollback_with_size();
+        (snap, rx, status)
+    }
+
+    /// Atomically snapshot VT screen + scrollback alongside the live `(cols, rows)` dimensions
+    /// matching that exact snapshot.
+    pub(crate) fn resync_scrollback_with_size(
+        &self,
+    ) -> (
+        Vec<u8>,
+        broadcast::Receiver<TerminalEvent>,
+        TerminalStatus,
+        u16,
+        u16,
+    ) {
+        let (scrollback, cols, rows, receiver) = {
+            let mut vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
             let rx = self.events.subscribe();
-            (sb.snapshot_with_modes(), rx)
+            let snap = vt.serialize_ansi_snapshot();
+            (snap, vt.cols(), vt.rows(), rx)
         };
         let status = self.meta.lock().unwrap_or_else(|e| e.into_inner()).status;
-        (scrollback, receiver, status)
+        (scrollback, receiver, status, cols, rows)
     }
 
-    /// Snapshot current 512 KiB scrollback buffer (raw bytes without synthetic mode preamble).
+    /// Snapshot rendered scrollback + visible screen lines (clean SGR text without terminal
+    /// mode switches or cursor jumps, suitable for HTTP `/scrollback` and `modelcat term logs`).
     pub fn snapshot_scrollback(&self) -> Vec<u8> {
-        self.scrollback
+        self.vt_screen
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .snapshot()
+            .serialize_scrollback_text()
     }
 
-    /// Snapshot current 512 KiB scrollback buffer prepended with active terminal mode preamble.
+    /// Snapshot full lossless VT screen + scrollback with exact cursor position and active modes.
     pub fn snapshot_with_modes(&self) -> Vec<u8> {
-        self.scrollback
+        self.vt_screen
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .snapshot_with_modes()
+            .serialize_ansi_snapshot()
     }
 
-    /// Atomically snapshot scrollback (with active mode preamble) and subscribe to live events
-    /// without losing bytes.
+    /// Atomically snapshot VT screen + scrollback (with active modes) and subscribe to live
+    /// events without losing bytes.
     pub fn subscribe(self: &Arc<Self>) -> TerminalSubscription {
-        let (scrollback, receiver) = {
-            let sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
+        let (scrollback, cols, rows, receiver) = {
+            let mut vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
             let rx = self.events.subscribe();
-            (sb.snapshot_with_modes(), rx)
+            let snap = vt.serialize_ansi_snapshot();
+            (snap, vt.cols(), vt.rows(), rx)
         };
         let status = {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -235,6 +270,8 @@ impl TerminalSession {
         TerminalSubscription {
             session: Arc::clone(self),
             scrollback,
+            cols,
+            rows,
             status,
             receiver,
         }
@@ -287,17 +324,72 @@ impl TerminalSession {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), TerminalError> {
+        self.resize_with_redraw(cols, rows, false)
+    }
+
+    pub fn resize_with_redraw(
+        &self,
+        cols: u16,
+        rows: u16,
+        redraw: bool,
+    ) -> Result<(), TerminalError> {
         let clamped_cols = clamp_cols(cols);
         let clamped_rows = clamp_rows(rows);
-        let master = self.pty_master.lock().unwrap_or_else(|e| e.into_inner());
-        master
-            .resize(PtySize {
-                rows: clamped_rows,
-                cols: clamped_cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))
+        let prev_cols = self.cols.load(Ordering::Acquire);
+        let prev_rows = self.rows.load(Ordering::Acquire);
+        let size_changed = clamped_cols != prev_cols || clamped_rows != prev_rows;
+
+        if size_changed || !redraw {
+            let master = self.pty_master.lock().unwrap_or_else(|e| e.into_inner());
+            master
+                .resize(PtySize {
+                    rows: clamped_rows,
+                    cols: clamped_cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))?;
+        }
+
+        if size_changed {
+            self.cols.store(clamped_cols, Ordering::Release);
+            self.rows.store(clamped_rows, Ordering::Release);
+            self.vt_screen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resize(clamped_cols, clamped_rows);
+        } else if redraw && !self.exited.load(Ordering::Acquire) {
+            // Safe cooldown-guarded SIGWINCH redraw nudge on same-size reattach (avoids
+            // column-bounce reflow jitter while still nudging TUIs that want a repaint).
+            let allow_nudge = {
+                let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if meta
+                    .last_redraw_nudge_at
+                    .is_none_or(|prev| now.duration_since(prev) >= REDRAW_NUDGE_COOLDOWN)
+                {
+                    meta.last_redraw_nudge_at = Some(now);
+                    true
+                } else {
+                    false
+                }
+            };
+            #[cfg(unix)]
+            if allow_nudge {
+                if let Some(pid) = self.child_pid.and_then(|p| std::ffi::c_int::try_from(p).ok()) {
+                    if pid > 0 {
+                        unsafe {
+                            let _ = kill(-pid, libc::SIGWINCH);
+                            let _ = kill(pid, libc::SIGWINCH);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = allow_nudge;
+        }
+
+        Ok(())
     }
 
     /// Terminate the child process group without waiting on `pty_writer` (preventing
@@ -358,72 +450,114 @@ impl TerminalSession {
     }
 
     pub(super) fn record_output_at(&self, chunk: Vec<u8>, now: DateTime<Utc>) {
+        // Feed the real server-side VT emulator and broadcast atomically under `vt_screen`
+        // lock (no nested locks, zero chunk clone, exact subscribe/resync synchronization).
+        let outcome = {
+            let mut vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = vt.feed(&chunk);
+            let _ = self.events.send(TerminalEvent::Output(chunk));
+            outcome
+        };
+        self.kitty_keyboard_active
+            .store(outcome.kitty_keyboard_active, Ordering::Release);
+
+        let scan = outcome.scan;
+        let screen = outcome.screen;
+
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        let scan = meta.output_tracker.feed(&chunk);
-        let chunk_has_blocked = scan
-            .chunk_lines
+
+        // If `vte` is buffering an incomplete `?2026h` synchronized update frame, wait for ESU
+        // (`?2026l`) before mutating screen-row state (still honor attention bells immediately).
+        if screen.sync_pending && !scan.attention_bell {
+            return;
+        }
+
+        let screen_diff = classify_screen_diff(&meta.prev_screen_lines, &screen.visible_lines);
+        let changed_lines = diff_changed_screen_lines(&meta.prev_screen_lines, &screen.visible_lines);
+        meta.prev_screen_lines = screen.visible_lines.clone();
+
+        let screen_has_blocked = changed_lines
             .iter()
             .rev()
             .take(RECENT_TAIL_LINE_LIMIT)
-            .any(|l| is_blocked_prompt(l));
+            .any(|l| is_blocked_prompt(l))
+            || scan
+                .chunk_lines
+                .iter()
+                .rev()
+                .take(RECENT_TAIL_LINE_LIMIT)
+                .any(|l| is_blocked_prompt(l));
+
         let chunk_is_timer_only = !scan.attention_bell
-            && !chunk_has_blocked
-            && scan.has_differential_timer_tick
-            && scan.chunk_lines.is_empty();
+            && !screen_has_blocked
+            && (screen_diff == ScreenDiffKind::TimerOnly
+                || (scan.has_differential_timer_tick && scan.chunk_lines.is_empty()));
+
         let chunk_is_control_only = !scan.attention_bell
+            && !screen_has_blocked
+            && !chunk_is_timer_only
             && !scan.had_erase
-            && scan.visible_bytes == 0
-            && scan.chunk_lines.is_empty()
-            && !scan.has_differential_timer_tick;
+            && (scan.visible_bytes == 0
+                || (screen_diff == ScreenDiffKind::Unchanged && scan.chunk_lines.is_empty()));
+
         let chunk_is_non_substantive = chunk_is_timer_only || chunk_is_control_only;
+
         if !chunk_is_non_substantive || (chunk_is_timer_only && meta.active_working_indicator) {
             meta.last_output_at = now;
             meta.input_after_last_output = false;
         }
-        if !chunk_is_non_substantive && !scan.chunk_lines.is_empty() {
-            let next_last_line = scan
-                .chunk_lines
-                .iter()
-                .rev()
-                .find(|l| !matches!(l.as_str(), ">" | "❯" | "›" | "»" | "$" | "%"))
-                .cloned()
-                .or_else(|| {
-                    if meta.last_line.is_none()
-                        || meta.last_line.as_deref().is_some_and(is_blocked_prompt)
-                    {
-                        scan.chunk_lines.last().cloned()
-                    } else {
-                        None
-                    }
-                });
+
+        if !chunk_is_non_substantive && !changed_lines.is_empty() {
+            let next_last_line = extract_meaningful_preview_line(&changed_lines).or_else(|| {
+                if meta.last_line.is_none()
+                    || meta.last_line.as_deref().is_some_and(is_blocked_prompt)
+                {
+                    changed_lines
+                        .last()
+                        .and_then(|l| sanitize_preview_line(l))
+                } else {
+                    None
+                }
+            });
             if next_last_line.is_some() {
                 meta.last_line = next_last_line;
             }
         } else if !chunk_is_non_substantive && meta.last_line.is_none() {
-            if let Some(fallback) = scan.last_line {
-                meta.last_line = Some(fallback);
+            let fallback = extract_meaningful_preview_line(&screen.visible_lines)
+                .or_else(|| {
+                    screen
+                        .visible_lines
+                        .last()
+                        .and_then(|l| sanitize_preview_line(l))
+                })
+                .or(scan.last_line);
+            if fallback.is_some() {
+                meta.last_line = fallback;
             }
         }
-        let chunk_has_working = !chunk_has_blocked
+
+        let screen_tail_has_working =
+            !screen_has_blocked && tail_has_active_working_indicator(&screen.bottom_tail_lines);
+        let changed_has_working = !screen_has_blocked
             && !chunk_is_non_substantive
-            && tail_has_active_working_indicator(&scan.chunk_lines);
-        let tail_has_working =
-            !chunk_has_blocked && tail_has_active_working_indicator(&scan.recent_lines);
+            && tail_has_active_working_indicator(&changed_lines);
         let can_track_working = self.tool_kind != TerminalToolKind::Shell || meta.command_armed;
         let since_working_ms = meta
             .last_working_indicator_at
             .map(|ts| now.signed_duration_since(ts).num_milliseconds().max(0));
 
         if can_track_working
-            && (chunk_has_working || (chunk_is_timer_only && meta.active_working_indicator))
+            && (changed_has_working
+                || (screen_tail_has_working && (!chunk_is_non_substantive || chunk_is_timer_only))
+                || (chunk_is_timer_only && meta.active_working_indicator))
         {
             meta.active_working_indicator = true;
             meta.last_working_indicator_at = Some(now);
         } else if meta.active_working_indicator {
-            if !tail_has_working
-                || ((!scan.chunk_lines.is_empty() || scan.had_erase)
-                    && since_working_ms
-                        .is_some_and(|ms| ms >= WORKING_SPLIT_FRAME_COALESCE_MS))
+            if !screen_tail_has_working
+                && (!changed_lines.is_empty()
+                    || scan.had_erase
+                    || since_working_ms.is_some_and(|ms| ms >= WORKING_SPLIT_FRAME_COALESCE_MS))
             {
                 meta.active_working_indicator = false;
                 meta.last_working_indicator_at = None;
@@ -447,7 +581,8 @@ impl TerminalSession {
             let activates_work = if meta.command_armed {
                 true
             } else if self.tool_kind != TerminalToolKind::Shell {
-                chunk_has_working
+                changed_has_working
+                    || (screen_tail_has_working && !chunk_is_non_substantive)
                     || meta.visible_bytes_since_input > AI_OUTPUT_BURST_VISIBLE_BYTES
                     || (since_input_ms > POST_INPUT_ECHO_GUARD_MS && scan.visible_bytes > 8)
             } else {
@@ -461,13 +596,6 @@ impl TerminalSession {
         if !ignore_timer_burst && meta.active_subscribers == 0 && meta.unread_since.is_none() {
             meta.unread_since = Some(now);
         }
-        drop(meta);
-
-        let mut sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
-        sb.push(&chunk);
-        self.kitty_keyboard_active
-            .store(sb.modes.kitty_keyboard_active(), Ordering::Release);
-        let _ = self.events.send(TerminalEvent::Output(chunk));
     }
 
     pub(super) fn record_exit(&self, code: Option<i32>) {

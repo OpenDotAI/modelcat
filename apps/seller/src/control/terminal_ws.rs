@@ -76,8 +76,15 @@ pub(super) async fn terminal_sessions_ws(
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum ClientTerminalMsg {
-    Input { data: String },
-    Resize { cols: u16, rows: u16 },
+    Input {
+        data: String,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        redraw: bool,
+    },
     Ping,
 }
 
@@ -88,9 +95,13 @@ async fn handle_terminal_ws(
     use crate::embedded_terminal::{TerminalEvent, TerminalStatus};
 
     let mut sub = session.subscribe();
+    let replay_bytes = sub.scrollback.len();
     let ready_payload = json!({
         "type": "ready",
         "session": session.summary(),
+        "cols": sub.cols,
+        "rows": sub.rows,
+        "replay_bytes": replay_bytes,
     });
     if socket
         .send(WsMessage::Text(ready_payload.to_string()))
@@ -105,6 +116,14 @@ async fn handle_terminal_ws(
             .send(WsMessage::Binary(std::mem::take(&mut sub.scrollback)))
             .await
             .is_err()
+    {
+        return;
+    }
+
+    if socket
+        .send(WsMessage::Text(json!({ "type": "replay_done" }).to_string()))
+        .await
+        .is_err()
     {
         return;
     }
@@ -141,18 +160,35 @@ async fn handle_terminal_ws(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Resync lagged client atomically under the scrollback lock so buffered
+                        // Resync lagged client atomically under the vt_screen lock so buffered
                         // chunks already present in the snapshot are never replayed twice.
+                        let (snap, fresh_rx, latest_status, cols, rows) =
+                            session.resync_scrollback_with_size();
+                        sub.receiver = fresh_rx;
+                        let replay_bytes = snap.len();
                         if socket
-                            .send(WsMessage::Text(json!({ "type": "reset" }).to_string()))
+                            .send(WsMessage::Text(
+                                json!({
+                                    "type": "reset",
+                                    "cols": cols,
+                                    "rows": rows,
+                                    "replay_bytes": replay_bytes,
+                                })
+                                .to_string(),
+                            ))
                             .await
                             .is_err()
                         {
                             break;
                         }
-                        let (snap, fresh_rx, latest_status) = session.resync_scrollback();
-                        sub.receiver = fresh_rx;
                         if !snap.is_empty() && socket.send(WsMessage::Binary(snap)).await.is_err() {
+                            break;
+                        }
+                        if socket
+                            .send(WsMessage::Text(json!({ "type": "replay_done" }).to_string()))
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                         if !exit_sent {
@@ -189,8 +225,8 @@ async fn handle_terminal_ws(
                                     }
                                 }
                             }
-                            Ok(ClientTerminalMsg::Resize { cols, rows }) => {
-                                let _ = session.resize(cols, rows);
+                            Ok(ClientTerminalMsg::Resize { cols, rows, redraw }) => {
+                                let _ = session.resize_with_redraw(cols, rows, redraw);
                             }
                             Ok(ClientTerminalMsg::Ping) => {
                                 let _ = socket

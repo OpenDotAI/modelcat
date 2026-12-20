@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU16};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -10,16 +10,15 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use super::ansi::PtyOutputTracker;
 use super::proxy::constant_time_eq_32;
 use super::pty_command::{default_session_title, resolve_pty_command};
-use super::scrollback::ScrollbackBuffer;
 use super::session::{SessionMeta, TerminalSession};
 use super::types::{
     CreateTerminalSpec, ResolvedPtyCommand, TerminalError, TerminalSessionSummary, TerminalStatus,
     TerminalToolKind, BROADCAST_CAPACITY, DEFAULT_COLS, DEFAULT_ROWS, MAX_PENDING_TICKETS,
-    MAX_TERMINAL_SESSIONS, SCROLLBACK_CAPACITY_BYTES, WS_TICKET_TTL,
+    MAX_TERMINAL_SESSIONS, WS_TICKET_TTL,
 };
+use super::vt_screen::VtScreen;
 
 struct WsTicketEntry {
     session_id: String,
@@ -306,11 +305,14 @@ impl EmbeddedTerminalManager {
                 last_line: None,
                 active_working_indicator: false,
                 last_working_indicator_at: None,
-                output_tracker: PtyOutputTracker::default(),
+                prev_screen_lines: Vec::new(),
+                last_redraw_nudge_at: None,
                 unread_since: None,
                 active_subscribers: 0,
             }),
-            scrollback: Mutex::new(ScrollbackBuffer::new(SCROLLBACK_CAPACITY_BYTES)),
+            vt_screen: Mutex::new(VtScreen::new(cols, rows)),
+            cols: AtomicU16::new(cols),
+            rows: AtomicU16::new(rows),
             kitty_keyboard_active: AtomicBool::new(false),
             events,
             pty_master: Mutex::new(pair.master),

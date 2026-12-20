@@ -123,6 +123,10 @@ pub struct TerminalSessionSummary {
     pub last_line: Option<String>,
     #[serde(default)]
     pub kitty_keyboard_active: bool,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
 }
 
 #[derive(Clone, Debug)]

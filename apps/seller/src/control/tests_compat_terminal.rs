@@ -898,3 +898,188 @@ fn terminal_direct_input_and_ack_drive_real_pty_blocked_done_idle_lifecycle() {
             });
     });
 }
+
+#[test]
+fn terminal_ws_ready_snapshot_replay_done_ordering_and_redraw_resize() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("modelcat-term-ws-replay-done", || {
+        let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = Arc::new(App::open().await.unwrap());
+                let r = router(Arc::clone(&app));
+
+                let create_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/terminal/sessions")
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "tool": "shell",
+                                    "cwd": project_dir.display().to_string(),
+                                    "proxy_enabled": false,
+                                    "cols": 100,
+                                    "rows": 30
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(create_resp.status(), StatusCode::CREATED);
+                let created: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                )
+                .unwrap();
+                let sid = created["id"].as_str().unwrap().to_owned();
+                assert_eq!(created["cols"], 100);
+                assert_eq!(created["rows"], 30);
+
+                // Write a marker into the PTY and wait until the server VT screen has captured it.
+                let sess = app.embedded_terminals.get_session(&sid).unwrap();
+                sess.write_input(b"echo WS_VT_SNAP_MARKER_77\n").unwrap();
+                let wait_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while tokio::time::Instant::now() < wait_deadline {
+                    if String::from_utf8_lossy(&sess.snapshot_scrollback())
+                        .contains("WS_VT_SNAP_MARKER_77")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                }
+                assert!(
+                    String::from_utf8_lossy(&sess.snapshot_scrollback())
+                        .contains("WS_VT_SNAP_MARKER_77"),
+                    "server VT screen must capture PTY output before WS reattach"
+                );
+
+                // Start local TCP server and connect a fresh WS subscriber.
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv_router = r.clone();
+                let srv = tokio::spawn(async move {
+                    let _ = axum::serve(
+                        listener,
+                        srv_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await;
+                });
+
+                let ticket = app.embedded_terminals.issue_ws_ticket(&sid).unwrap();
+                let ws_url = format!("ws://{addr}/api/terminal/sessions/{sid}/ws?ticket={ticket}");
+                let mut req = ws_url.into_client_request().unwrap();
+                req.headers_mut()
+                    .insert("origin", format!("http://{addr}").parse().unwrap());
+                let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+                // Frame 1: `ready` with exact cols, rows, and replay_bytes > 0.
+                let f1 = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let TWsMsg::Text(ready_text) = f1 else {
+                    panic!("expected ready text frame, got {f1:?}");
+                };
+                let ready: Value = serde_json::from_str(&ready_text).unwrap();
+                assert_eq!(ready["type"], "ready");
+                assert_eq!(ready["cols"], 100);
+                assert_eq!(ready["rows"], 30);
+                assert_eq!(ready["session"]["cols"], 100);
+                assert_eq!(ready["session"]["rows"], 30);
+                let replay_bytes = ready["replay_bytes"].as_u64().unwrap() as usize;
+                assert!(replay_bytes > 0, "ready.replay_bytes must be > 0");
+
+                // Frame 2: Binary VT snapshot matching `replay_bytes` and containing marker.
+                let f2 = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let TWsMsg::Binary(snap_bytes) = f2 else {
+                    panic!("expected binary VT snapshot frame right after ready, got {f2:?}");
+                };
+                assert_eq!(
+                    snap_bytes.len(),
+                    replay_bytes,
+                    "binary snapshot byte length must match ready.replay_bytes"
+                );
+                assert!(
+                    String::from_utf8_lossy(&snap_bytes).contains("WS_VT_SNAP_MARKER_77"),
+                    "binary VT snapshot must contain captured output"
+                );
+
+                // Frame 3: `{"type": "replay_done"}` right after the binary snapshot!
+                let f3 = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let TWsMsg::Text(done_text) = f3 else {
+                    panic!("expected replay_done text frame right after binary snapshot, got {f3:?}");
+                };
+                let done_val: Value = serde_json::from_str(&done_text).unwrap();
+                assert_eq!(done_val["type"], "replay_done");
+
+                // Resize with `redraw: true` updates live cols/rows and keeps session responsive;
+                // repeated same-size `redraw: true` is cooldown-guarded and harmless.
+                ws.send(TWsMsg::Text(
+                    json!({ "type": "resize", "cols": 132, "rows": 42, "redraw": true }).to_string(),
+                ))
+                .await
+                .unwrap();
+                ws.send(TWsMsg::Text(
+                    json!({ "type": "resize", "cols": 132, "rows": 42, "redraw": true }).to_string(),
+                ))
+                .await
+                .unwrap();
+                ws.send(TWsMsg::Text(json!({ "type": "ping" }).to_string()))
+                    .await
+                    .unwrap();
+
+                let mut got_pong = false;
+                let pong_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while tokio::time::Instant::now() < pong_deadline {
+                    match tokio::time::timeout(std::time::Duration::from_millis(200), ws.next())
+                        .await
+                    {
+                        Ok(Some(Ok(TWsMsg::Text(t)))) => {
+                            let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                            if v["type"] == "pong" {
+                                got_pong = true;
+                                break;
+                            }
+                        }
+                        Ok(Some(Ok(_))) => {}
+                        _ => {}
+                    }
+                }
+                assert!(got_pong, "expected pong after resize+redraw messages");
+                let updated = sess.summary();
+                assert_eq!(updated.cols, 132);
+                assert_eq!(updated.rows, 42);
+
+                let _ = ws.close(None).await;
+                app.embedded_terminals.delete_session(&sid).unwrap();
+                srv.abort();
+            });
+    });
+}

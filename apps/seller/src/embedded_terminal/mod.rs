@@ -31,10 +31,12 @@ mod manager;
 mod mode_state;
 mod proxy;
 mod pty_command;
+#[cfg_attr(not(test), allow(dead_code))]
 mod scrollback;
 mod session;
 mod state_detect;
 mod types;
+mod vt_screen;
 
 #[cfg(test)]
 mod tests_agent_state;
@@ -60,3 +62,4 @@ pub use types::{
     TerminalProxyStatus, TerminalSessionSummary, TerminalStatus, TerminalToolKind, DEFAULT_COLS,
     DEFAULT_ROWS, MAX_TERMINAL_SESSIONS, SCROLLBACK_CAPACITY_BYTES,
 };
+pub use vt_screen::SERVER_VT_SCROLLBACK_LINES;

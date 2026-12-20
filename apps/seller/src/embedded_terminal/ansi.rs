@@ -28,6 +28,7 @@ pub(super) struct ChunkScanOutcome {
     pub(super) last_line: Option<String>,
     pub(super) chunk_lines: Vec<String>,
     pub(super) has_differential_timer_tick: bool,
+    #[allow(dead_code)]
     pub(super) recent_lines: Vec<String>,
     pub(super) had_erase: bool,
 }
