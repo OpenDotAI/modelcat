@@ -1,11 +1,80 @@
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
 
 use chrono::Utc;
 
 use super::ansi::PtyOutputTracker;
 use super::state_detect::{is_terminal_protocol_report, LAST_LINE_MAX_CHARS, ROLLING_TAIL_MAX_CHARS};
 use super::tests_core::{base_spec, temp_dir};
+use super::vt_screen::VtScreen;
 use super::*;
+
+/// Spawn a live PTY session with `ECHO` and `ECHOCTL` disabled (`stty -echo`, `stty -echoctl`),
+/// wait until the readiness marker has been processed through both `vt_screen` and `meta`, and
+/// reset `vt_screen` + `meta` to a clean idle state.
+///
+/// Use this for any test that mixes `write_input(...)` with deterministic `record_output_at(...)`
+/// assertions so the macOS/POSIX PTY line discipline never echoes input/control bytes (such as
+/// `^[` for Esc) asynchronously back to the PTY reader thread mid-assertion.
+fn spawn_silent_session(
+    mgr: &EmbeddedTerminalManager,
+    dir: &Path,
+    tool_kind: TerminalToolKind,
+    cols: u16,
+    rows: u16,
+) -> Arc<TerminalSession> {
+    let mut spec = base_spec(dir, tool_kind);
+    spec.cols = cols;
+    spec.rows = rows;
+    let resolved = ResolvedPtyCommand {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            "stty -echo 2>/dev/null; stty -echoctl 2>/dev/null; printf '__READY__'; exec sleep 60"
+                .into(),
+        ],
+        cwd: dir.to_path_buf(),
+        env_set: BTreeMap::new(),
+        env_remove: vec![],
+    };
+    let created = mgr.create_session_with_command(spec, resolved).unwrap();
+    let sess = mgr.get_session(&created.id).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while sess.summary_at(Utc::now()).last_line.as_deref() != Some("__READY__") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for PTY stty -echo readiness marker"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    {
+        let mut vt = sess.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
+        *vt = VtScreen::new(sess.cols(), sess.rows());
+    }
+    {
+        let now = Utc::now();
+        let mut meta = sess.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.last_output_at = now;
+        meta.last_input_at = now;
+        meta.input_after_last_output = false;
+        meta.last_line = None;
+        meta.prev_screen_lines.clear();
+        meta.pending_sync_visible_bytes = 0;
+        meta.pending_sync_had_erase = false;
+        meta.pending_sync_timer_tick = false;
+        meta.pending_sync_chunk_lines.clear();
+        meta.acknowledged = true;
+        meta.attention_bell = false;
+        meta.has_worked_since_ack = false;
+        meta.command_armed = false;
+        meta.visible_bytes_since_input = 0;
+        meta.active_working_indicator = false;
+        meta.last_working_indicator_at = None;
+        meta.unread_since = None;
+    }
+    sess
+}
 
 #[test]
 fn ansi_osc_stripper_extracts_clean_last_line_and_detects_attention_bells() {
@@ -113,32 +182,8 @@ fn is_blocked_prompt_recognizes_common_interactive_approval_prompts() {
 fn semantic_agent_state_lifecycle_shell_echo_blocked_working_done_ack_idle_and_exited() {
     let dir = temp_dir("agent_states");
     let mgr = EmbeddedTerminalManager::new();
-    let spec = base_spec(&dir, TerminalToolKind::Shell);
-    // Use `stty -echo` + `sleep` so the live PTY never echoes stdin back asynchronously
-    // between `write_input(...)` and `summary_at(...)` on loaded CI runners.
-    let resolved = ResolvedPtyCommand {
-        program: "/bin/sh".into(),
-        args: vec![
-            "-c".into(),
-            "stty -echo 2>/dev/null; printf '__READY__'; exec sleep 60".into(),
-        ],
-        cwd: dir.clone(),
-        env_set: BTreeMap::new(),
-        env_remove: vec![],
-    };
-    let created = mgr.create_session_with_command(spec, resolved).unwrap();
-    assert_eq!(created.agent_state, "idle");
-
-    let session = mgr.get_session(&created.id).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !String::from_utf8_lossy(&session.snapshot_scrollback()).contains("__READY__") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for PTY stty -echo readiness marker"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    session.acknowledge();
+    let session = spawn_silent_session(&mgr, &dir, TerminalToolKind::Shell, 80, 24);
+    assert_eq!(session.summary_at(Utc::now()).agent_state, "idle");
     let t0 = Utc::now();
 
     // 1) Initial shell prompt output before any submitted command stays `idle`.
@@ -887,33 +932,7 @@ fn midline_bare_digit_differential_ticks_never_overwrite_last_line_or_false_trig
     );
 
     // 5) Real column-1 / newline-delimited numeric output (`42\r\n> `) MUST NOT be suppressed!
-    let spawn_silent_shell = || {
-        let spec = base_spec(&dir, TerminalToolKind::Shell);
-        let resolved = ResolvedPtyCommand {
-            program: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                "stty -echo 2>/dev/null; printf '__READY__\\n'; exec sleep 60".into(),
-            ],
-            cwd: dir.clone(),
-            env_set: BTreeMap::new(),
-            env_remove: vec![],
-        };
-        let created = mgr.create_session_with_command(spec, resolved).unwrap();
-        let sess = mgr.get_session(&created.id).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !String::from_utf8_lossy(&sess.snapshot_scrollback()).contains("__READY__") {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for PTY stty -echo readiness marker"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        sess.acknowledge();
-        sess
-    };
-
-    let shell = spawn_silent_shell();
+    let shell = spawn_silent_session(&mgr, &dir, TerminalToolKind::Shell, 120, 36);
     shell.write_input(b"echo 42\r").unwrap();
     let t_shell = Utc::now();
     shell.record_output_at(
@@ -937,7 +956,7 @@ fn midline_bare_digit_differential_ticks_never_overwrite_last_line_or_false_trig
 
     // 5b) Isolated mid-line timer tick right after Enter must NOT prematurely mark done
     //     even when `command_armed` is true with an older `last_output_at`.
-    let shell2 = spawn_silent_shell();
+    let shell2 = spawn_silent_session(&mgr, &dir, TerminalToolKind::Shell, 120, 36);
     shell2.record_output_at(b"creek@mac % ".to_vec(), t0);
     shell2.acknowledge();
     shell2.write_input(b"\r").unwrap();
@@ -967,7 +986,9 @@ fn midline_bare_digit_differential_ticks_never_overwrite_last_line_or_false_trig
 
     // 6) Centered modal approval prompt starting at col > 1 still triggers "blocked",
     //    and cancelling it with Esc + bare `> ` clears the stale blocked prompt!
-    let modal = spawn_session(TerminalToolKind::Agy);
+    //    Use a silent PTY (`stty -echo -echoctl`) so `write_input(b"\x1b")` never echoes
+    //    `^[` asynchronously back to the PTY reader thread mid-assertion.
+    let modal = spawn_silent_session(&mgr, &dir, TerminalToolKind::Agy, 120, 36);
     let t_modal = Utc::now();
     modal.record_output_at(b"\x1b[10;5HAllow running bash? [y/N]".to_vec(), t_modal);
     let modal_sum = modal.summary_at(t_modal + chrono::Duration::milliseconds(450));
@@ -1212,22 +1233,9 @@ fn split_sync_2026_frames_kitty_query_reply_and_multiline_blocked_prompts_behave
 
     // 2) Split `?2026h ... ?2026l` synchronized update across two PTY chunks must NOT be
     //    misclassified as control-only when the closing `?2026l` chunk has 0 visible bytes.
-    let mut spec = base_spec(&dir, TerminalToolKind::Claude);
-    spec.cols = 100;
-    spec.rows = 30;
-    let created = mgr
-        .create_session_with_command(
-            spec,
-            ResolvedPtyCommand {
-                program: "/bin/cat".into(),
-                args: vec![],
-                cwd: dir.clone(),
-                env_set: BTreeMap::new(),
-                env_remove: vec![],
-            },
-        )
-        .unwrap();
-    let session = mgr.get_session(&created.id).unwrap();
+    //    Use a silent PTY so the Kitty protocol reply `write_input(b"\x1b[?0u")` below never
+    //    echoes `^[[?0u` asynchronously back through the PTY reader thread.
+    let session = spawn_silent_session(&mgr, &dir, TerminalToolKind::Claude, 100, 30);
     let t0 = Utc::now();
     session.record_output_at(
         b"\x1b[?2026h\x1b[2J\x1b[HFinished refactoring the Metal glyph atlas.\r\n".to_vec(),
