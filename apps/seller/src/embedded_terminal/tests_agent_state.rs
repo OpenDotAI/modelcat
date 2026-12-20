@@ -6,10 +6,14 @@ use chrono::Utc;
 
 use super::ansi::PtyOutputTracker;
 use super::state_detect::{
-    is_active_subagent_line, is_preview_chrome_line, is_terminal_protocol_report,
-    LAST_LINE_MAX_CHARS, ROLLING_TAIL_MAX_CHARS,
+    is_active_subagent_line, is_active_working_line_for_tool, is_preview_chrome_line,
+    is_preview_chrome_line_for_tool, is_terminal_protocol_report, LAST_LINE_MAX_CHARS,
+    ROLLING_TAIL_MAX_CHARS,
 };
 use super::tests_core::{base_spec, temp_dir};
+use super::tool_indicators::{
+    is_active_background_line_for_tool, is_live_background_footer_for_tool,
+};
 use super::vt_screen::VtScreen;
 use super::*;
 
@@ -74,8 +78,8 @@ fn spawn_silent_session(
         meta.visible_bytes_since_input = 0;
         meta.active_working_indicator = false;
         meta.last_working_indicator_at = None;
-        meta.active_subagent_indicator = false;
-        meta.last_subagent_indicator_at = None;
+        meta.active_background_task_indicator = false;
+        meta.last_background_task_indicator_at = None;
         meta.unread_since = None;
     }
     sess.reset_flood_scan_throttle();
@@ -1847,6 +1851,462 @@ fn silent_background_subagent_stays_working_past_2min_caps_at_30min_and_handles_
             .agent_state,
         "done",
         "ordinary spinner must still hit the 2-min (120s) stall timeout"
+    );
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_code_background_agents_tasks_shells_stay_working_past_2min_and_clear_cleanly() {
+    let tool = TerminalToolKind::Claude;
+
+    for live_footer in [
+        "1 background agent · ↓ to manage",
+        "2 local agents · ctrl+b",
+        "1 background task · ↓ to view",
+        "1 background shell · ↓ to view",
+        "2 running agents · ctrl+b",
+        "1 background task",
+        "2 local agents",
+        "1 background agent (↓ to manage)",
+        "? for shortcuts · 1 background agent",
+        "? for shortcuts · 1 subagent",
+        "· 2 subagents",
+        "2 agents running · ↓ to manage",
+    ] {
+        let lower = live_footer.to_lowercase();
+        assert!(
+            is_live_background_footer_for_tool(tool, &lower),
+            "expected Claude live background footer match for: {live_footer:?}"
+        );
+        assert!(
+            is_active_background_line_for_tool(tool, live_footer),
+            "expected Claude active background match for footer: {live_footer:?}"
+        );
+        assert!(
+            is_active_working_line_for_tool(tool, live_footer),
+            "expected Claude active working match for footer: {live_footer:?}"
+        );
+        assert!(
+            is_preview_chrome_line_for_tool(tool, live_footer),
+            "Claude live background footer must be treated as preview chrome: {live_footer:?}"
+        );
+    }
+
+    for live_status in [
+        "Running 2 agents…",
+        "Running 1 agent...",
+        "2 agents running",
+        "1 agent active · 2m05s",
+        "1 background agent running",
+        "2 background tasks running",
+        "1 subagent running",
+        "2 subagents working",
+        "Waiting for 1 agent",
+        "Waiting for agents",
+    ] {
+        assert!(
+            is_active_background_line_for_tool(tool, live_status),
+            "expected Claude active background status match for: {live_status:?}"
+        );
+        assert!(
+            is_active_working_line_for_tool(tool, live_status),
+            "expected Claude active working match for status: {live_status:?}"
+        );
+        assert!(
+            !is_preview_chrome_line_for_tool(tool, live_status),
+            "Claude non-footer background status must stay visible in preview: {live_status:?}"
+        );
+    }
+
+    for rejected in [
+        "0 background tasks",
+        "0 background agents · ↓ to manage",
+        "0 local agents · ctrl+b",
+        "0 agents running",
+        "1 background agent finished",
+        "1 background task completed",
+        "2 local agents done",
+        "1 background shell exited",
+        "● 1 background agent · ↓ to manage",
+        "● Spawned 1 background agent",
+        "I started 1 background task.",
+        "I launched 1 background task to check.",
+        "we started 1 background agent",
+        "Summary · we started 1 background task",
+        "1 subagent",
+        "1 background terminal",
+    ] {
+        assert!(
+            !is_active_background_line_for_tool(tool, rejected),
+            "Claude must NOT match rejected line as active background: {rejected:?}"
+        );
+        assert!(
+            !is_active_working_line_for_tool(tool, rejected),
+            "Claude must NOT match rejected line as active working: {rejected:?}"
+        );
+    }
+
+    let dir = temp_dir("claude_bg_tasks");
+    let mgr = EmbeddedTerminalManager::new();
+    let spawn_claude = || {
+        let mut spec = base_spec(&dir, TerminalToolKind::Claude);
+        spec.cols = 120;
+        spec.rows = 36;
+        let created = mgr
+            .create_session_with_command(
+                spec,
+                ResolvedPtyCommand {
+                    program: "/bin/cat".into(),
+                    args: vec![],
+                    cwd: dir.clone(),
+                    env_set: BTreeMap::new(),
+                    env_remove: vec![],
+                },
+            )
+            .unwrap();
+        mgr.get_session(&created.id).unwrap()
+    };
+
+    let t0 = Utc::now();
+
+    // 1) Silent Claude footers stay `working` at +5m (300s > 120s), hide footer chrome in
+    //    `last_line`, and cap cleanly at 30m (1800s).
+    for (msg, footer) in [
+        (
+            "Delegated repo audit to background agent.",
+            "1 background agent · ↓ to manage",
+        ),
+        (
+            "Running two local agents in parallel.",
+            "2 local agents · ctrl+b",
+        ),
+        (
+            "Started test runner in background.",
+            "1 background task · ↓ to view",
+        ),
+    ] {
+        let s = spawn_claude();
+        let frame = format!("\x1b[32;1H{msg}\x1b[34;1H> \x1b[36;1H{footer}");
+        s.record_output_at(frame.into_bytes(), t0);
+        let at_5m = s.summary_at(t0 + chrono::Duration::seconds(300));
+        assert_eq!(
+            at_5m.agent_state, "working",
+            "Claude footer {footer:?} must stay working at +5 min"
+        );
+        assert_eq!(
+            at_5m.last_line.as_deref(),
+            Some(msg),
+            "Claude footer {footer:?} must be skipped as preview chrome"
+        );
+        assert_eq!(
+            s.summary_at(t0 + chrono::Duration::seconds(1800)).agent_state,
+            "done",
+            "Claude background task must still respect 30-min safety cap"
+        );
+    }
+
+    // 2) Status line `2 agents running` stays `working` at +5m and remains visible in `last_line`.
+    let s_status = spawn_claude();
+    s_status.record_output_at(
+        b"\x1b[32;1HCoordinating verification.\x1b[34;1H2 agents running\x1b[36;1H? for shortcuts"
+            .to_vec(),
+        t0,
+    );
+    let status_5m = s_status.summary_at(t0 + chrono::Duration::seconds(300));
+    assert_eq!(status_5m.agent_state, "working");
+    assert_eq!(status_5m.last_line.as_deref(), Some("2 agents running"));
+
+    // 3) Footer disappears when background agent completes -> clears cleanly to `done` after 3.5s.
+    let s_complete = spawn_claude();
+    s_complete.record_output_at(
+        concat!(
+            "\x1b[32;1HDispatched background agent.",
+            "\x1b[34;1H> ",
+            "\x1b[36;1H1 background agent · ↓ to manage"
+        )
+        .as_bytes()
+        .to_vec(),
+        t0,
+    );
+    assert_eq!(
+        s_complete
+            .summary_at(t0 + chrono::Duration::seconds(300))
+            .agent_state,
+        "working"
+    );
+    let t_done = t0 + chrono::Duration::seconds(305);
+    s_complete.record_output_at(
+        concat!(
+            "\x1b[33;1HBackground agent finished: all checks passed.",
+            "\x1b[34;1H\x1b[2K> ",
+            "\x1b[36;1H\x1b[2K? for shortcuts"
+        )
+        .as_bytes()
+        .to_vec(),
+        t_done,
+    );
+    assert_eq!(
+        s_complete
+            .summary_at(t_done + chrono::Duration::seconds(1))
+            .agent_state,
+        "working"
+    );
+    let done_summary = s_complete.summary_at(t_done + chrono::Duration::milliseconds(3600));
+    assert_eq!(done_summary.agent_state, "done");
+    assert_eq!(
+        done_summary.last_line.as_deref(),
+        Some("Background agent finished: all checks passed.")
+    );
+
+    // 4) Ordinary prose `"I started 1 background task."` must settle cleanly to `done`.
+    let s_prose = spawn_claude();
+    s_prose.record_output_at(
+        b"I started 1 background task.\r\nAll done.\r\n> \r\n? for shortcuts".to_vec(),
+        t0,
+    );
+    assert_eq!(
+        s_prose
+            .summary_at(t0 + chrono::Duration::milliseconds(3600))
+            .agent_state,
+        "done"
+    );
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_background_agents_and_terminals_stay_working_past_2min_and_clear_cleanly() {
+    let tool = TerminalToolKind::Codex;
+
+    for live_footer in [
+        "1 background terminal",
+        "2 background terminals · ? for shortcuts",
+        "1 background agent · ctrl+t",
+        "1 background task",
+        "? for shortcuts · 2 agents running",
+        "gpt-5.4 · high · 2 agents running",
+    ] {
+        let lower = live_footer.to_lowercase();
+        assert!(
+            is_live_background_footer_for_tool(tool, &lower),
+            "expected Codex live background footer match for: {live_footer:?}"
+        );
+        assert!(
+            is_active_background_line_for_tool(tool, live_footer),
+            "expected Codex active background match for footer: {live_footer:?}"
+        );
+        assert!(
+            is_active_working_line_for_tool(tool, live_footer),
+            "expected Codex active working match for footer: {live_footer:?}"
+        );
+        assert!(
+            is_preview_chrome_line_for_tool(tool, live_footer),
+            "Codex live background footer must be treated as preview chrome: {live_footer:?}"
+        );
+    }
+
+    for live_status in [
+        "2 agents running",
+        "1 agent active · 3m10s",
+        "1 agent working",
+        "1 background terminal running",
+        "2 subagents running",
+        "Waiting for 1 agent",
+        "Waiting for agents",
+        "Waiting for subagent",
+    ] {
+        assert!(
+            is_active_background_line_for_tool(tool, live_status),
+            "expected Codex active background status match for: {live_status:?}"
+        );
+        assert!(
+            is_active_working_line_for_tool(tool, live_status),
+            "expected Codex active working match for status: {live_status:?}"
+        );
+        assert!(
+            !is_preview_chrome_line_for_tool(tool, live_status),
+            "Codex non-footer background status must stay visible in preview: {live_status:?}"
+        );
+    }
+
+    for rejected in [
+        "0 agents running",
+        "0 background terminals",
+        "0 background agents",
+        "1 background terminal exited",
+        "1 agent finished",
+        "2 agents completed",
+        "● 1 background terminal",
+        "● 2 agents running",
+        "There is 1 background terminal.",
+        "There is 1 background terminal",
+        "Summary · we opened 1 background terminal",
+        "2 local agents · ctrl+b",
+    ] {
+        assert!(
+            !is_active_background_line_for_tool(tool, rejected),
+            "Codex must NOT match rejected line as active background: {rejected:?}"
+        );
+        assert!(
+            !is_active_working_line_for_tool(tool, rejected),
+            "Codex must NOT match rejected line as active working: {rejected:?}"
+        );
+    }
+
+    let dir = temp_dir("codex_bg_tasks");
+    let mgr = EmbeddedTerminalManager::new();
+    let spawn_codex = || {
+        let mut spec = base_spec(&dir, TerminalToolKind::Codex);
+        spec.cols = 120;
+        spec.rows = 36;
+        let created = mgr
+            .create_session_with_command(
+                spec,
+                ResolvedPtyCommand {
+                    program: "/bin/cat".into(),
+                    args: vec![],
+                    cwd: dir.clone(),
+                    env_set: BTreeMap::new(),
+                    env_remove: vec![],
+                },
+            )
+            .unwrap();
+        mgr.get_session(&created.id).unwrap()
+    };
+
+    let t0 = Utc::now();
+
+    // 1) Silent `1 background terminal` footer stays `working` at +5m, skips footer chrome, caps at 30m.
+    let s_term = spawn_codex();
+    s_term.record_output_at(
+        concat!(
+            "\x1b[32;1HStarted dev server in background terminal.",
+            "\x1b[34;1H> ",
+            "\x1b[36;1H1 background terminal"
+        )
+        .as_bytes()
+        .to_vec(),
+        t0,
+    );
+    let term_5m = s_term.summary_at(t0 + chrono::Duration::seconds(300));
+    assert_eq!(term_5m.agent_state, "working");
+    assert_eq!(
+        term_5m.last_line.as_deref(),
+        Some("Started dev server in background terminal.")
+    );
+    assert_eq!(
+        s_term
+            .summary_at(t0 + chrono::Duration::seconds(1800))
+            .agent_state,
+        "done"
+    );
+
+    // 2) Silent status lines (`2 agents running`, `Waiting for 1 agent`, `1 agent active · 3m10s`)
+    //    all stay `working` past 2m (+5m).
+    for status_line in [
+        "2 agents running",
+        "Waiting for 1 agent",
+        "1 agent active · 3m10s",
+    ] {
+        let s = spawn_codex();
+        let frame = format!("\x1b[32;1H{status_line}\x1b[36;1H? for shortcuts");
+        s.record_output_at(frame.into_bytes(), t0);
+        let at_5m = s.summary_at(t0 + chrono::Duration::seconds(300));
+        assert_eq!(
+            at_5m.agent_state, "working",
+            "Codex status {status_line:?} must remain working at +5 min"
+        );
+        assert_eq!(at_5m.last_line.as_deref(), Some(status_line));
+    }
+
+    // 3) Clearing the background terminal footer transitions cleanly to `done` after 3.5s.
+    let t_done = t0 + chrono::Duration::seconds(305);
+    s_term.record_output_at(
+        concat!(
+            "\x1b[33;1HBackground terminal exited cleanly.",
+            "\x1b[34;1H\x1b[2K> ",
+            "\x1b[36;1H\x1b[2K? for shortcuts · gpt-5.4 · high"
+        )
+        .as_bytes()
+        .to_vec(),
+        t_done,
+    );
+    let done_summary = s_term.summary_at(t_done + chrono::Duration::milliseconds(3600));
+    assert_eq!(done_summary.agent_state, "done");
+    assert_eq!(
+        done_summary.last_line.as_deref(),
+        Some("Background terminal exited cleanly.")
+    );
+
+    // 4) Prose `"There is 1 background terminal."` settles cleanly to `done`.
+    let s_prose = spawn_codex();
+    s_prose.record_output_at(
+        b"There is 1 background terminal.\r\n> \r\n? for shortcuts".to_vec(),
+        t0,
+    );
+    assert_eq!(
+        s_prose
+            .summary_at(t0 + chrono::Duration::milliseconds(3600))
+            .agent_state,
+        "done"
+    );
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shell_sessions_strictly_ignore_ai_background_task_indicators() {
+    let tool = TerminalToolKind::Shell;
+    for ai_indicator in [
+        "1 background agent · ↓ to manage",
+        "2 local agents · ctrl+b",
+        "1 background task · ↓ to view",
+        "1 subagent · /agents",
+        "? for shortcuts · 1 subagent",
+        "● Agent(self: Audit) ... · 5m0s",
+        "1 background terminal",
+        "2 agents running",
+        "1 agent active · 3m10s",
+        "Waiting for 1 agent",
+        "1 subagent running",
+    ] {
+        assert!(
+            !is_live_background_footer_for_tool(tool, &ai_indicator.to_lowercase()),
+            "Shell must NEVER treat {ai_indicator:?} as a live background footer"
+        );
+        assert!(
+            !is_active_background_line_for_tool(tool, ai_indicator),
+            "Shell must NEVER treat {ai_indicator:?} as an active background indicator"
+        );
+        assert!(
+            !is_active_working_line_for_tool(tool, ai_indicator),
+            "Shell must NEVER treat {ai_indicator:?} as an active working line"
+        );
+    }
+
+    let dir = temp_dir("shell_bg_isolation");
+    let mgr = EmbeddedTerminalManager::new();
+    let shell = spawn_silent_session(&mgr, &dir, TerminalToolKind::Shell, 120, 36);
+
+    shell.write_input(b"echo \"1 background agent\"\r").unwrap();
+    let t0 = Utc::now() + chrono::Duration::milliseconds(5);
+    shell.record_output_at(
+        b"1 background agent \xc2\xb7 \xe2\x86\x93 to manage\r\n1 subagent \xc2\xb7 /agents\r\n"
+            .to_vec(),
+        t0,
+    );
+
+    // Must NOT stick in `working` for 2m or 30m — settles cleanly to `done` after 3.5s!
+    assert_eq!(
+        shell
+            .summary_at(t0 + chrono::Duration::milliseconds(3600))
+            .agent_state,
+        "done",
+        "Shell outputting AI background indicators must settle to done after 3.5s"
     );
 
     mgr.shutdown_all();

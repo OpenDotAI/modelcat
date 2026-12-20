@@ -37,6 +37,7 @@ mod scrollback;
 mod session;
 mod state_detect;
 pub(crate) mod stream_align;
+mod tool_indicators;
 mod types;
 pub(crate) mod vt_screen;
 

@@ -10,15 +10,17 @@ use tokio::sync::broadcast;
 use super::artifacts::SessionArtifactRecord;
 use super::manager::{clamp_cols, clamp_rows};
 use super::state_detect::{
-    classify_screen_diff, diff_changed_screen_lines, extract_meaningful_preview_line,
-    is_active_working_line, is_blocked_prompt, is_terminal_protocol_report,
-    is_tui_footer_or_chrome_line, sanitize_preview_line, tail_has_active_subagent_indicator,
-    tail_has_active_working_indicator, ScreenDiffKind, ACTIVE_SUBAGENT_STALL_TIMEOUT_MS,
-    ACTIVE_WORKING_STALL_TIMEOUT_MS, AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS,
-    POST_INPUT_ECHO_GUARD_MS, RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS,
-    WORKING_SPLIT_FRAME_COALESCE_MS,
+    classify_screen_diff, diff_changed_screen_lines, extract_meaningful_preview_line_for_tool,
+    is_active_working_line_for_tool, is_blocked_prompt, is_terminal_protocol_report,
+    is_tui_footer_or_chrome_line, sanitize_preview_line,
+    tail_has_active_working_indicator_for_tool, ScreenDiffKind, ACTIVE_WORKING_STALL_TIMEOUT_MS,
+    AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS,
+    RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS, WORKING_SPLIT_FRAME_COALESCE_MS,
 };
 use super::stream_align::StreamResyncAligner;
+use super::tool_indicators::{
+    tail_has_active_background_indicator, ACTIVE_BACKGROUND_TASK_STALL_TIMEOUT_MS,
+};
 use super::types::{
     TerminalError, TerminalEvent, TerminalSessionSummary, TerminalStatus, TerminalToolKind,
     KILL_GRACE_TIMEOUT,
@@ -59,8 +61,8 @@ pub(super) struct SessionMeta {
     pub(super) last_line: Option<String>,
     pub(super) active_working_indicator: bool,
     pub(super) last_working_indicator_at: Option<DateTime<Utc>>,
-    pub(super) active_subagent_indicator: bool,
-    pub(super) last_subagent_indicator_at: Option<DateTime<Utc>>,
+    pub(super) active_background_task_indicator: bool,
+    pub(super) last_background_task_indicator_at: Option<DateTime<Utc>>,
     pub(super) prev_screen_lines: Vec<String>,
     pub(super) pending_sync_visible_bytes: usize,
     pub(super) pending_sync_had_erase: bool,
@@ -95,7 +97,7 @@ fn is_approval_option_or_hint_line(line: &str) -> bool {
         || lower.starts_with("press ")
 }
 
-fn find_active_blocked_line(lines: &[String]) -> Option<String> {
+fn find_active_blocked_line_for_tool(tool: TerminalToolKind, lines: &[String]) -> Option<String> {
     let tail_start = lines.len().saturating_sub(RECENT_TAIL_LINE_LIMIT);
     let tail = &lines[tail_start..];
     let pos = tail.iter().rposition(|l| is_blocked_prompt(l))?;
@@ -104,7 +106,7 @@ fn find_active_blocked_line(lines: &[String]) -> Option<String> {
     // (e.g. `? for shortcuts   Gemini 4 Neon · high`), NOT new work output or active spinners!
     if tail[pos + 1..].iter().all(|l| {
         is_approval_option_or_hint_line(l)
-            || (!is_active_working_line(l) && is_tui_footer_or_chrome_line(l))
+            || (!is_active_working_line_for_tool(tool, l) && is_tui_footer_or_chrome_line(l))
     }) {
         sanitize_preview_line(&tail[pos])
     } else {
@@ -141,20 +143,21 @@ fn compute_agent_state(
     // 3. Actively producing output, or visible screen tail still shows an explicit
     //    active-working indicator (e.g. `Generating · 8m27s`, `Running command...`,
     //    `esc to cancel`, Braille spinner) within the 2-minute stall safety cap, OR an
-    //    explicit live background subagent indicator (e.g. `1 subagent · /agents`,
-    //    `● Agent(...) ... · 5m0s`) within the 30-minute subagent stall safety cap.
+    //    explicit tool-specific live background-agent / background-task indicator
+    //    (e.g. Agy `1 subagent · /agents`, Claude `1 background agent · ↓ to manage`,
+    //    Codex `1 background terminal` / `2 agents running`) within the 30-minute safety cap.
     let active_working_fresh = meta.active_working_indicator
         && meta.last_working_indicator_at.is_some_and(|ts| {
             now.signed_duration_since(ts).num_milliseconds().max(0)
                 < ACTIVE_WORKING_STALL_TIMEOUT_MS
         });
-    let active_subagent_fresh = meta.active_subagent_indicator
-        && meta.last_subagent_indicator_at.is_some_and(|ts| {
+    let active_background_fresh = meta.active_background_task_indicator
+        && meta.last_background_task_indicator_at.is_some_and(|ts| {
             now.signed_duration_since(ts).num_milliseconds().max(0)
-                < ACTIVE_SUBAGENT_STALL_TIMEOUT_MS
+                < ACTIVE_BACKGROUND_TASK_STALL_TIMEOUT_MS
         });
     if meta.has_worked_since_ack
-        && (since_output_ms < WORKING_SETTLE_MS || active_working_fresh || active_subagent_fresh)
+        && (since_output_ms < WORKING_SETTLE_MS || active_working_fresh || active_background_fresh)
     {
         return "working";
     }
@@ -316,8 +319,8 @@ impl TerminalSession {
         meta.visible_bytes_since_input = 0;
         meta.active_working_indicator = false;
         meta.last_working_indicator_at = None;
-        meta.active_subagent_indicator = false;
-        meta.last_subagent_indicator_at = None;
+        meta.active_background_task_indicator = false;
+        meta.last_background_task_indicator_at = None;
         meta.unread_since = None;
         self.reset_flood_scan_throttle();
     }
@@ -432,8 +435,8 @@ impl TerminalSession {
             meta.acknowledged = true;
             meta.active_working_indicator = false;
             meta.last_working_indicator_at = None;
-            meta.active_subagent_indicator = false;
-            meta.last_subagent_indicator_at = None;
+            meta.active_background_task_indicator = false;
+            meta.last_background_task_indicator_at = None;
             if submits_turn {
                 meta.has_worked_since_ack = false;
                 meta.visible_bytes_since_input = 0;
@@ -757,8 +760,8 @@ impl TerminalSession {
         let changed_lines = diff_changed_screen_lines(&meta.prev_screen_lines, &screen.visible_lines);
         meta.prev_screen_lines = screen.visible_lines.clone();
 
-        let matched_blocked_line = find_active_blocked_line(&changed_lines)
-            .or_else(|| find_active_blocked_line(&effective_chunk_lines));
+        let matched_blocked_line = find_active_blocked_line_for_tool(self.tool_kind, &changed_lines)
+            .or_else(|| find_active_blocked_line_for_tool(self.tool_kind, &effective_chunk_lines));
         let screen_has_blocked = matched_blocked_line.is_some();
 
         let chunk_is_timer_only = !scan.attention_bell
@@ -778,7 +781,7 @@ impl TerminalSession {
         let had_input_before_chunk = meta.input_after_last_output;
         if !chunk_is_non_substantive
             || (chunk_is_timer_only
-                && (meta.active_working_indicator || meta.active_subagent_indicator))
+                && (meta.active_working_indicator || meta.active_background_task_indicator))
         {
             meta.last_output_at = now;
             meta.input_after_last_output = false;
@@ -787,51 +790,55 @@ impl TerminalSession {
         if let Some(blocked_line) = matched_blocked_line {
             meta.last_line = Some(blocked_line);
         } else if !chunk_is_non_substantive && !changed_lines.is_empty() {
-            let next_last_line = extract_meaningful_preview_line(&changed_lines).or_else(|| {
-                if meta.last_line.is_none()
-                    || (had_input_before_chunk
-                        && meta.last_line.as_deref().is_some_and(is_blocked_prompt))
-                {
-                    changed_lines
-                        .last()
-                        .and_then(|l| sanitize_preview_line(l))
-                } else {
-                    None
-                }
-            });
+            let next_last_line =
+                extract_meaningful_preview_line_for_tool(self.tool_kind, &changed_lines).or_else(
+                    || {
+                        if meta.last_line.is_none()
+                            || (had_input_before_chunk
+                                && meta.last_line.as_deref().is_some_and(is_blocked_prompt))
+                        {
+                            changed_lines
+                                .last()
+                                .and_then(|l| sanitize_preview_line(l))
+                        } else {
+                            None
+                        }
+                    },
+                );
             if next_last_line.is_some() {
                 meta.last_line = next_last_line;
             }
         } else if !chunk_is_non_substantive && meta.last_line.is_none() {
-            let fallback = extract_meaningful_preview_line(&screen.visible_lines)
-                .or_else(|| {
-                    screen
-                        .visible_lines
-                        .last()
-                        .and_then(|l| sanitize_preview_line(l))
-                })
-                .or(scan.last_line);
+            let fallback =
+                extract_meaningful_preview_line_for_tool(self.tool_kind, &screen.visible_lines)
+                    .or_else(|| {
+                        screen
+                            .visible_lines
+                            .last()
+                            .and_then(|l| sanitize_preview_line(l))
+                    })
+                    .or(scan.last_line);
             if fallback.is_some() {
                 meta.last_line = fallback;
             }
         }
 
-        let screen_tail_has_working =
-            !screen_has_blocked && tail_has_active_working_indicator(&screen.bottom_tail_lines);
+        let screen_tail_has_working = !screen_has_blocked
+            && tail_has_active_working_indicator_for_tool(self.tool_kind, &screen.bottom_tail_lines);
         let changed_has_working = !screen_has_blocked
             && !chunk_is_non_substantive
-            && tail_has_active_working_indicator(&changed_lines);
-        let screen_tail_has_subagent =
-            !screen_has_blocked && tail_has_active_subagent_indicator(&screen.bottom_tail_lines);
-        let changed_has_subagent = !screen_has_blocked
+            && tail_has_active_working_indicator_for_tool(self.tool_kind, &changed_lines);
+        let screen_tail_has_background = !screen_has_blocked
+            && tail_has_active_background_indicator(self.tool_kind, &screen.bottom_tail_lines);
+        let changed_has_background = !screen_has_blocked
             && !chunk_is_non_substantive
-            && tail_has_active_subagent_indicator(&changed_lines);
+            && tail_has_active_background_indicator(self.tool_kind, &changed_lines);
         let can_track_working = self.tool_kind != TerminalToolKind::Shell || meta.command_armed;
         let since_working_ms = meta
             .last_working_indicator_at
             .map(|ts| now.signed_duration_since(ts).num_milliseconds().max(0));
-        let since_subagent_ms = meta
-            .last_subagent_indicator_at
+        let since_background_ms = meta
+            .last_background_task_indicator_at
             .map(|ts| now.signed_duration_since(ts).num_milliseconds().max(0));
 
         if can_track_working
@@ -853,20 +860,21 @@ impl TerminalSession {
         }
 
         if can_track_working
-            && (changed_has_subagent
-                || (screen_tail_has_subagent && (!chunk_is_non_substantive || chunk_is_timer_only))
-                || (chunk_is_timer_only && meta.active_subagent_indicator))
+            && (changed_has_background
+                || (screen_tail_has_background
+                    && (!chunk_is_non_substantive || chunk_is_timer_only))
+                || (chunk_is_timer_only && meta.active_background_task_indicator))
         {
-            meta.active_subagent_indicator = true;
-            meta.last_subagent_indicator_at = Some(now);
-        } else if meta.active_subagent_indicator {
-            if !screen_tail_has_subagent
+            meta.active_background_task_indicator = true;
+            meta.last_background_task_indicator_at = Some(now);
+        } else if meta.active_background_task_indicator {
+            if !screen_tail_has_background
                 && (!changed_lines.is_empty()
                     || effective_had_erase
-                    || since_subagent_ms.is_some_and(|ms| ms >= WORKING_SPLIT_FRAME_COALESCE_MS))
+                    || since_background_ms.is_some_and(|ms| ms >= WORKING_SPLIT_FRAME_COALESCE_MS))
             {
-                meta.active_subagent_indicator = false;
-                meta.last_subagent_indicator_at = None;
+                meta.active_background_task_indicator = false;
+                meta.last_background_task_indicator_at = None;
             }
         }
 
@@ -885,7 +893,7 @@ impl TerminalSession {
             && !scan.attention_bell;
         let ignore_timer_burst = (chunk_is_timer_only
             && !meta.active_working_indicator
-            && !meta.active_subagent_indicator)
+            && !meta.active_background_task_indicator)
             || chunk_is_control_only
             || suppress_redraw_state;
         if effective_visible_bytes > 0 && !ignore_timer_burst {
