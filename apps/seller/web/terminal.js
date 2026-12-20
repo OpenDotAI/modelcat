@@ -4307,10 +4307,14 @@
   var POST_CE_CONFIRM_VETO_MS = 25;
   var POST_CE_TRIM_MS = 20;
   var POST_CE_DEAD_KEY_GRACE_MS = 40;
+  var PRE_KEYDOWN_COMP_WINDOW_MS = 20;
+  var DIRECT_KEYDOWN_DEDUP_MS = 25;
+  var ASYNC_PROGRAMMATIC_CE_SUPPRESS_MS = 60;
   var XTERM_KEY_DEDUP_MS = 20;
   var XTERM_KEY_RECORD_MS = 25;
   var DEAD_KEY_CHECK_MS = 45;
   var RECOVERY_COOLDOWN_MS = 1500;
+  var STAGE2_ESCALATION_COOLDOWN_MS = 350;
   var STAGE2_ESCALATION_WINDOW_MS = 6e3;
   var TRACE_UPLOAD_DEBOUNCE_MS = 500;
   var MAX_TRACE_ENTRIES = 200;
@@ -4358,6 +4362,9 @@
   function isCapsLockEvent(ev) {
     return ev.keyCode === 20 || ev.key === "CapsLock" || ev.code === "CapsLock";
   }
+  function isMetaKeyEvent(ev) {
+    return ev.key === "Meta" || ev.keyCode === 91 || ev.keyCode === 93;
+  }
   function isUnmodifiedSpace(ev) {
     return (ev.key === " " || ev.code === "Space" || ev.keyCode === 32) && !ev.ctrlKey && !ev.altKey && !ev.metaKey && !ev.shiftKey;
   }
@@ -4401,18 +4408,25 @@
     let lastCommittedText = "";
     let taValueBeforeComposition = "";
     let lastPreeditText = "";
-    let lastCompositionEventAt = 0;
-    let lastCompositionEndAt = 0;
-    let lastShiftKeyAt = 0;
-    let lastPostCeVetoKeydownAt = 0;
-    let lastKeydownAt = 0;
+    let lastCompositionEventAt = -Infinity;
+    let lastCompositionEndAt = -Infinity;
+    let lastCompProgressAt = -Infinity;
+    let lastCompProgressConsumedByKeydown = true;
+    let lastShiftKeyAt = -Infinity;
+    let lastPostCeVetoKeydownAt = -Infinity;
+    let lastDirectKeydownEmitAt = -Infinity;
+    let lastDirectKeydownEmitText = "";
+    let lastKeydownAt = -Infinity;
     let lastKeydownKeyCode = 0;
-    let lastDirectEmitAt = 0;
+    let lastDirectEmitAt = -Infinity;
     let lastXtermKeyEmission = null;
     let deadKeydownStreak = 0;
     let lastRecoveryAt = -RECOVERY_COOLDOWN_MS;
     let lastRecoveryStage = 0;
     let recoveryAttempts = 0;
+    let suppressingProgrammaticCompEnd = false;
+    let sawProgrammaticCompEnd = false;
+    let suppressProgrammaticCompEndUntil = -Infinity;
     let ceTaskResetTimer = 0;
     let confirmKeyTimer = 0;
     let postCeTrimTimer = 0;
@@ -4420,6 +4434,7 @@
     let traceUploadTimer = 0;
     let pendingUploadReason = "auto";
     const pendingTimers = /* @__PURE__ */ new Set();
+    const hasXtermCompositionHelper = () => getCompositionHelper(term) !== null;
     const isXtermComposing = () => {
       const helper = getCompositionHelper(term);
       return Boolean(helper?._isComposing || helper?.isComposing);
@@ -4429,6 +4444,12 @@
       const helperView = getCompositionHelper(term)?._compositionView;
       const view = helperView?.classList.contains("active") ? helperView : paneInnerEl.querySelector(".composition-view.active");
       return Boolean(view && (view.textContent ?? "").trim().length > 0);
+    }
+    function isOrphanedNativeComposition() {
+      return hasXtermCompositionHelper() && isTextareaComposing && !isXtermComposing() && !isXtermSendingComposition() && !hasVisiblePreedit();
+    }
+    function isEmptyZombieComposition(now) {
+      return (isTextareaComposing || isXtermComposing()) && !isXtermSendingComposition() && !hasVisiblePreedit() && lastPreeditText.trim().length === 0 && now - lastCompositionEventAt > 300;
     }
     function getSnapshot() {
       return {
@@ -4542,6 +4563,50 @@
         }
       }, POST_CE_TRIM_MS);
     }
+    function healStaleComposition(opts2) {
+      const cycleFocus = Boolean(opts2?.cycleFocusIfNoCompEnd);
+      const resetNativeIme = Boolean(opts2?.resetNativeImeIfNoCompEnd);
+      const resetReason = opts2?.resetReason ?? "heal-orphaned";
+      suppressingProgrammaticCompEnd = true;
+      sawProgrammaticCompEnd = false;
+      let triggeredAsyncReset = false;
+      try {
+        isTextareaComposing = false;
+        compositionJustEndedInTask = false;
+        clearConfirmKeySuppression();
+        lastCommittedText = "";
+        lastPreeditText = "";
+        lastCompProgressConsumedByKeydown = true;
+        window.clearTimeout(ceTaskResetTimer);
+        window.clearTimeout(postCeTrimTimer);
+        ceTaskResetTimer = postCeTrimTimer = 0;
+        clearTextareaAndHelperPosition();
+        resetXtermCompositionHelper();
+        if (cycleFocus && !sawProgrammaticCompEnd && ta && ta.isConnected) {
+          const wasFocused = document.activeElement === ta;
+          if (wasFocused) {
+            triggeredAsyncReset = true;
+            ta.blur();
+            clearTextareaAndHelperPosition();
+            resetXtermCompositionHelper();
+            if (!isDisposed() && ta.isConnected && !document.querySelector("dialog[open]")) {
+              ta.focus({ preventScroll: true });
+            }
+          }
+          if (!sawProgrammaticCompEnd && resetNativeIme) {
+            triggeredAsyncReset = true;
+            requestNativeImeReset(1, resetReason);
+          }
+        }
+        clearTextareaAndHelperPosition();
+        resetXtermCompositionHelper();
+      } finally {
+        suppressingProgrammaticCompEnd = false;
+        if (triggeredAsyncReset && !sawProgrammaticCompEnd) {
+          suppressProgrammaticCompEndUntil = performance.now() + ASYNC_PROGRAMMATIC_CE_SUPPRESS_MS;
+        }
+      }
+    }
     function triggerEscalatingRecovery(checkNow) {
       const stage = lastRecoveryStage >= 1 && checkNow - lastRecoveryAt <= STAGE2_ESCALATION_WINDOW_MS ? 2 : 1;
       const reason = stage === 2 ? "dead-keydown-streak-s2" : "dead-keydown-streak-s1";
@@ -4549,15 +4614,14 @@
       lastRecoveryAt = checkNow;
       lastRecoveryStage = stage;
       recoveryAttempts += 1;
-      isTextareaComposing = false;
-      resetXtermCompositionHelper();
-      clearTextareaAndHelperPosition();
+      healStaleComposition({ cycleFocusIfNoCompEnd: false, resetNativeImeIfNoCompEnd: false });
       trace(stage === 2 ? "recover-s2" : "recover-s1", "timer");
       scheduleTraceUpload(reason);
-      if (ta) {
+      const inDesktopGuestFrame = typeof window !== "undefined" && window.parent !== window;
+      requestNativeImeReset(stage, reason);
+      if (!inDesktopGuestFrame && ta) {
         ta.blur();
       }
-      requestNativeImeReset(stage, reason);
       requestGuestFrameFocus();
       window.clearTimeout(asyncRefocusTimer);
       asyncRefocusTimer = window.setTimeout(() => {
@@ -4587,18 +4651,33 @@
       const text = typeof inputEv.data === "string" ? inputEv.data : "";
       if (!text) return;
       const now = performance.now();
-      if (isXtermSendingComposition() || compositionJustEndedInTask || now - lastCompositionEndAt <= POST_CE_ECHO_WINDOW_MS && Boolean(lastCommittedText) && text === lastCommittedText) {
+      suppressProgrammaticCompEndUntil = -Infinity;
+      if (lastDirectKeydownEmitText && now - lastDirectKeydownEmitAt <= DIRECT_KEYDOWN_DEDUP_MS && (text === lastDirectKeydownEmitText || lastDirectKeydownEmitText === "\r" && (text === "\n" || text === "\r\n"))) {
+        lastDirectKeydownEmitText = "";
+        ev.stopImmediatePropagation();
+        clearTextareaAndHelperPosition();
+        trace("dedup-drop", "input", { it: inputEv.inputType, len: text.length, evComposing: inputEv.isComposing });
+        return;
+      }
+      if (lastCommittedText.length > 0 && (isXtermSendingComposition() || compositionJustEndedInTask) || now - lastCompositionEndAt <= POST_CE_ECHO_WINDOW_MS && Boolean(lastCommittedText) && text === lastCommittedText) {
         ev.stopImmediatePropagation();
         trace("dedup-drop", "input", { it: inputEv.inputType, len: text.length, evComposing: inputEv.isComposing });
         return;
       }
-      if (!inputEv.isComposing && (isTextareaComposing || isXtermComposing()) && !isXtermSendingComposition() && (now - lastCompositionEventAt > 60 || lastShiftKeyAt > lastCompositionEventAt)) {
-        isTextareaComposing = false;
-        resetXtermCompositionHelper();
-        trace("heal-leaked", "input", { it: inputEv.inputType, len: text.length, evComposing: false });
-        scheduleTraceUpload("heal-leaked");
+      const orphanedOrZombieInput = isInsertText && (isOrphanedNativeComposition() || isEmptyZombieComposition(now));
+      const leakedNonComposingInput = !inputEv.isComposing && (isTextareaComposing || isXtermComposing()) && !isXtermSendingComposition() && (isOrphanedNativeComposition() || now - lastCompositionEventAt > 60 || lastShiftKeyAt > lastCompositionEventAt);
+      if (orphanedOrZombieInput || leakedNonComposingInput) {
+        healStaleComposition({ cycleFocusIfNoCompEnd: false, resetNativeImeIfNoCompEnd: false });
+        const healAction = orphanedOrZombieInput ? "heal-orphaned" : "heal-leaked";
+        trace(healAction, "input", {
+          it: inputEv.inputType,
+          len: text.length,
+          evComposing: inputEv.isComposing
+        });
+        scheduleTraceUpload(healAction);
       }
-      if (inputEv.isComposing || isTextareaComposing || isXtermComposing()) return;
+      const spuriousComposingInsertText = isInsertText && inputEv.isComposing && !isTextareaComposing && !isXtermComposing() && !hasVisiblePreedit();
+      if (inputEv.isComposing && !spuriousComposingInsertText || isTextareaComposing || isXtermComposing()) return;
       const core = getCore(term);
       const keyPressHandledThisTurn = Boolean(core?._keyPressHandled) && now - lastKeydownAt <= XTERM_KEY_DEDUP_MS && lastKeydownKeyCode !== 229 && (!lastXtermKeyEmission || lastXtermKeyEmission.text === text);
       const matchedXtermEmission = lastKeydownKeyCode !== 229 && lastXtermKeyEmission !== null && !lastXtermKeyEmission.consumed && lastXtermKeyEmission.at >= lastKeydownAt && lastXtermKeyEmission.text === text && now - lastXtermKeyEmission.at <= XTERM_KEY_DEDUP_MS;
@@ -4641,28 +4720,34 @@
         clearTextareaAndHelperPosition();
       }
       const isNonMod229 = ev.keyCode === 229 && ev.key !== "Dead" && !ev.metaKey && !ev.ctrlKey && !ev.altKey && !isBareModifierEvent(ev) && !isCapsLockEvent(ev) && (Boolean(ev.code && PRINTABLE_CODE_RE.test(ev.code)) || isUnmodifiedEnter(ev));
-      const isActiveCandidatePagingKey = ev.isComposing && (isTextareaComposing || isXtermComposing()) && hasVisiblePreedit() && !/^Key[A-Z]$/.test(ev.code || "");
-      const inPostCeGrace = now - lastCompositionEndAt <= POST_CE_DEAD_KEY_GRACE_MS && lastShiftKeyAt <= lastCompositionEndAt;
-      if (ev.repeat || !isPrintableKeyEvent(ev) && !isNonMod229 || isActiveCandidatePagingKey || document.activeElement !== ta || isXtermSendingComposition() || compositionJustEndedInTask || inPostCeGrace || now - lastDirectEmitAt <= 25) {
+      const isMonitoredKey = isPrintableKeyEvent(ev) || isNonMod229 || isUnmodifiedEnter(ev);
+      const isActiveCandidatePagingKey = ev.isComposing && (isTextareaComposing || isXtermComposing()) && hasVisiblePreedit() && !/^Key[A-Z]$/.test(ev.code || "") && !isUnmodifiedEnter(ev) && !isUnmodifiedSpace(ev);
+      const inPostCeGrace = Number.isFinite(lastCompositionEndAt) && now - lastCompositionEndAt <= POST_CE_DEAD_KEY_GRACE_MS && lastShiftKeyAt <= lastCompositionEndAt;
+      const consumedPreKeydownCompProgress = ev.keyCode === 229 && !isUnmodifiedEnter(ev) && !isUnmodifiedSpace(ev) && !lastCompProgressConsumedByKeydown && now - lastCompProgressAt <= PRE_KEYDOWN_COMP_WINDOW_MS && (ta.value.length > 0 || lastPreeditText.length > 0);
+      if (consumedPreKeydownCompProgress) {
+        lastCompProgressConsumedByKeydown = true;
+        return;
+      }
+      if (ev.repeat || !isMonitoredKey || isActiveCandidatePagingKey || document.activeElement !== ta || isXtermSendingComposition() || compositionJustEndedInTask || inPostCeGrace || now - lastDirectEmitAt <= 25) {
         return;
       }
       const emittedBefore = emittedSeq;
       const compBefore = compSeq;
-      const valBefore = ta.value;
       const kdKeyCode = ev.keyCode;
       const kdKind = classifyKeyKind(ev);
       const kdComposing = ev.isComposing;
       const id = window.setTimeout(() => {
         pendingTimers.delete(id);
         if (isDisposed()) return;
-        if (emittedSeq !== emittedBefore || compSeq !== compBefore || ta.value !== valBefore) return;
+        if (emittedSeq !== emittedBefore || compSeq !== compBefore) return;
         if (isXtermSendingComposition() || compositionJustEndedInTask) return;
         if (document.activeElement !== ta) return;
         deadKeydownStreak += 1;
         trace("dead-key", "timer", { kc: kdKeyCode, kind: kdKind, evComposing: kdComposing });
         scheduleTraceUpload("dead-key");
         const checkNow = performance.now();
-        if (deadKeydownStreak >= 2 && checkNow - lastRecoveryAt >= RECOVERY_COOLDOWN_MS) {
+        const requiredCooldownMs = lastRecoveryStage === 1 ? STAGE2_ESCALATION_COOLDOWN_MS : RECOVERY_COOLDOWN_MS;
+        if (deadKeydownStreak >= 2 && checkNow - lastRecoveryAt >= requiredCooldownMs) {
           triggerEscalatingRecovery(checkNow);
         }
       }, DEAD_KEY_CHECK_MS);
@@ -4686,6 +4771,8 @@
     }, { signal });
     if (ta) {
       ta.addEventListener("compositionstart", () => {
+        const now = performance.now();
+        suppressProgrammaticCompEndUntil = -Infinity;
         compSeq += 1;
         isTextareaComposing = true;
         compositionJustEndedInTask = false;
@@ -4693,7 +4780,9 @@
         lastCommittedText = "";
         lastPreeditText = "";
         taValueBeforeComposition = ta.value;
-        lastCompositionEventAt = performance.now();
+        lastCompositionEventAt = now;
+        lastCompProgressAt = now;
+        lastCompProgressConsumedByKeydown = false;
         window.clearTimeout(ceTaskResetTimer);
         window.clearTimeout(confirmKeyTimer);
         window.clearTimeout(postCeTrimTimer);
@@ -4701,25 +4790,58 @@
         trace("compstart", "compstart");
       }, { signal });
       ta.addEventListener("compositionupdate", (ev) => {
+        const now = performance.now();
+        suppressProgrammaticCompEndUntil = -Infinity;
         compSeq += 1;
         const nextPreedit = typeof ev.data === "string" ? ev.data : ta.value;
         if (nextPreedit !== lastPreeditText) {
           deadKeydownStreak = 0;
         }
+        if (nextPreedit !== lastPreeditText || nextPreedit.length > 0) {
+          lastCompProgressAt = now;
+          lastCompProgressConsumedByKeydown = false;
+        }
+        if (!suppressingProgrammaticCompEnd && nextPreedit.length > 0 && !isXtermComposing() && !isXtermSendingComposition()) {
+          const helper = getCompositionHelper(term);
+          if (helper) {
+            helper._isComposing = true;
+            helper._dataAlreadySent = "";
+            if (helper._compositionPosition) {
+              const taLen = ta.value.length;
+              helper._compositionPosition.start = Math.max(0, taLen - nextPreedit.length);
+              helper._compositionPosition.end = taLen;
+            }
+            if (helper._compositionView) {
+              helper._compositionView.textContent = nextPreedit;
+              helper._compositionView.classList.add("active");
+            }
+          }
+        }
         lastPreeditText = nextPreedit;
         isTextareaComposing = true;
-        lastCompositionEventAt = performance.now();
+        lastCompositionEventAt = now;
         window.clearTimeout(postCeTrimTimer);
         postCeTrimTimer = 0;
       }, { signal });
       ta.addEventListener("compositionend", (ev) => {
         const now = performance.now();
+        if (suppressingProgrammaticCompEnd || now <= suppressProgrammaticCompEndUntil) {
+          sawProgrammaticCompEnd = true;
+          suppressProgrammaticCompEndUntil = -Infinity;
+          compSeq += 1;
+          isTextareaComposing = false;
+          lastPreeditText = "";
+          resetXtermCompositionHelper();
+          clearTextareaAndHelperPosition();
+          return;
+        }
         compSeq += 1;
         isTextareaComposing = false;
         compositionJustEndedInTask = true;
         lastPreeditText = "";
         lastCompositionEventAt = now;
         lastCompositionEndAt = now;
+        lastCompProgressConsumedByKeydown = true;
         lastCommittedText = typeof ev.data === "string" && ev.data.length > 0 ? ev.data : ta.value.startsWith(taValueBeforeComposition) ? ta.value.slice(taValueBeforeComposition.length) : ta.value;
         const hasCommittedText = lastCommittedText.length > 0;
         suppressNextConfirmKeyAfterCe = hasCommittedText;
@@ -4764,12 +4886,23 @@
       if (ev.type === "keydown" && (isBareModifierEvent(ev) || isCapsLockEvent(ev)) && core) {
         core._keyDownSeen = false;
       }
-      if (ev.type === "keydown" && isCapsLockEvent(ev) && (isTextareaComposing || isXtermComposing() || isXtermSendingComposition())) {
-        trace("capslock-veto", ev.type, { kc: ev.keyCode, kind: "caps", evComposing: ev.isComposing });
+      if (ev.type === "keydown" && (isTextareaComposing || isXtermComposing() || isXtermSendingComposition())) {
+        if (isCapsLockEvent(ev)) {
+          trace("capslock-veto", ev.type, { kc: ev.keyCode, kind: "caps", evComposing: ev.isComposing });
+          return false;
+        }
+        if (isMetaKeyEvent(ev)) {
+          trace("meta-veto", ev.type, { kc: ev.keyCode, kind: "mod", evComposing: ev.isComposing });
+          return false;
+        }
+      }
+      if (ev.type === "keypress" && (isUnmodifiedSpace(ev) || isUnmodifiedEnter(ev)) && now - lastDirectKeydownEmitAt <= 15) {
+        ev.preventDefault();
+        ev.stopPropagation();
         return false;
       }
       if (isUnmodifiedSpace(ev) || isUnmodifiedEnter(ev)) {
-        const inPostCeWindow = compositionJustEndedInTask && lastCommittedText.length > 0 || isXtermSendingComposition() || suppressNextConfirmKeyAfterCe && now - lastCompositionEndAt <= POST_CE_CONFIRM_VETO_MS || ev.type === "keypress" && now - lastPostCeVetoKeydownAt <= 15;
+        const inPostCeWindow = compositionJustEndedInTask && lastCommittedText.length > 0 || isXtermSendingComposition() && lastCommittedText.length > 0 || suppressNextConfirmKeyAfterCe && now - lastCompositionEndAt <= POST_CE_CONFIRM_VETO_MS || ev.type === "keypress" && now - lastPostCeVetoKeydownAt <= 15;
         if (inPostCeWindow) {
           if (ev.type === "keydown") {
             clearConfirmKeySuppression();
@@ -4780,22 +4913,70 @@
           trace("post-ce-veto", ev.type, { kc: ev.keyCode, kind: classifyKeyKind(ev), evComposing: ev.isComposing });
           return false;
         }
-        if ((isTextareaComposing || isXtermComposing()) && (hasVisiblePreedit() || now - lastCompositionEventAt <= 300)) {
-          trace("mid-comp-veto", ev.type, { kc: ev.keyCode, kind: classifyKeyKind(ev), evComposing: ev.isComposing });
-          return false;
-        }
       }
       if (ev.type === "keydown" && !isBareModifierEvent(ev) && !isCapsLockEvent(ev) && !compositionJustEndedInTask && !isXtermSendingComposition() && !ev.isComposing && (isTextareaComposing || isXtermComposing())) {
         const shiftedAfterComp = lastShiftKeyAt > lastCompositionEventAt;
         const staleNon229 = ev.keyCode !== 229 && (!hasVisiblePreedit() || now - lastCompositionEventAt > 300 || shiftedAfterComp);
-        const stale229 = ev.keyCode === 229 && (!hasVisiblePreedit() && now - lastCompositionEventAt > 200 || isPrintableKeyEvent(ev) && (now - lastCompositionEventAt > 600 || shiftedAfterComp));
+        const stale229 = ev.keyCode === 229 && (!hasVisiblePreedit() && now - lastCompositionEventAt > 200 || (isPrintableKeyEvent(ev) || isUnmodifiedEnter(ev)) && (now - lastCompositionEventAt > 600 || shiftedAfterComp));
         if (staleNon229 || stale229) {
-          isTextareaComposing = false;
-          resetXtermCompositionHelper();
-          clearTextareaAndHelperPosition();
+          const isDirect229ConfirmKey = ev.keyCode === 229 && (isUnmodifiedEnter(ev) || isUnmodifiedSpace(ev));
+          healStaleComposition({
+            cycleFocusIfNoCompEnd: isDirect229ConfirmKey,
+            resetNativeImeIfNoCompEnd: isDirect229ConfirmKey,
+            resetReason: "heal-leaked"
+          });
           trace("heal-leaked", ev.type, { kc: ev.keyCode, kind: classifyKeyKind(ev), evComposing: false });
           scheduleTraceUpload("heal-leaked");
+          if (isDirect229ConfirmKey) {
+            const directText = isUnmodifiedEnter(ev) ? "\r" : " ";
+            ev.preventDefault();
+            ev.stopPropagation();
+            lastDirectKeydownEmitAt = now;
+            lastDirectKeydownEmitText = directText;
+            emitToPty(directText);
+            return false;
+          }
         }
+      }
+      if (ev.type === "keydown" && !isBareModifierEvent(ev) && !isCapsLockEvent(ev)) {
+        const isConfirmKey = isUnmodifiedEnter(ev) || isUnmodifiedSpace(ev);
+        if (isConfirmKey && (isOrphanedNativeComposition() || isEmptyZombieComposition(now))) {
+          const directText = isUnmodifiedEnter(ev) ? "\r" : " ";
+          healStaleComposition({
+            cycleFocusIfNoCompEnd: true,
+            resetNativeImeIfNoCompEnd: true,
+            resetReason: "heal-orphaned"
+          });
+          trace("heal-orphaned", ev.type, {
+            kc: ev.keyCode,
+            kind: classifyKeyKind(ev),
+            evComposing: ev.isComposing
+          });
+          scheduleTraceUpload("heal-orphaned");
+          ev.preventDefault();
+          ev.stopPropagation();
+          lastDirectKeydownEmitAt = now;
+          lastDirectKeydownEmitText = directText;
+          emitToPty(directText);
+          return false;
+        }
+        if (!isConfirmKey && isOrphanedNativeComposition()) {
+          healStaleComposition({
+            cycleFocusIfNoCompEnd: false,
+            resetNativeImeIfNoCompEnd: false,
+            resetReason: "heal-orphaned"
+          });
+          trace("heal-orphaned", ev.type, {
+            kc: ev.keyCode,
+            kind: classifyKeyKind(ev),
+            evComposing: ev.isComposing
+          });
+          scheduleTraceUpload("heal-orphaned");
+        }
+      }
+      if ((isUnmodifiedSpace(ev) || isUnmodifiedEnter(ev)) && (ev.isComposing || ev.keyCode === 229) && (isTextareaComposing || isXtermComposing()) && (hasVisiblePreedit() || now - lastCompositionEventAt <= 300)) {
+        trace("mid-comp-veto", ev.type, { kc: ev.keyCode, kind: classifyKeyKind(ev), evComposing: ev.isComposing });
+        return false;
       }
       return true;
     }
