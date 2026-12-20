@@ -724,15 +724,23 @@
       err && typeof err === "object" && "name" in err && err.name === "AbortError"
     );
   }
+  function stripColonLocationSuffix(rawPath) {
+    const trimmed = String(rawPath || "").trim();
+    if (!trimmed) return "";
+    const lastSlash = trimmed.lastIndexOf("/");
+    const dirPart = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : "";
+    let base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+    base = base.replace(/^(.+?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/, "$1");
+    return dirPart + base;
+  }
   function stripFileLocationSuffix(rawPath) {
     const trimmed = String(rawPath || "").trim();
     if (!trimmed) return "";
     const lastSlash = trimmed.lastIndexOf("/");
     const dirPart = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : "";
     let base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
-    base = base.replace(/^(.+?)#(?:[Ll]\d+(?:[Cc]\d+)?(?:-[Ll]?\d+(?:[Cc]\d+)?)?|\d+(?:-\d+)?)$/, "$1");
-    base = base.replace(/^(.+?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/, "$1");
-    return dirPart + base;
+    base = base.replace(/^(.+?)#(?:[Ll]\d+(?:[Cc:]\d+)?(?:-[Ll]?\d+(?:[Cc:]\d+)?)?|\d+(?:-\d+)?)$/, "$1");
+    return stripColonLocationSuffix(dirPart + base);
   }
   function sanitizePreviewFilePath(rawPath) {
     const trimmed = String(rawPath || "").trim();
@@ -744,7 +752,7 @@
     return stripFileLocationSuffix(trimmed);
   }
   function stripTrailingPunctuationAndLocation(token) {
-    const clean = token.replace(/[.,;!?)\]}'"`>\u3001\u3002\uff0c\uff1b\uff09\u3011\u300b]+$/g, "");
+    const clean = token.replace(/[.,;:!?)\]}'"`>\u3001\u3002\uff0c\uff1b\uff09\u3011\u300b]+$/g, "");
     return stripFileLocationSuffix(clean);
   }
   function isPreviewablePathCandidate(rawToken, textBefore) {
@@ -793,7 +801,7 @@
     if (!decoded || decoded.includes("\0") || !decoded.startsWith("/")) {
       return null;
     }
-    decoded = stripFileLocationSuffix(decoded);
+    decoded = stripColonLocationSuffix(decoded);
     const normalized = normalizePosixPath(decoded);
     if (!normalized || normalized === "/") return null;
     return normalized;
@@ -4242,14 +4250,14 @@
       const focusedId = host.getFocusedSessionId();
       if (!focusedId) return;
       if (sessionId && sessionId !== focusedId) return;
-      clearNativeActivityRefreshTimer();
+      if (nativeActivityRefreshTimer) return;
       nativeActivityRefreshTimer = window.setTimeout(() => {
         nativeActivityRefreshTimer = 0;
         if (!isDrawerOpen() || getViewMode() !== "browser" || browserTab !== "artifacts") return;
         const currentFocused = host.getFocusedSessionId();
         if (!currentFocused) return;
         void syncServerArtifacts(currentFocused);
-      }, 420);
+      }, 500);
     }
     function getFocusedArtifacts() {
       const sid = host.getFocusedSessionId();
@@ -5264,6 +5272,236 @@
       handleClipboardImageFile: (file) => detail.handleClipboardImageFile(file),
       handleNativePastePeekAction: (action, sessionId, peekId) => pastePeek.handleNativePastePeekAction(action, sessionId, peekId)
     };
+  }
+
+  // terminal/splitters.ts
+  function applyGridTrackTemplates(ctx) {
+    const { dom, state, actions } = ctx;
+    const def = actions.currentPresetDef();
+    if (def.cols * def.rows <= 1) {
+      dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
+      dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
+      return;
+    }
+    if (state.zoomedSlotIndex !== null) {
+      dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
+      dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
+      return;
+    }
+    const colTracks = [];
+    for (let c = 0; c < def.cols; c++) {
+      if (actions.isColumnCollapsed(c)) {
+        colTracks.push("34px");
+      } else {
+        const w = state.colWeights[c] ?? 1 / def.cols;
+        colTracks.push(`minmax(0, ${(w * 100).toFixed(4)}fr)`);
+      }
+      if (c < def.cols - 1) colTracks.push("1px");
+    }
+    const rowTracks = [];
+    for (let r = 0; r < def.rows; r++) {
+      if (actions.isRowCollapsed(r)) {
+        rowTracks.push("32px");
+      } else {
+        const h = state.rowWeights[r] ?? 1 / def.rows;
+        rowTracks.push(`minmax(0, ${(h * 100).toFixed(4)}fr)`);
+      }
+      if (r < def.rows - 1) rowTracks.push("1px");
+    }
+    dom.stageEl.style.gridTemplateColumns = colTracks.join(" ");
+    dom.stageEl.style.gridTemplateRows = rowTracks.join(" ");
+  }
+  function resetWeightsToEqual(ctx) {
+    const { state, actions } = ctx;
+    actions.captureDisplayedBottomState(false);
+    const def = actions.currentPresetDef();
+    state.colWeights = equalWeights(def.cols);
+    state.rowWeights = equalWeights(def.rows);
+    actions.syncActiveWorkspaceFromState();
+    actions.persistLayout();
+    applyGridTrackTemplates(ctx);
+    actions.renderLayoutMenuState();
+    if (state.isPageVisible) {
+      requestAnimationFrame(() => actions.applyPostGeometryPinAndFit(true, false));
+    }
+  }
+  var activeSplitterDragCanceller = null;
+  function cancelActiveSplitterDrag() {
+    activeSplitterDragCanceller?.();
+  }
+  function attachSplitterEvents(ctx, splitter) {
+    const { dom, state, actions } = ctx;
+    splitter.el.addEventListener("dblclick", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      resetWeightsToEqual(ctx);
+    });
+    splitter.el.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || state.zoomedSlotIndex !== null) return;
+      if ((splitter.kind === "col" || splitter.kind === "corner") && (actions.isColumnCollapsed(splitter.colIndex) || actions.isColumnCollapsed(splitter.colIndex + 1))) {
+        return;
+      }
+      if ((splitter.kind === "row" || splitter.kind === "corner") && (actions.isRowCollapsed(splitter.rowIndex) || actions.isRowCollapsed(splitter.rowIndex + 1))) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      const def = actions.currentPresetDef();
+      const stageRect = dom.stageEl.getBoundingClientRect();
+      const availW = Math.max(1, stageRect.width - Math.max(0, def.cols - 1));
+      const availH = Math.max(1, stageRect.height - Math.max(0, def.rows - 1));
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const startCols = [...state.colWeights];
+      const startRows = [...state.rowWeights];
+      const pointerId = ev.pointerId;
+      try {
+        splitter.el.setPointerCapture(pointerId);
+      } catch {
+      }
+      actions.captureDisplayedBottomState(false);
+      dom.stageEl.dataset.resizing = "true";
+      splitter.el.dataset.dragging = "true";
+      document.documentElement.dataset.termResizing = splitter.kind;
+      let dragFinished = false;
+      const onPointerMove = (moveEv) => {
+        if (dragFinished) return;
+        let changed = false;
+        if (splitter.kind === "col" || splitter.kind === "corner") {
+          const idx = splitter.colIndex;
+          if (idx >= 0 && idx + 1 < startCols.length) {
+            const pairSum = startCols[idx] + startCols[idx + 1];
+            const minPxFrac = MIN_PANE_WIDTH_PX / availW;
+            const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_COL_WEIGHT, minPxFrac));
+            const deltaFrac = (moveEv.clientX - startX) / availW;
+            const nextA = clampNumber(startCols[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
+            const nextB = pairSum - nextA;
+            state.colWeights[idx] = nextA;
+            state.colWeights[idx + 1] = nextB;
+            changed = true;
+          }
+        }
+        if (splitter.kind === "row" || splitter.kind === "corner") {
+          const idx = splitter.rowIndex;
+          if (idx >= 0 && idx + 1 < startRows.length) {
+            const pairSum = startRows[idx] + startRows[idx + 1];
+            const minPxFrac = MIN_PANE_HEIGHT_PX / availH;
+            const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_ROW_WEIGHT, minPxFrac));
+            const deltaFrac = (moveEv.clientY - startY) / availH;
+            const nextA = clampNumber(startRows[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
+            const nextB = pairSum - nextA;
+            state.rowWeights[idx] = nextA;
+            state.rowWeights[idx + 1] = nextB;
+            changed = true;
+          }
+        }
+        if (changed) {
+          applyGridTrackTemplates(ctx);
+          actions.scheduleNativeLayoutSync();
+          for (const sid of actions.displayedSessionIds()) {
+            const tab = state.tabs.get(sid);
+            if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
+              actions.pinTabToBottom(tab);
+            }
+          }
+        }
+      };
+      const finishSplitterDrag = () => {
+        if (dragFinished) return;
+        dragFinished = true;
+        if (activeSplitterDragCanceller === finishSplitterDrag) {
+          activeSplitterDragCanceller = null;
+        }
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", finishSplitterDrag);
+        window.removeEventListener("pointercancel", finishSplitterDrag);
+        window.removeEventListener("blur", finishSplitterDrag);
+        splitter.el.removeEventListener("lostpointercapture", finishSplitterDrag);
+        try {
+          if (splitter.el.hasPointerCapture?.(pointerId)) {
+            splitter.el.releasePointerCapture(pointerId);
+          }
+        } catch {
+        }
+        delete dom.stageEl.dataset.resizing;
+        delete splitter.el.dataset.dragging;
+        delete document.documentElement.dataset.termResizing;
+        actions.syncActiveWorkspaceFromState();
+        actions.persistLayout();
+        actions.renderLayoutMenuState();
+        actions.applyPostGeometryPinAndFit(true, false);
+        actions.scheduleNativeLayoutSync({ immediate: true });
+      };
+      activeSplitterDragCanceller = finishSplitterDrag;
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", finishSplitterDrag);
+      window.addEventListener("pointercancel", finishSplitterDrag);
+      window.addEventListener("blur", finishSplitterDrag);
+      splitter.el.addEventListener("lostpointercapture", finishSplitterDrag);
+    });
+  }
+  function rebuildGridSplitters(ctx, cols, rows) {
+    cancelActiveSplitterDrag();
+    const { dom, state } = ctx;
+    for (const oldSplitter of state.splitterNodes) {
+      oldSplitter.el.remove();
+    }
+    state.splitterNodes = [];
+    state.builtGridCols = cols;
+    state.builtGridRows = rows;
+    if (cols * rows <= 1) return;
+    const splitterFrag = document.createDocumentFragment();
+    for (let c = 0; c < cols - 1; c++) {
+      const el = document.createElement("div");
+      el.className = "term-splitter term-splitter-col";
+      el.setAttribute("role", "separator");
+      el.setAttribute("aria-orientation", "vertical");
+      el.setAttribute("aria-label", "拖动调整左右窗格宽度，双击重置比例");
+      el.title = "拖动调整宽度，双击重置比例";
+      el.dataset.splitterKind = "col";
+      el.dataset.splitterIndex = String(c);
+      el.style.gridColumn = String(c * 2 + 2);
+      el.style.gridRow = `1 / ${rows * 2}`;
+      const sNode = { kind: "col", colIndex: c, rowIndex: -1, el };
+      attachSplitterEvents(ctx, sNode);
+      state.splitterNodes.push(sNode);
+      splitterFrag.append(el);
+    }
+    for (let r = 0; r < rows - 1; r++) {
+      const el = document.createElement("div");
+      el.className = "term-splitter term-splitter-row";
+      el.setAttribute("role", "separator");
+      el.setAttribute("aria-orientation", "horizontal");
+      el.setAttribute("aria-label", "拖动调整上下窗格高度，双击重置比例");
+      el.title = "拖动调整高度，双击重置比例";
+      el.dataset.splitterKind = "row";
+      el.dataset.splitterIndex = String(r);
+      el.style.gridColumn = `1 / ${cols * 2}`;
+      el.style.gridRow = String(r * 2 + 2);
+      const sNode = { kind: "row", colIndex: -1, rowIndex: r, el };
+      attachSplitterEvents(ctx, sNode);
+      state.splitterNodes.push(sNode);
+      splitterFrag.append(el);
+    }
+    for (let r = 0; r < rows - 1; r++) {
+      for (let c = 0; c < cols - 1; c++) {
+        const el = document.createElement("div");
+        el.className = "term-splitter term-splitter-corner";
+        el.setAttribute("role", "separator");
+        el.setAttribute("aria-label", "拖动同时调整行列比例，双击重置比例");
+        el.title = "拖动调整行列比例，双击重置比例";
+        el.dataset.splitterKind = "corner";
+        el.dataset.splitterCol = String(c);
+        el.dataset.splitterRow = String(r);
+        el.style.gridColumn = String(c * 2 + 2);
+        el.style.gridRow = String(r * 2 + 2);
+        const sNode = { kind: "corner", colIndex: c, rowIndex: r, el };
+        attachSplitterEvents(ctx, sNode);
+        state.splitterNodes.push(sNode);
+        splitterFrag.append(el);
+      }
+    }
+    dom.stageEl.append(splitterFrag);
   }
 
   // terminal/ime.ts
@@ -9201,227 +9439,6 @@
     actions.syncTabStreams = syncTabStreams;
     actions.connectTabWs = connectTabWs;
     actions.disposeTab = disposeTab;
-  }
-
-  // terminal/splitters.ts
-  function applyGridTrackTemplates(ctx) {
-    const { dom, state, actions } = ctx;
-    const def = actions.currentPresetDef();
-    if (def.cols * def.rows <= 1) {
-      dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
-      dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
-      return;
-    }
-    if (state.zoomedSlotIndex !== null) {
-      dom.stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
-      dom.stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
-      return;
-    }
-    const colTracks = [];
-    for (let c = 0; c < def.cols; c++) {
-      if (actions.isColumnCollapsed(c)) {
-        colTracks.push("34px");
-      } else {
-        const w = state.colWeights[c] ?? 1 / def.cols;
-        colTracks.push(`minmax(0, ${(w * 100).toFixed(4)}fr)`);
-      }
-      if (c < def.cols - 1) colTracks.push("1px");
-    }
-    const rowTracks = [];
-    for (let r = 0; r < def.rows; r++) {
-      if (actions.isRowCollapsed(r)) {
-        rowTracks.push("32px");
-      } else {
-        const h = state.rowWeights[r] ?? 1 / def.rows;
-        rowTracks.push(`minmax(0, ${(h * 100).toFixed(4)}fr)`);
-      }
-      if (r < def.rows - 1) rowTracks.push("1px");
-    }
-    dom.stageEl.style.gridTemplateColumns = colTracks.join(" ");
-    dom.stageEl.style.gridTemplateRows = rowTracks.join(" ");
-  }
-  function resetWeightsToEqual(ctx) {
-    const { state, actions } = ctx;
-    actions.captureDisplayedBottomState(false);
-    const def = actions.currentPresetDef();
-    state.colWeights = equalWeights(def.cols);
-    state.rowWeights = equalWeights(def.rows);
-    actions.syncActiveWorkspaceFromState();
-    actions.persistLayout();
-    applyGridTrackTemplates(ctx);
-    actions.renderLayoutMenuState();
-    if (state.isPageVisible) {
-      requestAnimationFrame(() => actions.applyPostGeometryPinAndFit(true, false));
-    }
-  }
-  function attachSplitterEvents(ctx, splitter) {
-    const { dom, state, actions } = ctx;
-    splitter.el.addEventListener("dblclick", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      resetWeightsToEqual(ctx);
-    });
-    splitter.el.addEventListener("pointerdown", (ev) => {
-      if (ev.button !== 0 || state.zoomedSlotIndex !== null) return;
-      if ((splitter.kind === "col" || splitter.kind === "corner") && (actions.isColumnCollapsed(splitter.colIndex) || actions.isColumnCollapsed(splitter.colIndex + 1))) {
-        return;
-      }
-      if ((splitter.kind === "row" || splitter.kind === "corner") && (actions.isRowCollapsed(splitter.rowIndex) || actions.isRowCollapsed(splitter.rowIndex + 1))) {
-        return;
-      }
-      ev.preventDefault();
-      ev.stopPropagation();
-      const def = actions.currentPresetDef();
-      const stageRect = dom.stageEl.getBoundingClientRect();
-      const availW = Math.max(1, stageRect.width - Math.max(0, def.cols - 1));
-      const availH = Math.max(1, stageRect.height - Math.max(0, def.rows - 1));
-      const startX = ev.clientX;
-      const startY = ev.clientY;
-      const startCols = [...state.colWeights];
-      const startRows = [...state.rowWeights];
-      const pointerId = ev.pointerId;
-      try {
-        splitter.el.setPointerCapture(pointerId);
-      } catch {
-      }
-      actions.captureDisplayedBottomState(false);
-      dom.stageEl.dataset.resizing = "true";
-      splitter.el.dataset.dragging = "true";
-      document.documentElement.dataset.termResizing = splitter.kind;
-      let dragFinished = false;
-      const onPointerMove = (moveEv) => {
-        if (dragFinished) return;
-        let changed = false;
-        if (splitter.kind === "col" || splitter.kind === "corner") {
-          const idx = splitter.colIndex;
-          if (idx >= 0 && idx + 1 < startCols.length) {
-            const pairSum = startCols[idx] + startCols[idx + 1];
-            const minPxFrac = MIN_PANE_WIDTH_PX / availW;
-            const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_COL_WEIGHT, minPxFrac));
-            const deltaFrac = (moveEv.clientX - startX) / availW;
-            const nextA = clampNumber(startCols[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
-            const nextB = pairSum - nextA;
-            state.colWeights[idx] = nextA;
-            state.colWeights[idx + 1] = nextB;
-            changed = true;
-          }
-        }
-        if (splitter.kind === "row" || splitter.kind === "corner") {
-          const idx = splitter.rowIndex;
-          if (idx >= 0 && idx + 1 < startRows.length) {
-            const pairSum = startRows[idx] + startRows[idx + 1];
-            const minPxFrac = MIN_PANE_HEIGHT_PX / availH;
-            const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_ROW_WEIGHT, minPxFrac));
-            const deltaFrac = (moveEv.clientY - startY) / availH;
-            const nextA = clampNumber(startRows[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
-            const nextB = pairSum - nextA;
-            state.rowWeights[idx] = nextA;
-            state.rowWeights[idx + 1] = nextB;
-            changed = true;
-          }
-        }
-        if (changed) {
-          applyGridTrackTemplates(ctx);
-          actions.scheduleNativeLayoutSync();
-          for (const sid of actions.displayedSessionIds()) {
-            const tab = state.tabs.get(sid);
-            if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
-              actions.pinTabToBottom(tab);
-            }
-          }
-        }
-      };
-      const finishSplitterDrag = () => {
-        if (dragFinished) return;
-        dragFinished = true;
-        window.removeEventListener("pointermove", onPointerMove);
-        window.removeEventListener("pointerup", finishSplitterDrag);
-        window.removeEventListener("pointercancel", finishSplitterDrag);
-        window.removeEventListener("blur", finishSplitterDrag);
-        splitter.el.removeEventListener("lostpointercapture", finishSplitterDrag);
-        try {
-          if (splitter.el.hasPointerCapture?.(pointerId)) {
-            splitter.el.releasePointerCapture(pointerId);
-          }
-        } catch {
-        }
-        delete dom.stageEl.dataset.resizing;
-        delete splitter.el.dataset.dragging;
-        delete document.documentElement.dataset.termResizing;
-        actions.syncActiveWorkspaceFromState();
-        actions.persistLayout();
-        actions.renderLayoutMenuState();
-        actions.applyPostGeometryPinAndFit(true, false);
-        actions.scheduleNativeLayoutSync({ immediate: true });
-      };
-      window.addEventListener("pointermove", onPointerMove);
-      window.addEventListener("pointerup", finishSplitterDrag);
-      window.addEventListener("pointercancel", finishSplitterDrag);
-      window.addEventListener("blur", finishSplitterDrag);
-      splitter.el.addEventListener("lostpointercapture", finishSplitterDrag);
-    });
-  }
-  function rebuildGridSplitters(ctx, cols, rows) {
-    const { dom, state } = ctx;
-    for (const oldSplitter of state.splitterNodes) {
-      oldSplitter.el.remove();
-    }
-    state.splitterNodes = [];
-    state.builtGridCols = cols;
-    state.builtGridRows = rows;
-    if (cols * rows <= 1) return;
-    const splitterFrag = document.createDocumentFragment();
-    for (let c = 0; c < cols - 1; c++) {
-      const el = document.createElement("div");
-      el.className = "term-splitter term-splitter-col";
-      el.setAttribute("role", "separator");
-      el.setAttribute("aria-orientation", "vertical");
-      el.setAttribute("aria-label", "拖动调整左右窗格宽度，双击重置比例");
-      el.title = "拖动调整宽度，双击重置比例";
-      el.dataset.splitterKind = "col";
-      el.dataset.splitterIndex = String(c);
-      el.style.gridColumn = String(c * 2 + 2);
-      el.style.gridRow = `1 / ${rows * 2}`;
-      const sNode = { kind: "col", colIndex: c, rowIndex: -1, el };
-      attachSplitterEvents(ctx, sNode);
-      state.splitterNodes.push(sNode);
-      splitterFrag.append(el);
-    }
-    for (let r = 0; r < rows - 1; r++) {
-      const el = document.createElement("div");
-      el.className = "term-splitter term-splitter-row";
-      el.setAttribute("role", "separator");
-      el.setAttribute("aria-orientation", "horizontal");
-      el.setAttribute("aria-label", "拖动调整上下窗格高度，双击重置比例");
-      el.title = "拖动调整高度，双击重置比例";
-      el.dataset.splitterKind = "row";
-      el.dataset.splitterIndex = String(r);
-      el.style.gridColumn = `1 / ${cols * 2}`;
-      el.style.gridRow = String(r * 2 + 2);
-      const sNode = { kind: "row", colIndex: -1, rowIndex: r, el };
-      attachSplitterEvents(ctx, sNode);
-      state.splitterNodes.push(sNode);
-      splitterFrag.append(el);
-    }
-    for (let r = 0; r < rows - 1; r++) {
-      for (let c = 0; c < cols - 1; c++) {
-        const el = document.createElement("div");
-        el.className = "term-splitter term-splitter-corner";
-        el.setAttribute("role", "separator");
-        el.setAttribute("aria-label", "拖动同时调整行列比例，双击重置比例");
-        el.title = "拖动调整行列比例，双击重置比例";
-        el.dataset.splitterKind = "corner";
-        el.dataset.splitterCol = String(c);
-        el.dataset.splitterRow = String(r);
-        el.style.gridColumn = String(c * 2 + 2);
-        el.style.gridRow = String(r * 2 + 2);
-        const sNode = { kind: "corner", colIndex: c, rowIndex: r, el };
-        attachSplitterEvents(ctx, sNode);
-        state.splitterNodes.push(sNode);
-        splitterFrag.append(el);
-      }
-    }
-    dom.stageEl.append(splitterFrag);
   }
 
   // terminal/slots.ts
@@ -14405,14 +14422,15 @@
       },
       onHide() {
         finishStuckTerminalSelection();
+        cancelActiveSplitterDrag();
         state.isPageVisible = false;
+        state.previewController?.onWorkspaceHide();
         actions.scheduleNativeLayoutSync({ immediate: true });
         actions.syncWebFpsHud?.();
         actions.closeQuickLaunch(false);
         actions.closeJumpPalette(false);
         actions.closeProxyPopover(false);
         actions.closeLayoutMenu(false);
-        state.previewController?.onWorkspaceHide();
         const activeTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
         const activeEl = document.activeElement;
         if (activeEl instanceof HTMLElement && root.contains(activeEl)) {

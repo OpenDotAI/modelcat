@@ -356,6 +356,17 @@ export function isAbortError(err: unknown): boolean {
     );
 }
 
+function stripColonLocationSuffix(rawPath: string): string {
+    const trimmed = String(rawPath || '').trim();
+    if (!trimmed) return '';
+    const lastSlash = trimmed.lastIndexOf('/');
+    const dirPart = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : '';
+    let base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+    // Strip trailing :line, :line:col, :line-end, :line:col-end:col, :line:col-end, :line-end:col
+    base = base.replace(/^(.+?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/, '$1');
+    return dirPart + base;
+}
+
 export function stripFileLocationSuffix(rawPath: string): string {
     const trimmed = String(rawPath || '').trim();
     if (!trimmed) return '';
@@ -363,11 +374,9 @@ export function stripFileLocationSuffix(rawPath: string): string {
     const dirPart = lastSlash >= 0 ? trimmed.slice(0, lastSlash + 1) : '';
     let base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
     // Strip trailing line/column anchor after filename only (never touching directory names like /issue#42/shot.png)
-    // Supports #L35, #L35-L56, #L35C1, #L35C1-L56C20, #35, #35-56 (leaves non-numeric anchors like #overview intact)
-    base = base.replace(/^(.+?)#(?:[Ll]\d+(?:[Cc]\d+)?(?:-[Ll]?\d+(?:[Cc]\d+)?)?|\d+(?:-\d+)?)$/, '$1');
-    // Strip trailing :line, :line:col, :line-end, :line:col-end:col, :line:col-end, :line-end:col
-    base = base.replace(/^(.+?):\d+(?::\d+)?(?:-\d+(?::\d+)?)?$/, '$1');
-    return dirPart + base;
+    // Supports #L35, #L35-L56, #L35C1, #L35C1-L56C20, #L35:10, #L35:10-L56:20, #35, #35-56 (leaves prose anchors like #overview intact)
+    base = base.replace(/^(.+?)#(?:[Ll]\d+(?:[Cc:]\d+)?(?:-[Ll]?\d+(?:[Cc:]\d+)?)?|\d+(?:-\d+)?)$/, '$1');
+    return stripColonLocationSuffix(dirPart + base);
 }
 
 export function sanitizePreviewFilePath(rawPath: string): string {
@@ -381,7 +390,7 @@ export function sanitizePreviewFilePath(rawPath: string): string {
 }
 
 function stripTrailingPunctuationAndLocation(token: string): string {
-    const clean = token.replace(/[.,;!?)\]}'"`>\u3001\u3002\uff0c\uff1b\uff09\u3011\u300b]+$/g, '');
+    const clean = token.replace(/[.,;:!?)\]}'"`>\u3001\u3002\uff0c\uff1b\uff09\u3011\u300b]+$/g, '');
     return stripFileLocationSuffix(clean);
 }
 
@@ -439,7 +448,9 @@ export function decodeLocalFileUri(rawUri: string): string | null {
     if (!decoded || decoded.includes('\0') || !decoded.startsWith('/')) {
         return null;
     }
-    decoded = stripFileLocationSuffix(decoded);
+    // URL.pathname already excluded real `#fragment` and `?query`; only strip `:line[:col]`
+    // after percent-decoding so percent-encoded literal `#42` (e.g. `ticket%2342`) stays intact.
+    decoded = stripColonLocationSuffix(decoded);
     const normalized = normalizePosixPath(decoded);
     if (!normalized || normalized === '/') return null;
     return normalized;

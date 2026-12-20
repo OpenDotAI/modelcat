@@ -360,6 +360,8 @@ describe('Preview path anchor sanitization (unit)', () => {
     assert.equal(mod.stripFileLocationSuffix('src/limit.go#L35'), 'src/limit.go');
     assert.equal(mod.stripFileLocationSuffix('src/limit.go#L35-L56'), 'src/limit.go');
     assert.equal(mod.stripFileLocationSuffix('src/limit.go#L35C1-L56C20'), 'src/limit.go');
+    assert.equal(mod.stripFileLocationSuffix('src/limit.go#L35:10'), 'src/limit.go');
+    assert.equal(mod.stripFileLocationSuffix('src/limit.go#L35:10-L56:20'), 'src/limit.go');
     assert.equal(mod.stripFileLocationSuffix('src/limit.go#35-56'), 'src/limit.go');
 
     // Legitimate `#` in directory names and non-line anchors must stay intact!
@@ -373,7 +375,11 @@ describe('Preview path anchor sanitization (unit)', () => {
     );
     assert.equal(mod.stripFileLocationSuffix('README.md#overview'), 'README.md#overview');
 
-    // decodeLocalFileUri + sanitizePreviewFilePath
+    // decodeLocalFileUri + sanitizePreviewFilePath (including percent-encoded `#` in filenames!)
+    assert.equal(
+      mod.decodeLocalFileUri('file:///tmp/ticket%2342#L10'),
+      '/tmp/ticket#42',
+    );
     assert.equal(
       mod.decodeLocalFileUri('file:///Users/bytedance/proj/limit.go?foo=bar#L35-L56'),
       '/Users/bytedance/proj/limit.go',
@@ -400,13 +406,14 @@ describe('Preview path anchor sanitization (unit)', () => {
     );
 
     const detected = mod.detectTerminalFilePaths(
-      '已有的：classification/dal/internal/modelhttp/limit.go:35-56、classification/dal/model_limiter/window.lua#L10-L20）',
+      '已有的：classification/dal/internal/modelhttp/limit.go:35-56、classification/dal/model_limiter/window.lua#L10-L20） src/main.rs:42:10:',
     );
     assert.deepEqual(
       detected.map(m => m.path),
       [
         'classification/dal/internal/modelhttp/limit.go',
         'classification/dal/model_limiter/window.lua',
+        'src/main.rs',
       ],
     );
   });

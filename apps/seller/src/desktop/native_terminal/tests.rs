@@ -32,6 +32,8 @@ fn make_slot_inner(viewport_cols: usize, viewport_rows: usize) -> SlotInner {
         last_pty_resize_at: None,
         resize_hold_until: None,
         resize_hold_saw_blank: false,
+        resize_flush_gen: 0,
+        resize_flush_task: None,
         #[cfg(target_os = "macos")]
         view_ptr: 0,
         #[cfg(target_os = "macos")]
@@ -254,11 +256,11 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
         !fx_clear.schedule_render,
         "blank clear-screen right after resize must NOT flash to GPU"
     );
-    assert_eq!(
-        fx_clear.arm_resize_flush_ms,
-        Some(RESIZE_HOLD_INITIAL_SETTLE_MS),
-        "must arm initial settle flush timer"
-    );
+    let (gen1, delay1) = fx_clear
+        .arm_resize_flush
+        .expect("must arm initial settle flush timer");
+    assert_eq!(delay1, RESIZE_HOLD_INITIAL_SETTLE_MS);
+    assert_eq!(gen1, inner.resize_flush_gen);
     assert!(inner.is_holding_resize_repaint_at(t1));
 
     // 3) 10ms later, TUI streams partial chunk 1 -> still held, debounced with 35ms settle timer!
@@ -272,17 +274,17 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
         !fx_part1.schedule_render,
         "partial repaint chunk during hold must stay coalesced"
     );
-    assert_eq!(
-        fx_part1.arm_resize_flush_ms,
-        Some(RESIZE_HOLD_SUBSEQUENT_SETTLE_MS),
-        "partial chunk must reset settle debounce to 35ms"
-    );
+    let (gen2, delay2) = fx_part1
+        .arm_resize_flush
+        .expect("partial chunk must reset settle debounce to 35ms");
+    assert_eq!(delay2, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS);
+    assert!(gen2 > gen1, "subsequent arm must bump flush generation");
 
     // 4) 225ms after t1 (past 220ms hard cap), next chunk MUST flush immediately & clear hold!
     let t_cap = t1 + Duration::from_millis(225);
     let fx_cap = inner.apply_ws_inbound_at(WsInbound::Output(b"Footer row\r\n".to_vec()), t_cap);
     assert!(fx_cap.schedule_render, "hard cap expiry must flush immediately");
-    assert!(fx_cap.cancel_resize_flush);
+    assert!(inner.resize_flush_gen > gen2, "hard cap flush must invalidate prior timer gen");
     assert!(!inner.is_holding_resize_repaint_at(t_cap));
 
     // 5) New resize + blank clear-screen followed by immediate user input -> cancel_resize_hold clears immediately!
@@ -293,10 +295,15 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
         t3 + Duration::from_millis(20),
     );
     assert!(!fx_clear2.schedule_render);
+    let gen_before_cancel = inner.resize_flush_gen;
     assert!(inner.is_holding_resize_repaint_at(t3 + Duration::from_millis(20)));
     assert!(
         inner.cancel_resize_hold(),
         "user input must cancel active resize hold immediately"
+    );
+    assert!(
+        inner.resize_flush_gen > gen_before_cancel,
+        "cancel_resize_hold must atomically invalidate flush generation"
     );
     assert!(!inner.is_holding_resize_repaint_at(t3 + Duration::from_millis(25)));
 
@@ -309,7 +316,7 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
         fx_late.schedule_render,
         "clear-screen outside 600ms resize window must render immediately"
     );
-    assert_eq!(fx_late.arm_resize_flush_ms, None);
+    assert_eq!(fx_late.arm_resize_flush, None);
 }
 
 #[test]

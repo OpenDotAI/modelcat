@@ -32,7 +32,8 @@ use tauri::Manager;
 
 #[cfg(target_os = "macos")]
 use channel_node::native_terminal::ffi::{
-    modelcat_metal_view_create, modelcat_metal_view_dismiss_paste_peek, modelcat_metal_view_focus,
+    modelcat_metal_view_create, modelcat_metal_view_destroy,
+    modelcat_metal_view_dismiss_paste_peek, modelcat_metal_view_focus,
     modelcat_metal_view_get_grid_size, modelcat_metal_view_set_font_size,
     modelcat_metal_view_set_frame, modelcat_metal_view_set_search_open,
     modelcat_metal_view_set_show_fps, modelcat_metal_view_set_theme,
@@ -269,13 +270,13 @@ async fn create_slot_on_macos(
             last_pty_resize_at: None,
             resize_hold_until: None,
             resize_hold_saw_blank: false,
+            resize_flush_gen: 0,
+            resize_flush_task: None,
             view_ptr: 0,
             ctx_ptr: 0,
         }),
         ws_tx: ws_tx_placeholder,
         ws_task: Mutex::new(None),
-        resize_flush_task: Mutex::new(None),
-        resize_flush_gen: AtomicU64::new(0),
         render_scheduled: AtomicBool::new(false),
         last_render_seq: AtomicU64::new(0),
         destroyed: AtomicBool::new(false),
@@ -295,6 +296,11 @@ async fn create_slot_on_macos(
     let want_focus = rect.focused && effective_visible;
 
     app.run_on_main_thread(move || {
+        // Bail before creating any NSView/Arc cycle if the caller was cancelled mid-await.
+        if slot_for_main.destroyed.load(Ordering::Acquire) {
+            let _ = tx_done.send(Err("原生终端视图初始化已取消".into()));
+            return;
+        }
         let Some(window) = app_for_main.get_webview_window("main") else {
             let _ = tx_done.send(Err("未找到 ModelCat 主窗口".into()));
             return;
@@ -344,15 +350,28 @@ async fn create_slot_on_macos(
             modelcat_metal_view_get_grid_size(view_ptr, &mut cols, &mut rows);
         }
 
-        {
+        let cancelled_after_create = {
             let mut guard = slot_for_main.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.view_ptr = view_ptr as usize;
-            guard.ctx_ptr = raw_ctx as usize;
-            let c = cols.max(2) as usize;
-            let r = rows.max(1) as usize;
-            guard.viewport_cols = c;
-            guard.viewport_rows = r;
-            guard.grid.resize(c, r);
+            if slot_for_main.destroyed.load(Ordering::Acquire) {
+                true
+            } else {
+                guard.view_ptr = view_ptr as usize;
+                guard.ctx_ptr = raw_ctx as usize;
+                let c = cols.max(2) as usize;
+                let r = rows.max(1) as usize;
+                guard.viewport_cols = c;
+                guard.viewport_rows = r;
+                guard.grid.resize(c, r);
+                false
+            }
+        };
+        if cancelled_after_create {
+            unsafe {
+                modelcat_metal_view_destroy(view_ptr);
+                let _ = Arc::from_raw(raw_ctx as *const NativeSlot);
+            }
+            let _ = tx_done.send(Err("原生终端视图初始化已取消".into()));
+            return;
         }
 
         if want_focus {
@@ -657,7 +676,6 @@ pub(super) async fn host_native_terminal_sync_layout(
                         item.rect.width,
                         item.rect.height,
                     );
-                    let render_seq_before = item.slot.last_render_seq.load(Ordering::Relaxed);
                     unsafe {
                         if font_changed {
                             modelcat_metal_view_set_font_size(
@@ -672,6 +690,12 @@ pub(super) async fn host_native_terminal_sync_layout(
                                 bg_rgba,
                             );
                         }
+                    }
+                    // Snapshot render_seq AFTER font/theme mutations (which may run while a warm
+                    // view is still hidden, where ObjC `renderCurrentFrame` is a no-op) and right
+                    // BEFORE `set_frame` unhides & potentially triggers `on_resize`!
+                    let render_seq_before = item.slot.last_render_seq.load(Ordering::Relaxed);
+                    unsafe {
                         modelcat_metal_view_set_frame(
                             view_ptr as *mut std::ffi::c_void,
                             appkit_rect.x,
@@ -695,14 +719,15 @@ pub(super) async fn host_native_terminal_sync_layout(
                     }
                     // Perform at most ONE present per layout sync:
                     // - Skip during active `live_resizing` drag (CoreAnimation scales the layer at 120 FPS).
-                    // - Skip if `on_resize` already presented the reflowed grid during `set_frame`.
+                    // - Skip if an already-visible view's `on_resize` just presented the reflowed grid.
+                    // - Always present when unhiding a warm pooled view (`!was_visible`) so stale drawables never linger.
                     // - Skip if the slot is actively holding a blank post-resize clear-screen frame.
-                    let already_rendered =
-                        item.slot.last_render_seq.load(Ordering::Relaxed) != render_seq_before;
+                    let already_rendered = was_visible
+                        && item.slot.last_render_seq.load(Ordering::Relaxed) != render_seq_before;
                     let skip_for_live_drag =
                         live_resizing && was_visible && !font_changed && !theme_changed;
                     let skip_for_blank_hold =
-                        !font_changed && !theme_changed && item.slot.is_holding_resize_repaint();
+                        was_visible && !font_changed && !theme_changed && item.slot.is_holding_resize_repaint();
                     if item.effective_visible
                         && !already_rendered
                         && !skip_for_live_drag
@@ -900,15 +925,11 @@ pub(super) async fn host_native_terminal_action(
                 }
                 "input" => {
                     if let Some(text) = input_data.filter(|s| !s.is_empty()) {
-                        let cancelled_hold = {
+                        {
                             let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-                            let held = guard.cancel_resize_hold();
+                            let _ = guard.cancel_resize_hold();
                             guard.grid.scroll_to_bottom();
                             guard.grid.clear_selection();
-                            held
-                        };
-                        if cancelled_hold {
-                            slot.abort_resize_flush_timer();
                         }
                         slot.send_input(text.into_bytes());
                         slot.render_now_on_main_thread();
@@ -922,14 +943,10 @@ pub(super) async fn host_native_terminal_action(
                     slot.render_now_on_main_thread();
                 }
                 "clear" => {
-                    let cancelled_hold = {
+                    {
                         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        let held = guard.cancel_resize_hold();
+                        let _ = guard.cancel_resize_hold();
                         guard.grid.clear_scrollback_and_screen();
-                        held
-                    };
-                    if cancelled_hold {
-                        slot.abort_resize_flush_timer();
                     }
                     slot.render_now_on_main_thread();
                 }

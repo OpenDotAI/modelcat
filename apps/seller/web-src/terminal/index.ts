@@ -20,6 +20,7 @@ import {
     type ShortcutActionId,
 } from '../shortcuts';
 import { createTerminalPreviewController } from './preview/index';
+import { cancelActiveSplitterDrag } from './splitters';
 import {
     dumpImeTrace,
     registerImeTraceFlushHandler,
@@ -1301,14 +1302,15 @@ export function initTerminal(): void {
         },
         onHide(): void {
             finishStuckTerminalSelection();
+            cancelActiveSplitterDrag();
             state.isPageVisible = false;
+            state.previewController?.onWorkspaceHide();
             actions.scheduleNativeLayoutSync({ immediate: true });
             actions.syncWebFpsHud?.();
             actions.closeQuickLaunch(false);
             actions.closeJumpPalette(false);
             actions.closeProxyPopover(false);
             actions.closeLayoutMenu(false);
-            state.previewController?.onWorkspaceHide();
             const activeTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
             const activeEl = document.activeElement;
             if (activeEl instanceof HTMLElement && root.contains(activeEl)) {

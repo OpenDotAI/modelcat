@@ -288,14 +288,16 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
         const focusedId = host.getFocusedSessionId();
         if (!focusedId) return;
         if (sessionId && sessionId !== focusedId) return;
-        clearNativeActivityRefreshTimer();
+        // Throttle (instead of trailing-debounce) so continuous streaming (250ms ticks)
+        // still refreshes the artifacts list roughly every 500ms without starvation.
+        if (nativeActivityRefreshTimer) return;
         nativeActivityRefreshTimer = window.setTimeout(() => {
             nativeActivityRefreshTimer = 0;
             if (!isDrawerOpen() || getViewMode() !== 'browser' || browserTab !== 'artifacts') return;
             const currentFocused = host.getFocusedSessionId();
             if (!currentFocused) return;
             void syncServerArtifacts(currentFocused);
-        }, 420);
+        }, 500);
     }
 
     function getFocusedArtifacts(): SessionArtifactItem[] {

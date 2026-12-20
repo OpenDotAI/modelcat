@@ -37,15 +37,11 @@ pub extern "C" fn on_text_input(ctx: *mut c_void, utf8: *const u8, len: usize) {
         return;
     }
     let bytes = unsafe { std::slice::from_raw_parts(utf8, len) }.to_vec();
-    let cancelled_hold = {
+    {
         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let held = guard.cancel_resize_hold();
+        let _ = guard.cancel_resize_hold();
         guard.grid.scroll_to_bottom();
         guard.grid.clear_selection();
-        held
-    };
-    if cancelled_hold {
-        slot.abort_resize_flush_timer();
     }
     slot.send_input(bytes);
     slot.render_now_on_main_thread();
@@ -55,22 +51,17 @@ pub extern "C" fn on_key_event(ctx: *mut c_void, special_key: u16, codepoint: u3
     let Some(slot) = (unsafe { borrow_slot(ctx) }) else {
         return;
     };
-    let (encoded, cancelled_hold) = {
+    let encoded = {
         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mode = guard.grid.mode();
         let bytes = encode_key_event(special_key, codepoint, mods, mode);
-        let held = if bytes.is_some() {
+        if bytes.is_some() {
             guard.grid.scroll_to_bottom();
             guard.grid.clear_selection();
-            guard.cancel_resize_hold()
-        } else {
-            false
-        };
-        (bytes, held)
+            let _ = guard.cancel_resize_hold();
+        }
+        bytes
     };
-    if cancelled_hold {
-        slot.abort_resize_flush_timer();
-    }
     if let Some(bytes) = encoded {
         slot.send_input(bytes);
         slot.render_now_on_main_thread();
@@ -104,7 +95,7 @@ pub extern "C" fn on_mouse_event(
         _ => MouseButton::Left,
     };
 
-    let (pty_bytes, needs_redraw, cancelled_hold) = {
+    let (pty_bytes, needs_redraw) = {
         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
         let held = if mouse_kind != MouseEventKind::Move {
             guard.cancel_resize_hold()
@@ -114,7 +105,7 @@ pub extern "C" fn on_mouse_event(
         let mode = guard.grid.mode();
         // Shift overrides application mouse reporting to allow local text selection.
         let shift_bypass = (mods & MOD_SHIFT) != 0;
-        let (encoded, redraw) = if !shift_bypass
+        if !shift_bypass
             && mode.intersects(alacritty_terminal::term::TermMode::MOUSE_MODE)
         {
             let encoded = encode_mouse_event(
@@ -151,13 +142,9 @@ pub extern "C" fn on_mouse_event(
             }
         } else {
             (None, held)
-        };
-        (encoded, redraw, held)
+        }
     };
 
-    if cancelled_hold {
-        slot.abort_resize_flush_timer();
-    }
     if let Some(bytes) = pty_bytes {
         slot.send_input(bytes);
     }
@@ -213,9 +200,6 @@ pub extern "C" fn on_scroll(
         };
         (events, held)
     };
-    if cancelled_hold {
-        slot.abort_resize_flush_timer();
-    }
     if let Some(bytes) = pty_events {
         slot.send_input(bytes);
         if cancelled_hold {
@@ -241,7 +225,6 @@ pub extern "C" fn on_resize(ctx: *mut c_void, cols: u32, rows: u32) {
         did_change
     };
     if changed {
-        slot.abort_resize_flush_timer();
         slot.send_resize(c as u16, r as u16, true);
         slot.render_now_on_main_thread();
     }
@@ -282,14 +265,10 @@ pub extern "C" fn on_shortcut(ctx: *mut c_void, action_utf8: *const u8, len: usi
         return;
     };
     if action == "clear_terminal" {
-        let cancelled_hold = {
+        {
             let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let held = guard.cancel_resize_hold();
+            let _ = guard.cancel_resize_hold();
             guard.grid.clear_scrollback_and_screen();
-            held
-        };
-        if cancelled_hold {
-            slot.abort_resize_flush_timer();
         }
         slot.render_now_on_main_thread();
     }
@@ -328,17 +307,14 @@ pub extern "C" fn on_paste_text(ctx: *mut c_void, utf8: *const u8, len: usize) {
     let Ok(text) = std::str::from_utf8(slice) else {
         return;
     };
-    let (encoded, cancelled_hold) = {
+    let encoded = {
         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let held = guard.cancel_resize_hold();
+        let _ = guard.cancel_resize_hold();
         let mode = guard.grid.mode();
         guard.grid.scroll_to_bottom();
         guard.grid.clear_selection();
-        (encode_paste(text, mode), held)
+        encode_paste(text, mode)
     };
-    if cancelled_hold {
-        slot.abort_resize_flush_timer();
-    }
     slot.send_input(encoded);
     slot.render_now_on_main_thread();
 }

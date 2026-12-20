@@ -60,7 +60,13 @@ export function resetWeightsToEqual(ctx: TerminalContext): void {
     }
 }
 
-export function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNode): void {
+export let activeSplitterDragCanceller: (() => void) | null = null;
+
+export function cancelActiveSplitterDrag(): void {
+    activeSplitterDragCanceller?.();
+}
+
+function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNode): void {
     const { dom, state, actions } = ctx;
 
     splitter.el.addEventListener('dblclick', ev => {
@@ -155,6 +161,9 @@ export function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNod
         const finishSplitterDrag = (): void => {
             if (dragFinished) return;
             dragFinished = true;
+            if (activeSplitterDragCanceller === finishSplitterDrag) {
+                activeSplitterDragCanceller = null;
+            }
             window.removeEventListener('pointermove', onPointerMove);
             window.removeEventListener('pointerup', finishSplitterDrag);
             window.removeEventListener('pointercancel', finishSplitterDrag);
@@ -177,6 +186,7 @@ export function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNod
             actions.scheduleNativeLayoutSync({ immediate: true });
         };
 
+        activeSplitterDragCanceller = finishSplitterDrag;
         window.addEventListener('pointermove', onPointerMove);
         window.addEventListener('pointerup', finishSplitterDrag);
         window.addEventListener('pointercancel', finishSplitterDrag);
@@ -186,6 +196,7 @@ export function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNod
 }
 
 export function rebuildGridSplitters(ctx: TerminalContext, cols: number, rows: number): void {
+    cancelActiveSplitterDrag();
     const { dom, state } = ctx;
     for (const oldSplitter of state.splitterNodes) {
         oldSplitter.el.remove();

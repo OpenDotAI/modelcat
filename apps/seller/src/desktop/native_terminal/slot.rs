@@ -35,6 +35,8 @@ pub(super) struct SlotInner {
     pub(super) last_pty_resize_at: Option<Instant>,
     pub(super) resize_hold_until: Option<Instant>,
     pub(super) resize_hold_saw_blank: bool,
+    pub(super) resize_flush_gen: u64,
+    pub(super) resize_flush_task: Option<tauri::async_runtime::JoinHandle<()>>,
     #[cfg(target_os = "macos")]
     pub(super) view_ptr: usize,
     #[cfg(target_os = "macos")]
@@ -47,8 +49,8 @@ pub(super) struct SlotInboundEffects {
     pub(super) clipboard_write: Option<String>,
     pub(super) resize_to_send: Option<(u16, u16, bool)>,
     pub(super) schedule_render: bool,
-    pub(super) arm_resize_flush_ms: Option<u64>,
-    pub(super) cancel_resize_flush: bool,
+    /// `(flush_generation, delay_ms)` minted under `SlotInner` lock to eliminate lock-gap races.
+    pub(super) arm_resize_flush: Option<(u64, u64)>,
     pub(super) emit_activity_throttled: bool,
     pub(super) emit_activity_immediate: bool,
 }
@@ -67,19 +69,34 @@ impl SlotInner {
         }
     }
 
+    pub(super) fn abort_resize_flush_locked(&mut self) {
+        self.resize_flush_gen = self.resize_flush_gen.wrapping_add(1);
+        if let Some(handle) = self.resize_flush_task.take() {
+            handle.abort();
+        }
+    }
+
+    fn mint_resize_flush_gen_locked(&mut self) -> u64 {
+        self.abort_resize_flush_locked();
+        self.resize_flush_gen
+    }
+
     pub(super) fn note_pty_resize_sent(&mut self, now: Instant) {
         self.last_pty_resize_at = Some(now);
         self.resize_hold_until = None;
         self.resize_hold_saw_blank = false;
+        self.abort_resize_flush_locked();
     }
 
     /// Cancels any active post-resize clear-screen hold (e.g. on immediate user input).
+    /// Atomically invalidates and aborts any pending flush timer while holding `SlotInner`'s lock.
     /// Returns `true` if a hold was active and suppressed pending output.
     pub(super) fn cancel_resize_hold(&mut self) -> bool {
         let was_holding = self.resize_hold_saw_blank || self.resize_hold_until.is_some();
         self.resize_hold_saw_blank = false;
         self.resize_hold_until = None;
         self.last_pty_resize_at = None;
+        self.abort_resize_flush_locked();
         was_holding
     }
 
@@ -136,16 +153,17 @@ impl SlotInner {
                                     } else {
                                         RESIZE_HOLD_SUBSEQUENT_SETTLE_MS
                                     };
-                                    fx.arm_resize_flush_ms = Some(settle_ms.min(cap_rem_ms));
+                                    let gen = self.mint_resize_flush_gen_locked();
+                                    fx.arm_resize_flush = Some((gen, settle_ms.min(cap_rem_ms)));
                                 } else {
                                     self.resize_hold_saw_blank = false;
                                     self.resize_hold_until = None;
-                                    fx.cancel_resize_flush = true;
+                                    self.abort_resize_flush_locked();
                                     fx.schedule_render = true;
                                 }
                             } else {
                                 self.resize_hold_saw_blank = false;
-                                fx.cancel_resize_flush = true;
+                                self.abort_resize_flush_locked();
                                 fx.schedule_render = true;
                             }
                         } else if !self.replaying
@@ -160,7 +178,8 @@ impl SlotInner {
                             // or top-to-bottom scroll paint.
                             self.resize_hold_saw_blank = true;
                             self.resize_hold_until = Some(now + RESIZE_HOLD_MAX_DURATION);
-                            fx.arm_resize_flush_ms = Some(RESIZE_HOLD_INITIAL_SETTLE_MS);
+                            let gen = self.mint_resize_flush_gen_locked();
+                            fx.arm_resize_flush = Some((gen, RESIZE_HOLD_INITIAL_SETTLE_MS));
                         } else {
                             fx.schedule_render = true;
                         }
@@ -175,9 +194,7 @@ impl SlotInner {
                 self.replaying = true;
                 self.expects_replay_done = expects_replay_done;
                 self.exit_notice_shown = false;
-                if self.cancel_resize_hold() {
-                    fx.cancel_resize_flush = true;
-                }
+                let _ = self.cancel_resize_hold();
                 self.grid.reset();
                 if let (Some(sc), Some(sr)) = (cols, rows) {
                     self.grid
@@ -218,7 +235,6 @@ impl SlotInner {
                 let resized = self.grid.resize(self.viewport_cols, self.viewport_rows);
                 if resized {
                     self.note_pty_resize_sent(now);
-                    fx.cancel_resize_flush = true;
                 }
                 fx.resize_to_send =
                     Some((self.viewport_cols as u16, self.viewport_rows as u16, true));
@@ -226,9 +242,7 @@ impl SlotInner {
             }
             WsInbound::Exit(code) => {
                 self.replaying = false;
-                if self.cancel_resize_hold() {
-                    fx.cancel_resize_flush = true;
-                }
+                let _ = self.cancel_resize_hold();
                 self.grid.resize(self.viewport_cols, self.viewport_rows);
                 if !self.exit_notice_shown {
                     self.exit_notice_shown = true;
@@ -245,7 +259,6 @@ impl SlotInner {
             WsInbound::Disconnected => {
                 let was_holding = self.cancel_resize_hold();
                 if was_holding {
-                    fx.cancel_resize_flush = true;
                     fx.schedule_render = true;
                 }
                 if self.replaying {
@@ -268,8 +281,6 @@ pub(super) struct NativeSlot {
     pub(super) inner: Mutex<SlotInner>,
     pub(super) ws_tx: tokio::sync::mpsc::UnboundedSender<WsOutbound>,
     pub(super) ws_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub(super) resize_flush_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
-    pub(super) resize_flush_gen: AtomicU64,
     pub(super) render_scheduled: AtomicBool,
     pub(super) last_render_seq: AtomicU64,
     pub(super) destroyed: AtomicBool,
@@ -322,49 +333,34 @@ impl NativeSlot {
         });
     }
 
-    pub(super) fn abort_resize_flush_timer(&self) {
-        self.resize_flush_gen.fetch_add(1, Ordering::AcqRel);
-        if let Some(handle) = self
-            .resize_flush_task
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            handle.abort();
-        }
-    }
-
-    pub(super) fn arm_resize_flush_timer(self: &Arc<Self>, delay_ms: u64) {
+    pub(super) fn arm_resize_flush_timer(self: &Arc<Self>, gen: u64, delay_ms: u64) {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
-        let gen = self.resize_flush_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let slot = Arc::clone(self);
         let task = tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms.max(1))).await;
-            if slot.destroyed.load(Ordering::Acquire) {
-                return;
-            }
-            if slot.resize_flush_gen.load(Ordering::Acquire) != gen {
-                return;
-            }
             let should_render = {
                 let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.destroyed.load(Ordering::Acquire) || guard.resize_flush_gen != gen {
+                    return;
+                }
                 let was_holding = guard.resize_hold_saw_blank || guard.resize_hold_until.is_some();
                 guard.resize_hold_saw_blank = false;
                 guard.resize_hold_until = None;
+                guard.resize_flush_task = None;
                 was_holding
             };
             if should_render {
                 slot.schedule_render();
             }
         });
-        if let Some(prev) = self
-            .resize_flush_task
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(task)
-        {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.destroyed.load(Ordering::Acquire) || guard.resize_flush_gen != gen {
+            task.abort();
+            return;
+        }
+        if let Some(prev) = guard.resize_flush_task.replace(task) {
             prev.abort();
         }
     }
@@ -442,11 +438,8 @@ impl NativeSlot {
         if let Some((cols, rows, redraw)) = fx.resize_to_send {
             self.send_resize(cols, rows, redraw);
         }
-        if fx.cancel_resize_flush {
-            self.abort_resize_flush_timer();
-        }
-        if let Some(delay_ms) = fx.arm_resize_flush_ms {
-            self.arm_resize_flush_timer(delay_ms);
+        if let Some((gen, delay_ms)) = fx.arm_resize_flush {
+            self.arm_resize_flush_timer(gen, delay_ms);
         }
         if fx.emit_activity_immediate {
             self.emit_event(json!({
@@ -484,7 +477,10 @@ impl NativeSlot {
         if self.destroyed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.abort_resize_flush_timer();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.abort_resize_flush_locked();
+        }
         let _ = self.ws_tx.send(WsOutbound::Shutdown);
         if let Some(handle) = self.ws_task.lock().unwrap_or_else(|e| e.into_inner()).take() {
             handle.abort();
