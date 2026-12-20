@@ -1,0 +1,1444 @@
+#import "metal_terminal_bridge.h"
+#import "metal_renderer.h"
+#import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <math.h>
+#import <stdlib.h>
+#import <string.h>
+
+static uint8_t modifiersFromEventFlags(NSEventModifierFlags flags) {
+    uint8_t mods = 0;
+    if (flags & NSEventModifierFlagShift)   mods |= MC_MOD_SHIFT;
+    if (flags & NSEventModifierFlagOption)  mods |= MC_MOD_ALT;
+    if (flags & NSEventModifierFlagControl) mods |= MC_MOD_CTRL;
+    if (flags & NSEventModifierFlagCommand) mods |= MC_MOD_SUPER;
+    return mods;
+}
+
+static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
+    switch (keyCode) {
+        case 36:  return MC_KEY_ENTER;     // Return
+        case 76:  return MC_KEY_ENTER;     // Keypad Enter
+        case 48:  return MC_KEY_TAB;       // Tab
+        case 51:  return MC_KEY_BACKSPACE; // Delete (Backspace)
+        case 53:  return MC_KEY_ESCAPE;    // Escape
+        case 126: return MC_KEY_UP;
+        case 125: return MC_KEY_DOWN;
+        case 123: return MC_KEY_LEFT;
+        case 124: return MC_KEY_RIGHT;
+        case 115: return MC_KEY_HOME;
+        case 119: return MC_KEY_END;
+        case 116: return MC_KEY_PAGE_UP;
+        case 121: return MC_KEY_PAGE_DOWN;
+        case 114: return MC_KEY_INSERT;    // Help/Insert
+        case 117: return MC_KEY_DELETE;    // Forward Delete
+        case 122: return MC_KEY_F1;
+        case 120: return MC_KEY_F2;
+        case 99:  return MC_KEY_F3;
+        case 118: return MC_KEY_F4;
+        case 96:  return MC_KEY_F5;
+        case 97:  return MC_KEY_F6;
+        case 98:  return MC_KEY_F7;
+        case 100: return MC_KEY_F8;
+        case 101: return MC_KEY_F9;
+        case 109: return MC_KEY_F10;
+        case 103: return MC_KEY_F11;
+        case 111: return MC_KEY_F12;
+        default:  return MC_KEY_NONE;
+    }
+}
+
+@interface ModelCatMetalTerminalView : NSView <NSTextInputClient, NSTextFieldDelegate> {
+    MCMetalRenderer *_renderer;
+    ModelCatTerminalCallbacks _callbacks;
+    void *_ctx;
+    BOOL _destroyed;
+
+    // Owned copy of latest render frame for safe redraw on resize / preedit / scale change.
+    ModelCatTerminalFrame _frame;
+    ModelCatTerminalCell *_cellsBuf;
+    size_t _cellsCap;
+    uint8_t *_extraBuf;
+    size_t _extraCap;
+    BOOL _hasFrame;
+
+    // IME composition state
+    NSMutableString *_markedText;
+    NSRange _markedSelectedRange;
+    BOOL _handledByInputClient;
+
+    // Grid & theme state
+    uint32_t _lastCols;
+    uint32_t _lastRows;
+    BOOL _isDark;
+    uint32_t _bgRGBA;
+
+    // Mouse / drag / scroll state
+    NSTrackingArea *_trackingArea;
+    CGFloat _scrollPixelAccum;
+    BOOL _isDraggingSelection;
+    NSPoint _lastDragPoint;
+    NSTimer *_autoScrollTimer;
+    BOOL _hoveringLink;
+
+    // Native HUD overlays
+    NSVisualEffectView *_scrollPill;
+    NSButton *_scrollPillButton;
+    NSView *_scrollPillDot;
+    BOOL _scrollPillHasNewOutput;
+
+    NSVisualEffectView *_searchBar;
+    NSTextField *_searchField;
+    NSTextField *_searchCountLabel;
+    NSButton *_searchPrevBtn;
+    NSButton *_searchNextBtn;
+    NSButton *_searchCloseBtn;
+    BOOL _searchVisible;
+}
+
+- (instancetype)initWithFrame:(NSRect)frameRect
+                   fontSizePt:(CGFloat)fontSizePt
+                       isDark:(BOOL)isDark
+                    callbacks:(const ModelCatTerminalCallbacks *)callbacks
+                          ctx:(void *)ctx;
+
+- (void)applyFrame:(const ModelCatTerminalFrame *)frame;
+- (void)updateFontSize:(CGFloat)fontSizePt;
+- (void)updateThemeDark:(BOOL)isDark bgRGBA:(uint32_t)bgRGBA;
+- (void)setSearchBarOpen:(BOOL)open;
+- (void)getGridCols:(uint32_t *)outCols rows:(uint32_t *)outRows;
+- (void)performSmartPaste;
+- (void)detachAndDestroy;
+
+@end
+
+@implementation ModelCatMetalTerminalView
+
+- (instancetype)initWithFrame:(NSRect)frameRect
+                   fontSizePt:(CGFloat)fontSizePt
+                       isDark:(BOOL)isDark
+                    callbacks:(const ModelCatTerminalCallbacks *)callbacks
+                          ctx:(void *)ctx {
+    self = [super initWithFrame:frameRect];
+    if (!self) return nil;
+
+    if (callbacks) {
+        _callbacks = *callbacks;
+    } else {
+        memset(&_callbacks, 0, sizeof(_callbacks));
+    }
+    _ctx = ctx;
+    _isDark = isDark;
+    _bgRGBA = isDark ? 0x141618FFu : 0xF8F9FAFFu;
+    _markedText = [[NSMutableString alloc] init];
+    _markedSelectedRange = NSMakeRange(NSNotFound, 0);
+
+    self.wantsLayer = YES;
+    self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+
+    CAMetalLayer *metalLayer = (CAMetalLayer *)self.layer;
+    CGFloat scale = NSScreen.mainScreen.backingScaleFactor ?: 2.0;
+    _renderer = [[MCMetalRenderer alloc] initWithLayer:metalLayer
+                                            fontSizePt:fontSizePt
+                                          backingScale:scale];
+
+    [self setupHUD];
+    [self updateHUDAppearance];
+    [self recomputeGridAndNotify:NO];
+    return self;
+}
+
+- (CALayer *)makeBackingLayer {
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.framebufferOnly = YES;
+    layer.presentsWithTransaction = NO;
+    return layer;
+}
+
+- (BOOL)isOpaque {
+    return YES;
+}
+
+- (BOOL)acceptsFirstResponder {
+    return !_destroyed && !self.hidden;
+}
+
+- (BOOL)becomeFirstResponder {
+    BOOL ok = [super becomeFirstResponder];
+    if (ok && !_destroyed && _callbacks.on_focus) {
+        _callbacks.on_focus(_ctx, 1);
+    }
+    return ok;
+}
+
+- (BOOL)resignFirstResponder {
+    BOOL ok = [super resignFirstResponder];
+    if (ok) {
+        if (_markedText.length > 0) {
+            [_markedText setString:@""];
+            _markedSelectedRange = NSMakeRange(NSNotFound, 0);
+            [self.inputContext discardMarkedText];
+            [self renderCurrentFrame];
+        }
+        if (!_destroyed && _callbacks.on_focus) {
+            _callbacks.on_focus(_ctx, 0);
+        }
+    }
+    return ok;
+}
+
+- (void)dealloc {
+    [self stopAutoScrollTimer];
+    free(_cellsBuf);
+    free(_extraBuf);
+}
+
+- (void)detachAndDestroy {
+    if (_destroyed) return;
+    _destroyed = YES;
+    memset(&_callbacks, 0, sizeof(_callbacks));
+    _ctx = NULL;
+
+    [self stopAutoScrollTimer];
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+        _trackingArea = nil;
+    }
+    if (_markedText.length > 0) {
+        [_markedText setString:@""];
+        [self.inputContext discardMarkedText];
+    }
+    if (self.window && (self.window.firstResponder == self || self.window.firstResponder == _searchField.currentEditor)) {
+        [self.window makeFirstResponder:nil];
+    }
+    [self removeFromSuperview];
+}
+
+#pragma mark - HUD Setup
+
+- (void)setupHUD {
+    // 1. Bottom-right frosted scroll-to-bottom pill
+    _scrollPill = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 114, 28)];
+    _scrollPill.material = NSVisualEffectMaterialHUDWindow;
+    _scrollPill.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    _scrollPill.state = NSVisualEffectStateActive;
+    _scrollPill.wantsLayer = YES;
+    _scrollPill.layer.cornerRadius = 14.0;
+    _scrollPill.layer.masksToBounds = YES;
+    _scrollPill.layer.borderWidth = 0.5;
+    _scrollPill.hidden = YES;
+
+    _scrollPillDot = [[NSView alloc] initWithFrame:NSMakeRect(10, 11, 6, 6)];
+    _scrollPillDot.wantsLayer = YES;
+    _scrollPillDot.layer.cornerRadius = 3.0;
+    _scrollPillDot.layer.backgroundColor = [NSColor colorWithRed:0.35 green:0.75 blue:0.55 alpha:1.0].CGColor;
+    _scrollPillDot.hidden = YES;
+    [_scrollPill addSubview:_scrollPillDot];
+
+    _scrollPillButton = [NSButton buttonWithTitle:@"↓ 回到底部" target:self action:@selector(handleScrollPillClicked:)];
+    _scrollPillButton.bordered = NO;
+    _scrollPillButton.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    _scrollPillButton.frame = _scrollPill.bounds;
+    _scrollPillButton.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [_scrollPill addSubview:_scrollPillButton];
+    [self addSubview:_scrollPill];
+
+    // 2. Top-right compact search bar (⌘F)
+    _searchBar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 312, 34)];
+    _searchBar.material = NSVisualEffectMaterialHUDWindow;
+    _searchBar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    _searchBar.state = NSVisualEffectStateActive;
+    _searchBar.wantsLayer = YES;
+    _searchBar.layer.cornerRadius = 8.0;
+    _searchBar.layer.masksToBounds = YES;
+    _searchBar.layer.borderWidth = 0.5;
+    _searchBar.hidden = YES;
+
+    _searchField = [[NSTextField alloc] initWithFrame:NSMakeRect(10, 6, 166, 22)];
+    _searchField.placeholderString = @"搜索终端输出…";
+    _searchField.font = [NSFont systemFontOfSize:12];
+    _searchField.bordered = NO;
+    _searchField.drawsBackground = NO;
+    _searchField.focusRingType = NSFocusRingTypeNone;
+    _searchField.delegate = self;
+    [_searchBar addSubview:_searchField];
+
+    _searchCountLabel = [NSTextField labelWithString:@""];
+    _searchCountLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    _searchCountLabel.alignment = NSTextAlignmentRight;
+    _searchCountLabel.frame = NSMakeRect(178, 9, 52, 16);
+    [_searchBar addSubview:_searchCountLabel];
+
+    _searchPrevBtn = [NSButton buttonWithTitle:@"↑" target:self action:@selector(handleSearchPrev:)];
+    _searchPrevBtn.bordered = NO;
+    _searchPrevBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    _searchPrevBtn.frame = NSMakeRect(234, 5, 22, 24);
+    [_searchBar addSubview:_searchPrevBtn];
+
+    _searchNextBtn = [NSButton buttonWithTitle:@"↓" target:self action:@selector(handleSearchNext:)];
+    _searchNextBtn.bordered = NO;
+    _searchNextBtn.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    _searchNextBtn.frame = NSMakeRect(258, 5, 22, 24);
+    [_searchBar addSubview:_searchNextBtn];
+
+    _searchCloseBtn = [NSButton buttonWithTitle:@"✕" target:self action:@selector(handleSearchClose:)];
+    _searchCloseBtn.bordered = NO;
+    _searchCloseBtn.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    _searchCloseBtn.frame = NSMakeRect(284, 5, 22, 24);
+    [_searchBar addSubview:_searchCloseBtn];
+
+    [self addSubview:_searchBar];
+}
+
+- (void)updateHUDAppearance {
+    NSAppearance *appearance = [NSAppearance appearanceNamed:_isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    _scrollPill.appearance = appearance;
+    _searchBar.appearance = appearance;
+    CGColorRef border = _isDark
+        ? [NSColor colorWithWhite:1.0 alpha:0.14].CGColor
+        : [NSColor colorWithWhite:0.0 alpha:0.12].CGColor;
+    _scrollPill.layer.borderColor = border;
+    _searchBar.layer.borderColor = border;
+    NSColor *textColor = _isDark ? [NSColor colorWithWhite:0.92 alpha:1.0] : [NSColor colorWithWhite:0.14 alpha:1.0];
+    NSColor *mutedColor = _isDark ? [NSColor colorWithWhite:0.65 alpha:1.0] : [NSColor colorWithWhite:0.42 alpha:1.0];
+    _scrollPillButton.contentTintColor = textColor;
+    _searchField.textColor = textColor;
+    _searchCountLabel.textColor = mutedColor;
+    _searchPrevBtn.contentTintColor = textColor;
+    _searchNextBtn.contentTintColor = textColor;
+    _searchCloseBtn.contentTintColor = mutedColor;
+}
+
+- (void)layoutHUD {
+    NSRect b = self.bounds;
+    // Bottom-right scroll pill (AppKit y=0 is bottom!)
+    CGFloat pillW = _scrollPillHasNewOutput ? 124.0 : 108.0;
+    CGFloat pillH = 28.0;
+    _scrollPill.frame = NSMakeRect(
+        fmax(8.0, b.size.width - pillW - 14.0),
+        14.0,
+        pillW,
+        pillH
+    );
+    _scrollPillDot.frame = NSMakeRect(10.0, (pillH - 6.0) * 0.5, 6.0, 6.0);
+    CGFloat btnLeft = _scrollPillHasNewOutput ? 16.0 : 0.0;
+    _scrollPillButton.frame = NSMakeRect(btnLeft, 0.0, pillW - btnLeft, pillH);
+
+    // Top-right search bar (AppKit y=height is top!)
+    CGFloat barW = fmin(312.0, fmax(220.0, b.size.width - 24.0));
+    CGFloat barH = 34.0;
+    _searchBar.frame = NSMakeRect(
+        fmax(10.0, b.size.width - barW - 12.0),
+        fmax(10.0, b.size.height - barH - 10.0),
+        barW,
+        barH
+    );
+}
+
+- (void)updateScrollPillFromFrame {
+    if (!_hasFrame) {
+        _scrollPill.hidden = YES;
+        return;
+    }
+    BOOL show = (_frame.display_offset > 0) && (_frame.alt_screen == 0);
+    _scrollPill.hidden = !show;
+    if (show) {
+        BOOL hasNew = (_frame.has_new_output != 0);
+        if (hasNew != _scrollPillHasNewOutput) {
+            _scrollPillHasNewOutput = hasNew;
+            _scrollPillDot.hidden = !hasNew;
+            _scrollPillButton.title = hasNew ? @"↓ 有新输出" : @"↓ 回到底部";
+            [self layoutHUD];
+        }
+    }
+}
+
+- (void)updateSearchCountFromFrame {
+    if (!_hasFrame || !_searchVisible) return;
+    if (_searchField.stringValue.length == 0) {
+        _searchCountLabel.stringValue = @"";
+    } else if (_frame.search_match_count == 0) {
+        _searchCountLabel.stringValue = @"0/0";
+    } else {
+        _searchCountLabel.stringValue = [NSString stringWithFormat:@"%u/%u",
+            _frame.search_current_index, _frame.search_match_count];
+    }
+}
+
+- (void)handleScrollPillClicked:(id __unused)sender {
+    if (!_destroyed && _callbacks.on_scroll_to_bottom) {
+        _callbacks.on_scroll_to_bottom(_ctx);
+    }
+    if (self.window) {
+        [self.window makeFirstResponder:self];
+    }
+}
+
+- (void)handleSearchPrev:(id __unused)sender {
+    if (!_destroyed && _callbacks.on_search_step) {
+        _callbacks.on_search_step(_ctx, -1);
+    }
+}
+
+- (void)handleSearchNext:(id __unused)sender {
+    if (!_destroyed && _callbacks.on_search_step) {
+        _callbacks.on_search_step(_ctx, 1);
+    }
+}
+
+- (void)handleSearchClose:(id __unused)sender {
+    [self setSearchBarOpen:NO];
+    if (!_destroyed && _callbacks.on_search_step) {
+        _callbacks.on_search_step(_ctx, 0);
+    }
+    if (self.window) {
+        [self.window makeFirstResponder:self];
+    }
+}
+
+- (void)setSearchBarOpen:(BOOL)open {
+    _searchVisible = open;
+    _searchBar.hidden = !open;
+    [self layoutHUD];
+    if (open) {
+        if (self.window) {
+            [self.window makeFirstResponder:_searchField];
+            [_searchField selectText:nil];
+        }
+        [self updateSearchCountFromFrame];
+    } else {
+        _searchField.stringValue = @"";
+        _searchCountLabel.stringValue = @"";
+        if (self.window && !self.hidden) {
+            [self.window makeFirstResponder:self];
+        }
+    }
+}
+
+#pragma mark - NSTextFieldDelegate (Search Bar)
+
+- (void)controlTextDidChange:(NSNotification * __unused)notification {
+    if (_destroyed || !_callbacks.on_search_query) return;
+    NSData *utf8 = [_searchField.stringValue dataUsingEncoding:NSUTF8StringEncoding];
+    _callbacks.on_search_query(_ctx, (const uint8_t *)utf8.bytes, utf8.length);
+}
+
+- (BOOL)control:(NSControl * __unused)control textView:(NSTextView * __unused)textView doCommandBySelector:(SEL)commandSelector {
+    if (commandSelector == @selector(cancelOperation:)) {
+        [self handleSearchClose:nil];
+        return YES;
+    }
+    if (commandSelector == @selector(insertNewline:)) {
+        BOOL shift = (NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift) != 0;
+        if (!_destroyed && _callbacks.on_search_step) {
+            _callbacks.on_search_step(_ctx, shift ? -1 : 1);
+        }
+        return YES;
+    }
+    return NO;
+}
+
+#pragma mark - Layout, Backing Scale, and Rendering
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+        _trackingArea = nil;
+    }
+    NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
+        NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
+    _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
+    [self addTrackingArea:_trackingArea];
+}
+
+- (CGFloat)effectiveBackingScale {
+    if (self.window && self.window.backingScaleFactor > 0.0) {
+        return self.window.backingScaleFactor;
+    }
+    return NSScreen.mainScreen.backingScaleFactor ?: 2.0;
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    if (_renderer) {
+        [_renderer updateFontSizePt:_renderer.atlas.fontSizePt backingScale:[self effectiveBackingScale]];
+    }
+    [self recomputeGridAndNotify:YES];
+    [self renderCurrentFrame];
+}
+
+- (void)setFrame:(NSRect)frame {
+    [super setFrame:frame];
+    [self layoutHUD];
+    [self recomputeGridAndNotify:YES];
+    [self renderCurrentFrame];
+}
+
+- (void)getGridCols:(uint32_t *)outCols rows:(uint32_t *)outRows {
+    CGFloat cellW = _renderer ? _renderer.atlas.cellWidthPt : 8.0;
+    CGFloat cellH = _renderer ? _renderer.atlas.cellHeightPt : 16.0;
+    CGFloat padH = _renderer ? (_renderer.paddingLeftPt + _renderer.paddingRightPt) : 20.0;
+    CGFloat padV = _renderer ? (_renderer.paddingTopPt + _renderer.paddingBottomPt) : 16.0;
+    CGFloat availW = fmax(0.0, self.bounds.size.width - padH);
+    CGFloat availH = fmax(0.0, self.bounds.size.height - padV);
+    uint32_t cols = (uint32_t)fmax(2.0, floor(availW / fmax(1.0, cellW)));
+    uint32_t rows = (uint32_t)fmax(1.0, floor(availH / fmax(1.0, cellH)));
+    if (outCols) *outCols = cols;
+    if (outRows) *outRows = rows;
+}
+
+- (void)recomputeGridAndNotify:(BOOL)notify {
+    uint32_t cols = 80, rows = 24;
+    [self getGridCols:&cols rows:&rows];
+    if (cols != _lastCols || rows != _lastRows) {
+        _lastCols = cols;
+        _lastRows = rows;
+        if (notify && !_destroyed && _callbacks.on_resize && self.bounds.size.width > 10.0 && self.bounds.size.height > 10.0) {
+            _callbacks.on_resize(_ctx, cols, rows);
+        }
+    }
+}
+
+- (void)updateFontSize:(CGFloat)fontSizePt {
+    if (!_renderer) return;
+    [_renderer updateFontSizePt:fontSizePt backingScale:[self effectiveBackingScale]];
+    [self recomputeGridAndNotify:YES];
+    [self renderCurrentFrame];
+}
+
+- (void)updateThemeDark:(BOOL)isDark bgRGBA:(uint32_t)bgRGBA {
+    _isDark = isDark;
+    _bgRGBA = bgRGBA;
+    [self updateHUDAppearance];
+    if (_hasFrame) {
+        _frame.is_dark = isDark ? 1 : 0;
+        _frame.bg_rgba = bgRGBA;
+        [self renderCurrentFrame];
+    }
+}
+
+- (void)applyFrame:(const ModelCatTerminalFrame *)frame {
+    if (_destroyed || !frame) return;
+
+    if (frame->cells_len > _cellsCap) {
+        ModelCatTerminalCell *grown = (ModelCatTerminalCell *)realloc(_cellsBuf, frame->cells_len * sizeof(ModelCatTerminalCell));
+        if (!grown) return;
+        _cellsBuf = grown;
+        _cellsCap = frame->cells_len;
+    }
+    if (frame->cells_len > 0 && frame->cells != NULL) {
+        memcpy(_cellsBuf, frame->cells, frame->cells_len * sizeof(ModelCatTerminalCell));
+    }
+
+    if (frame->extra_utf8_len > _extraCap) {
+        uint8_t *grown = (uint8_t *)realloc(_extraBuf, frame->extra_utf8_len);
+        if (!grown) return;
+        _extraBuf = grown;
+        _extraCap = frame->extra_utf8_len;
+    }
+    if (frame->extra_utf8_len > 0 && frame->extra_utf8 != NULL) {
+        memcpy(_extraBuf, frame->extra_utf8, frame->extra_utf8_len);
+    }
+
+    _frame = *frame;
+    _frame.cells = _cellsBuf;
+    _frame.extra_utf8 = _extraBuf;
+    _hasFrame = YES;
+
+    if ((_frame.is_dark != 0) != _isDark) {
+        _isDark = (_frame.is_dark != 0);
+        [self updateHUDAppearance];
+    }
+    [self updateScrollPillFromFrame];
+    [self updateSearchCountFromFrame];
+    [self renderCurrentFrame];
+}
+
+- (void)renderCurrentFrame {
+    if (_destroyed || self.hidden || !_hasFrame || !_renderer) return;
+    if (self.bounds.size.width <= 1.0 || self.bounds.size.height <= 1.0) return;
+    CAMetalLayer *metalLayer = (CAMetalLayer *)self.layer;
+    if (!metalLayer) return;
+
+    [_renderer renderFrame:&_frame
+                   toLayer:metalLayer
+                markedText:_markedText.length > 0 ? _markedText : nil
+          markedSelectedAt:_markedSelectedRange
+               viewportPts:self.bounds.size
+              backingScale:[self effectiveBackingScale]];
+}
+
+#pragma mark - Coordinate Helpers
+
+- (void)pointInView:(NSPoint)pt
+              toCol:(uint32_t *)outCol
+                row:(uint32_t *)outRow
+          sideRight:(uint8_t *)outSideRight {
+    CGFloat cellW = _renderer ? _renderer.atlas.cellWidthPt : 8.0;
+    CGFloat cellH = _renderer ? _renderer.atlas.cellHeightPt : 16.0;
+    CGFloat padL = _renderer ? _renderer.paddingLeftPt : 10.0;
+    CGFloat padT = _renderer ? _renderer.paddingTopPt : 8.0;
+
+    // AppKit view coordinates have y=0 at bottom; convert to top-down.
+    CGFloat topY = self.bounds.size.height - pt.y;
+    CGFloat relX = pt.x - padL;
+    CGFloat relY = topY - padT;
+
+    double rawCol = floor(relX / fmax(1.0, cellW));
+    double rawRow = floor(relY / fmax(1.0, cellH));
+    uint32_t maxCol = (_lastCols > 0) ? (_lastCols - 1) : 0;
+    uint32_t maxRow = (_lastRows > 0) ? (_lastRows - 1) : 0;
+
+    uint32_t col = (rawCol < 0.0) ? 0u : (uint32_t)fmin((double)maxCol, rawCol);
+    uint32_t row = (rawRow < 0.0) ? 0u : (uint32_t)fmin((double)maxRow, rawRow);
+
+    CGFloat inCellX = relX - (CGFloat)col * cellW;
+    if (outCol) *outCol = col;
+    if (outRow) *outRow = row;
+    if (outSideRight) *outSideRight = (inCellX >= cellW * 0.5) ? 1u : 0u;
+}
+
+#pragma mark - Keyboard & Shortcuts
+
+- (void)emitShortcut:(NSString *)action {
+    if (_destroyed || !_callbacks.on_shortcut || action.length == 0) return;
+    NSData *data = [action dataUsingEncoding:NSUTF8StringEncoding];
+    _callbacks.on_shortcut(_ctx, (const uint8_t *)data.bytes, data.length);
+}
+
+- (BOOL)handleCommandShortcut:(NSEvent *)event {
+    NSEventModifierFlags flags = event.modifierFlags &
+        (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
+    if ((flags & NSEventModifierFlagCommand) == 0) {
+        return NO;
+    }
+
+    NSString *chars = event.charactersIgnoringModifiers.lowercaseString ?: @"";
+    unsigned short kc = event.keyCode;
+
+    // Never intercept Cmd+Q (handled by desktop quit confirmation).
+    if (flags == NSEventModifierFlagCommand && ([chars isEqualToString:@"q"] || kc == 12)) {
+        return NO;
+    }
+    // Never intercept Cmd+, (Preferences) or Cmd+H / Cmd+M (macOS system).
+    if (flags == NSEventModifierFlagCommand && ([chars isEqualToString:@","] || [chars isEqualToString:@"h"] || [chars isEqualToString:@"m"])) {
+        return NO;
+    }
+
+    // Cmd+Shift+Enter -> toggle_zoom
+    if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && (kc == 36 || kc == 76)) {
+        [self emitShortcut:@"toggle_zoom"];
+        return YES;
+    }
+
+    // Cmd+Option+Arrows -> pane navigation
+    if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagOption)) {
+        if (kc == 123) { [self emitShortcut:@"pane_dir:left"]; return YES; }
+        if (kc == 124) { [self emitShortcut:@"pane_dir:right"]; return YES; }
+        if (kc == 126) { [self emitShortcut:@"pane_dir:up"]; return YES; }
+        if (kc == 125) { [self emitShortcut:@"pane_dir:down"]; return YES; }
+    }
+
+    // Pure Cmd shortcuts (or Cmd+Shift+= for zoom_in on US keyboards)
+    if (flags == NSEventModifierFlagCommand ||
+        (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ([chars isEqualToString:@"+"] || [chars isEqualToString:@"="]))) {
+        if ([chars isEqualToString:@"c"]) {
+            if (_callbacks.on_copy_request) _callbacks.on_copy_request(_ctx);
+            return YES;
+        }
+        if ([chars isEqualToString:@"v"]) {
+            [self performSmartPaste];
+            return YES;
+        }
+        if ([chars isEqualToString:@"f"]) {
+            [self setSearchBarOpen:YES];
+            return YES;
+        }
+        if ([chars isEqualToString:@"k"]) {
+            [self emitShortcut:@"clear_terminal"];
+            return YES;
+        }
+        if ([chars isEqualToString:@"t"]) {
+            [self emitShortcut:@"new_tab"];
+            return YES;
+        }
+        if ([chars isEqualToString:@"w"]) {
+            [self emitShortcut:@"close_tab"];
+            return YES;
+        }
+        if ([chars isEqualToString:@"p"]) {
+            [self emitShortcut:@"jump_palette"];
+            return YES;
+        }
+        if ([chars isEqualToString:@"+"] || [chars isEqualToString:@"="]) {
+            [self emitShortcut:@"zoom_in"];
+            return YES;
+        }
+        if ([chars isEqualToString:@"-"]) {
+            [self emitShortcut:@"zoom_out"];
+            return YES;
+        }
+        if ([chars isEqualToString:@"0"]) {
+            [self emitShortcut:@"zoom_reset"];
+            return YES;
+        }
+        if (chars.length == 1) {
+            unichar digit = [chars characterAtIndex:0];
+            if (digit >= '1' && digit <= '9') {
+                [self emitShortcut:[NSString stringWithFormat:@"tab_number:%c", (char)digit]];
+                return YES;
+            }
+        }
+    }
+
+    return NO;
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (_destroyed || self.hidden) {
+        return [super performKeyEquivalent:event];
+    }
+    // Only intercept when our terminal view is the active first responder.
+    // Let the search field handle Cmd+C/V/A naturally, except Cmd+F re-focuses it.
+    NSResponder *fr = self.window.firstResponder;
+    if (fr == _searchField.currentEditor) {
+        NSEventModifierFlags flags = event.modifierFlags &
+            (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
+        if (flags == NSEventModifierFlagCommand && [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"f"]) {
+            [_searchField selectText:nil];
+            return YES;
+        }
+        return [super performKeyEquivalent:event];
+    }
+    if (fr != self) {
+        return [super performKeyEquivalent:event];
+    }
+    if ([self handleCommandShortcut:event]) {
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+
+- (void)keyDown:(NSEvent *)event {
+    if (_destroyed) return;
+
+    if ([self handleCommandShortcut:event]) {
+        return;
+    }
+
+    // While IME composition (marked text) is active, ALWAYS let NSTextInputContext process the event
+    // so Chinese Pinyin / WeType candidate selection, Backspace, Return, Escape, and arrows work natively!
+    if (_markedText.length > 0) {
+        _handledByInputClient = NO;
+        [self interpretKeyEvents:@[event]];
+        return;
+    }
+
+    uint8_t mods = modifiersFromEventFlags(event.modifierFlags);
+    uint16_t special = specialKeyFromKeyCode(event.keyCode);
+
+    // Special non-text keys (Enter, Tab, Backspace, Escape, Arrows, Home/End, PageUp/Down, F1..F12)
+    if (special != MC_KEY_NONE) {
+        if (_callbacks.on_key_event) {
+            _callbacks.on_key_event(_ctx, special, 0, mods);
+        }
+        return;
+    }
+
+    // Ctrl-modified ASCII keys (Ctrl+C, Ctrl+D, Ctrl+A, Ctrl+R, Ctrl+[, etc.)
+    if ((mods & MC_MOD_CTRL) != 0 && (mods & MC_MOD_SUPER) == 0) {
+        NSString *raw = event.charactersIgnoringModifiers;
+        if (raw.length > 0) {
+            unichar ch = [raw characterAtIndex:0];
+            if (ch < 128) {
+                if (_callbacks.on_key_event) {
+                    _callbacks.on_key_event(_ctx, MC_KEY_NONE, (uint32_t)ch, mods);
+                }
+                return;
+            }
+        }
+    }
+
+    // Option/Alt-modified ASCII keys (e.g., Option+[ -> Kitty \x1b[91;3u or Meta-[, Option+b/f/d)
+    if ((mods & MC_MOD_ALT) != 0 && (mods & MC_MOD_SUPER) == 0) {
+        NSString *raw = event.charactersIgnoringModifiers;
+        if (raw.length > 0) {
+            unichar ch = [raw characterAtIndex:0];
+            if (ch >= 0x20 && ch < 0x7F) {
+                if (_callbacks.on_key_event) {
+                    _callbacks.on_key_event(_ctx, MC_KEY_NONE, (uint32_t)ch, mods);
+                }
+                return;
+            }
+        }
+    }
+
+    // All normal typing & IME input (ASCII, Shift+symbols, Chinese Pinyin / WeType) flows through
+    // AppKit's NSTextInputClient pipeline (`interpretKeyEvents:` -> `setMarkedText:` / `insertText:`).
+    _handledByInputClient = NO;
+    [self interpretKeyEvents:@[event]];
+}
+
+- (void)flagsChanged:(NSEvent *)event {
+    [super flagsChanged:event];
+    if (_destroyed || self.hidden || !self.window) return;
+    NSPoint winPt = self.window.mouseLocationOutsideOfEventStream;
+    NSPoint viewPt = [self convertPoint:winPt fromView:nil];
+    if (NSPointInRect(viewPt, self.bounds)) {
+        [self updateHoverAtPoint:viewPt flags:event.modifierFlags];
+    }
+}
+
+#pragma mark - <NSTextInputClient>
+
+- (void)insertText:(id)string replacementRange:(NSRange __unused)replacementRange {
+    _handledByInputClient = YES;
+    NSString *text = [string isKindOfClass:[NSAttributedString class]]
+        ? [(NSAttributedString *)string string]
+        : (NSString *)string;
+
+    BOOL hadMarked = (_markedText.length > 0);
+    [_markedText setString:@""];
+    _markedSelectedRange = NSMakeRange(NSNotFound, 0);
+
+    if (!_destroyed && text.length > 0 && _callbacks.on_text_input) {
+        NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8.length > 0) {
+            _callbacks.on_text_input(_ctx, (const uint8_t *)utf8.bytes, utf8.length);
+        }
+    }
+    if (hadMarked) {
+        [self renderCurrentFrame];
+    }
+}
+
+- (void)setMarkedText:(id)string
+        selectedRange:(NSRange)selectedRange
+     replacementRange:(NSRange __unused)replacementRange {
+    _handledByInputClient = YES;
+    NSString *text = [string isKindOfClass:[NSAttributedString class]]
+        ? [(NSAttributedString *)string string]
+        : (NSString *)string;
+
+    if (text.length > 0) {
+        [_markedText setString:text];
+        _markedSelectedRange = selectedRange;
+    } else {
+        [_markedText setString:@""];
+        _markedSelectedRange = NSMakeRange(NSNotFound, 0);
+    }
+    [self renderCurrentFrame];
+}
+
+- (void)unmarkText {
+    if (_markedText.length > 0) {
+        [_markedText setString:@""];
+        _markedSelectedRange = NSMakeRange(NSNotFound, 0);
+        [self renderCurrentFrame];
+    }
+}
+
+- (BOOL)hasMarkedText {
+    return _markedText.length > 0;
+}
+
+- (NSRange)markedRange {
+    if (_markedText.length == 0) {
+        return NSMakeRange(NSNotFound, 0);
+    }
+    return NSMakeRange(0, _markedText.length);
+}
+
+- (NSRange)selectedRange {
+    if (_markedText.length > 0 && _markedSelectedRange.location != NSNotFound) {
+        return _markedSelectedRange;
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText {
+    return @[
+        NSUnderlineStyleAttributeName,
+        NSForegroundColorAttributeName,
+        NSBackgroundColorAttributeName,
+    ];
+}
+
+- (nullable NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
+                                                        actualRange:(nullable NSRangePointer)actualRange {
+    if (_markedText.length == 0) return nil;
+    NSRange clamped = NSIntersectionRange(range, NSMakeRange(0, _markedText.length));
+    if (clamped.length == 0) return nil;
+    if (actualRange) *actualRange = clamped;
+    return [[NSAttributedString alloc] initWithString:[_markedText substringWithRange:clamped]];
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint __unused)point {
+    return 0;
+}
+
+// Returns the exact screen-space rect of the active terminal cursor cell so macOS Pinyin / WeType
+// candidate bars track the terminal cursor accurately across splits & Retina displays!
+- (NSRect)firstRectForCharacterRange:(NSRange __unused)range
+                         actualRange:(nullable NSRangePointer)actualRange {
+    if (actualRange) {
+        *actualRange = NSMakeRange(0, 0);
+    }
+    CGFloat cellW = _renderer ? _renderer.atlas.cellWidthPt : 8.0;
+    CGFloat cellH = _renderer ? _renderer.atlas.cellHeightPt : 16.0;
+    CGFloat padL = _renderer ? _renderer.paddingLeftPt : 10.0;
+    CGFloat padT = _renderer ? _renderer.paddingTopPt : 8.0;
+
+    uint32_t col = _hasFrame ? _frame.cursor_col : 0;
+    uint32_t row = _hasFrame ? _frame.cursor_row : 0;
+
+    CGFloat x = padL + (CGFloat)col * cellW;
+    CGFloat yTop = padT + (CGFloat)row * cellH;
+    // Convert top-down pixel offset to AppKit bottom-up view rect.
+    CGFloat yBottom = self.bounds.size.height - yTop - cellH;
+    NSRect localRect = NSMakeRect(x, yBottom, cellW, cellH);
+
+    if (!self.window) {
+        return localRect;
+    }
+    NSRect winRect = [self convertRect:localRect toView:nil];
+    return [self.window convertRectToScreen:winRect];
+}
+
+- (void)doCommandBySelector:(SEL)selector {
+    _handledByInputClient = YES;
+    if (_destroyed || !_callbacks.on_key_event) return;
+
+    uint8_t mods = NSApp.currentEvent ? modifiersFromEventFlags(NSApp.currentEvent.modifierFlags) : 0;
+    uint16_t key = MC_KEY_NONE;
+    if (selector == @selector(insertNewline:) || selector == @selector(insertNewlineIgnoringFieldEditor:)) {
+        key = MC_KEY_ENTER;
+    } else if (selector == @selector(deleteBackward:)) {
+        key = MC_KEY_BACKSPACE;
+    } else if (selector == @selector(deleteForward:)) {
+        key = MC_KEY_DELETE;
+    } else if (selector == @selector(insertTab:)) {
+        key = MC_KEY_TAB;
+    } else if (selector == @selector(insertBacktab:)) {
+        key = MC_KEY_TAB;
+        mods |= MC_MOD_SHIFT;
+    } else if (selector == @selector(cancelOperation:)) {
+        key = MC_KEY_ESCAPE;
+    } else if (selector == @selector(moveUp:)) {
+        key = MC_KEY_UP;
+    } else if (selector == @selector(moveDown:)) {
+        key = MC_KEY_DOWN;
+    } else if (selector == @selector(moveLeft:)) {
+        key = MC_KEY_LEFT;
+    } else if (selector == @selector(moveRight:)) {
+        key = MC_KEY_RIGHT;
+    } else if (selector == @selector(moveToBeginningOfLine:) || selector == @selector(scrollToBeginningOfDocument:)) {
+        key = MC_KEY_HOME;
+    } else if (selector == @selector(moveToEndOfLine:) || selector == @selector(scrollToEndOfDocument:)) {
+        key = MC_KEY_END;
+    } else if (selector == @selector(pageUp:) || selector == @selector(scrollPageUp:)) {
+        key = MC_KEY_PAGE_UP;
+    } else if (selector == @selector(pageDown:) || selector == @selector(scrollPageDown:)) {
+        key = MC_KEY_PAGE_DOWN;
+    }
+
+    if (key != MC_KEY_NONE) {
+        _callbacks.on_key_event(_ctx, key, 0, mods);
+    }
+}
+
+#pragma mark - Clipboard Smart Paste
+
+- (void)performSmartPaste {
+    if (_destroyed) return;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    if (!pb) return;
+
+    // Prefer text when a string is on the clipboard unless only an image is present,
+    // EXCEPT when screenshot/copied image is explicitly in pasteboard without text!
+    NSString *text = [pb stringForType:NSPasteboardTypeString];
+    if (text.length > 0 && _callbacks.on_paste_text) {
+        NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8.length > 0) {
+            _callbacks.on_paste_text(_ctx, (const uint8_t *)utf8.bytes, utf8.length);
+            return;
+        }
+    }
+
+    if (_callbacks.on_paste_image) {
+        NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
+        if (!pngData) {
+            NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
+            if (tiffData.length > 0) {
+                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+                if (rep) {
+                    pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                }
+            }
+        }
+        if (pngData.length > 0) {
+            _callbacks.on_paste_image(_ctx, (const uint8_t *)pngData.bytes, pngData.length);
+        }
+    }
+}
+
+#pragma mark - Mouse, Selection Auto-Scroll, Hover Links, Trackpad Scroll
+
+- (void)stopAutoScrollTimer {
+    if (_autoScrollTimer) {
+        [_autoScrollTimer invalidate];
+        _autoScrollTimer = nil;
+    }
+}
+
+- (void)startAutoScrollTimer {
+    if (_autoScrollTimer) return;
+    __weak ModelCatMetalTerminalView *weakSelf = self;
+    _autoScrollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30.0
+                                                       repeats:YES
+                                                         block:^(NSTimer * __unused timer) {
+        ModelCatMetalTerminalView *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_destroyed || !strongSelf->_isDraggingSelection) {
+            [strongSelf stopAutoScrollTimer];
+            return;
+        }
+        NSPoint pt = strongSelf->_lastDragPoint;
+        CGFloat h = strongSelf.bounds.size.height;
+        int32_t scrollDelta = 0;
+        if (pt.y > h) {
+            // Dragged above top edge -> scroll up into history
+            scrollDelta = (int32_t)fmax(1.0, floor((pt.y - h) / 14.0));
+        } else if (pt.y < 0.0) {
+            // Dragged below bottom edge -> scroll down toward bottom
+            scrollDelta = -(int32_t)fmax(1.0, floor((-pt.y) / 14.0));
+        }
+        if (scrollDelta != 0) {
+            uint32_t col = 0, row = 0;
+            uint8_t sideRight = 0;
+            [strongSelf pointInView:pt toCol:&col row:&row sideRight:&sideRight];
+            if (strongSelf->_callbacks.on_scroll) {
+                strongSelf->_callbacks.on_scroll(strongSelf->_ctx, scrollDelta, col, row, 0);
+            }
+            if (strongSelf->_callbacks.on_mouse_event) {
+                strongSelf->_callbacks.on_mouse_event(
+                    strongSelf->_ctx, MC_MOUSE_DRAG, MC_MOUSE_BTN_LEFT, col, row, 1, 0, sideRight
+                );
+            }
+        }
+    }];
+}
+
+- (void)updateHoverAtPoint:(NSPoint)pt flags:(NSEventModifierFlags)flags {
+    if (_destroyed || !_callbacks.on_link_hover) return;
+    uint32_t col = 0, row = 0;
+    [self pointInView:pt toCol:&col row:&row sideRight:NULL];
+    uint8_t cmdDown = (flags & NSEventModifierFlagCommand) ? 1u : 0u;
+    uint8_t isLink = _callbacks.on_link_hover(_ctx, col, row, cmdDown);
+    BOOL nowHover = (isLink != 0);
+    if (nowHover != _hoveringLink) {
+        _hoveringLink = nowHover;
+        if (_hoveringLink) {
+            [[NSCursor pointingHandCursor] set];
+        } else {
+            [[NSCursor IBeamCursor] set];
+        }
+    }
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    [super mouseEntered:event];
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    [self updateHoverAtPoint:pt flags:event.modifierFlags];
+    if (!_hoveringLink) {
+        [[NSCursor IBeamCursor] set];
+    }
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    [super mouseExited:event];
+    if (_hoveringLink) {
+        _hoveringLink = NO;
+        if (!_destroyed && _callbacks.on_link_hover) {
+            _callbacks.on_link_hover(_ctx, 0, 0, 0);
+        }
+    }
+    [[NSCursor arrowCursor] set];
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    if (_destroyed) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    [self updateHoverAtPoint:pt flags:event.modifierFlags];
+    if (_callbacks.on_mouse_event) {
+        uint32_t col = 0, row = 0;
+        uint8_t sideRight = 0;
+        [self pointInView:pt toCol:&col row:&row sideRight:&sideRight];
+        _callbacks.on_mouse_event(
+            _ctx,
+            MC_MOUSE_MOVE,
+            MC_MOUSE_BTN_LEFT,
+            col,
+            row,
+            0,
+            modifiersFromEventFlags(event.modifierFlags),
+            sideRight
+        );
+    }
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    if (_destroyed) return;
+    if (self.window) {
+        [self.window makeFirstResponder:self];
+    }
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    uint32_t col = 0, row = 0;
+    uint8_t sideRight = 0;
+    [self pointInView:pt toCol:&col row:&row sideRight:&sideRight];
+
+    // Cmd+Click opens detected URL or file path!
+    if ((event.modifierFlags & NSEventModifierFlagCommand) != 0 && event.clickCount == 1) {
+        if (_callbacks.on_link_click) {
+            _callbacks.on_link_click(_ctx, col, row);
+            return;
+        }
+    }
+
+    _isDraggingSelection = YES;
+    _lastDragPoint = pt;
+
+    if (_callbacks.on_mouse_event) {
+        uint8_t clicks = (uint8_t)MIN(event.clickCount, 3);
+        _callbacks.on_mouse_event(
+            _ctx,
+            MC_MOUSE_PRESS,
+            MC_MOUSE_BTN_LEFT,
+            col,
+            row,
+            clicks,
+            modifiersFromEventFlags(event.modifierFlags),
+            sideRight
+        );
+    }
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (_destroyed) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    _lastDragPoint = pt;
+
+    if (pt.y > self.bounds.size.height || pt.y < 0.0) {
+        [self startAutoScrollTimer];
+    } else {
+        [self stopAutoScrollTimer];
+    }
+
+    if (_callbacks.on_mouse_event) {
+        uint32_t col = 0, row = 0;
+        uint8_t sideRight = 0;
+        [self pointInView:pt toCol:&col row:&row sideRight:&sideRight];
+        _callbacks.on_mouse_event(
+            _ctx,
+            MC_MOUSE_DRAG,
+            MC_MOUSE_BTN_LEFT,
+            col,
+            row,
+            1,
+            modifiersFromEventFlags(event.modifierFlags),
+            sideRight
+        );
+    }
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    if (_destroyed) return;
+    _isDraggingSelection = NO;
+    [self stopAutoScrollTimer];
+
+    if (_callbacks.on_mouse_event) {
+        NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+        uint32_t col = 0, row = 0;
+        uint8_t sideRight = 0;
+        [self pointInView:pt toCol:&col row:&row sideRight:&sideRight];
+        _callbacks.on_mouse_event(
+            _ctx,
+            MC_MOUSE_RELEASE,
+            MC_MOUSE_BTN_LEFT,
+            col,
+            row,
+            1,
+            modifiersFromEventFlags(event.modifierFlags),
+            sideRight
+        );
+    }
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+    if (_destroyed) return;
+    if (self.window) {
+        [self.window makeFirstResponder:self];
+    }
+    if (_callbacks.on_mouse_event) {
+        NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+        uint32_t col = 0, row = 0;
+        uint8_t sideRight = 0;
+        [self pointInView:pt toCol:&col row:&row sideRight:&sideRight];
+        _callbacks.on_mouse_event(
+            _ctx,
+            MC_MOUSE_PRESS,
+            MC_MOUSE_BTN_RIGHT,
+            col,
+            row,
+            1,
+            modifiersFromEventFlags(event.modifierFlags),
+            sideRight
+        );
+    }
+}
+
+- (void)rightMouseUp:(NSEvent *)event {
+    if (_destroyed || !_callbacks.on_mouse_event) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    uint32_t col = 0, row = 0;
+    uint8_t sideRight = 0;
+    [self pointInView:pt toCol:&col row:&row sideRight:&sideRight];
+    _callbacks.on_mouse_event(
+        _ctx,
+        MC_MOUSE_RELEASE,
+        MC_MOUSE_BTN_RIGHT,
+        col,
+        row,
+        1,
+        modifiersFromEventFlags(event.modifierFlags),
+        sideRight
+    );
+}
+
+- (void)otherMouseDown:(NSEvent *)event {
+    if (_destroyed || !_callbacks.on_mouse_event) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    uint32_t col = 0, row = 0;
+    uint8_t sideRight = 0;
+    [self pointInView:pt toCol:&col row:&row sideRight:&sideRight];
+    _callbacks.on_mouse_event(
+        _ctx,
+        MC_MOUSE_PRESS,
+        MC_MOUSE_BTN_MIDDLE,
+        col,
+        row,
+        1,
+        modifiersFromEventFlags(event.modifierFlags),
+        sideRight
+    );
+}
+
+- (void)scrollWheel:(NSEvent *)event {
+    if (_destroyed || !_callbacks.on_scroll) return;
+    CGFloat dy = event.scrollingDeltaY;
+    if (fabs(dy) < 0.001) return;
+
+    int32_t lines = 0;
+    if (event.hasPreciseScrollingDeltas) {
+        // Trackpad pixel accumulation for smooth native inertia scrolling.
+        CGFloat lineStep = _renderer ? fmax(8.0, _renderer.atlas.cellHeightPt * 0.75) : 12.0;
+        _scrollPixelAccum += dy;
+        lines = (int32_t)trunc(_scrollPixelAccum / lineStep);
+        if (lines != 0) {
+            _scrollPixelAccum -= (CGFloat)lines * lineStep;
+        }
+        if (event.phase == NSEventPhaseEnded || event.momentumPhase == NSEventPhaseEnded) {
+            _scrollPixelAccum = 0.0;
+        }
+    } else {
+        // Discrete mouse wheel notches.
+        lines = (int32_t)round(dy * 3.0);
+        if (lines == 0) {
+            lines = (dy > 0.0) ? 1 : -1;
+        }
+    }
+
+    if (lines != 0) {
+        NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+        uint32_t col = 0, row = 0;
+        [self pointInView:pt toCol:&col row:&row sideRight:NULL];
+        _callbacks.on_scroll(_ctx, lines, col, row, modifiersFromEventFlags(event.modifierFlags));
+    }
+}
+
+@end
+
+#pragma mark - C FFI Exports
+
+void *modelcat_metal_view_create(
+    void *ns_window_ptr,
+    double x,
+    double y,
+    double w,
+    double h,
+    double font_size,
+    bool is_dark,
+    const ModelCatTerminalCallbacks *callbacks,
+    void *ctx
+) {
+    if (![NSThread isMainThread] || !ns_window_ptr) {
+        return NULL;
+    }
+    @autoreleasepool {
+        NSWindow *window = (__bridge NSWindow *)ns_window_ptr;
+        NSView *contentView = window.contentView;
+        if (!contentView) {
+            return NULL;
+        }
+        NSRect frame = NSMakeRect(x, y, fmax(0.0, w), fmax(0.0, h));
+        ModelCatMetalTerminalView *view = [[ModelCatMetalTerminalView alloc]
+            initWithFrame:frame
+               fontSizePt:font_size > 0.0 ? font_size : 13.0
+                   isDark:is_dark ? YES : NO
+                callbacks:callbacks
+                      ctx:ctx];
+        if (!view) {
+            return NULL;
+        }
+        [contentView addSubview:view positioned:NSWindowAbove relativeTo:nil];
+        return (__bridge_retained void *)view;
+    }
+}
+
+void modelcat_metal_view_destroy(void *view_ptr) {
+    if (![NSThread isMainThread] || !view_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge_transfer ModelCatMetalTerminalView *)view_ptr;
+        [view detachAndDestroy];
+    }
+}
+
+void modelcat_metal_view_set_frame(
+    void *view_ptr,
+    double x,
+    double y,
+    double w,
+    double h,
+    bool visible
+) {
+    if (![NSThread isMainThread] || !view_ptr) {
+        return;
+    }
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        NSRect nextFrame = NSMakeRect(x, y, fmax(0.0, w), fmax(0.0, h));
+        if (!NSEqualRects(view.frame, nextFrame)) {
+            view.frame = nextFrame;
+        }
+        BOOL shouldHide = !visible || w <= 1.0 || h <= 1.0;
+        if (view.hidden != shouldHide) {
+            view.hidden = shouldHide;
+            if (shouldHide && view.window && view.window.firstResponder == view) {
+                [view.window makeFirstResponder:nil];
+            } else if (!shouldHide) {
+                [view renderCurrentFrame];
+            }
+        }
+    }
+}
+
+void modelcat_metal_view_set_font_size(void *view_ptr, double font_size) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view updateFontSize:font_size];
+    }
+}
+
+void modelcat_metal_view_set_theme(void *view_ptr, bool is_dark, uint32_t bg_rgba) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view updateThemeDark:(is_dark ? YES : NO) bgRGBA:bg_rgba];
+    }
+}
+
+void modelcat_metal_view_focus(void *view_ptr) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        if (!view.hidden && view.window) {
+            [view.window makeFirstResponder:view];
+        }
+    }
+}
+
+void modelcat_metal_view_unfocus(void *view_ptr) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        if (view.window && view.window.firstResponder == view) {
+            [view.window makeFirstResponder:nil];
+        }
+    }
+}
+
+void modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFrame *frame) {
+    if (![NSThread isMainThread] || !view_ptr || !frame) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view applyFrame:frame];
+    }
+}
+
+void modelcat_metal_view_set_search_open(void *view_ptr, bool open) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view setSearchBarOpen:(open ? YES : NO)];
+    }
+}
+
+void modelcat_metal_view_get_grid_size(void *view_ptr, uint32_t *out_cols, uint32_t *out_rows) {
+    if (![NSThread isMainThread] || !view_ptr) {
+        if (out_cols) *out_cols = 80;
+        if (out_rows) *out_rows = 24;
+        return;
+    }
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view getGridCols:out_cols rows:out_rows];
+    }
+}
+
+void modelcat_metal_view_trigger_paste(void *view_ptr) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view performSmartPaste];
+    }
+}
+
+bool modelcat_metal_view_copy_utf8(const uint8_t *utf8, size_t len) {
+    if (![NSThread isMainThread] || !utf8 || len == 0) {
+        return false;
+    }
+    @autoreleasepool {
+        NSString *text = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+        if (!text) return false;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) return false;
+        [pb clearContents];
+        return [pb setString:text forType:NSPasteboardTypeString] ? true : false;
+    }
+}
+
+double modelcat_metal_window_content_height(void *ns_window_ptr) {
+    if (![NSThread isMainThread] || !ns_window_ptr) {
+        return 0.0;
+    }
+    @autoreleasepool {
+        NSWindow *window = (__bridge NSWindow *)ns_window_ptr;
+        NSView *contentView = window.contentView;
+        return contentView ? (double)contentView.bounds.size.height : 0.0;
+    }
+}

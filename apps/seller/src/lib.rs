@@ -16,6 +16,7 @@ pub mod gemini_wire;
 pub mod kiro;
 pub mod local_host;
 pub mod model_capabilities;
+pub mod native_terminal;
 pub mod net_policy;
 pub mod onboarding;
 mod offers;

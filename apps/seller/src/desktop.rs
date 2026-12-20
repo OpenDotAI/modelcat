@@ -1,5 +1,6 @@
 mod host_commands;
 mod menu_bar;
+mod native_terminal;
 mod platform_ui;
 mod workspace_commands;
 
@@ -149,6 +150,8 @@ fn finish_hide_main_window(app: &tauri::AppHandle) {
         .keep_in_menu_bar();
     match menu_bar::close_action(keep_in_menu_bar, cfg!(target_os = "macos")) {
         menu_bar::CloseAction::HideAccessory => {
+            app.state::<Arc<native_terminal::NativeTerminalManager>>()
+                .hide_all(app);
             emit_main_window_visibility(app, false, false);
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.hide();
@@ -156,6 +159,8 @@ fn finish_hide_main_window(app: &tauri::AppHandle) {
             menu_bar::enter_background(app);
         }
         menu_bar::CloseAction::HideKeepDock => {
+            app.state::<Arc<native_terminal::NativeTerminalManager>>()
+                .hide_all(app);
             emit_main_window_visibility(app, false, false);
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.hide();
@@ -333,6 +338,8 @@ fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
 const DESKTOP_QUIT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn handle_desktop_quit(app: &tauri::AppHandle) {
+    app.state::<Arc<native_terminal::NativeTerminalManager>>()
+        .detach_all();
     app.state::<Arc<SshTunnelManager>>().disconnect_sync();
     let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
     if local_host.is_legacy_vm() {
@@ -363,6 +370,8 @@ fn handle_desktop_quit(app: &tauri::AppHandle) {
 }
 
 fn handle_system_exit(app: &tauri::AppHandle) {
+    app.state::<Arc<native_terminal::NativeTerminalManager>>()
+        .detach_all();
     app.state::<Arc<SshTunnelManager>>().disconnect_sync();
     let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
     if local_host.is_legacy_vm() {
@@ -373,6 +382,8 @@ fn handle_system_exit(app: &tauri::AppHandle) {
 }
 
 fn handle_stop_workspace(app: &tauri::AppHandle) {
+    app.state::<Arc<native_terminal::NativeTerminalManager>>()
+        .detach_all();
     let ssh_tunnel = app.state::<Arc<SshTunnelManager>>().inner().clone();
     if ssh_tunnel.status().active_host_id.is_some() {
         let app = app.clone();
@@ -450,6 +461,7 @@ pub fn run() -> Result<()> {
     let window_visibility = Arc::new(MainWindowVisibility::default());
     let menu_bar_state = Arc::new(menu_bar::MenuBarState::default());
     let pending_fullscreen_hide = Arc::new(PendingFullscreenHide::default());
+    let native_terminals = Arc::new(native_terminal::NativeTerminalManager::default());
     let result = tauri::Builder::default()
         .manage(state)
         .manage(local_host)
@@ -458,6 +470,7 @@ pub fn run() -> Result<()> {
         .manage(window_visibility)
         .manage(menu_bar_state)
         .manage(pending_fullscreen_hide)
+        .manage(native_terminals)
         .manage(crate::codex_login::CodexLogin::default())
         .manage(crate::codex_login::AuthorizationWindows::default())
         .invoke_handler(tauri::generate_handler![
@@ -465,6 +478,11 @@ pub fn run() -> Result<()> {
             menu_bar::desktop_menu_bar,
             menu_bar::desktop_update_menu_bar_status,
             hide_main_window,
+            native_terminal::host_native_terminal_supported,
+            native_terminal::host_native_terminal_sync_layout,
+            native_terminal::host_native_terminal_focus,
+            native_terminal::host_native_terminal_action,
+            native_terminal::host_native_terminal_detach_all,
             host_commands::host_target_get,
             host_commands::host_target_set,
             host_commands::host_start_local,
