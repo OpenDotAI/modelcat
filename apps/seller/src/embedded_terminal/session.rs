@@ -12,9 +12,10 @@ use super::manager::{clamp_cols, clamp_rows};
 use super::state_detect::{
     classify_screen_diff, diff_changed_screen_lines, extract_meaningful_preview_line,
     is_active_working_line, is_blocked_prompt, is_terminal_protocol_report,
-    is_tui_footer_or_chrome_line, sanitize_preview_line, tail_has_active_working_indicator,
-    ScreenDiffKind, ACTIVE_WORKING_STALL_TIMEOUT_MS, AI_OUTPUT_BURST_VISIBLE_BYTES,
-    BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS, RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS,
+    is_tui_footer_or_chrome_line, sanitize_preview_line, tail_has_active_subagent_indicator,
+    tail_has_active_working_indicator, ScreenDiffKind, ACTIVE_SUBAGENT_STALL_TIMEOUT_MS,
+    ACTIVE_WORKING_STALL_TIMEOUT_MS, AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS,
+    POST_INPUT_ECHO_GUARD_MS, RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS,
     WORKING_SPLIT_FRAME_COALESCE_MS,
 };
 use super::stream_align::StreamResyncAligner;
@@ -58,6 +59,8 @@ pub(super) struct SessionMeta {
     pub(super) last_line: Option<String>,
     pub(super) active_working_indicator: bool,
     pub(super) last_working_indicator_at: Option<DateTime<Utc>>,
+    pub(super) active_subagent_indicator: bool,
+    pub(super) last_subagent_indicator_at: Option<DateTime<Utc>>,
     pub(super) prev_screen_lines: Vec<String>,
     pub(super) pending_sync_visible_bytes: usize,
     pub(super) pending_sync_had_erase: bool,
@@ -137,13 +140,22 @@ fn compute_agent_state(
 
     // 3. Actively producing output, or visible screen tail still shows an explicit
     //    active-working indicator (e.g. `Generating · 8m27s`, `Running command...`,
-    //    `esc to cancel`, `1 subagent running`, Braille spinner) within the stall safety cap.
+    //    `esc to cancel`, Braille spinner) within the 2-minute stall safety cap, OR an
+    //    explicit live background subagent indicator (e.g. `1 subagent · /agents`,
+    //    `● Agent(...) ... · 5m0s`) within the 30-minute subagent stall safety cap.
     let active_working_fresh = meta.active_working_indicator
         && meta.last_working_indicator_at.is_some_and(|ts| {
             now.signed_duration_since(ts).num_milliseconds().max(0)
                 < ACTIVE_WORKING_STALL_TIMEOUT_MS
         });
-    if meta.has_worked_since_ack && (since_output_ms < WORKING_SETTLE_MS || active_working_fresh) {
+    let active_subagent_fresh = meta.active_subagent_indicator
+        && meta.last_subagent_indicator_at.is_some_and(|ts| {
+            now.signed_duration_since(ts).num_milliseconds().max(0)
+                < ACTIVE_SUBAGENT_STALL_TIMEOUT_MS
+        });
+    if meta.has_worked_since_ack
+        && (since_output_ms < WORKING_SETTLE_MS || active_working_fresh || active_subagent_fresh)
+    {
         return "working";
     }
 
@@ -304,6 +316,8 @@ impl TerminalSession {
         meta.visible_bytes_since_input = 0;
         meta.active_working_indicator = false;
         meta.last_working_indicator_at = None;
+        meta.active_subagent_indicator = false;
+        meta.last_subagent_indicator_at = None;
         meta.unread_since = None;
         self.reset_flood_scan_throttle();
     }
@@ -418,6 +432,8 @@ impl TerminalSession {
             meta.acknowledged = true;
             meta.active_working_indicator = false;
             meta.last_working_indicator_at = None;
+            meta.active_subagent_indicator = false;
+            meta.last_subagent_indicator_at = None;
             if submits_turn {
                 meta.has_worked_since_ack = false;
                 meta.visible_bytes_since_input = 0;
@@ -760,7 +776,10 @@ impl TerminalSession {
         let chunk_is_non_substantive = chunk_is_timer_only || chunk_is_control_only;
 
         let had_input_before_chunk = meta.input_after_last_output;
-        if !chunk_is_non_substantive || (chunk_is_timer_only && meta.active_working_indicator) {
+        if !chunk_is_non_substantive
+            || (chunk_is_timer_only
+                && (meta.active_working_indicator || meta.active_subagent_indicator))
+        {
             meta.last_output_at = now;
             meta.input_after_last_output = false;
         }
@@ -802,9 +821,17 @@ impl TerminalSession {
         let changed_has_working = !screen_has_blocked
             && !chunk_is_non_substantive
             && tail_has_active_working_indicator(&changed_lines);
+        let screen_tail_has_subagent =
+            !screen_has_blocked && tail_has_active_subagent_indicator(&screen.bottom_tail_lines);
+        let changed_has_subagent = !screen_has_blocked
+            && !chunk_is_non_substantive
+            && tail_has_active_subagent_indicator(&changed_lines);
         let can_track_working = self.tool_kind != TerminalToolKind::Shell || meta.command_armed;
         let since_working_ms = meta
             .last_working_indicator_at
+            .map(|ts| now.signed_duration_since(ts).num_milliseconds().max(0));
+        let since_subagent_ms = meta
+            .last_subagent_indicator_at
             .map(|ts| now.signed_duration_since(ts).num_milliseconds().max(0));
 
         if can_track_working
@@ -825,6 +852,24 @@ impl TerminalSession {
             }
         }
 
+        if can_track_working
+            && (changed_has_subagent
+                || (screen_tail_has_subagent && (!chunk_is_non_substantive || chunk_is_timer_only))
+                || (chunk_is_timer_only && meta.active_subagent_indicator))
+        {
+            meta.active_subagent_indicator = true;
+            meta.last_subagent_indicator_at = Some(now);
+        } else if meta.active_subagent_indicator {
+            if !screen_tail_has_subagent
+                && (!changed_lines.is_empty()
+                    || effective_had_erase
+                    || since_subagent_ms.is_some_and(|ms| ms >= WORKING_SPLIT_FRAME_COALESCE_MS))
+            {
+                meta.active_subagent_indicator = false;
+                meta.last_subagent_indicator_at = None;
+            }
+        }
+
         if scan.attention_bell {
             meta.attention_bell = true;
             meta.has_worked_since_ack = true;
@@ -838,7 +883,9 @@ impl TerminalSession {
             && !screen_tail_has_working
             && !screen_has_blocked
             && !scan.attention_bell;
-        let ignore_timer_burst = (chunk_is_timer_only && !meta.active_working_indicator)
+        let ignore_timer_burst = (chunk_is_timer_only
+            && !meta.active_working_indicator
+            && !meta.active_subagent_indicator)
             || chunk_is_control_only
             || suppress_redraw_state;
         if effective_visible_bytes > 0 && !ignore_timer_burst {

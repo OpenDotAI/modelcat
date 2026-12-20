@@ -305,6 +305,8 @@ impl EmbeddedTerminalManager {
                 last_line: None,
                 active_working_indicator: false,
                 last_working_indicator_at: None,
+                active_subagent_indicator: false,
+                last_subagent_indicator_at: None,
                 prev_screen_lines: Vec::new(),
                 pending_sync_visible_bytes: 0,
                 pending_sync_had_erase: false,

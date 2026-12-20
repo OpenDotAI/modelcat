@@ -5,7 +5,10 @@ use std::sync::Arc;
 use chrono::Utc;
 
 use super::ansi::PtyOutputTracker;
-use super::state_detect::{is_terminal_protocol_report, LAST_LINE_MAX_CHARS, ROLLING_TAIL_MAX_CHARS};
+use super::state_detect::{
+    is_active_subagent_line, is_preview_chrome_line, is_terminal_protocol_report,
+    LAST_LINE_MAX_CHARS, ROLLING_TAIL_MAX_CHARS,
+};
 use super::tests_core::{base_spec, temp_dir};
 use super::vt_screen::VtScreen;
 use super::*;
@@ -71,6 +74,8 @@ fn spawn_silent_session(
         meta.visible_bytes_since_input = 0;
         meta.active_working_indicator = false;
         meta.last_working_indicator_at = None;
+        meta.active_subagent_indicator = false;
+        meta.last_subagent_indicator_at = None;
         meta.unread_since = None;
     }
     sess.reset_flood_scan_throttle();
@@ -1559,6 +1564,290 @@ fn sustained_output_flood_throttles_full_screen_scans_and_resumes_on_input_bell_
     let t_after_ctrlc = Utc::now() + chrono::Duration::milliseconds(5);
     session.record_output_at(b"^C\r\ncreek@mac % ".to_vec(), t_after_ctrlc);
     assert_eq!(session.full_screen_scan_count() - baseline_scans, 7);
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn silent_background_subagent_stays_working_past_2min_caps_at_30min_and_handles_narrow_footers() {
+    // 1) Unit checks for `is_active_subagent_line`, consistency with `is_active_working_line`,
+    //    and `is_preview_chrome_line` on narrow-truncated footers.
+    for live_footer in [
+        "? for shortcuts · Gemini 4 Neon · high · 1 subagent · /agents",
+        "? for shortcuts · 1 subagent",
+        "? for shortcuts   1 subagent",
+        "Gemini 4 Neon · high · 1 subagent",
+        "Gemini 4 Neon · high · 2 subagents",
+        "· 2 subagents",
+        "• 1 subagent",
+        "| 1 subagent",
+        "1 subagent · /ag…",
+        "1 subagent · /ag",
+        "1 subagent · /",
+    ] {
+        assert!(
+            is_active_subagent_line(live_footer),
+            "expected active subagent match for footer: {live_footer:?}"
+        );
+        assert!(
+            is_active_working_line(live_footer),
+            "every active subagent footer must also match is_active_working_line: {live_footer:?}"
+        );
+        assert!(
+            is_preview_chrome_line(live_footer),
+            "live subagent footer must be treated as preview chrome: {live_footer:?}"
+        );
+    }
+
+    for live_status in [
+        "● Agent(self: Build Verification) ... · 5m0s",
+        "● Agent(research: Codebase Audit) running...",
+        "1 subagent running",
+        "2 subagents working",
+        "Waiting for subagent",
+    ] {
+        assert!(
+            is_active_subagent_line(live_status),
+            "expected active subagent match for status: {live_status:?}"
+        );
+        assert!(
+            is_active_working_line(live_status),
+            "every active subagent status must also match is_active_working_line: {live_status:?}"
+        );
+        assert!(
+            !is_preview_chrome_line(live_status),
+            "non-footer active subagent status must remain visible in preview: {live_status:?}"
+        );
+    }
+
+    // Ordinary spinners are active working lines, NOT active subagent lines.
+    for non_subagent_working in [
+        "Generating · 1m10s",
+        "Running command...",
+        "esc to cancel",
+        "⠋ Thinking...",
+    ] {
+        assert!(is_active_working_line(non_subagent_working));
+        assert!(
+            !is_active_subagent_line(non_subagent_working),
+            "ordinary working spinner must not get 30-min subagent timeout: {non_subagent_working:?}"
+        );
+    }
+
+    // Strict rejections: 0 subagents, done/spawned words, transcript lines, and ordinary prose.
+    for rejected in [
+        "0 subagents",
+        "? for shortcuts · 0 subagents",
+        "Gemini 4 Neon · high · 0 subagents",
+        "· 0 subagents",
+        "· 0 subagents · /agents",
+        "● Spawned 1 subagent (ctrl+o to expand)",
+        "● 1 subagent · /agents",
+        "1 subagent finished",
+        "? for shortcuts · 1 subagent finished",
+        "1 subagent completed",
+        "1 subagent done",
+        "1 subagent stopped",
+        "1 subagent failed",
+        "we launched 1 subagent",
+        "we launched 1 subagent to inspect",
+        "We launched 1 subagent to inspect the repo.",
+        "Summary · we launched 1 subagent to inspect",
+        "1 subagent",
+    ] {
+        assert!(
+            !is_active_subagent_line(rejected),
+            "must NOT match rejected line as active subagent: {rejected:?}"
+        );
+        assert!(
+            !is_active_working_line(rejected),
+            "must NOT match rejected line as active working: {rejected:?}"
+        );
+    }
+
+    let dir = temp_dir("silent_bg_subagent");
+    let mgr = EmbeddedTerminalManager::new();
+    let spawn_agy = |cols: u16| {
+        let mut spec = base_spec(&dir, TerminalToolKind::Agy);
+        spec.cols = cols;
+        spec.rows = 36;
+        let created = mgr
+            .create_session_with_command(
+                spec,
+                ResolvedPtyCommand {
+                    program: "/bin/cat".into(),
+                    args: vec![],
+                    cwd: dir.clone(),
+                    env_set: BTreeMap::new(),
+                    env_remove: vec![],
+                },
+            )
+            .unwrap();
+        mgr.get_session(&created.id).unwrap()
+    };
+
+    let t0 = Utc::now();
+
+    // 2) Main agent replies and goes completely silent while footer shows `1 subagent · /agents`:
+    //    must stay `working` at +3m (180s > 120s) and +15m (900s), and cap at 30m (>= 1800s).
+    let s_silent = spawn_agy(120);
+    s_silent.record_output_at(
+        concat!(
+            "\x1b[32;1HDispatched background subagent to run integration tests.",
+            "\x1b[34;1H> ",
+            "\x1b[36;1H? for shortcuts · Gemini 4 Neon · high · 1 subagent · /agents"
+        )
+        .as_bytes()
+        .to_vec(),
+        t0,
+    );
+    let at_3m = s_silent.summary_at(t0 + chrono::Duration::seconds(180));
+    assert_eq!(
+        at_3m.agent_state, "working",
+        "silent background subagent must remain working at +3 min (> 2 min spinner cap)"
+    );
+    assert_eq!(
+        at_3m.last_line.as_deref(),
+        Some("Dispatched background subagent to run integration tests.")
+    );
+    assert_eq!(
+        s_silent
+            .summary_at(t0 + chrono::Duration::seconds(900))
+            .agent_state,
+        "working",
+        "silent background subagent must remain working at +15 min"
+    );
+    // Safety cap at 30 minutes (>= 1800s) prevents an orphaned/hung process from sticking forever.
+    assert_eq!(
+        s_silent
+            .summary_at(t0 + chrono::Duration::seconds(1800))
+            .agent_state,
+        "done",
+        "silent background subagent must fall back to done once 30-min safety cap elapses"
+    );
+
+    // 3) Narrow-truncated footer without `/agents` keeps `working` past 2 min and hides chrome
+    //    from `last_line`, while prose `"we launched 1 subagent"` settles cleanly to `done`.
+    let s_narrow = spawn_agy(60);
+    s_narrow.record_output_at(
+        concat!(
+            "\x1b[32;1HRunning narrow-pane subagent build.",
+            "\x1b[34;1H> ",
+            "\x1b[36;1H? for shortcuts · 1 subagent"
+        )
+        .as_bytes()
+        .to_vec(),
+        t0,
+    );
+    let narrow_3m = s_narrow.summary_at(t0 + chrono::Duration::seconds(180));
+    assert_eq!(
+        narrow_3m.agent_state, "working",
+        "narrow-truncated `? for shortcuts · 1 subagent` footer must keep working past 2 min"
+    );
+    assert_eq!(
+        narrow_3m.last_line.as_deref(),
+        Some("Running narrow-pane subagent build."),
+        "narrow-truncated live subagent footer must be skipped as preview chrome"
+    );
+
+    let s_narrow2 = spawn_agy(60);
+    s_narrow2.record_output_at(
+        concat!(
+            "\x1b[32;1HWaiting on parallel verification tasks.",
+            "\x1b[34;1H> ",
+            "\x1b[36;1HGemini 4 Neon · high · 2 subagents"
+        )
+        .as_bytes()
+        .to_vec(),
+        t0,
+    );
+    assert_eq!(
+        s_narrow2
+            .summary_at(t0 + chrono::Duration::seconds(180))
+            .agent_state,
+        "working",
+        "narrow-truncated `Gemini 4 Neon · high · 2 subagents` footer must keep working past 2 min"
+    );
+
+    let s_prose = spawn_agy(120);
+    s_prose.record_output_at(
+        "Earlier we launched 1 subagent to inspect the build.\r\nAll done now.\r\n> \r\n? for shortcuts · Gemini 4 Neon · high"
+            .as_bytes()
+            .to_vec(),
+        t0,
+    );
+    assert_eq!(
+        s_prose
+            .summary_at(t0 + chrono::Duration::milliseconds(3700))
+            .agent_state,
+        "done",
+        "normal prose mentioning `1 subagent` must transition cleanly to done after settle"
+    );
+
+    // 4) Subagent completes: `agy` removes `1 subagent · /agents` from footer and prints final
+    //    output -> `active_subagent_indicator` clears and transitions cleanly to `done` after 3.5s.
+    let s_complete = spawn_agy(120);
+    s_complete.record_output_at(
+        concat!(
+            "\x1b[32;1HStarted subagent for full workspace check.",
+            "\x1b[34;1H> ",
+            "\x1b[36;1H? for shortcuts · Gemini 4 Neon · high · 1 subagent · /agents"
+        )
+        .as_bytes()
+        .to_vec(),
+        t0,
+    );
+    assert_eq!(
+        s_complete
+            .summary_at(t0 + chrono::Duration::seconds(240))
+            .agent_state,
+        "working"
+    );
+    let t_done = t0 + chrono::Duration::seconds(245);
+    s_complete.record_output_at(
+        concat!(
+            "\x1b[33;1HSubagent completed: all 128 tests green.",
+            "\x1b[34;1H\x1b[2K> ",
+            "\x1b[36;1H\x1b[2K? for shortcuts · Gemini 4 Neon · high"
+        )
+        .as_bytes()
+        .to_vec(),
+        t_done,
+    );
+    assert_eq!(
+        s_complete
+            .summary_at(t_done + chrono::Duration::seconds(1))
+            .agent_state,
+        "working"
+    );
+    let s_complete_done = s_complete.summary_at(t_done + chrono::Duration::milliseconds(3600));
+    assert_eq!(
+        s_complete_done.agent_state, "done",
+        "removing `1 subagent · /agents` and printing final reply must settle to done after 3.5s"
+    );
+    assert_eq!(
+        s_complete_done.last_line.as_deref(),
+        Some("Subagent completed: all 128 tests green.")
+    );
+
+    // 5) Ordinary spinner (`Generating · 1m10s`) STILL hits the 2-minute (120s) stall timeout.
+    let s_spinner = spawn_agy(120);
+    s_spinner.record_output_at(b"\x1b[32;1HGenerating \xc2\xb7 1m10s".to_vec(), t0);
+    assert_eq!(
+        s_spinner
+            .summary_at(t0 + chrono::Duration::seconds(115))
+            .agent_state,
+        "working",
+        "ordinary spinner must stay working before 2-min cap"
+    );
+    assert_eq!(
+        s_spinner
+            .summary_at(t0 + chrono::Duration::seconds(125))
+            .agent_state,
+        "done",
+        "ordinary spinner must still hit the 2-min (120s) stall timeout"
+    );
 
     mgr.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
