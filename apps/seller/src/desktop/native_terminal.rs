@@ -35,7 +35,8 @@ use channel_node::native_terminal::ffi::{
     modelcat_metal_view_dismiss_paste_peek, modelcat_metal_view_focus,
     modelcat_metal_view_get_grid_size, modelcat_metal_view_set_font_size,
     modelcat_metal_view_set_frame, modelcat_metal_view_set_search_open,
-    modelcat_metal_view_set_theme, modelcat_metal_view_show_paste_peek,
+    modelcat_metal_view_set_show_fps, modelcat_metal_view_set_theme,
+    modelcat_metal_view_show_paste_peek,
     modelcat_metal_view_trigger_paste, modelcat_metal_view_unfocus,
     modelcat_metal_view_update_frame, modelcat_metal_window_content_height, NativeTerminalCallbacks,
     MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT, MOUSE_KIND_DRAG, MOUSE_KIND_MOVE,
@@ -74,6 +75,8 @@ pub struct NativeTerminalLayoutSync {
     pub control_token: Option<String>,
     pub theme: String,
     pub font_size: f64,
+    #[serde(default)]
+    pub show_fps_hud: bool,
     pub slots: Vec<NativeTerminalSlotRect>,
     #[serde(default)]
     pub active_session_ids: Option<Vec<String>>,
@@ -121,6 +124,7 @@ struct SlotInner {
     exit_notice_shown: bool,
     font_size: f64,
     last_active_seq: u64,
+    show_fps_hud: bool,
     #[cfg(target_os = "macos")]
     view_ptr: usize,
     #[cfg(target_os = "macos")]
@@ -1195,6 +1199,7 @@ async fn create_slot_on_macos(
     font_size: f64,
     effective_visible: bool,
     activity_seq: u64,
+    show_fps_hud: bool,
 ) -> Result<Arc<NativeSlot>, String> {
     let grid = TerminalGrid::new(80, 24, theme);
     let (ws_tx_placeholder, mut pending_rx) =
@@ -1217,6 +1222,7 @@ async fn create_slot_on_macos(
             exit_notice_shown: false,
             font_size,
             last_active_seq: activity_seq,
+            show_fps_hud,
             view_ptr: 0,
             ctx_ptr: 0,
         }),
@@ -1284,6 +1290,7 @@ async fn create_slot_on_macos(
                 appkit_rect.height,
                 effective_visible,
             );
+            modelcat_metal_view_set_show_fps(view_ptr, show_fps_hud);
             modelcat_metal_view_get_grid_size(view_ptr, &mut cols, &mut rows);
         }
 
@@ -1476,6 +1483,7 @@ pub(super) async fn host_native_terminal_sync_layout(
                 font_size,
                 effective_visible,
                 seq,
+                payload.show_fps_hud,
             )
             .await?;
             let mut map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -1505,6 +1513,7 @@ pub(super) async fn host_native_terminal_sync_layout(
         // 3. Apply background hides and active layout, theme, font size, visibility & focus atomically on main thread.
         if !to_hide.is_empty() || !updates.is_empty() {
             let overlay_blocked = payload.overlay_blocked;
+            let show_fps_hud = payload.show_fps_hud;
             let app_for_main = app.clone();
             let (tx_done, rx_done) = tokio::sync::oneshot::channel::<()>();
             app.run_on_main_thread(move || {
@@ -1544,17 +1553,19 @@ pub(super) async fn host_native_terminal_sync_layout(
                     if item.slot.destroyed.load(Ordering::Acquire) {
                         continue;
                     }
-                    let (view_ptr, font_changed, theme_changed) = {
+                    let (view_ptr, font_changed, theme_changed, fps_changed) = {
                         let mut guard = item.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                         let fc = (guard.font_size - font_size).abs() > 0.05;
                         let tc = guard.grid.theme() != theme;
+                        let fpsc = guard.show_fps_hud != show_fps_hud;
                         guard.font_size = font_size;
                         guard.visible = item.effective_visible;
                         guard.focused = item.rect.focused && item.effective_visible && !overlay_blocked;
+                        guard.show_fps_hud = show_fps_hud;
                         if tc {
                             guard.grid.set_theme(theme);
                         }
-                        (guard.view_ptr, fc, tc)
+                        (guard.view_ptr, fc, tc, fpsc)
                     };
                     if view_ptr == 0 {
                         continue;
@@ -1588,6 +1599,12 @@ pub(super) async fn host_native_terminal_sync_layout(
                             appkit_rect.height,
                             item.effective_visible,
                         );
+                        if fps_changed {
+                            modelcat_metal_view_set_show_fps(
+                                view_ptr as *mut std::ffi::c_void,
+                                show_fps_hud,
+                            );
+                        }
                         if overlay_blocked || !item.effective_visible {
                             modelcat_metal_view_unfocus(view_ptr as *mut std::ffi::c_void);
                         } else if item.rect.focused {
@@ -1925,6 +1942,7 @@ mod tests {
             exit_notice_shown: false,
             font_size: 13.0,
             last_active_seq: 1,
+            show_fps_hud: false,
             #[cfg(target_os = "macos")]
             view_ptr: 0,
             #[cfg(target_os = "macos")]
@@ -2020,6 +2038,30 @@ mod tests {
         assert!(inner.apply_viewport_resize(112, 34));
         assert_eq!(inner.grid.cols(), 112);
         assert_eq!(inner.grid.rows(), 34);
+    }
+
+    #[test]
+    fn layout_sync_deserializes_show_fps_hud_default_and_explicit() {
+        let omitted: NativeTerminalLayoutSync = serde_json::from_value(json!({
+            "enabled": true,
+            "overlayBlocked": false,
+            "theme": "dark",
+            "fontSize": 13.0,
+            "slots": []
+        }))
+        .expect("deserialize layout sync without showFpsHud");
+        assert!(!omitted.show_fps_hud, "showFpsHud must default to false");
+
+        let enabled: NativeTerminalLayoutSync = serde_json::from_value(json!({
+            "enabled": true,
+            "overlayBlocked": false,
+            "theme": "light",
+            "fontSize": 14.0,
+            "showFpsHud": true,
+            "slots": []
+        }))
+        .expect("deserialize layout sync with showFpsHud=true");
+        assert!(enabled.show_fps_hud, "showFpsHud=true must deserialize to true");
     }
 
     #[test]

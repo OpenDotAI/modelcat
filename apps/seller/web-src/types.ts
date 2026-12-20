@@ -409,8 +409,9 @@ export interface ModelcatTerminal {
   sync(): Promise<void>;
   isVisible?(): boolean;
   isNativeRendererActive?(): boolean;
-  setNativeTerminalCapability?(supported: boolean, rendererPref?: 'native' | 'web'): void;
+  setNativeTerminalCapability?(supported: boolean, rendererPref?: 'native' | 'web', showFpsHud?: boolean): void;
   setNativeRendererPreference?(pref: 'native' | 'web', opts?: { notifyHost?: boolean }): void;
+  setTerminalFpsHudEnabled?(enabled: boolean): void;
   handleNativeTerminalEvent?(event: unknown): void;
   syncNativeLayout?(opts?: { immediate?: boolean; force?: boolean }): void;
   onShow(): void;
@@ -562,6 +563,7 @@ export interface XtermTerminal {
   onData(listener: (data: string) => void): XtermDisposable;
   onResize(listener: (size: { cols: number; rows: number }) => void): XtermDisposable;
   onScroll?(listener: (viewportY: number) => void): XtermDisposable;
+  onRender?(listener: (range: { start: number; end: number }) => void): XtermDisposable;
   onLineFeed?(listener: () => void): XtermDisposable;
   onTitleChange?(listener: (title: string) => void): XtermDisposable;
   attachCustomKeyEventHandler?(handler: (event: KeyboardEvent) => boolean): void;

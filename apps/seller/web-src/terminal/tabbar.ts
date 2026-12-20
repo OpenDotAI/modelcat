@@ -495,6 +495,12 @@ export function registerTabBar(ctx: TerminalContext): void {
             btn.setAttribute('aria-checked', String(selected));
             btn.dataset.selected = String(selected);
         }
+        if (state.fpsHudMenuBtn) {
+            const fpsEnabled = actions.isTerminalFpsHudEnabled?.() ?? false;
+            state.fpsHudMenuBtn.setAttribute('aria-checked', String(fpsEnabled));
+            state.fpsHudMenuBtn.dataset.active = String(fpsEnabled);
+            state.fpsHudMenuBtn.dataset.selected = String(fpsEnabled);
+        }
     }
 
     function buildLayoutMenu(): void {
@@ -580,6 +586,32 @@ export function registerTabBar(ctx: TerminalContext): void {
             state.rendererOptionButtons.set(choice.id, btn);
             frag.append(btn);
         }
+
+        const fpsSep = document.createElement('div');
+        fpsSep.id = 'term-fps-hud-menu-sep';
+        fpsSep.className = 'term-layout-menu-sep';
+        fpsSep.setAttribute('role', 'separator');
+        frag.append(fpsSep);
+
+        const fpsBtn = document.createElement('button');
+        fpsBtn.type = 'button';
+        fpsBtn.id = 'term-fps-hud-toggle';
+        fpsBtn.className = 'term-layout-option term-fps-hud-option';
+        fpsBtn.setAttribute('role', 'menuitemcheckbox');
+        fpsBtn.setAttribute('aria-checked', 'false');
+        fpsBtn.dataset.active = 'false';
+        fpsBtn.dataset.selected = 'false';
+        const fpsShortcutHint = state.isMac ? '⌘⌥F' : 'Ctrl+Alt+F';
+        fpsBtn.innerHTML =
+            `<span class="term-layout-option-label">显示刷新帧率</span>` +
+            `<span class="term-layout-option-dim">${fpsShortcutHint}</span>` +
+            `<span class="term-layout-option-check" aria-hidden="true">${SLOT_ICONS.check}</span>`;
+        fpsBtn.addEventListener('click', () => {
+            actions.toggleTerminalFpsHud?.({ notifyHost: true });
+            closeLayoutMenu(false);
+        });
+        state.fpsHudMenuBtn = fpsBtn;
+        frag.append(fpsBtn);
 
         dom.layoutMenuEl.replaceChildren(frag);
         renderLayoutMenuState();

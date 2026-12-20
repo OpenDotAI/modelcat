@@ -26,6 +26,7 @@ export interface NativeTerminalSyncPayload {
     controlToken: string;
     theme: 'dark' | 'light';
     fontSize: number;
+    showFpsHud: boolean;
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
 }
@@ -40,9 +41,11 @@ export interface GuestNativeTerminalSyncData {
 }
 
 const NATIVE_RENDERER_STORAGE_KEY = 'modelcat_terminal_renderer_v1';
+const TERMINAL_FPS_HUD_STORAGE_KEY = 'modelcat_terminal_fps_hud_v1';
 
 let nativeTerminalSupported = false;
 let hostRendererPref: TerminalRendererPreference = 'native';
+let hostShowFpsHud = false;
 let lastGuestSync: GuestNativeTerminalSyncData | null = null;
 let lastSentSyncKey = '';
 let hostOverlayObserver: MutationObserver | null = null;
@@ -77,6 +80,22 @@ function writeStoredRendererPref(pref: TerminalRendererPreference): void {
     }
 }
 
+function readStoredFpsHudPref(): boolean {
+    try {
+        return localStorage.getItem(TERMINAL_FPS_HUD_STORAGE_KEY) === 'true';
+    } catch {
+        return false;
+    }
+}
+
+function writeStoredFpsHudPref(enabled: boolean): void {
+    try {
+        localStorage.setItem(TERMINAL_FPS_HUD_STORAGE_KEY, enabled ? 'true' : 'false');
+    } catch {
+        // Ignore storage errors
+    }
+}
+
 export function isNativeTerminalSupported(): boolean {
     return nativeTerminalSupported;
 }
@@ -87,6 +106,18 @@ export function getHostTerminalRendererPref(): TerminalRendererPreference {
 
 export function isHostNativeTerminalActive(): boolean {
     return nativeTerminalSupported && hostRendererPref === 'native';
+}
+
+export function getHostTerminalFpsHudEnabled(): boolean {
+    return hostShowFpsHud;
+}
+
+export function syncHostTerminalFpsHudUi(): void {
+    const toggle = byId<HTMLInputElement>('terminal-fps-hud');
+    if (toggle) {
+        toggle.checked = hostShowFpsHud;
+        toggle.disabled = false;
+    }
 }
 
 export function syncHostTerminalRendererUi(): void {
@@ -110,6 +141,7 @@ export function sendNativeTerminalCapabilityToGuest(): void {
         type: 'native-terminal-capability',
         supported: nativeTerminalSupported,
         renderer: nativeTerminalSupported ? hostRendererPref : 'web',
+        showFpsHud: hostShowFpsHud,
     });
 }
 
@@ -239,6 +271,7 @@ export function handleGuestNativeTerminalSync(rawPayload: unknown): void {
         controlToken,
         theme: parsed.theme,
         fontSize: parsed.fontSize,
+        showFpsHud: hostShowFpsHud,
         slots: translateSlotsToDesktopViewport(parsed.slots),
         ...(parsed.activeSessionIds !== undefined ? { activeSessionIds: parsed.activeSessionIds } : {}),
     };
@@ -258,6 +291,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
             controlToken,
             theme: resolveAppearanceTheme(desktopState.savedAppearance),
             fontSize: shortcutsState.terminalFontSize,
+            showFpsHud: hostShowFpsHud,
             slots: [],
         });
         return;
@@ -270,6 +304,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         controlToken,
         theme: lastGuestSync.theme,
         fontSize: lastGuestSync.fontSize,
+        showFpsHud: hostShowFpsHud,
         slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
         ...(lastGuestSync.activeSessionIds !== undefined ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}),
     }, !overlayBlocked);
@@ -314,6 +349,25 @@ export function setHostTerminalRendererPref(
     }
 }
 
+export function setHostTerminalFpsHudEnabled(
+    rawEnabled: unknown,
+    opts: { notifyGuest?: boolean } = {}
+): void {
+    const next = Boolean(rawEnabled);
+    hostShowFpsHud = next;
+    writeStoredFpsHudPref(next);
+    syncHostTerminalFpsHudUi();
+    if (opts.notifyGuest !== false && desktopState.guestReady) {
+        sendToGuest({
+            type: 'terminal-fps-hud',
+            enabled: next,
+        });
+    }
+    if (nativeTerminalSupported && hostRendererPref === 'native' && lastGuestSync) {
+        syncHostNativeTerminalOverlayState();
+    }
+}
+
 export function forwardNativeTerminalEventToGuest(payload: unknown): void {
     if (!desktopState.guestReady || !payload || typeof payload !== 'object') return;
     sendToGuest({
@@ -342,7 +396,9 @@ export async function probeNativeTerminalSupport(): Promise<boolean> {
 
 export function initNativeTerminalHost(): void {
     hostRendererPref = readStoredRendererPref();
+    hostShowFpsHud = readStoredFpsHudPref();
     syncHostTerminalRendererUi();
+    syncHostTerminalFpsHudUi();
 
     const fieldset = byId<HTMLFieldSetElement>('native-terminal-renderer');
     if (fieldset) {
@@ -351,6 +407,13 @@ export function initNativeTerminalHost(): void {
             if (target instanceof HTMLInputElement && target.checked) {
                 setHostTerminalRendererPref(target.value, { notifyGuest: true });
             }
+        });
+    }
+
+    const fpsToggle = byId<HTMLInputElement>('terminal-fps-hud');
+    if (fpsToggle) {
+        fpsToggle.addEventListener('change', () => {
+            setHostTerminalFpsHudEnabled(fpsToggle.checked, { notifyGuest: true });
         });
     }
 

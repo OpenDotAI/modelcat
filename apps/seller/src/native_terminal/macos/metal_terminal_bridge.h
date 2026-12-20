@@ -191,6 +191,8 @@ void modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFram
 
 void modelcat_metal_view_set_search_open(void *view_ptr, bool open);
 
+void modelcat_metal_view_set_show_fps(void *view_ptr, bool show);
+
 void modelcat_metal_view_get_grid_size(void *view_ptr, uint32_t *out_cols, uint32_t *out_rows);
 
 void modelcat_metal_view_trigger_paste(void *view_ptr);

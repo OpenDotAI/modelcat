@@ -491,6 +491,7 @@ export interface TerminalState {
     rendererMenuSepEl: HTMLDivElement | null;
     rendererMenuHeadingEl: HTMLDivElement | null;
     rendererOptionButtons: Map<TerminalRendererPreference, HTMLButtonElement>;
+    fpsHudMenuBtn: HTMLButtonElement | null;
     previewController: TerminalPreviewController | null;
     quickLaunchOpen: boolean;
     quickLaunchTargetSlotIndex: number | null;
@@ -693,7 +694,11 @@ export interface TerminalActions {
     isNativeRendererActive: () => boolean;
     getFocusedNativeSlotId: () => string | null;
     isNativeOverlayBlocked: () => boolean;
-    setNativeTerminalCapability: (supported: boolean, incomingPref?: TerminalRendererPreference) => void;
+    setNativeTerminalCapability: (
+        supported: boolean,
+        incomingPref?: TerminalRendererPreference,
+        incomingShowFpsHud?: boolean
+    ) => void;
     setNativeRendererPreference: (rawPref: unknown, opts?: { notifyHost?: boolean }) => void;
     reconcileNativeRendererMode: () => void;
     observeNativeSlotBodies: () => void;
@@ -702,6 +707,13 @@ export interface TerminalActions {
     sendNativeTerminalAction: (payload: NativeTerminalActionPayload) => boolean;
     detachNativeTerminals: () => void;
     handleNativeTerminalEvent: (rawEvent: unknown) => void;
+
+    // Debug FPS HUD (Web compatibility mode & synced toggle)
+    isTerminalFpsHudEnabled: () => boolean;
+    setTerminalFpsHudEnabled: (enabled: boolean, opts?: { notifyHost?: boolean }) => void;
+    toggleTerminalFpsHud: (opts?: { notifyHost?: boolean }) => void;
+    syncWebFpsHud: () => void;
+    detachTabWebFpsHud: (sessionId: string) => void;
 }
 
 export interface TerminalContext {

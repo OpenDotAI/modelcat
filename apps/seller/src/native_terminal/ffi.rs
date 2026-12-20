@@ -223,6 +223,8 @@ extern "C" {
 
     pub fn modelcat_metal_view_set_search_open(view_ptr: *mut c_void, open: bool);
 
+    pub fn modelcat_metal_view_set_show_fps(view_ptr: *mut c_void, show: bool);
+
     pub fn modelcat_metal_view_get_grid_size(
         view_ptr: *mut c_void,
         out_cols: *mut u32,

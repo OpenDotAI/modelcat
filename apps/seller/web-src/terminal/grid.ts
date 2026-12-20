@@ -171,6 +171,7 @@ export function registerGrid(ctx: TerminalContext): void {
                 }
             }
             actions.scheduleNativeLayoutSync();
+            actions.syncWebFpsHud?.();
             return;
         }
 
@@ -224,6 +225,7 @@ export function registerGrid(ctx: TerminalContext): void {
 
         boundRenderSlotHeaders();
         actions.scheduleNativeLayoutSync();
+        actions.syncWebFpsHud?.();
     }
 
     function syncActiveFromFocusedSlot(): void {

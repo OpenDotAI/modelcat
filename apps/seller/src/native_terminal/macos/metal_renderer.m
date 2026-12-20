@@ -520,20 +520,20 @@ static const NSUInteger kMaxFramesInFlight = 3;
     return _glyphBuffers[slot];
 }
 
-- (void)renderFrame:(const ModelCatTerminalFrame *)frame
+- (BOOL)renderFrame:(const ModelCatTerminalFrame *)frame
             toLayer:(CAMetalLayer *)layer
          markedText:(nullable NSString *)markedText
    markedSelectedAt:(NSRange)markedSelectedRange
         viewportPts:(CGSize)viewportPts
        backingScale:(CGFloat)backingScale {
     if (!frame || !layer || viewportPts.width <= 1.0 || viewportPts.height <= 1.0) {
-        return;
+        return NO;
     }
 
     CGFloat scale = fmax(1.0, backingScale);
     CGFloat drawableW = round(viewportPts.width * scale);
     CGFloat drawableH = round(viewportPts.height * scale);
-    if (drawableW < 2.0 || drawableH < 2.0) return;
+    if (drawableW < 2.0 || drawableH < 2.0) return NO;
 
     if (fabs(layer.contentsScale - scale) > 0.01) {
         layer.contentsScale = scale;
@@ -546,7 +546,7 @@ static const NSUInteger kMaxFramesInFlight = 3;
 
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     if (!drawable) {
-        return;
+        return NO;
     }
 
     _quads.count = 0;
@@ -796,7 +796,7 @@ static const NSUInteger kMaxFramesInFlight = 3;
     id<MTLCommandBuffer> cmdBuf = [_commandQueue commandBuffer];
     if (!cmdBuf) {
         if (acquiredSlot) dispatch_semaphore_signal(_inFlightSemaphore);
-        return;
+        return NO;
     }
 
     if (acquiredSlot) {
@@ -809,7 +809,7 @@ static const NSUInteger kMaxFramesInFlight = 3;
     id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:passDesc];
     if (!enc) {
         if (acquiredSlot) dispatch_semaphore_signal(_inFlightSemaphore);
-        return;
+        return NO;
     }
 
     MCUniforms uniforms;
@@ -880,6 +880,7 @@ static const NSUInteger kMaxFramesInFlight = 3;
     [enc endEncoding];
     [cmdBuf presentDrawable:drawable];
     [cmdBuf commit];
+    return YES;
 }
 
 @end

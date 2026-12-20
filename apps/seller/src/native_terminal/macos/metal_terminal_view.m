@@ -2,11 +2,26 @@
 #import "metal_renderer.h"
 #import "paste_peek_view.h"
 #import <AppKit/AppKit.h>
-#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
+
+static const NSUInteger kFpsRingCapacity = 256;
+static const CFTimeInterval kFpsWindowSeconds = 1.0;
+static const NSTimeInterval kFpsRefreshInterval = 0.25;
+
+@interface MCFpsHudView : NSVisualEffectView
+@end
+
+@implementation MCFpsHudView
+
+- (NSView *)hitTest:(NSPoint __unused)point {
+    return nil;
+}
+
+@end
 
 static uint8_t modifiersFromEventFlags(NSEventModifierFlags flags) {
     uint8_t mods = 0;
@@ -98,6 +113,16 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     BOOL _searchVisible;
 
     ModelCatPastePeekView *_pastePeek;
+
+    // Debug FPS HUD overlay
+    MCFpsHudView *_fpsHud;
+    NSTextField *_fpsHudLabel;
+    BOOL _showFpsHud;
+    NSTimer *_fpsHudTimer;
+    double _fpsTimestamps[256];
+    NSUInteger _fpsWriteIndex;
+    NSUInteger _fpsCount;
+    double _lastRenderMs;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect
@@ -117,6 +142,8 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
                        meta:(NSString *)meta
                      isDark:(BOOL)isDark;
 - (void)dismissPastePeekNotify:(BOOL)notify;
+- (void)setShowFpsHud:(BOOL)show;
+- (void)syncFpsHudVisibility;
 - (void)getGridCols:(uint32_t *)outCols rows:(uint32_t *)outRows;
 - (void)performSmartPaste;
 - (void)detachAndDestroy;
@@ -207,6 +234,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
 - (void)dealloc {
     [self stopAutoScrollTimer];
+    [self stopFpsHudTimer];
     free(_cellsBuf);
     free(_extraBuf);
 }
@@ -252,6 +280,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
     [self stopAutoScrollTimer];
     [self dismissPastePeekNotify:NO];
+    [self stopFpsHudTimer];
     if (_trackingArea) {
         [self removeTrackingArea:_trackingArea];
         _trackingArea = nil;
@@ -338,17 +367,39 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     [_searchBar addSubview:_searchCloseBtn];
 
     [self addSubview:_searchBar];
+
+    // 3. Top-right debug FPS HUD pill (click-through, hidden by default)
+    _fpsHud = [[MCFpsHudView alloc] initWithFrame:NSMakeRect(0, 0, 128, 22)];
+    _fpsHud.material = NSVisualEffectMaterialHUDWindow;
+    _fpsHud.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    _fpsHud.state = NSVisualEffectStateActive;
+    _fpsHud.wantsLayer = YES;
+    _fpsHud.layer.cornerRadius = 11.0;
+    _fpsHud.layer.masksToBounds = YES;
+    _fpsHud.layer.borderWidth = 0.5;
+    _fpsHud.hidden = YES;
+
+    _fpsHudLabel = [NSTextField labelWithString:@"原生 0 FPS"];
+    _fpsHudLabel.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+    _fpsHudLabel.alignment = NSTextAlignmentCenter;
+    _fpsHudLabel.lineBreakMode = NSLineBreakByClipping;
+    _fpsHudLabel.frame = NSMakeRect(9, 3, 110, 16);
+    [_fpsHud addSubview:_fpsHudLabel];
+
+    [self addSubview:_fpsHud];
 }
 
 - (void)updateHUDAppearance {
     NSAppearance *appearance = [NSAppearance appearanceNamed:_isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
     _scrollPill.appearance = appearance;
     _searchBar.appearance = appearance;
+    _fpsHud.appearance = appearance;
     CGColorRef border = _isDark
         ? [NSColor colorWithWhite:1.0 alpha:0.14].CGColor
         : [NSColor colorWithWhite:0.0 alpha:0.12].CGColor;
     _scrollPill.layer.borderColor = border;
     _searchBar.layer.borderColor = border;
+    _fpsHud.layer.borderColor = border;
     NSColor *textColor = _isDark ? [NSColor colorWithWhite:0.92 alpha:1.0] : [NSColor colorWithWhite:0.14 alpha:1.0];
     NSColor *mutedColor = _isDark ? [NSColor colorWithWhite:0.65 alpha:1.0] : [NSColor colorWithWhite:0.42 alpha:1.0];
     _scrollPillButton.contentTintColor = textColor;
@@ -360,6 +411,28 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     if (_pastePeek) {
         [_pastePeek updateAppearanceDark:_isDark];
     }
+    _fpsHudLabel.textColor = textColor;
+}
+
+- (void)layoutFpsHud {
+    if (!_fpsHud || !_fpsHudLabel) return;
+    NSRect b = self.bounds;
+    [_fpsHudLabel sizeToFit];
+    CGSize textSize = _fpsHudLabel.frame.size;
+    CGFloat hudH = 22.0;
+    CGFloat hudW = ceil(fmax(72.0, textSize.width + 18.0));
+    CGFloat searchBarH = 34.0;
+    CGFloat topMargin = _searchVisible ? (10.0 + searchBarH + 8.0) : 10.0;
+    CGFloat hudX = fmax(10.0, b.size.width - hudW - 12.0);
+    CGFloat hudY = fmax(8.0, b.size.height - hudH - topMargin);
+    _fpsHud.frame = NSMakeRect(hudX, hudY, hudW, hudH);
+    CGFloat labelH = ceil(textSize.height);
+    _fpsHudLabel.frame = NSMakeRect(
+        9.0,
+        floor((hudH - labelH) * 0.5),
+        hudW - 18.0,
+        labelH
+    );
 }
 
 - (void)layoutHUD {
@@ -398,6 +471,8 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         CGFloat py = fmin(fmax(8.0, bottomMargin), fmax(8.0, b.size.height - sz.height - 8.0));
         _pastePeek.frame = NSMakeRect(px, py, sz.width, sz.height);
     }
+
+    [self layoutFpsHud];
 }
 
 - (void)showPastePeekWithId:(uint64_t)peekId
@@ -445,6 +520,104 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     ModelCatPastePeekView *card = _pastePeek;
     _pastePeek = nil;
     [card invalidateAndDismissNotify:notify];
+}
+
+- (void)resetFpsStats {
+    _fpsWriteIndex = 0;
+    _fpsCount = 0;
+    _lastRenderMs = 0.0;
+}
+
+- (void)stopFpsHudTimer {
+    if (_fpsHudTimer) {
+        [_fpsHudTimer invalidate];
+        _fpsHudTimer = nil;
+    }
+}
+
+- (void)startFpsHudTimerIfNeeded {
+    if (_destroyed || !_showFpsHud || self.hidden) {
+        [self stopFpsHudTimer];
+        return;
+    }
+    if (_fpsHudTimer) return;
+    __weak typeof(self) weakSelf = self;
+    _fpsHudTimer = [NSTimer timerWithTimeInterval:kFpsRefreshInterval
+                                          repeats:YES
+                                            block:^(NSTimer *timer) {
+        ModelCatMetalTerminalView *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_destroyed || !strongSelf->_showFpsHud || strongSelf.hidden) {
+            [timer invalidate];
+            if (strongSelf && strongSelf->_fpsHudTimer == timer) {
+                strongSelf->_fpsHudTimer = nil;
+            }
+            return;
+        }
+        [strongSelf refreshFpsHudLabel];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_fpsHudTimer forMode:NSRunLoopCommonModes];
+}
+
+- (NSInteger)screenMaxFramesPerSecond {
+    NSScreen *screen = self.window.screen ?: [NSScreen mainScreen];
+    if (!screen) return 0;
+    if (@available(macOS 12.0, *)) {
+        return screen.maximumFramesPerSecond;
+    }
+    return 0;
+}
+
+- (void)refreshFpsHudLabel {
+    if (!_showFpsHud || !_fpsHud || !_fpsHudLabel) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval cutoff = now - kFpsWindowSeconds;
+    NSUInteger fps = 0;
+    for (NSUInteger i = 0; i < _fpsCount; i++) {
+        if (_fpsTimestamps[i] >= cutoff) {
+            fps += 1;
+        }
+    }
+    NSInteger maxHz = [self screenMaxFramesPerSecond];
+    NSString *nextText = nil;
+    if (maxHz > 0) {
+        nextText = fps > 0
+            ? [NSString stringWithFormat:@"原生 %lu/%ld FPS %.1fms", (unsigned long)fps, (long)maxHz, _lastRenderMs]
+            : [NSString stringWithFormat:@"原生 0/%ld FPS", (long)maxHz];
+    } else {
+        nextText = fps > 0
+            ? [NSString stringWithFormat:@"原生 %lu FPS %.1fms", (unsigned long)fps, _lastRenderMs]
+            : @"原生 0 FPS";
+    }
+    if (![_fpsHudLabel.stringValue isEqualToString:nextText]) {
+        _fpsHudLabel.stringValue = nextText;
+        [self layoutFpsHud];
+    }
+}
+
+- (void)syncFpsHudVisibility {
+    if (!_fpsHud) return;
+    if (_destroyed || !_showFpsHud || self.hidden) {
+        [self stopFpsHudTimer];
+        [self resetFpsStats];
+        _fpsHud.hidden = YES;
+        return;
+    }
+    _fpsHud.hidden = NO;
+    [self refreshFpsHudLabel];
+    [self layoutFpsHud];
+    [self startFpsHudTimerIfNeeded];
+}
+
+- (void)setShowFpsHud:(BOOL)show {
+    if (_destroyed) return;
+    BOOL next = show ? YES : NO;
+    if (_showFpsHud == next) {
+        [self syncFpsHudVisibility];
+        return;
+    }
+    _showFpsHud = next;
+    [self resetFpsStats];
+    [self syncFpsHudVisibility];
 }
 
 - (void)updateScrollPillFromFrame {
@@ -685,12 +858,22 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     CAMetalLayer *metalLayer = (CAMetalLayer *)self.layer;
     if (!metalLayer) return;
 
-    [_renderer renderFrame:&_frame
-                   toLayer:metalLayer
-                markedText:_markedText.length > 0 ? _markedText : nil
-          markedSelectedAt:_markedSelectedRange
-               viewportPts:self.bounds.size
-              backingScale:[self effectiveBackingScale]];
+    CFTimeInterval renderStart = _showFpsHud ? CACurrentMediaTime() : 0.0;
+    BOOL presented = [_renderer renderFrame:&_frame
+                                    toLayer:metalLayer
+                                 markedText:_markedText.length > 0 ? _markedText : nil
+                           markedSelectedAt:_markedSelectedRange
+                                viewportPts:self.bounds.size
+                               backingScale:[self effectiveBackingScale]];
+    if (_showFpsHud && presented) {
+        CFTimeInterval renderEnd = CACurrentMediaTime();
+        _fpsTimestamps[_fpsWriteIndex] = renderEnd;
+        _fpsWriteIndex = (_fpsWriteIndex + 1) % kFpsRingCapacity;
+        if (_fpsCount < kFpsRingCapacity) {
+            _fpsCount += 1;
+        }
+        _lastRenderMs = fmax(0.0, (renderEnd - renderStart) * 1000.0);
+    }
 }
 
 #pragma mark - Coordinate Helpers
@@ -784,8 +967,9 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         }
     }
 
-    // Cmd+Option+Arrows -> pane navigation
+    // Cmd+Option+Arrows -> pane navigation, Cmd+Option+F -> toggle FPS HUD
     if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagOption)) {
+        if (kc == 3 || [chars isEqualToString:@"f"]) { [self emitShortcut:@"toggle_fps_hud"]; return YES; }
         if (kc == 123) { [self emitShortcut:@"pane_dir:left"]; return YES; }
         if (kc == 124) { [self emitShortcut:@"pane_dir:right"]; return YES; }
         if (kc == 126) { [self emitShortcut:@"pane_dir:up"]; return YES; }
@@ -1666,6 +1850,7 @@ void modelcat_metal_view_set_frame(
                 [view restoreWebViewFocusIfNeeded];
                 view.hidden = YES;
             }
+            [view syncFpsHudVisibility];
             // Keep view.frame intact while hidden so warm pooled tabs do not reset grid dims
             // or trigger a spurious resize/redraw when switching back to the same pane size.
             return;
@@ -1676,6 +1861,7 @@ void modelcat_metal_view_set_frame(
         }
         if (view.hidden) {
             view.hidden = NO;
+            [view syncFpsHudVisibility];
             [view recomputeGridAndNotify:YES];
             [view renderCurrentFrame];
         }
@@ -1727,6 +1913,14 @@ void modelcat_metal_view_set_search_open(void *view_ptr, bool open) {
     @autoreleasepool {
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
         [view setSearchBarOpen:(open ? YES : NO)];
+    }
+}
+
+void modelcat_metal_view_set_show_fps(void *view_ptr, bool show) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view setShowFpsHud:(show ? YES : NO)];
     }
 }
 

@@ -615,6 +615,14 @@
                 <span class="settings-advanced-chevron" aria-hidden="true"></span>
             </summary>
             <div class="settings-advanced-body">
+                <div id="terminal-fps-hud-row" class="settings-row settings-switch-row">
+                    <div class="settings-row-meta">
+                        <label class="settings-row-label" for="terminal-fps-hud">显示终端刷新帧率（FPS）</label>
+                        <small id="terminal-fps-hud-hint" class="field-hint">调试选项：开启后在终端右上角显示实时刷新帧率，便于观察渲染流畅度。</small>
+                    </div>
+                    <input id="terminal-fps-hud" type="checkbox" switch role="switch" aria-describedby="terminal-fps-hud-hint">
+                </div>
+                <hr class="settings-divider">
                 <div class="settings-row">
                     <div class="settings-row-meta">
                         <span class="settings-row-label">完整配置 JSON</span>

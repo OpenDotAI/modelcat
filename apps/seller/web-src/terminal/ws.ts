@@ -5,6 +5,7 @@ import {
     matchTabNumberShortcut,
 } from '../shortcuts';
 import { registerOsc52ClipboardHandler, writeTerminalClipboard } from './clipboard';
+import { isToggleFpsHudShortcut } from './fps-hud';
 import { attachTerminalImeController } from './ime';
 import { attachMouseTrackingLinkHandler, openTerminalExternalUrl } from './links';
 import { createTerminalFileLinkProvider, stripAnsiForPathScan } from './preview/index';
@@ -837,6 +838,14 @@ export function registerWsController(ctx: TerminalContext): void {
                     }
                     return false;
                 }
+                if (ev.type === 'keydown' && isToggleFpsHudShortcut(ev, state.isMac)) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    if (!ev.repeat) {
+                        actions.toggleTerminalFpsHud?.({ notifyHost: true });
+                    }
+                    return false;
+                }
                 if (ev.type === 'keydown' || ev.type === 'keypress') {
                     if (entry.imeController && !entry.imeController.handleCustomKeyEvent(ev)) {
                         return false;
@@ -1113,6 +1122,7 @@ export function registerWsController(ctx: TerminalContext): void {
         const tab = state.tabs.get(id);
         if (!tab) return;
         tab.disposed = true;
+        actions.detachTabWebFpsHud?.(id);
         window.clearTimeout(tab.wsConnectTimer);
         tab.wsConnectTimer = 0;
         window.clearTimeout(tab.reconnectTimer);

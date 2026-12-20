@@ -303,6 +303,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             delete dom.stageEl.dataset.nativeRenderer;
         }
         actions.renderLayoutMenuState?.();
+        actions.syncWebFpsHud?.();
 
         if (nextActive === nativeActive) {
             if (nextActive) {
@@ -344,13 +345,17 @@ export function registerNativeBridge(ctx: TerminalContext): void {
 
     function setNativeTerminalCapability(
         supported: boolean,
-        incomingPref?: TerminalRendererPreference
+        incomingPref?: TerminalRendererPreference,
+        incomingShowFpsHud?: boolean
     ): void {
         nativeSupported = Boolean(supported);
         const normalized = normalizeRendererPref(incomingPref);
         if (normalized) {
             rendererPref = normalized;
             writeStoredRendererPref(normalized);
+        }
+        if (typeof incomingShowFpsHud === 'boolean') {
+            actions.setTerminalFpsHudEnabled?.(incomingShowFpsHud);
         }
         reconcileNativeRendererMode();
     }
@@ -471,6 +476,10 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                     if (rawDir === 'left' || rawDir === 'right' || rawDir === 'up' || rawDir === 'down') {
                         actions.focusPaneInDirection(rawDir as PaneFocusDirection);
                     }
+                    return;
+                }
+                if (action === 'toggle_fps_hud') {
+                    actions.toggleTerminalFpsHud?.({ notifyHost: true });
                     return;
                 }
                 if (action === 'find') {
@@ -614,13 +623,16 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         if (msg.type === 'native-terminal-capability') {
             setNativeTerminalCapability(
                 Boolean(msg.supported),
-                normalizeRendererPref(msg.renderer) ?? undefined
+                normalizeRendererPref(msg.renderer) ?? undefined,
+                typeof msg.showFpsHud === 'boolean' ? msg.showFpsHud : undefined
             );
         } else if (msg.type === 'native-terminal-renderer') {
             const next = normalizeRendererPref(msg.renderer);
             if (next) {
                 setNativeRendererPreference(next, { notifyHost: false });
             }
+        } else if (msg.type === 'terminal-fps-hud') {
+            actions.setTerminalFpsHudEnabled?.(Boolean(msg.enabled));
         } else if (msg.type === 'native-terminal-event') {
             handleNativeTerminalEvent(msg.event);
         }

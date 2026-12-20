@@ -5801,6 +5801,245 @@
     };
   }
 
+  // terminal/fps-hud.ts
+  var TERMINAL_FPS_HUD_STORAGE_KEY = "modelcat_terminal_fps_hud_v1";
+  var DEFAULT_FPS_WINDOW_MS = 1e3;
+  var DEFAULT_FPS_REFRESH_MS = 250;
+  function formatWebFpsHudText(fps) {
+    const safeFps = Number.isFinite(fps) && fps > 0 ? Math.round(fps) : 0;
+    return `网页 ${safeFps} FPS`;
+  }
+  function isToggleFpsHudShortcut(ev, isMac) {
+    const modMatches = isMac ? ev.metaKey && ev.altKey && !ev.ctrlKey && !ev.shiftKey : ev.ctrlKey && ev.altKey && !ev.metaKey && !ev.shiftKey;
+    if (!modMatches) return false;
+    return ev.code === "KeyF" || typeof ev.key === "string" && ev.key.toLowerCase() === "f";
+  }
+  var SlidingWindowFpsCounter = class {
+    windowMs;
+    timestamps = [];
+    head = 0;
+    constructor(windowMs = DEFAULT_FPS_WINDOW_MS) {
+      this.windowMs = Math.max(1, windowMs);
+    }
+    recordFrame(nowMs) {
+      if (!Number.isFinite(nowMs)) return;
+      this.timestamps.push(nowMs);
+      this.prune(nowMs);
+    }
+    getFps(nowMs) {
+      if (!Number.isFinite(nowMs)) return 0;
+      this.prune(nowMs);
+      return this.timestamps.length - this.head;
+    }
+    reset() {
+      this.timestamps.length = 0;
+      this.head = 0;
+    }
+    prune(nowMs) {
+      const cutoff = nowMs - this.windowMs;
+      while (this.head < this.timestamps.length && this.timestamps[this.head] < cutoff) {
+        this.head += 1;
+      }
+      if (this.head > 64 && this.head * 2 >= this.timestamps.length) {
+        this.timestamps.splice(0, this.head);
+        this.head = 0;
+      }
+    }
+  };
+  var CoalescedFrameFpsTracker = class {
+    counter;
+    scheduler;
+    pendingRafId = 0;
+    dirtyInCurrentFrame = false;
+    constructor(scheduler, windowMs = DEFAULT_FPS_WINDOW_MS) {
+      this.counter = new SlidingWindowFpsCounter(windowMs);
+      this.scheduler = scheduler;
+    }
+    notifyRender() {
+      this.dirtyInCurrentFrame = true;
+      if (this.pendingRafId !== 0) return;
+      this.pendingRafId = this.scheduler.requestFrame(() => {
+        this.pendingRafId = 0;
+        if (!this.dirtyInCurrentFrame) return;
+        this.dirtyInCurrentFrame = false;
+        this.counter.recordFrame(this.scheduler.now());
+      });
+    }
+    getFps(nowMs = this.scheduler.now()) {
+      return this.counter.getFps(nowMs);
+    }
+    format(nowMs = this.scheduler.now()) {
+      return formatWebFpsHudText(this.getFps(nowMs));
+    }
+    reset() {
+      if (this.pendingRafId !== 0) {
+        this.scheduler.cancelFrame(this.pendingRafId);
+        this.pendingRafId = 0;
+      }
+      this.dirtyInCurrentFrame = false;
+      this.counter.reset();
+    }
+  };
+  function readStandaloneFpsHudPref() {
+    try {
+      if (typeof window === "undefined" || window.self !== window.top) {
+        return false;
+      }
+      return localStorage.getItem(TERMINAL_FPS_HUD_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  }
+  function registerFpsHud(ctx) {
+    const { state, actions } = ctx;
+    let showFpsHud = readStandaloneFpsHudPref();
+    let refreshTimer = 0;
+    const attachments = /* @__PURE__ */ new Map();
+    const browserScheduler = {
+      now: () => performance.now(),
+      requestFrame: (cb) => window.requestAnimationFrame(() => cb()),
+      cancelFrame: (id) => window.cancelAnimationFrame(id)
+    };
+    function stopRefreshTimer() {
+      if (refreshTimer) {
+        window.clearInterval(refreshTimer);
+        refreshTimer = 0;
+      }
+    }
+    function detachTabWebFpsHud(sessionId) {
+      const att = attachments.get(sessionId);
+      if (!att) return;
+      attachments.delete(sessionId);
+      att.tracker.reset();
+      try {
+        att.renderDisposable?.dispose();
+      } catch {
+      }
+      att.pillEl.remove();
+      if (attachments.size === 0) {
+        stopRefreshTimer();
+      }
+    }
+    function detachAllWebFpsHuds() {
+      for (const sid of Array.from(attachments.keys())) {
+        detachTabWebFpsHud(sid);
+      }
+      stopRefreshTimer();
+    }
+    function refreshAllPills() {
+      if (attachments.size === 0) {
+        stopRefreshTimer();
+        return;
+      }
+      const nowMs = browserScheduler.now();
+      for (const [sid, att] of attachments.entries()) {
+        if (att.tab.disposed || !att.pillEl.isConnected) {
+          detachTabWebFpsHud(sid);
+          continue;
+        }
+        const nextText = att.tracker.format(nowMs);
+        if (nextText !== att.lastText) {
+          att.lastText = nextText;
+          att.pillEl.textContent = nextText;
+        }
+      }
+    }
+    function ensureRefreshTimer() {
+      if (refreshTimer || attachments.size === 0) return;
+      refreshTimer = window.setInterval(refreshAllPills, DEFAULT_FPS_REFRESH_MS);
+    }
+    function attachTabWebFpsHud(tab) {
+      const existing = attachments.get(tab.id);
+      if (existing) {
+        if (existing.tab === tab && existing.pillEl.parentElement === tab.paneEl) {
+          return;
+        }
+        detachTabWebFpsHud(tab.id);
+      }
+      if (tab.disposed || !tab.term) return;
+      const tracker = new CoalescedFrameFpsTracker(browserScheduler, DEFAULT_FPS_WINDOW_MS);
+      const renderDisposable = tab.term.onRender?.(() => {
+        tracker.notifyRender();
+      }) ?? null;
+      const pillEl = document.createElement("div");
+      pillEl.className = "term-fps-hud";
+      pillEl.setAttribute("aria-hidden", "true");
+      const initialText = formatWebFpsHudText(0);
+      pillEl.textContent = initialText;
+      tab.paneEl.append(pillEl);
+      attachments.set(tab.id, {
+        tab,
+        tracker,
+        renderDisposable,
+        pillEl,
+        lastText: initialText
+      });
+    }
+    function isWebFpsHudActive() {
+      const windowVisible = typeof actions.isWindowVisible === "function" ? actions.isWindowVisible() : !document.hidden;
+      return Boolean(
+        showFpsHud && !actions.isNativeRendererActive() && !state.remoteMode && state.isPageVisible && windowVisible
+      );
+    }
+    function syncWebFpsHud() {
+      if (!isWebFpsHudActive()) {
+        detachAllWebFpsHuds();
+        return;
+      }
+      const displayedIds = new Set(actions.displayedSessionIds());
+      for (const sid of Array.from(attachments.keys())) {
+        const tab = state.tabs.get(sid);
+        if (!displayedIds.has(sid) || !tab || tab.disposed || !tab.term) {
+          detachTabWebFpsHud(sid);
+        }
+      }
+      for (const sid of displayedIds) {
+        const tab = state.tabs.get(sid);
+        if (!tab || tab.disposed || !tab.term) continue;
+        attachTabWebFpsHud(tab);
+      }
+      if (attachments.size > 0) {
+        ensureRefreshTimer();
+      } else {
+        stopRefreshTimer();
+      }
+    }
+    function writeStandaloneFpsHudPref(enabled) {
+      try {
+        if (typeof window !== "undefined" && window.self === window.top) {
+          localStorage.setItem(TERMINAL_FPS_HUD_STORAGE_KEY, enabled ? "true" : "false");
+        }
+      } catch {
+      }
+    }
+    function notifyHostFpsHudToggle(enabled) {
+      if (typeof window !== "undefined" && window.parent && window.parent !== window && typeof window.parent.postMessage === "function") {
+        window.parent.postMessage({ type: "terminal-fps-hud-toggle", enabled }, "*");
+      }
+    }
+    function isTerminalFpsHudEnabled() {
+      return showFpsHud;
+    }
+    function setTerminalFpsHudEnabled(enabled, opts = {}) {
+      const next = Boolean(enabled);
+      showFpsHud = next;
+      writeStandaloneFpsHudPref(next);
+      if (opts.notifyHost) {
+        notifyHostFpsHudToggle(next);
+      }
+      syncWebFpsHud();
+      actions.renderLayoutMenuState?.();
+    }
+    function toggleTerminalFpsHud(opts = {}) {
+      setTerminalFpsHudEnabled(!showFpsHud, opts);
+    }
+    actions.isTerminalFpsHudEnabled = isTerminalFpsHudEnabled;
+    actions.setTerminalFpsHudEnabled = setTerminalFpsHudEnabled;
+    actions.toggleTerminalFpsHud = toggleTerminalFpsHud;
+    actions.syncWebFpsHud = syncWebFpsHud;
+    actions.detachTabWebFpsHud = detachTabWebFpsHud;
+  }
+
   // terminal/geometry.ts
   function registerGeometry(ctx) {
     const { dom, state, actions } = ctx;
@@ -7061,6 +7300,7 @@
         delete dom.stageEl.dataset.nativeRenderer;
       }
       actions.renderLayoutMenuState?.();
+      actions.syncWebFpsHud?.();
       if (nextActive === nativeActive) {
         if (nextActive) {
           observeNativeSlotBodies();
@@ -7097,12 +7337,15 @@
         }
       }
     }
-    function setNativeTerminalCapability(supported, incomingPref) {
+    function setNativeTerminalCapability(supported, incomingPref, incomingShowFpsHud) {
       nativeSupported = Boolean(supported);
       const normalized = normalizeRendererPref(incomingPref);
       if (normalized) {
         rendererPref = normalized;
         writeStoredRendererPref(normalized);
+      }
+      if (typeof incomingShowFpsHud === "boolean") {
+        actions.setTerminalFpsHudEnabled?.(incomingShowFpsHud);
       }
       reconcileNativeRendererMode();
     }
@@ -7206,6 +7449,10 @@
             if (rawDir === "left" || rawDir === "right" || rawDir === "up" || rawDir === "down") {
               actions.focusPaneInDirection(rawDir);
             }
+            return;
+          }
+          if (action === "toggle_fps_hud") {
+            actions.toggleTerminalFpsHud?.({ notifyHost: true });
             return;
           }
           if (action === "find") {
@@ -7326,13 +7573,16 @@
       if (msg.type === "native-terminal-capability") {
         setNativeTerminalCapability(
           Boolean(msg.supported),
-          normalizeRendererPref(msg.renderer) ?? void 0
+          normalizeRendererPref(msg.renderer) ?? void 0,
+          typeof msg.showFpsHud === "boolean" ? msg.showFpsHud : void 0
         );
       } else if (msg.type === "native-terminal-renderer") {
         const next = normalizeRendererPref(msg.renderer);
         if (next) {
           setNativeRendererPreference(next, { notifyHost: false });
         }
+      } else if (msg.type === "terminal-fps-hud") {
+        actions.setTerminalFpsHudEnabled?.(Boolean(msg.enabled));
       } else if (msg.type === "native-terminal-event") {
         handleNativeTerminalEvent(msg.event);
       }
@@ -8513,6 +8763,14 @@
             }
             return false;
           }
+          if (ev.type === "keydown" && isToggleFpsHudShortcut(ev, state.isMac)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              actions.toggleTerminalFpsHud?.({ notifyHost: true });
+            }
+            return false;
+          }
           if (ev.type === "keydown" || ev.type === "keypress") {
             if (entry.imeController && !entry.imeController.handleCustomKeyEvent(ev)) {
               return false;
@@ -8730,6 +8988,7 @@
       const tab = state.tabs.get(id);
       if (!tab) return;
       tab.disposed = true;
+      actions.detachTabWebFpsHud?.(id);
       window.clearTimeout(tab.wsConnectTimer);
       tab.wsConnectTimer = 0;
       window.clearTimeout(tab.reconnectTimer);
@@ -9815,6 +10074,7 @@
           }
         }
         actions.scheduleNativeLayoutSync();
+        actions.syncWebFpsHud?.();
         return;
       }
       const desiredBySlot = /* @__PURE__ */ new Map();
@@ -9860,6 +10120,7 @@
       }
       boundRenderSlotHeaders();
       actions.scheduleNativeLayoutSync();
+      actions.syncWebFpsHud?.();
     }
     function syncActiveFromFocusedSlot() {
       const count = actions.slotCount();
@@ -10725,6 +10986,12 @@
         btn.setAttribute("aria-checked", String(selected));
         btn.dataset.selected = String(selected);
       }
+      if (state.fpsHudMenuBtn) {
+        const fpsEnabled = actions.isTerminalFpsHudEnabled?.() ?? false;
+        state.fpsHudMenuBtn.setAttribute("aria-checked", String(fpsEnabled));
+        state.fpsHudMenuBtn.dataset.active = String(fpsEnabled);
+        state.fpsHudMenuBtn.dataset.selected = String(fpsEnabled);
+      }
     }
     function buildLayoutMenu() {
       if (!dom.layoutMenuEl) return;
@@ -10797,6 +11064,27 @@
         state.rendererOptionButtons.set(choice.id, btn);
         frag.append(btn);
       }
+      const fpsSep = document.createElement("div");
+      fpsSep.id = "term-fps-hud-menu-sep";
+      fpsSep.className = "term-layout-menu-sep";
+      fpsSep.setAttribute("role", "separator");
+      frag.append(fpsSep);
+      const fpsBtn = document.createElement("button");
+      fpsBtn.type = "button";
+      fpsBtn.id = "term-fps-hud-toggle";
+      fpsBtn.className = "term-layout-option term-fps-hud-option";
+      fpsBtn.setAttribute("role", "menuitemcheckbox");
+      fpsBtn.setAttribute("aria-checked", "false");
+      fpsBtn.dataset.active = "false";
+      fpsBtn.dataset.selected = "false";
+      const fpsShortcutHint = state.isMac ? "⌘⌥F" : "Ctrl+Alt+F";
+      fpsBtn.innerHTML = `<span class="term-layout-option-label">显示刷新帧率</span><span class="term-layout-option-dim">${fpsShortcutHint}</span><span class="term-layout-option-check" aria-hidden="true">${SLOT_ICONS.check}</span>`;
+      fpsBtn.addEventListener("click", () => {
+        actions.toggleTerminalFpsHud?.({ notifyHost: true });
+        closeLayoutMenu(false);
+      });
+      state.fpsHudMenuBtn = fpsBtn;
+      frag.append(fpsBtn);
       dom.layoutMenuEl.replaceChildren(frag);
       renderLayoutMenuState();
     }
@@ -12084,6 +12372,7 @@
       syncPolling();
       actions.syncTabStreams();
       actions.scheduleNativeLayoutSync({ immediate: true });
+      actions.syncWebFpsHud?.();
     }
     async function syncSessionsFromServer(fromPoll = false) {
       if (!state.api || state.remoteMode) return;
@@ -12989,6 +13278,7 @@
       rendererMenuSepEl: null,
       rendererMenuHeadingEl: null,
       rendererOptionButtons: /* @__PURE__ */ new Map(),
+      fpsHudMenuBtn: null,
       previewController: null,
       quickLaunchOpen: false,
       quickLaunchTargetSlotIndex: null,
@@ -13474,6 +13764,7 @@
     actions.switchToTabByNumber = switchToTabByNumber;
     actions.cycleTerminalTab = cycleTerminalTab;
     registerNativeBridge(ctx);
+    registerFpsHud(ctx);
     registerGeometry(ctx);
     registerProxyPopover(ctx);
     registerWsController(ctx);
@@ -13500,6 +13791,14 @@
         ev.stopPropagation();
         if (!ev.repeat) {
           void flushImeTrace("shortcut", true);
+        }
+        return;
+      }
+      if (state.isPageVisible && !ev.defaultPrevented && isToggleFpsHudShortcut(ev, state.isMac)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.repeat) {
+          actions.toggleTerminalFpsHud?.({ notifyHost: true });
         }
         return;
       }
@@ -13893,11 +14192,14 @@
       isNativeRendererActive() {
         return actions.isNativeRendererActive();
       },
-      setNativeTerminalCapability(supported, rendererPref) {
-        actions.setNativeTerminalCapability(supported, rendererPref);
+      setNativeTerminalCapability(supported, rendererPref, showFpsHud) {
+        actions.setNativeTerminalCapability(supported, rendererPref, showFpsHud);
       },
       setNativeRendererPreference(pref, opts) {
         actions.setNativeRendererPreference(pref, opts);
+      },
+      setTerminalFpsHudEnabled(enabled) {
+        actions.setTerminalFpsHudEnabled(enabled);
       },
       handleNativeTerminalEvent(event) {
         actions.handleNativeTerminalEvent(event);
@@ -13914,6 +14216,7 @@
         actions.dismissAttentionToastIfDisplayed();
         actions.syncTabStreams();
         actions.scheduleNativeLayoutSync({ immediate: true, force: true });
+        actions.syncWebFpsHud?.();
         const currentTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
         if (currentTab && !currentTab.disconnected && dom.statusBannerEl?.dataset.tone === "error") {
           setBanner("");
@@ -13933,6 +14236,7 @@
         finishStuckTerminalSelection();
         state.isPageVisible = false;
         actions.scheduleNativeLayoutSync({ immediate: true });
+        actions.syncWebFpsHud?.();
         actions.closeQuickLaunch(false);
         actions.closeJumpPalette(false);
         actions.closeProxyPopover(false);

@@ -7641,6 +7641,14 @@
         if (!event.repeat) dispatchHostTerminalShortcut("focus_pane_dir", void 0, paneDir);
         return;
       }
+      if (getCurrentPage() === "terminal" && (isMacHost && event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey || !isMacHost && event.ctrlKey && event.altKey && !event.metaKey && !event.shiftKey) && (event.code === "KeyF" || event.key.toLowerCase() === "f")) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) {
+          setHostTerminalFpsHudEnabled(!getHostTerminalFpsHudEnabled(), { notifyGuest: true });
+        }
+        return;
+      }
       if (isMacHost && isHostNativeTerminalActive() && getCurrentPage() === "terminal" && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && (event.code === "KeyF" || event.key.toLowerCase() === "f")) {
         event.preventDefault();
         event.stopPropagation();
@@ -8462,8 +8470,10 @@
 
   // desktop/native-terminal.ts
   var NATIVE_RENDERER_STORAGE_KEY = "modelcat_terminal_renderer_v1";
+  var TERMINAL_FPS_HUD_STORAGE_KEY = "modelcat_terminal_fps_hud_v1";
   var nativeTerminalSupported = false;
   var hostRendererPref = "native";
+  var hostShowFpsHud = false;
   var lastGuestSync = null;
   var lastSentSyncKey = "";
   var hostOverlayObserver = null;
@@ -8491,8 +8501,31 @@
     } catch {
     }
   }
+  function readStoredFpsHudPref() {
+    try {
+      return localStorage.getItem(TERMINAL_FPS_HUD_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  }
+  function writeStoredFpsHudPref(enabled) {
+    try {
+      localStorage.setItem(TERMINAL_FPS_HUD_STORAGE_KEY, enabled ? "true" : "false");
+    } catch {
+    }
+  }
   function isHostNativeTerminalActive() {
     return nativeTerminalSupported && hostRendererPref === "native";
+  }
+  function getHostTerminalFpsHudEnabled() {
+    return hostShowFpsHud;
+  }
+  function syncHostTerminalFpsHudUi() {
+    const toggle2 = byId("terminal-fps-hud");
+    if (toggle2) {
+      toggle2.checked = hostShowFpsHud;
+      toggle2.disabled = false;
+    }
   }
   function syncHostTerminalRendererUi() {
     const row = byId("native-terminal-renderer-row");
@@ -8513,7 +8546,8 @@
     sendToGuest({
       type: "native-terminal-capability",
       supported: nativeTerminalSupported,
-      renderer: nativeTerminalSupported ? hostRendererPref : "web"
+      renderer: nativeTerminalSupported ? hostRendererPref : "web",
+      showFpsHud: hostShowFpsHud
     });
   }
   function computeHostOverlayBlocked(guestBlocked = false) {
@@ -8621,6 +8655,7 @@
       controlToken,
       theme: parsed.theme,
       fontSize: parsed.fontSize,
+      showFpsHud: hostShowFpsHud,
       slots: translateSlotsToDesktopViewport(parsed.slots),
       ...parsed.activeSessionIds !== void 0 ? { activeSessionIds: parsed.activeSessionIds } : {}
     };
@@ -8639,6 +8674,7 @@
         controlToken: controlToken2,
         theme: resolveAppearanceTheme(desktopState.savedAppearance),
         fontSize: shortcutsState.terminalFontSize,
+        showFpsHud: hostShowFpsHud,
         slots: []
       });
       return;
@@ -8651,6 +8687,7 @@
       controlToken,
       theme: lastGuestSync.theme,
       fontSize: lastGuestSync.fontSize,
+      showFpsHud: hostShowFpsHud,
       slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
       ...lastGuestSync.activeSessionIds !== void 0 ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}
     }, !overlayBlocked);
@@ -8690,6 +8727,21 @@
       });
     }
   }
+  function setHostTerminalFpsHudEnabled(rawEnabled, opts = {}) {
+    const next = Boolean(rawEnabled);
+    hostShowFpsHud = next;
+    writeStoredFpsHudPref(next);
+    syncHostTerminalFpsHudUi();
+    if (opts.notifyGuest !== false && desktopState.guestReady) {
+      sendToGuest({
+        type: "terminal-fps-hud",
+        enabled: next
+      });
+    }
+    if (nativeTerminalSupported && hostRendererPref === "native" && lastGuestSync) {
+      syncHostNativeTerminalOverlayState();
+    }
+  }
   function forwardNativeTerminalEventToGuest(payload) {
     if (!desktopState.guestReady || !payload || typeof payload !== "object") return;
     sendToGuest({
@@ -8716,7 +8768,9 @@
   }
   function initNativeTerminalHost() {
     hostRendererPref = readStoredRendererPref();
+    hostShowFpsHud = readStoredFpsHudPref();
     syncHostTerminalRendererUi();
+    syncHostTerminalFpsHudUi();
     const fieldset = byId("native-terminal-renderer");
     if (fieldset) {
       fieldset.addEventListener("change", (event) => {
@@ -8724,6 +8778,12 @@
         if (target instanceof HTMLInputElement && target.checked) {
           setHostTerminalRendererPref(target.value, { notifyGuest: true });
         }
+      });
+    }
+    const fpsToggle = byId("terminal-fps-hud");
+    if (fpsToggle) {
+      fpsToggle.addEventListener("change", () => {
+        setHostTerminalFpsHudEnabled(fpsToggle.checked, { notifyGuest: true });
       });
     }
     if (typeof MutationObserver === "function" && document.body && !hostOverlayObserver) {
@@ -9299,6 +9359,8 @@
         detachAllNativeTerminals();
       } else if (desktopState.guestReady && message?.type === "native-terminal-renderer-pref") {
         setHostTerminalRendererPref(message.renderer, { notifyGuest: false });
+      } else if (desktopState.guestReady && (message?.type === "terminal-fps-hud-toggle" || message?.type === "terminal-fps-hud-pref")) {
+        setHostTerminalFpsHudEnabled(Boolean(message.enabled), { notifyGuest: false });
       } else if (desktopState.guestReady && message?.type === "terminal-font-size") {
         shortcutsState.terminalFontSize = clampTerminalFontSize(message.fontSize);
         saveTerminalFontSize(shortcutsState.terminalFontSize);
