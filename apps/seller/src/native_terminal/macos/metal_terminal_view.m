@@ -99,6 +99,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
 - (instancetype)initWithFrame:(NSRect)frameRect
                    fontSizePt:(CGFloat)fontSizePt
+                 backingScale:(CGFloat)backingScale
                        isDark:(BOOL)isDark
                     callbacks:(const ModelCatTerminalCallbacks *)callbacks
                           ctx:(void *)ctx;
@@ -117,6 +118,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
 - (instancetype)initWithFrame:(NSRect)frameRect
                    fontSizePt:(CGFloat)fontSizePt
+                 backingScale:(CGFloat)backingScale
                        isDark:(BOOL)isDark
                     callbacks:(const ModelCatTerminalCallbacks *)callbacks
                           ctx:(void *)ctx {
@@ -138,7 +140,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
 
     CAMetalLayer *metalLayer = (CAMetalLayer *)self.layer;
-    CGFloat scale = NSScreen.mainScreen.backingScaleFactor ?: 2.0;
+    CGFloat scale = backingScale > 0.0 ? backingScale : (NSScreen.mainScreen.backingScaleFactor ?: 2.0);
     _renderer = [[MCMetalRenderer alloc] initWithLayer:metalLayer
                                             fontSizePt:fontSizePt
                                           backingScale:scale];
@@ -1449,9 +1451,13 @@ void *modelcat_metal_view_create(
             return NULL;
         }
         NSRect frame = NSMakeRect(x, y, fmax(0.0, w), fmax(0.0, h));
+        CGFloat scale = window.backingScaleFactor > 0.0
+            ? window.backingScaleFactor
+            : (NSScreen.mainScreen.backingScaleFactor ?: 2.0);
         ModelCatMetalTerminalView *view = [[ModelCatMetalTerminalView alloc]
             initWithFrame:frame
                fontSizePt:font_size > 0.0 ? font_size : 13.0
+             backingScale:scale
                    isDark:is_dark ? YES : NO
                 callbacks:callbacks
                       ctx:ctx];
@@ -1497,6 +1503,7 @@ void modelcat_metal_view_set_frame(
             }
             view.hidden = shouldHide;
             if (!shouldHide) {
+                [view recomputeGridAndNotify:YES];
                 [view renderCurrentFrame];
             }
         }

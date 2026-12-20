@@ -1052,6 +1052,77 @@ fn vt_screen_snapshot_eliminates_1mib_differential_ink_smear_and_roundtrips_sgr_
     let resized = session.summary();
     assert_eq!(resized.cols, 140);
     assert_eq!(resized.rows, 44);
+
+    // 5) Same-size redraw nudge performs a guarded 1-col bounce (120 -> 119 -> 120) and
+    //    suppresses spurious idle->working/unread churn for 900ms.
+    let mut agy_spec = base_spec(&dir, TerminalToolKind::Agy);
+    agy_spec.cols = 120;
+    agy_spec.rows = 36;
+    let agy_created = mgr
+        .create_session_with_command(
+            agy_spec,
+            ResolvedPtyCommand {
+                program: "/bin/cat".into(),
+                args: vec![],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            },
+        )
+        .unwrap();
+    let agy_session = mgr.get_session(&agy_created.id).unwrap();
+    // Before any output has arrived, redraw nudge is skipped (brand-new session).
+    assert!(
+        agy_session
+            .resize_with_redraw_nudge(120, 36, true)
+            .unwrap()
+            .is_none(),
+        "brand-new session with no output must skip redraw nudge"
+    );
+    let t0 = chrono::Utc::now();
+    agy_session.record_output_at(b"Ready\r\n> ".to_vec(), t0);
+    agy_session.acknowledge();
+
+    let plan = agy_session
+        .resize_with_redraw_nudge(120, 36, true)
+        .unwrap()
+        .expect("running AI TUI with output at same size must schedule 1-col bounce");
+    assert_eq!(plan.bounce_cols, 119);
+    assert_eq!(plan.target_cols, 120);
+    assert_eq!(plan.target_rows, 36);
+    // Cooldown prevents an immediate second bounce.
+    assert!(
+        agy_session
+            .resize_with_redraw_nudge(120, 36, true)
+            .unwrap()
+            .is_none(),
+        "redraw nudge cooldown must block immediate second bounce"
+    );
+    assert!(
+        agy_session.finish_redraw_nudge(plan).unwrap(),
+        "finish_redraw_nudge must restore target cols when resize_gen matches"
+    );
+    // Re-applying an already-finished (stale) plan must be a safe no-op.
+    assert!(
+        !agy_session.finish_redraw_nudge(plan).unwrap(),
+        "stale RedrawNudgePlan must be ignored"
+    );
+
+    let now = chrono::Utc::now();
+    agy_session.record_output_at(
+        b"\x1b[2J\x1b[HWelcome back to the idle workspace header.\r\n> ".to_vec(),
+        now + chrono::Duration::milliseconds(100),
+    );
+    let after_nudge = agy_session.summary_at(now + chrono::Duration::milliseconds(200));
+    assert_eq!(
+        after_nudge.agent_state, "idle",
+        "idle TUI redraw within 900ms of redraw nudge must not flip to working/done"
+    );
+    assert!(
+        after_nudge.unread_since.is_none(),
+        "idle TUI redraw within 900ms of redraw nudge must not mark unread"
+    );
+
     mgr.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
 }

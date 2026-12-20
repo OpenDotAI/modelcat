@@ -1276,4 +1276,153 @@ fn split_sync_2026_frames_kitty_query_reply_and_multiline_blocked_prompts_behave
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn agy_ellipsis_timer_fragments_truncated_footer_and_preview_chrome_edge_cases() {
+    // 1) Truncated narrow viewport footer (`1 subagent · /ag…`) & ellipsis midline timer fragments.
+    assert!(is_active_working_line("1 subagent · /ag…"));
+    assert!(is_active_working_line("2 subagents · /agent…"));
+    assert!(!is_active_working_line("0 subagents · /ag…"));
+    for frag in [
+        "... · 5m11",
+        "… · 5m11s",
+        "... · 1m04",
+        "... 5m11",
+        "… 5m11",
+        ".. · 5m11",
+        ". · 5m11",
+        "... · 1m 04s",
+        "... · 1h02m03s",
+        "...",
+        "…",
+    ] {
+        assert!(
+            is_midline_differential_timer_fragment(frag),
+            "expected ellipsis midline timer fragment match for {frag:?}"
+        );
+    }
+    for non_frag in ["... done", "... failed", "../foo", "..3", "100KB"] {
+        assert!(
+            !is_midline_differential_timer_fragment(non_frag),
+            "must NOT treat {non_frag:?} as midline timer fragment"
+        );
+    }
+
+    let dir = temp_dir("agy_f15d092_edges");
+    let mgr = EmbeddedTerminalManager::new();
+    let spawn_agy = || {
+        let mut spec = base_spec(&dir, TerminalToolKind::Agy);
+        spec.cols = 180;
+        spec.rows = 36;
+        let created = mgr
+            .create_session_with_command(
+                spec,
+                ResolvedPtyCommand {
+                    program: "/bin/cat".into(),
+                    args: vec![],
+                    cwd: dir.clone(),
+                    env_set: BTreeMap::new(),
+                    env_remove: vec![],
+                },
+            )
+            .unwrap();
+        mgr.get_session(&created.id).unwrap()
+    };
+
+    let t0 = Utc::now();
+
+    // 2) Stray `... · 5m11` after acknowledge() on an idle session must stay idle & keep last_line.
+    let s_idle = spawn_agy();
+    s_idle.record_output_at(
+        b"All 6 feature pages are implemented with theme-aware charts.\r\n> ".to_vec(),
+        t0,
+    );
+    s_idle.acknowledge();
+    let mut t_idle = t0 + chrono::Duration::seconds(5);
+    assert_eq!(s_idle.summary_at(t_idle).agent_state, "idle");
+    for i in 0..5 {
+        t_idle += chrono::Duration::seconds(1);
+        s_idle.record_output_at(
+            format!("\x1b[28;168H... · 5m{:02}\x1b[30;3H", 11 + i).into_bytes(),
+            t_idle,
+        );
+        let sum = s_idle.summary_at(t_idle + chrono::Duration::milliseconds(300));
+        assert_eq!(sum.agent_state, "idle", "stray ellipsis tick #{i} must stay idle");
+        assert_eq!(
+            sum.last_line.as_deref(),
+            Some("All 6 feature pages are implemented with theme-aware charts.")
+        );
+    }
+
+    // 3) Blocked prompt followed by TUI footer (single-chunk and split-chunk) or containing ` · `.
+    let s_blk_footer = spawn_agy();
+    s_blk_footer.record_output_at(
+        b"Allow running bash? [y/N]\r\n? for shortcuts   Gemini 4 Neon \xc2\xb7 high".to_vec(),
+        t0,
+    );
+    let bf_sum = s_blk_footer.summary_at(t0 + chrono::Duration::milliseconds(450));
+    assert_eq!(bf_sum.agent_state, "blocked");
+    assert_eq!(bf_sum.last_line.as_deref(), Some("Allow running bash? [y/N]"));
+
+    let s_blk_split = spawn_agy();
+    s_blk_split.record_output_at(b"Allow running bash? [y/N]".to_vec(), t0);
+    s_blk_split.record_output_at(
+        "\x1b[30;1H\x1b[2K? for shortcuts   Gemini 4 Neon · high"
+            .as_bytes()
+            .to_vec(),
+        t0 + chrono::Duration::milliseconds(100),
+    );
+    let bs_sum = s_blk_split.summary_at(t0 + chrono::Duration::milliseconds(600));
+    assert_eq!(bs_sum.agent_state, "blocked");
+    assert_eq!(bs_sum.last_line.as_deref(), Some("Allow running bash? [y/N]"));
+
+    let s_blk_dot = spawn_agy();
+    s_blk_dot.record_output_at(b"Enter to confirm \xc2\xb7 Esc to cancel".to_vec(), t0);
+    let bd_sum = s_blk_dot.summary_at(t0 + chrono::Duration::milliseconds(450));
+    assert_eq!(bd_sum.agent_state, "blocked");
+    assert_eq!(bd_sum.last_line.as_deref(), Some("Enter to confirm · Esc to cancel"));
+
+    // 4) Completed `● Agent(...) finished · 5m0s` must stop active-working scan (not skipped as chrome).
+    let s_agent_done = spawn_agy();
+    s_agent_done.record_output_at(
+        "Generating · 0m12s\r\n● Agent(self: Audit) finished · 5m0s\r\n"
+            .as_bytes()
+            .to_vec(),
+        t0,
+    );
+    assert_eq!(
+        s_agent_done
+            .summary_at(t0 + chrono::Duration::milliseconds(3700))
+            .agent_state,
+        "done",
+        "completed Agent row with middle dot must not be skipped as chrome"
+    );
+
+    // 5) Substantive shell paths, git diff --stat pipes, and prose mentioning `tokens`
+    //    must update last_line rather than being dropped as TUI chrome.
+    let s_sub = spawn_agy();
+    s_sub.record_output_at(b"Initial line\r\n".to_vec(), t0);
+    for (idx, expected) in [
+        "/Users/creek/proj",
+        "session.rs | 10 +-",
+        "- Updated OAuth refresh tokens",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ts = t0 + chrono::Duration::seconds((idx as i64) + 1);
+        s_sub.record_output_at(format!("\r\n{expected}\r\n> ").into_bytes(), ts);
+        assert_eq!(
+            s_sub
+                .summary_at(ts + chrono::Duration::milliseconds(400))
+                .last_line
+                .as_deref(),
+            Some(expected),
+            "substantive output must update last_line: {expected:?}"
+        );
+    }
+
+    mgr.shutdown_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

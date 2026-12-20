@@ -170,6 +170,23 @@ impl VtScreen {
                 .intersects(TermMode::KITTY_KEYBOARD_PROTOCOL)
     }
 
+    pub(crate) fn has_received_output(&self) -> bool {
+        self.has_received_output
+    }
+
+    pub(crate) fn has_tui_modes(&self) -> bool {
+        let m = *self.term.mode();
+        self.modes.has_tui_modes()
+            || m.intersects(
+                TermMode::ALT_SCREEN
+                    | TermMode::APP_CURSOR
+                    | TermMode::MOUSE_MODE
+                    | TermMode::FOCUS_IN_OUT
+                    | TermMode::SGR_MOUSE
+                    | TermMode::KITTY_KEYBOARD_PROTOCOL,
+            )
+    }
+
     pub(crate) fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.max(2);
         let rows = rows.max(1);

@@ -89,6 +89,8 @@ pub struct NativeTerminalActionPayload {
 
 struct SlotInner {
     grid: TerminalGrid,
+    viewport_cols: usize,
+    viewport_rows: usize,
     visible: bool,
     focused: bool,
     replaying: bool,
@@ -99,6 +101,128 @@ struct SlotInner {
     view_ptr: usize,
     #[cfg(target_os = "macos")]
     ctx_ptr: usize,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct SlotInboundEffects {
+    pty_writes: Vec<Vec<u8>>,
+    clipboard_write: Option<String>,
+    resize_to_send: Option<(u16, u16, bool)>,
+    schedule_render: bool,
+    emit_activity_throttled: bool,
+    emit_activity_immediate: bool,
+}
+
+impl SlotInner {
+    fn apply_viewport_resize(&mut self, cols: usize, rows: usize) -> bool {
+        let c = cols.clamp(2, 500);
+        let r = rows.clamp(1, 200);
+        self.viewport_cols = c;
+        self.viewport_rows = r;
+        if self.replaying {
+            // ReplayDone will resize the grid to `(viewport_cols, viewport_rows)` and send resize.
+            false
+        } else {
+            self.grid.resize(c, r)
+        }
+    }
+
+    fn apply_ws_inbound(&mut self, msg: WsInbound) -> SlotInboundEffects {
+        let mut fx = SlotInboundEffects::default();
+        match msg {
+            WsInbound::Output(bytes) => {
+                let events = self.grid.feed(&bytes);
+                let is_replaying = self.replaying;
+                let allow_osc52 = !is_replaying && self.focused && self.visible;
+                // Backward compatibility with older remote SSH servers that do not send
+                // `replay_bytes` / `replay_done`: clear `replaying` after the first binary
+                // scrollback chunk and restore viewport dimensions so live PTY replies & OSC 52 work.
+                if is_replaying && !self.expects_replay_done {
+                    self.replaying = false;
+                    self.grid.resize(self.viewport_cols, self.viewport_rows);
+                }
+                if !is_replaying {
+                    fx.pty_writes = events
+                        .pty_writes
+                        .into_iter()
+                        .map(String::into_bytes)
+                        .collect();
+                }
+                if allow_osc52 && !events.clipboard_writes.is_empty() {
+                    fx.clipboard_write = events.clipboard_writes.into_iter().last();
+                }
+                if events.had_output {
+                    fx.emit_activity_throttled = true;
+                    fx.schedule_render = true;
+                }
+            }
+            WsInbound::Reset {
+                cols,
+                rows,
+                expects_replay_done,
+            } => {
+                self.replaying = true;
+                self.expects_replay_done = expects_replay_done;
+                self.exit_notice_shown = false;
+                self.grid.reset();
+                if let (Some(sc), Some(sr)) = (cols, rows) {
+                    self.grid
+                        .resize((sc as usize).clamp(2, 500), (sr as usize).clamp(1, 200));
+                }
+                fx.schedule_render = true;
+            }
+            WsInbound::Connected => {
+                self.replaying = true;
+                self.expects_replay_done = false;
+                fx.schedule_render = true;
+            }
+            WsInbound::Ready {
+                cols,
+                rows,
+                expects_replay_done,
+            } => {
+                self.replaying = true;
+                self.expects_replay_done = expects_replay_done;
+                if let (Some(sc), Some(sr)) = (cols, rows) {
+                    // Temporarily align grid to server PTY dimensions so the incoming VtScreen
+                    // binary snapshot replays at its exact native width with zero line-wrap smear.
+                    self.grid
+                        .resize((sc as usize).clamp(2, 500), (sr as usize).clamp(1, 200));
+                }
+                if !expects_replay_done {
+                    // Legacy server without `replay_done`: immediately sync viewport dimensions
+                    // so silent newly-spawned sessions still receive their initial PTY resize.
+                    fx.resize_to_send =
+                        Some((self.viewport_cols as u16, self.viewport_rows as u16, true));
+                }
+                fx.schedule_render = true;
+            }
+            WsInbound::ReplayDone => {
+                self.replaying = false;
+                self.grid.resize(self.viewport_cols, self.viewport_rows);
+                fx.resize_to_send =
+                    Some((self.viewport_cols as u16, self.viewport_rows as u16, true));
+                fx.schedule_render = true;
+            }
+            WsInbound::Exit(code) => {
+                self.replaying = false;
+                self.grid.resize(self.viewport_cols, self.viewport_rows);
+                if !self.exit_notice_shown {
+                    self.exit_notice_shown = true;
+                    let code_label = code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "未知".to_string());
+                    let notice =
+                        format!("\r\n\x1b[90m[进程已退出 退出码 {code_label}]\x1b[0m\r\n");
+                    let _ = self.grid.feed(notice.as_bytes());
+                    fx.schedule_render = true;
+                }
+                fx.emit_activity_immediate = true;
+            }
+            WsInbound::Disconnected | WsInbound::Error(_) => {}
+        }
+        fx
+    }
 }
 
 struct NativeSlot {
@@ -206,94 +330,29 @@ impl NativeSlot {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
-        match msg {
-            WsInbound::Output(bytes) => {
-                let (events, allow_osc52, is_replaying) = {
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    let events = guard.grid.feed(&bytes);
-                    let is_replaying = guard.replaying;
-                    let allow_osc52 = !is_replaying && guard.focused && guard.visible;
-                    // Backward compatibility with older remote SSH servers that do not send
-                    // `replay_bytes` / `replay_done`: clear `replaying` after the first binary
-                    // scrollback chunk so live PTY protocol replies & OSC 52 work normally.
-                    if is_replaying && !guard.expects_replay_done {
-                        guard.replaying = false;
-                    }
-                    (events, allow_osc52, is_replaying)
-                };
-                if !is_replaying {
-                    for reply in events.pty_writes {
-                        self.send_input(reply.into_bytes());
-                    }
-                }
-                if allow_osc52 && !events.clipboard_writes.is_empty() {
-                    if let Some(last_clip) = events.clipboard_writes.into_iter().last() {
-                        self.write_clipboard_on_main_thread(last_clip);
-                    }
-                }
-                if events.had_output {
-                    self.emit_activity_throttled();
-                    self.schedule_render();
-                }
-            }
-            WsInbound::Reset { expects_replay_done } => {
-                {
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.replaying = true;
-                    guard.expects_replay_done = expects_replay_done;
-                    guard.exit_notice_shown = false;
-                    guard.grid.reset();
-                }
-                self.schedule_render();
-            }
-            WsInbound::Connected => {
-                {
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.replaying = true;
-                    guard.expects_replay_done = false;
-                }
-                self.schedule_render();
-            }
-            WsInbound::Ready { expects_replay_done } => {
-                {
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.replaying = true;
-                    guard.expects_replay_done = expects_replay_done;
-                }
-                self.schedule_render();
-            }
-            WsInbound::ReplayDone => {
-                {
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.replaying = false;
-                }
-                self.schedule_render();
-            }
-            WsInbound::Exit(code) => {
-                let wrote_notice = {
-                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.replaying = false;
-                    if !guard.exit_notice_shown {
-                        guard.exit_notice_shown = true;
-                        let code_label = code
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "未知".to_string());
-                        let notice = format!("\r\n\x1b[90m[进程已退出 退出码 {code_label}]\x1b[0m\r\n");
-                        let _ = guard.grid.feed(notice.as_bytes());
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if wrote_notice {
-                    self.schedule_render();
-                }
-                self.emit_event(json!({
-                    "kind": "session_activity",
-                    "sessionId": self.session_id,
-                }));
-            }
-            WsInbound::Disconnected | WsInbound::Error(_) => {}
+        let fx = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.apply_ws_inbound(msg)
+        };
+        for reply in fx.pty_writes {
+            self.send_input(reply);
+        }
+        if let Some(clip) = fx.clipboard_write {
+            self.write_clipboard_on_main_thread(clip);
+        }
+        if let Some((cols, rows, redraw)) = fx.resize_to_send {
+            self.send_resize(cols, rows, redraw);
+        }
+        if fx.emit_activity_immediate {
+            self.emit_event(json!({
+                "kind": "session_activity",
+                "sessionId": self.session_id,
+            }));
+        } else if fx.emit_activity_throttled {
+            self.emit_activity_throttled();
+        }
+        if fx.schedule_render {
+            self.schedule_render();
         }
     }
 
@@ -612,7 +671,7 @@ mod macos_callbacks {
         let r = (rows as usize).clamp(1, 200);
         let changed = {
             let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.grid.resize(c, r)
+            guard.apply_viewport_resize(c, r)
         };
         if changed {
             slot.send_resize(c as u16, r as u16, true);
@@ -931,6 +990,8 @@ async fn create_slot_on_macos(
         app: app.clone(),
         inner: Mutex::new(SlotInner {
             grid,
+            viewport_cols: 80,
+            viewport_rows: 24,
             visible: effective_visible,
             focused: rect.focused && effective_visible,
             replaying: true,
@@ -1011,7 +1072,11 @@ async fn create_slot_on_macos(
             let mut guard = slot_for_main.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.view_ptr = view_ptr as usize;
             guard.ctx_ptr = raw_ctx as usize;
-            guard.grid.resize(cols.max(2) as usize, rows.max(1) as usize);
+            let c = cols.max(2) as usize;
+            let r = rows.max(1) as usize;
+            guard.viewport_cols = c;
+            guard.viewport_rows = r;
+            guard.grid.resize(c, r);
         }
 
         if want_focus {
@@ -1417,4 +1482,119 @@ pub(super) async fn host_native_terminal_detach_all(
     let _sync_guard = manager.sync_lock.lock().await;
     manager.detach_all();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_slot_inner(viewport_cols: usize, viewport_rows: usize) -> SlotInner {
+        SlotInner {
+            grid: TerminalGrid::new(viewport_cols, viewport_rows, ThemeKind::Dark),
+            viewport_cols,
+            viewport_rows,
+            visible: true,
+            focused: true,
+            replaying: true,
+            expects_replay_done: false,
+            exit_notice_shown: false,
+            font_size: 13.0,
+            #[cfg(target_os = "macos")]
+            view_ptr: 0,
+            #[cfg(target_os = "macos")]
+            ctx_ptr: 0,
+        }
+    }
+
+    fn grid_visible_row_text(grid: &TerminalGrid, row_idx: usize) -> String {
+        let frame = grid.build_render_frame();
+        let cols = frame.cols as usize;
+        let start = row_idx * cols;
+        let end = (start + cols).min(frame.cells.len());
+        let mut out = String::new();
+        for cell in &frame.cells[start..end] {
+            if let Some(ch) = char::from_u32(cell.codepoint) {
+                if ch != '\0' {
+                    out.push(ch);
+                }
+            }
+        }
+        out.trim_end().to_string()
+    }
+
+    #[test]
+    fn replay_aligns_grid_to_server_dims_and_resizes_to_small_viewport_on_replay_done() {
+        // User opens an existing 108-col session inside a narrow 90x28 window!
+        let mut inner = make_slot_inner(90, 28);
+
+        // 1) Ready arrives with server PTY dims (108x30) and replay_bytes barrier.
+        let fx_ready = inner.apply_ws_inbound(WsInbound::Ready {
+            cols: Some(108),
+            rows: Some(30),
+            expects_replay_done: true,
+        });
+        assert_eq!(inner.grid.cols(), 108, "grid must align to server cols during replay");
+        assert_eq!(inner.grid.rows(), 30, "grid must align to server rows during replay");
+        assert!(inner.replaying);
+        assert_eq!(
+            fx_ready.resize_to_send, None,
+            "must NOT send premature resize before ReplayDone"
+        );
+
+        // 2) Server streams a 108-col VtScreen snapshot (108-char separator + footer line).
+        let sep_108: String = "─".repeat(108);
+        let footer_108 = format!(
+            "? for shortcuts{:>89}Gemi",
+            "Gemini 4 Neon · high · "
+        );
+        assert_eq!(footer_108.chars().count(), 108);
+        let snapshot = format!("\x1b[2J\x1b[1;1H{sep_108}\x1b[2;1H{footer_108}");
+        let fx_snap = inner.apply_ws_inbound(WsInbound::Output(snapshot.into_bytes()));
+        assert!(fx_snap.pty_writes.is_empty());
+        assert!(inner.replaying);
+        // While replaying at 108 cols, row 0 has the full 108-char separator with ZERO wrap onto row 1!
+        assert_eq!(grid_visible_row_text(&inner.grid, 0).chars().count(), 108);
+        assert!(
+            grid_visible_row_text(&inner.grid, 1).starts_with("? for shortcuts"),
+            "108-col separator must NOT wrap onto row 1 during replay"
+        );
+
+        // If user resizes the small window to 86x26 mid-replay, viewport dims update without
+        // disturbing the in-flight 108-col replay or sending a premature resize.
+        assert!(!inner.apply_viewport_resize(86, 26));
+        assert_eq!(inner.grid.cols(), 108);
+        assert_eq!(inner.viewport_cols, 86);
+        assert_eq!(inner.viewport_rows, 26);
+
+        // 3) ReplayDone arrives: grid resizes to (86, 26) and immediately sends Resize(86, 26, redraw=true)!
+        let fx_done = inner.apply_ws_inbound(WsInbound::ReplayDone);
+        assert!(!inner.replaying);
+        assert_eq!(inner.grid.cols(), 86);
+        assert_eq!(inner.grid.rows(), 26);
+        assert_eq!(
+            fx_done.resize_to_send,
+            Some((86, 26, true)),
+            "ReplayDone must send viewport resize with redraw=true"
+        );
+
+        // 4) Subsequent live window resize applies immediately.
+        assert!(inner.apply_viewport_resize(112, 34));
+        assert_eq!(inner.grid.cols(), 112);
+        assert_eq!(inner.grid.rows(), 34);
+    }
+
+    #[test]
+    fn legacy_ready_without_replay_done_sends_viewport_resize_immediately() {
+        let mut inner = make_slot_inner(90, 28);
+        let fx = inner.apply_ws_inbound(WsInbound::Ready {
+            cols: None,
+            rows: None,
+            expects_replay_done: false,
+        });
+        assert_eq!(fx.resize_to_send, Some((90, 28, true)));
+        let _ = inner.apply_ws_inbound(WsInbound::Output(b"hello\r\n".to_vec()));
+        assert!(!inner.replaying);
+        assert_eq!(inner.grid.cols(), 90);
+        assert_eq!(inner.grid.rows(), 28);
+    }
 }

@@ -312,6 +312,9 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         }
 
         nativeActive = nextActive;
+        for (const tab of state.tabs.values()) {
+            actions.syncScrollToBottomButton?.(tab, nextActive ? { clearNewOutput: true } : undefined);
+        }
         if (nextActive) {
             window.clearTimeout(state.resizeDebounceTimer);
             state.resizeDebounceTimer = 0;

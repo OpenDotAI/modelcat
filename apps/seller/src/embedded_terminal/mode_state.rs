@@ -300,6 +300,15 @@ impl TerminalModeState {
             || self.kitty_query_seen
     }
 
+    pub(crate) fn has_tui_modes(&self) -> bool {
+        self.alt_screen
+            || self.app_cursor
+            || self.mouse_mode.is_some()
+            || self.focus_events
+            || self.sgr_mouse
+            || self.kitty_keyboard_active()
+    }
+
     /// Emit compact ANSI enable sequences for all currently active modes in safe order.
     pub(crate) fn mode_preamble(&self) -> Vec<u8> {
         let mut out = Vec::new();

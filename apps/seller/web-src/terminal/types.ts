@@ -128,11 +128,16 @@ export interface TerminalWsOutgoingMessage {
     data?: string;
     cols?: number;
     rows?: number;
+    redraw?: boolean;
 }
 
 export interface TerminalWsIncomingMessage {
     type?: string;
     session?: Partial<TerminalSession>;
+    cols?: number;
+    rows?: number;
+    replay_bytes?: number;
+    truncated?: boolean;
     code?: number | null;
     message?: string;
 }
@@ -166,6 +171,11 @@ export interface TabEntry {
     session: TerminalSession;
     paneEl: HTMLDivElement;
     paneInnerEl: HTMLDivElement;
+    scrollToBottomBtn: HTMLButtonElement;
+    scrollToBottomLabelEl: HTMLSpanElement;
+    scrollToBottomVisible: boolean;
+    scrollToBottomHasNewOutput: boolean;
+    scrollToBottomRenderedNewOutput: boolean;
     term: XtermTerminal | null;
     fitAddon: XtermFitAddon | null;
     ws: WebSocket | null;
@@ -187,6 +197,11 @@ export interface TabEntry {
     lastInnerWidth: number;
     lastInnerHeight: number;
     lastFontSize: number;
+    awaitingReplay: boolean;
+    replayHadBytes: boolean;
+    pendingRedrawOnFit: boolean;
+    replayFallbackTimer: number;
+    replaySeq: number;
     kittyKeyboardActive: boolean;
     pinBottomUntil: number;
     wasAtBottomBeforeGeometry: boolean;
@@ -535,8 +550,17 @@ export interface TerminalActions {
     isGeometrySuspended: () => boolean;
     captureDisplayedBottomState: (forceFocusedBottom?: boolean) => void;
     pinTabToBottom: (tab: TabEntry | null | undefined) => void;
+    syncScrollToBottomButton: (
+        tab: TabEntry | null | undefined,
+        opts?: { clearNewOutput?: boolean }
+    ) => void;
     applyPostGeometryPinAndFit: (forceResize: boolean, forceFocusedBottom?: boolean) => void;
-    fitTab: (tab: TabEntry | null | undefined, sendResize?: boolean, forceResize?: boolean) => void;
+    fitTab: (
+        tab: TabEntry | null | undefined,
+        sendResize?: boolean,
+        forceResize?: boolean,
+        opts?: { redraw?: boolean }
+    ) => void;
     fitVisibleTabs: (forceResize?: boolean, sendResize?: boolean) => void;
     scheduleFitVisible: () => void;
     getFocusedSessionIdForPreview: () => string | null;
@@ -547,7 +571,7 @@ export interface TerminalActions {
     flushPendingInput: (tab: TabEntry | null | undefined) => boolean;
     sendWsJson: (tab: TabEntry | null | undefined, payload: TerminalWsOutgoingMessage) => boolean;
     sendTerminalInputChunk: (entry: TabEntry, chunk: string) => void;
-    ensureTab: (session: TerminalSession) => TabEntry;
+    ensureTab: (session: TerminalSession, opts?: { deferConnect?: boolean }) => TabEntry;
     showReconnectBanner: (tab: TabEntry) => void;
     suspendTabWs: (tab: TabEntry) => void;
     syncTabStreams: () => void;

@@ -10,10 +10,11 @@ use tokio::sync::broadcast;
 use super::manager::{clamp_cols, clamp_rows};
 use super::state_detect::{
     classify_screen_diff, diff_changed_screen_lines, extract_meaningful_preview_line,
-    is_blocked_prompt, is_terminal_protocol_report, sanitize_preview_line,
-    tail_has_active_working_indicator, ScreenDiffKind, ACTIVE_WORKING_STALL_TIMEOUT_MS,
-    AI_OUTPUT_BURST_VISIBLE_BYTES, BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS,
-    RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS, WORKING_SPLIT_FRAME_COALESCE_MS,
+    is_active_working_line, is_blocked_prompt, is_terminal_protocol_report,
+    is_tui_footer_or_chrome_line, sanitize_preview_line, tail_has_active_working_indicator,
+    ScreenDiffKind, ACTIVE_WORKING_STALL_TIMEOUT_MS, AI_OUTPUT_BURST_VISIBLE_BYTES,
+    BLOCKED_SETTLE_MS, POST_INPUT_ECHO_GUARD_MS, RECENT_TAIL_LINE_LIMIT, WORKING_SETTLE_MS,
+    WORKING_SPLIT_FRAME_COALESCE_MS,
 };
 use super::types::{
     TerminalError, TerminalEvent, TerminalSessionSummary, TerminalStatus, TerminalToolKind,
@@ -23,7 +24,20 @@ use super::types::{
 use super::types::{kill, SIGKILL, SIGTERM};
 use super::vt_screen::VtScreen;
 
+pub const REDRAW_NUDGE_DELAY: Duration = Duration::from_millis(60);
 const REDRAW_NUDGE_COOLDOWN: Duration = Duration::from_secs(2);
+const REDRAW_NUDGE_STATE_SUPPRESS_MS: i64 = 900;
+
+/// Pending 1-column PTY resize bounce scheduled when reattaching to a running TUI at unchanged
+/// dimensions so macOS `TIOCSWINSZ` actually delivers a real column-change `SIGWINCH` /
+/// Node.js `process.stdout` `'resize'` event (plain `kill(-pid, SIGWINCH)` is ignored by Ink).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RedrawNudgePlan {
+    pub bounce_cols: u16,
+    pub target_cols: u16,
+    pub target_rows: u16,
+    pub resize_gen: u64,
+}
 
 pub(super) struct SessionMeta {
     pub(super) status: TerminalStatus,
@@ -43,7 +57,9 @@ pub(super) struct SessionMeta {
     pub(super) pending_sync_had_erase: bool,
     pub(super) pending_sync_timer_tick: bool,
     pub(super) pending_sync_chunk_lines: Vec<String>,
+    pub(super) resize_gen: u64,
     pub(super) last_redraw_nudge_at: Option<Instant>,
+    pub(super) redraw_nudge_suppress_until: Option<DateTime<Utc>>,
     pub(super) unread_since: Option<DateTime<Utc>>,
     pub(super) active_subscribers: usize,
 }
@@ -75,11 +91,12 @@ fn find_active_blocked_line(lines: &[String]) -> Option<String> {
     let tail = &lines[tail_start..];
     let pos = tail.iter().rposition(|l| is_blocked_prompt(l))?;
     // Only treat as an active blocked prompt if any trailing lines below it are
-    // approval menu options/hints (e.g. `❯ 1. Yes`, `2. No`), NOT new work output!
-    if tail[pos + 1..]
-        .iter()
-        .all(|l| is_approval_option_or_hint_line(l))
-    {
+    // approval menu options/hints (e.g. `❯ 1. Yes`, `2. No`) or idle TUI footer chrome
+    // (e.g. `? for shortcuts   Gemini 4 Neon · high`), NOT new work output or active spinners!
+    if tail[pos + 1..].iter().all(|l| {
+        is_approval_option_or_hint_line(l)
+            || (!is_active_working_line(l) && is_tui_footer_or_chrome_line(l))
+    }) {
         sanitize_preview_line(&tail[pos])
     } else {
         None
@@ -366,23 +383,29 @@ impl TerminalSession {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), TerminalError> {
-        self.resize_with_redraw(cols, rows, false)
+        let _ = self.resize_with_redraw_nudge(cols, rows, false)?;
+        Ok(())
     }
 
-    pub fn resize_with_redraw(
+    /// Resize the PTY (and server-side `VtScreen`), or — when `redraw == true` and dimensions
+    /// are unchanged on an eligible running TUI session — perform step 1 of a guarded 1-column
+    /// PTY bounce (`cols -> cols - 1`, restored to `cols` after [`REDRAW_NUDGE_DELAY`] via
+    /// [`Self::finish_redraw_nudge`]) so Node.js / Ink / ratatui / vim receive a real column
+    /// change event and repaint cleanly.
+    pub fn resize_with_redraw_nudge(
         &self,
         cols: u16,
         rows: u16,
         redraw: bool,
-    ) -> Result<(), TerminalError> {
+    ) -> Result<Option<RedrawNudgePlan>, TerminalError> {
         let clamped_cols = clamp_cols(cols);
         let clamped_rows = clamp_rows(rows);
-        let prev_cols = self.cols.load(Ordering::Acquire);
-        let prev_rows = self.rows.load(Ordering::Acquire);
-        let size_changed = clamped_cols != prev_cols || clamped_rows != prev_rows;
 
-        if size_changed || !redraw {
+        if !redraw {
             let master = self.pty_master.lock().unwrap_or_else(|e| e.into_inner());
+            if self.exited.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             master
                 .resize(PtySize {
                     rows: clamped_rows,
@@ -391,47 +414,119 @@ impl TerminalSession {
                     pixel_height: 0,
                 })
                 .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))?;
-        }
-
-        if size_changed {
+            {
+                let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+                meta.resize_gen = meta.resize_gen.wrapping_add(1);
+            }
+            drop(master);
             self.cols.store(clamped_cols, Ordering::Release);
             self.rows.store(clamped_rows, Ordering::Release);
             self.vt_screen
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .resize(clamped_cols, clamped_rows);
-        } else if redraw && !self.exited.load(Ordering::Acquire) {
-            // Safe cooldown-guarded SIGWINCH redraw nudge on same-size reattach (avoids
-            // column-bounce reflow jitter while still nudging TUIs that want a repaint).
-            let allow_nudge = {
-                let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                if meta
-                    .last_redraw_nudge_at
-                    .is_none_or(|prev| now.duration_since(prev) >= REDRAW_NUDGE_COOLDOWN)
-                {
-                    meta.last_redraw_nudge_at = Some(now);
-                    true
-                } else {
-                    false
-                }
-            };
-            #[cfg(unix)]
-            if allow_nudge {
-                if let Some(pid) = self.child_pid.and_then(|p| std::ffi::c_int::try_from(p).ok()) {
-                    if pid > 0 {
-                        unsafe {
-                            let _ = kill(-pid, libc::SIGWINCH);
-                            let _ = kill(pid, libc::SIGWINCH);
-                        }
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = allow_nudge;
+            return Ok(None);
         }
 
-        Ok(())
+        // Read VT eligibility before acquiring `pty_master` -> `meta` to keep lock ordering acyclic.
+        let (has_output, has_tui_modes) = {
+            let vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
+            (vt.has_received_output(), vt.has_tui_modes())
+        };
+        let tui_eligible =
+            has_output && (self.tool_kind != TerminalToolKind::Shell || has_tui_modes);
+
+        let master = self.pty_master.lock().unwrap_or_else(|e| e.into_inner());
+        if self.exited.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let prev_cols = self.cols.load(Ordering::Acquire);
+        let prev_rows = self.rows.load(Ordering::Acquire);
+        let same_size = prev_cols == clamped_cols && prev_rows == clamped_rows;
+
+        if !same_size {
+            master
+                .resize(PtySize {
+                    rows: clamped_rows,
+                    cols: clamped_cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))?;
+            {
+                let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+                meta.resize_gen = meta.resize_gen.wrapping_add(1);
+            }
+            drop(master);
+            self.cols.store(clamped_cols, Ordering::Release);
+            self.rows.store(clamped_rows, Ordering::Release);
+            self.vt_screen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resize(clamped_cols, clamped_rows);
+            return Ok(None);
+        }
+
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let cooled_down = meta
+            .last_redraw_nudge_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= REDRAW_NUDGE_COOLDOWN);
+        if !tui_eligible || !cooled_down {
+            return Ok(None);
+        }
+
+        // Prefer shrinking by 1 column so any intermediate frame emitted during the 60ms bounce
+        // is strictly narrower than `clamped_cols` and never wraps on the server VT or client.
+        let bounce_cols = if clamped_cols > 20 {
+            clamped_cols - 1
+        } else {
+            clamped_cols + 1
+        };
+        master
+            .resize(PtySize {
+                rows: clamped_rows,
+                cols: bounce_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))?;
+        meta.resize_gen = meta.resize_gen.wrapping_add(1);
+        meta.last_redraw_nudge_at = Some(now);
+        meta.redraw_nudge_suppress_until =
+            Some(Utc::now() + chrono::Duration::milliseconds(REDRAW_NUDGE_STATE_SUPPRESS_MS));
+        let plan = RedrawNudgePlan {
+            bounce_cols,
+            target_cols: clamped_cols,
+            target_rows: clamped_rows,
+            resize_gen: meta.resize_gen,
+        };
+        Ok(Some(plan))
+    }
+
+    /// Complete a redraw nudge started by [`Self::resize_with_redraw_nudge`], restoring the PTY
+    /// to `plan.target_cols × plan.target_rows` ONLY if no newer resize superseded `plan.resize_gen`.
+    pub fn finish_redraw_nudge(&self, plan: RedrawNudgePlan) -> Result<bool, TerminalError> {
+        let master = self.pty_master.lock().unwrap_or_else(|e| e.into_inner());
+        if self.exited.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        if meta.resize_gen != plan.resize_gen {
+            return Ok(false);
+        }
+        master
+            .resize(PtySize {
+                rows: plan.target_rows,
+                cols: plan.target_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))?;
+        meta.resize_gen = meta.resize_gen.wrapping_add(1);
+        meta.redraw_nudge_suppress_until =
+            Some(Utc::now() + chrono::Duration::milliseconds(REDRAW_NUDGE_STATE_SUPPRESS_MS));
+        Ok(true)
     }
 
     /// Terminate the child process group without waiting on `pty_writer` (preventing
@@ -559,6 +654,7 @@ impl TerminalSession {
 
         let chunk_is_non_substantive = chunk_is_timer_only || chunk_is_control_only;
 
+        let had_input_before_chunk = meta.input_after_last_output;
         if !chunk_is_non_substantive || (chunk_is_timer_only && meta.active_working_indicator) {
             meta.last_output_at = now;
             meta.input_after_last_output = false;
@@ -569,7 +665,8 @@ impl TerminalSession {
         } else if !chunk_is_non_substantive && !changed_lines.is_empty() {
             let next_last_line = extract_meaningful_preview_line(&changed_lines).or_else(|| {
                 if meta.last_line.is_none()
-                    || meta.last_line.as_deref().is_some_and(is_blocked_prompt)
+                    || (had_input_before_chunk
+                        && meta.last_line.as_deref().is_some_and(is_blocked_prompt))
                 {
                     changed_lines
                         .last()
@@ -628,8 +725,17 @@ impl TerminalSession {
             meta.has_worked_since_ack = true;
             meta.acknowledged = false;
         }
-        let ignore_timer_burst =
-            (chunk_is_timer_only && !meta.active_working_indicator) || chunk_is_control_only;
+        let suppress_redraw_state = meta
+            .redraw_nudge_suppress_until
+            .is_some_and(|until| now <= until)
+            && !meta.command_armed
+            && !changed_has_working
+            && !screen_tail_has_working
+            && !screen_has_blocked
+            && !scan.attention_bell;
+        let ignore_timer_burst = (chunk_is_timer_only && !meta.active_working_indicator)
+            || chunk_is_control_only
+            || suppress_redraw_state;
         if effective_visible_bytes > 0 && !ignore_timer_burst {
             meta.visible_bytes_since_input = meta
                 .visible_bytes_since_input

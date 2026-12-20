@@ -92,7 +92,7 @@ async fn handle_terminal_ws(
     mut socket: WebSocket,
     session: Arc<crate::embedded_terminal::TerminalSession>,
 ) {
-    use crate::embedded_terminal::{TerminalEvent, TerminalStatus};
+    use crate::embedded_terminal::{TerminalEvent, TerminalStatus, REDRAW_NUDGE_DELAY};
 
     let s_sub = Arc::clone(&session);
     let Ok(mut sub) = tokio::task::spawn_blocking(move || s_sub.subscribe()).await else {
@@ -236,10 +236,20 @@ async fn handle_terminal_ws(
                             }
                             Ok(ClientTerminalMsg::Resize { cols, rows, redraw }) => {
                                 let s = Arc::clone(&session);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    s.resize_with_redraw(cols, rows, redraw)
+                                if let Ok(Ok(Some(plan))) = tokio::task::spawn_blocking(move || {
+                                    s.resize_with_redraw_nudge(cols, rows, redraw)
                                 })
-                                .await;
+                                .await
+                                {
+                                    let s_finish = Arc::clone(&session);
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(REDRAW_NUDGE_DELAY).await;
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            s_finish.finish_redraw_nudge(plan)
+                                        })
+                                        .await;
+                                    });
+                                }
                             }
                             Ok(ClientTerminalMsg::Ping) => {
                                 let _ = socket

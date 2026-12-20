@@ -153,7 +153,7 @@ export function registerSessions(ctx: TerminalContext): void {
                 seen.add(s.id);
                 nextOrder.push(s.id);
                 const prevState = state.prevAgentStates.get(s.id);
-                actions.ensureTab(s);
+                actions.ensureTab(s, { deferConnect: true });
                 const nextState = effectiveAgentState(s);
                 state.prevAgentStates.set(s.id, nextState);
 
@@ -394,7 +394,7 @@ export function registerSessions(ctx: TerminalContext): void {
         if (!state.sessionsOrder.includes(termSession.id)) {
             state.sessionsOrder.push(termSession.id);
         }
-        const tab = actions.ensureTab(termSession);
+        const tab = actions.ensureTab(termSession, { deferConnect: true });
         state.prevAgentStates.set(termSession.id, effectiveAgentState(termSession));
         tab.unread = false;
         tab.disconnected = false;
@@ -448,10 +448,13 @@ export function registerSessions(ctx: TerminalContext): void {
             return;
         }
 
-        // If the session already belongs to an existing workspace tab, focus it there.
+        // If the session already belongs to an existing workspace tab, focus it there and
+        // ensure its pane is mounted & streaming (e.g. if hydrated from persisted layout or reconnecting).
         const existingOwner = actions.findWorkspaceBySessionId(termSession.id);
         if (existingOwner) {
             actions.selectSession(termSession.id, true);
+            actions.reconcileStageLayout();
+            actions.syncTabStreams();
             return;
         }
 
@@ -949,7 +952,7 @@ export function registerSessions(ctx: TerminalContext): void {
                 state.sessionsOrder.push(created.id);
             }
 
-            const nextTab = actions.ensureTab(created);
+            const nextTab = actions.ensureTab(created, { deferConnect: true });
             nextTab.unread = false;
             nextTab.disconnected = false;
             nextTab.reconnectAttempts = 0;
@@ -973,6 +976,7 @@ export function registerSessions(ctx: TerminalContext): void {
                 actions.persistLayout();
                 actions.renderTabBar();
                 actions.emitBadgeUpdate();
+                actions.syncTabStreams();
             } else {
                 actions.attachSession(created);
             }

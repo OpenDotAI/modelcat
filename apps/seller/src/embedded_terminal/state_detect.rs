@@ -367,10 +367,58 @@ pub fn is_differential_timer_tick_line(line: &str) -> bool {
     false
 }
 
+fn strip_midline_leading_decor(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start_matches(|c: char| {
+            c.is_whitespace()
+                || is_standalone_spinner_glyph(c)
+                || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',' | '/')
+        });
+        if let Some(rest) = s.strip_prefix('…') {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("...") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("..") {
+            // Avoid stripping parent-dir prefix `../` or malformed decimals like `..3`.
+            if rest.is_empty()
+                || rest.starts_with(|c: char| {
+                    c.is_whitespace()
+                        || is_standalone_spinner_glyph(c)
+                        || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',')
+                })
+            {
+                s = rest;
+                continue;
+            }
+        }
+        if let Some(rest) = s.strip_prefix('.') {
+            // Strip a lone residual dot from a shifted `...` ONLY when separated from digits
+            // (never strip the decimal point in `.3` or `.3s`).
+            if rest.is_empty()
+                || rest.starts_with(|c: char| {
+                    c.is_whitespace()
+                        || is_standalone_spinner_glyph(c)
+                        || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',')
+                })
+            {
+                s = rest;
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
 /// Detect short mid-line TUI differential cell patches (`col > 1` via CUP/HVP/CHA/HPA or
 /// relative CUF/CUB/CUU) that only repaint changed numeric/clock/timer/spinner digits in-place
 /// (e.g. `7s → 8s` emitting `"8"`, `0m07s → 0m08s` emitting `"8"` / `"08"` / `"m08"`,
-/// `01:07 → 01:08` emitting `":08"`, `1.2s → 1.3s` emitting `".3"` / `"1.3"`, `45%`, `·`),
+/// `01:07 → 01:08` emitting `":08"`, `1.2s → 1.3s` emitting `".3"` / `"1.3"`,
+/// width-shifted truncated status lines emitting `"... · 5m11"` / `"… · 5m11s"`, `45%`, `·`),
 /// while rejecting real prose, approval prompts, and normal identifiers.
 ///
 /// MUST ONLY be called when the line fragment originated at a mid-line cursor position, so
@@ -380,18 +428,17 @@ pub fn is_midline_differential_timer_fragment(line: &str) -> bool {
         return true;
     }
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 16 {
+    if trimmed.is_empty() || trimmed.chars().count() > 20 {
         return false;
     }
-    let inner = trimmed
-        .trim_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',' | '/')
-        })
-        .trim_start_matches(|c: char| {
-            is_standalone_spinner_glyph(c) || c.is_whitespace() || matches!(c, '·' | '•')
-        })
-        .trim();
+    let trimmed_end = trimmed.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '·' | '•' | '(' | ')' | '[' | ']' | '|' | ',' | '/')
+    });
+    let inner = strip_midline_leading_decor(trimmed_end).trim();
     if inner.is_empty() {
+        return true;
+    }
+    if is_differential_timer_tick_line(inner) {
         return true;
     }
     if !inner.is_ascii() {
@@ -625,7 +672,16 @@ const SUBAGENT_DONE_WORDS: &[&str] = &[
 /// explicitly excluding `0 subagents` and historical spawn logs like
 /// `● Spawned 1 subagent (ctrl+o to expand)`.
 fn has_live_subagent_footer(lower: &str) -> bool {
-    if !lower.contains("/agents") || !lower.contains("subagent") {
+    let has_agents_cmd = lower.contains("/agents")
+        || lower.contains("/ag…")
+        || lower.contains("/age…")
+        || lower.contains("/agen…")
+        || lower.contains("/agent…")
+        || lower.contains("/ag...")
+        || lower.contains("/age...")
+        || lower.contains("/agen...")
+        || lower.contains("/agent...");
+    if !has_agents_cmd || !lower.contains("subagent") {
         return false;
     }
     if SUBAGENT_DONE_WORDS.iter().any(|w| contains_word(lower, w)) {
@@ -810,6 +866,10 @@ pub(super) fn is_tui_footer_or_chrome_line(line: &str) -> bool {
     if is_bare_ellipsis_or_punct_fragment(trimmed) {
         return true;
     }
+    // Transcript rows (`● Spawned 1 subagent ...`, `● Agent(...) finished · 5m0s`) are never footer chrome.
+    if trimmed.starts_with('●') {
+        return false;
+    }
     let lower = trimmed.to_lowercase();
     if let Some(after_prompt) = lower
         .strip_prefix("> ")
@@ -914,7 +974,62 @@ pub(super) fn is_preview_chrome_line(line: &str) -> bool {
     if is_active_working_line(trimmed) {
         return false;
     }
-    is_tui_footer_or_chrome_line(trimmed)
+    // Transcript rows (`● ...`) are substantive previews, never chrome.
+    if trimmed.starts_with('●') {
+        return false;
+    }
+    if let Some(after_prompt) = lower
+        .strip_prefix("> ")
+        .or_else(|| lower.strip_prefix("❯ "))
+        .or_else(|| lower.strip_prefix("› "))
+    {
+        let ap = after_prompt.trim();
+        if ap.is_empty()
+            || ap.starts_with("type ")
+            || ap.starts_with("ask ")
+            || ap.starts_with("send ")
+            || ap.starts_with("enter ")
+            || ap.starts_with("try ")
+            || ap.starts_with("describe ")
+            || ap.starts_with("message")
+        {
+            return true;
+        }
+    }
+    const PREVIEW_CHROME_HINTS: &[&str] = &[
+        "shift+tab",
+        "tab to ",
+        "enter to send",
+        "enter to submit",
+        "% context",
+        "% left",
+        "bypass permissions",
+    ];
+    if PREVIEW_CHROME_HINTS.iter().any(|pat| lower.contains(pat)) {
+        return true;
+    }
+    // Model/status footer bar like `Gemini 4 Neon · medium   ~/proj` or `Claude Sonnet · high`,
+    // without rejecting shell paths (`/Users/creek/proj`), `git diff --stat` pipes (`a.rs | 10 +-`),
+    // or prose mentioning `tokens`.
+    if !trimmed.ends_with('.') && !trimmed.ends_with('!') && !trimmed.ends_with('?') {
+        const MODEL_FOOTER_PREFIXES: &[&str] = &[
+            "gemini ",
+            "claude ",
+            "codex ",
+            "gpt-",
+            "o1",
+            "o3",
+            "o4",
+        ];
+        if trimmed.contains(" · ")
+            && MODEL_FOOTER_PREFIXES
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_pure_cancel_hint_line(lower: &str) -> bool {

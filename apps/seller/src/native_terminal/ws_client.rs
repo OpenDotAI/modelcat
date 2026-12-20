@@ -23,16 +23,78 @@ pub enum WsOutbound {
     Shutdown,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsInbound {
     Connected,
     Disconnected,
-    Ready { expects_replay_done: bool },
-    Reset { expects_replay_done: bool },
+    Ready {
+        cols: Option<u16>,
+        rows: Option<u16>,
+        expects_replay_done: bool,
+    },
+    Reset {
+        cols: Option<u16>,
+        rows: Option<u16>,
+        expects_replay_done: bool,
+    },
     ReplayDone,
     Output(Vec<u8>),
     Exit(Option<i32>),
     Error(String),
+}
+
+fn parse_valid_dim(val: Option<&serde_json::Value>, min: u16, max: u16) -> Option<u16> {
+    let raw = val?.as_u64()?;
+    let n = u16::try_from(raw).ok()?;
+    (n >= min && n <= max).then_some(n)
+}
+
+fn parse_frame_dims(val: &serde_json::Value) -> (Option<u16>, Option<u16>) {
+    let session = val.get("session");
+    let cols = parse_valid_dim(val.get("cols"), 2, 500)
+        .or_else(|| parse_valid_dim(session.and_then(|s| s.get("cols")), 2, 500));
+    let rows = parse_valid_dim(val.get("rows"), 1, 200)
+        .or_else(|| parse_valid_dim(session.and_then(|s| s.get("rows")), 1, 200));
+    (cols, rows)
+}
+
+/// Parse an incoming JSON control text frame from `/api/terminal/sessions/{id}/ws`.
+pub fn parse_ws_text_frame(text: &str) -> Option<WsInbound> {
+    let val = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    match val.get("type").and_then(|v| v.as_str()) {
+        Some("ready") => {
+            let (cols, rows) = parse_frame_dims(&val);
+            let expects_replay_done = val.get("replay_bytes").is_some();
+            Some(WsInbound::Ready {
+                cols,
+                rows,
+                expects_replay_done,
+            })
+        }
+        Some("reset") => {
+            let (cols, rows) = parse_frame_dims(&val);
+            let expects_replay_done = val.get("replay_bytes").is_some();
+            Some(WsInbound::Reset {
+                cols,
+                rows,
+                expects_replay_done,
+            })
+        }
+        Some("replay_done") => Some(WsInbound::ReplayDone),
+        Some("exit") => {
+            let code = val.get("code").and_then(|v| v.as_i64()).map(|c| c as i32);
+            Some(WsInbound::Exit(code))
+        }
+        Some("error") => {
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("terminal error")
+                .to_string();
+            Some(WsInbound::Error(msg))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -130,8 +192,6 @@ async fn run_ws_loop<F>(
     F: Fn(WsInbound) + Send + Sync + 'static,
 {
     let mut backoff_ms: u64 = 200;
-    let mut last_cols = config.initial_cols.max(2);
-    let mut last_rows = config.initial_rows.max(1);
     let mut use_ticket_fallback = false;
     let mut has_connected_once = false;
 
@@ -194,14 +254,14 @@ async fn run_ws_loop<F>(
                     error = %err,
                     "native terminal ws connect failed; retrying"
                 );
-                if wait_backoff_or_shutdown(&mut rx, &mut last_cols, &mut last_rows, backoff_ms).await {
+                if wait_backoff_or_shutdown(&mut rx, backoff_ms).await {
                     return;
                 }
                 backoff_ms = (backoff_ms * 2).min(5_000);
                 continue;
             }
             Err(_) => {
-                if wait_backoff_or_shutdown(&mut rx, &mut last_cols, &mut last_rows, backoff_ms).await {
+                if wait_backoff_or_shutdown(&mut rx, backoff_ms).await {
                     return;
                 }
                 backoff_ms = (backoff_ms * 2).min(5_000);
@@ -213,6 +273,8 @@ async fn run_ws_loop<F>(
             // Only clear the previous screen AFTER the reconnect actually succeeds so
             // transient network drops never blank the user's visible terminal.
             on_event(WsInbound::Reset {
+                cols: None,
+                rows: None,
                 expects_replay_done: false,
             });
         }
@@ -220,15 +282,9 @@ async fn run_ws_loop<F>(
         on_event(WsInbound::Connected);
         let (mut sink, mut stream) = ws_stream.split();
 
-        // Send initial resize immediately after connect so the PTY matches the native viewport.
-        let init_resize = json!({
-            "type": "resize",
-            "cols": last_cols,
-            "rows": last_rows,
-            "redraw": true,
-        })
-        .to_string();
-        let _ = sink.send(WsMessage::Text(init_resize)).await;
+        // Do NOT send `resize` prematurely before `ready` + `replay_done`: `NativeSlot`
+        // replays the server's `VtScreen` snapshot at `ready.cols × ready.rows` first, then
+        // sends `WsOutbound::Resize` with the native viewport dimensions on `ReplayDone`.
 
         let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
         ping_interval.tick().await; // skip immediate first tick
@@ -263,12 +319,10 @@ async fn run_ws_loop<F>(
                             }
                         }
                         Some(WsOutbound::Resize { cols, rows, redraw }) => {
-                            last_cols = cols.max(2);
-                            last_rows = rows.max(1);
                             let msg = json!({
                                 "type": "resize",
-                                "cols": last_cols,
-                                "rows": last_rows,
+                                "cols": cols.max(2),
+                                "rows": rows.max(1),
                                 "redraw": redraw,
                             })
                             .to_string();
@@ -291,39 +345,11 @@ async fn run_ws_loop<F>(
                             }
                         }
                         Some(Ok(WsMessage::Text(text))) => {
-                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                                match val.get("type").and_then(|v| v.as_str()) {
-                                    Some("ready") => {
-                                        let expects_replay_done = val.get("replay_bytes").is_some();
-                                        on_event(WsInbound::Ready {
-                                            expects_replay_done,
-                                        });
-                                    }
-                                    Some("reset") => {
-                                        let expects_replay_done = val.get("replay_bytes").is_some();
-                                        on_event(WsInbound::Reset {
-                                            expects_replay_done,
-                                        });
-                                    }
-                                    Some("replay_done") => on_event(WsInbound::ReplayDone),
-                                    Some("exit") => {
-                                        let code = val
-                                            .get("code")
-                                            .and_then(|v| v.as_i64())
-                                            .map(|c| c as i32);
-                                        session_exited = true;
-                                        on_event(WsInbound::Exit(code));
-                                    }
-                                    Some("error") => {
-                                        let msg = val
-                                            .get("message")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("terminal error")
-                                            .to_string();
-                                        on_event(WsInbound::Error(msg));
-                                    }
-                                    _ => {}
+                            if let Some(ev) = parse_ws_text_frame(&text) {
+                                if matches!(ev, WsInbound::Exit(_)) {
+                                    session_exited = true;
                                 }
+                                on_event(ev);
                             }
                         }
                         Some(Ok(WsMessage::Ping(payload))) => {
@@ -344,7 +370,7 @@ async fn run_ws_loop<F>(
         }
 
         // Wait briefly before reconnecting; grid is reset only after reconnect succeeds.
-        if wait_backoff_or_shutdown(&mut rx, &mut last_cols, &mut last_rows, backoff_ms).await {
+        if wait_backoff_or_shutdown(&mut rx, backoff_ms).await {
             return;
         }
         backoff_ms = (backoff_ms * 2).min(5_000);
@@ -353,8 +379,6 @@ async fn run_ws_loop<F>(
 
 async fn wait_backoff_or_shutdown(
     rx: &mut mpsc::UnboundedReceiver<WsOutbound>,
-    last_cols: &mut u16,
-    last_rows: &mut u16,
     backoff_ms: u64,
 ) -> bool {
     let sleep = tokio::time::sleep(Duration::from_millis(backoff_ms));
@@ -365,13 +389,68 @@ async fn wait_backoff_or_shutdown(
             msg = rx.recv() => {
                 match msg {
                     Some(WsOutbound::Shutdown) | None => return true,
-                    Some(WsOutbound::Resize { cols, rows, .. }) => {
-                        *last_cols = cols.max(2);
-                        *last_rows = rows.max(1);
-                    }
-                    Some(WsOutbound::Input(_)) => {}
+                    Some(WsOutbound::Resize { .. }) | Some(WsOutbound::Input(_)) => {}
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ws_text_frame_extracts_ready_and_reset_dims_with_session_fallback() {
+        let ready_top = parse_ws_text_frame(
+            r#"{"type":"ready","cols":108,"rows":30,"replay_bytes":4096,"session":{"cols":80,"rows":24}}"#,
+        );
+        assert_eq!(
+            ready_top,
+            Some(WsInbound::Ready {
+                cols: Some(108),
+                rows: Some(30),
+                expects_replay_done: true,
+            })
+        );
+
+        let ready_nested = parse_ws_text_frame(
+            r#"{"type":"ready","replay_bytes":0,"session":{"cols":120,"rows":36}}"#,
+        );
+        assert_eq!(
+            ready_nested,
+            Some(WsInbound::Ready {
+                cols: Some(120),
+                rows: Some(36),
+                expects_replay_done: true,
+            })
+        );
+
+        let ready_legacy = parse_ws_text_frame(r#"{"type":"ready","session":{"id":"abc"}}"#);
+        assert_eq!(
+            ready_legacy,
+            Some(WsInbound::Ready {
+                cols: None,
+                rows: None,
+                expects_replay_done: false,
+            })
+        );
+
+        let reset = parse_ws_text_frame(
+            r#"{"type":"reset","cols":132,"rows":40,"replay_bytes":1024}"#,
+        );
+        assert_eq!(
+            reset,
+            Some(WsInbound::Reset {
+                cols: Some(132),
+                rows: Some(40),
+                expects_replay_done: true,
+            })
+        );
+
+        assert_eq!(
+            parse_ws_text_frame(r#"{"type":"replay_done"}"#),
+            Some(WsInbound::ReplayDone)
+        );
     }
 }
