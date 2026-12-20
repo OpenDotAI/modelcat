@@ -241,7 +241,7 @@ pub(super) async fn ssh_host_disconnect(
     Ok(ssh_tunnel.disconnect().await)
 }
 
-async fn resolve_workspace_endpoint(
+pub(super) async fn resolve_workspace_endpoint(
     local_host: &LocalHostState,
     vm_state: &vm::VmState,
     ssh_tunnel: &SshTunnelManager,

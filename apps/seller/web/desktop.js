@@ -5044,8 +5044,8 @@
     );
     const pathLabel = byId("path-label");
     if (pathLabel) pathLabel.textContent = desktopState.directory || "正在读取";
-    const chooseBtn = byId("choose");
-    if (chooseBtn) chooseBtn.disabled = !legacy || desktopState.busy || desktopState.running || !desktopState.verified;
+    const chooseBtn2 = byId("choose");
+    if (chooseBtn2) chooseBtn2.disabled = !legacy || desktopState.busy || desktopState.running || !desktopState.verified;
     const storageHint = byId("storage-hint");
     if (storageHint) {
       storageHint.textContent = !legacy ? "" : desktopState.running ? "停止工作区后可以更换目录。" : !desktopState.verified && desktopState.ready ? "验证平台账号后可以选择目录。" : "";
@@ -7070,6 +7070,105 @@
     });
   }
 
+  // desktop/downloads.ts
+  var pathEl = byId("download-dir-path");
+  var chooseBtn = byId("download-dir-choose");
+  var resetBtn = byId("download-dir-reset");
+  var errorEl = byId("download-dir-error");
+  var downloadDirBusy = false;
+  var currentInfo = null;
+  function setError(message) {
+    if (!errorEl) return;
+    if (message) {
+      errorEl.textContent = message;
+      errorEl.hidden = false;
+    } else {
+      errorEl.textContent = "";
+      errorEl.hidden = true;
+    }
+  }
+  function renderDownloadDir(info) {
+    currentInfo = info;
+    if (pathEl) {
+      if (info) {
+        pathEl.textContent = info.displayPath || info.path;
+        pathEl.title = info.path;
+      } else {
+        pathEl.textContent = "~/Downloads";
+        pathEl.title = "";
+      }
+    }
+    if (chooseBtn) {
+      chooseBtn.disabled = downloadDirBusy;
+    }
+    if (resetBtn) {
+      const isDefault = info ? Boolean(info.isDefault) : true;
+      resetBtn.hidden = isDefault;
+      resetBtn.disabled = downloadDirBusy || isDefault;
+    }
+  }
+  async function loadHostDownloadDir() {
+    if (!pathEl && !chooseBtn) return;
+    if (downloadDirBusy || !window.__TAURI__?.core?.invoke) return;
+    downloadDirBusy = true;
+    if (chooseBtn) chooseBtn.disabled = true;
+    if (resetBtn) resetBtn.disabled = true;
+    setError("");
+    try {
+      const info = await invoke("host_download_dir_get");
+      downloadDirBusy = false;
+      renderDownloadDir(info);
+    } catch (failure) {
+      downloadDirBusy = false;
+      renderDownloadDir(currentInfo);
+      setError(String(failure));
+    }
+  }
+  async function chooseDownloadDir() {
+    if (downloadDirBusy || !window.__TAURI__?.core?.invoke) return;
+    downloadDirBusy = true;
+    if (chooseBtn) chooseBtn.disabled = true;
+    if (resetBtn) resetBtn.disabled = true;
+    setError("");
+    try {
+      const updated = await invoke("host_download_dir_choose");
+      downloadDirBusy = false;
+      if (updated) {
+        renderDownloadDir(updated);
+      } else {
+        renderDownloadDir(currentInfo);
+      }
+    } catch (failure) {
+      downloadDirBusy = false;
+      renderDownloadDir(currentInfo);
+      setError(String(failure));
+    }
+  }
+  async function resetDownloadDir() {
+    if (downloadDirBusy || !window.__TAURI__?.core?.invoke) return;
+    downloadDirBusy = true;
+    if (chooseBtn) chooseBtn.disabled = true;
+    if (resetBtn) resetBtn.disabled = true;
+    setError("");
+    try {
+      const updated = await invoke("host_download_dir_reset");
+      downloadDirBusy = false;
+      renderDownloadDir(updated);
+    } catch (failure) {
+      downloadDirBusy = false;
+      renderDownloadDir(currentInfo);
+      setError(String(failure));
+    }
+  }
+  function initHostDownloadDir() {
+    chooseBtn?.addEventListener("click", () => {
+      void chooseDownloadDir();
+    });
+    resetBtn?.addEventListener("click", () => {
+      void resetDownloadDir();
+    });
+  }
+
   // desktop/shortcuts.ts
   var shortcutsState = {
     recordingAction: null,
@@ -7242,13 +7341,13 @@
         const controls = document.createElement("div");
         controls.className = "shortcut-row-controls";
         if (!isDefault && !isRecording) {
-          const resetBtn = document.createElement("button");
-          resetBtn.type = "button";
-          resetBtn.className = "quiet-button shortcut-reset-btn";
-          resetBtn.dataset.shortcutReset = meta.id;
-          resetBtn.textContent = "重置";
-          resetBtn.setAttribute("aria-label", `重置「${meta.label}」为默认快捷键`);
-          controls.append(resetBtn);
+          const resetBtn2 = document.createElement("button");
+          resetBtn2.type = "button";
+          resetBtn2.className = "quiet-button shortcut-reset-btn";
+          resetBtn2.dataset.shortcutReset = meta.id;
+          resetBtn2.textContent = "重置";
+          resetBtn2.setAttribute("aria-label", `重置「${meta.label}」为默认快捷键`);
+          controls.append(resetBtn2);
         }
         const keyBtn = document.createElement("button");
         keyBtn.type = "button";
@@ -7380,9 +7479,9 @@
       });
       byId("host-shortcuts-list")?.addEventListener("click", (event) => {
         const target = event.target instanceof Element ? event.target : null;
-        const resetBtn = target?.closest("button[data-shortcut-reset]");
-        if (resetBtn?.dataset.shortcutReset) {
-          const actionId = resetBtn.dataset.shortcutReset;
+        const resetBtn2 = target?.closest("button[data-shortcut-reset]");
+        if (resetBtn2?.dataset.shortcutReset) {
+          const actionId = resetBtn2.dataset.shortcutReset;
           const defBinding = getDefaultBinding(actionId, isMacHost);
           const conflict = findShortcutConflict(hostShortcutsConfig, actionId, defBinding);
           const next = cloneShortcutsConfig(hostShortcutsConfig);
@@ -8037,6 +8136,9 @@
     }
     syncSettingsOfflineBar();
     renderSidebarCatPill();
+    if (nextTab === "general") {
+      void loadHostDownloadDir();
+    }
     if (nextTab === "shortcuts") {
       renderShortcutsSettings();
     }
@@ -9204,6 +9306,58 @@
           void invoke("host_open_external_url", { url: trimmedUrl }).catch(() => {
           });
         }
+      } else if (desktopState.guestReady && message?.type === "download-terminal-file") {
+        const requestId = message.requestId ?? null;
+        const originAtReq = desktopState.guestOrigin;
+        const loadSeqAtReq = guestLoadSeq;
+        const replyToSameGuest = (payload) => {
+          if (!desktopState.guestReady || desktopState.guestOrigin !== originAtReq || guestLoadSeq !== loadSeqAtReq) {
+            return;
+          }
+          sendToGuest(payload);
+        };
+        const rawPath = typeof message.path === "string" ? message.path.trim() : "";
+        const rawCwd = typeof message.cwd === "string" && message.cwd.trim() ? message.cwd.trim() : null;
+        const suggestedName = typeof message.suggestedName === "string" && message.suggestedName.trim() ? message.suggestedName.trim() : null;
+        if (!rawPath) {
+          replyToSameGuest({
+            type: "download-terminal-file-result",
+            requestId,
+            ok: false,
+            error: "文件路径为空"
+          });
+          return;
+        }
+        invoke("host_download_terminal_file", {
+          path: rawPath,
+          cwd: rawCwd,
+          suggestedName
+        }).then(
+          (result) => {
+            replyToSameGuest({
+              type: "download-terminal-file-result",
+              requestId,
+              ok: true,
+              savedPath: result?.savedPath ?? "",
+              fileName: result?.fileName ?? "",
+              bytesWritten: typeof result?.bytesWritten === "number" ? result.bytesWritten : 0
+            });
+          },
+          (error) => {
+            replyToSameGuest({
+              type: "download-terminal-file-result",
+              requestId,
+              ok: false,
+              error: String(error)
+            });
+          }
+        );
+      } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === "reveal-local-file") {
+        const rawPath = typeof message.path === "string" ? message.path.trim() : "";
+        if (rawPath) {
+          void invoke("host_reveal_in_finder", { path: rawPath }).catch(() => {
+          });
+        }
       } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && isHostVisible() && message?.type === "terminal-clipboard-write" && typeof message.text === "string") {
         const text = message.text;
         if (text.length > 0 && text.length <= MAX_TERMINAL_CLIPBOARD_BYTES) {
@@ -9455,7 +9609,7 @@
       const folderStateEl = byId2("tool-folder-state");
       const internetEl2 = byId2("tool-internet");
       const networkHintEl = byId2("tool-network-hint");
-      const errorEl = byId2("tool-error");
+      const errorEl2 = byId2("tool-error");
       if (authBtn) authBtn.hidden = !status2 || Boolean(status2.authorized);
       if (startBtn) startBtn.hidden = !status2?.authorized || running;
       if (stopBtn) stopBtn.hidden = !running;
@@ -9482,9 +9636,9 @@
         networkHintEl.textContent = running ? "停止工具后可更改" : "关闭后仅可通过 ModelCat 调用模型";
       }
       const failure = failures.get(currentTool());
-      if (errorEl) {
-        errorEl.hidden = !failure;
-        errorEl.textContent = failure ? failure.reason || "可在工具日志中查看失败详情。" : "";
+      if (errorEl2) {
+        errorEl2.hidden = !failure;
+        errorEl2.textContent = failure ? failure.reason || "可在工具日志中查看失败详情。" : "";
       }
       if (operation?.tool === currentTool()) {
         badge("pending", operation.message);
@@ -9696,6 +9850,7 @@
     initShortcuts();
     initGuestBridge();
     initAppearance();
+    initHostDownloadDir();
     initMenuBar();
     initNativeTerminalHost();
     initLifecycle();
@@ -9711,6 +9866,7 @@
     const tauriApi = window.__TAURI__;
     if (tauriApi?.core?.invoke) {
       void updateAppearance();
+      void loadHostDownloadDir();
       void updateMenuBar();
       void probeNativeTerminalSupport();
       void refreshSshHosts();
@@ -9737,6 +9893,9 @@
             applyHostVisibilityChange();
           }
         ),
+        tauriEvent.listen("desktop-native-modal-closed", () => {
+          syncHostNativeTerminalOverlayState();
+        }),
         tauriEvent.listen("workspace-stopping", showWorkspaceStopping),
         tauriEvent.listen("workspace-start-progress", (event) => {
           if (desktopState.starting && !desktopState.handingOff) showStartupStage(event.payload);

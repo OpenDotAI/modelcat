@@ -1,3 +1,4 @@
+mod downloads;
 mod host_commands;
 mod menu_bar;
 mod native_terminal;
@@ -508,6 +509,11 @@ pub fn run() -> Result<()> {
             workspace_commands::host_update_check,
             workspace_commands::host_update_apply,
             platform_ui::host_open_external_url,
+            downloads::host_download_dir_get,
+            downloads::host_download_dir_choose,
+            downloads::host_download_dir_reset,
+            downloads::host_download_terminal_file,
+            downloads::host_reveal_in_finder,
             host_commands::host_write_clipboard,
             host_commands::host_reset_ime_context,
             platform_ui::choose_project_directory,

@@ -1,9 +1,11 @@
 import { initAppearance, updateAppearance } from './appearance';
+import { initHostDownloadDir, loadHostDownloadDir } from './downloads';
 import { initMenuBar, updateMenuBar } from './menu-bar';
 import {
     forwardNativeTerminalEventToGuest,
     initNativeTerminalHost,
     probeNativeTerminalSupport,
+    syncHostNativeTerminalOverlayState,
 } from './native-terminal';
 import { initCatAccount, resetCatAccountCache } from './cat-account';
 import { initCatSidebarPill } from './cat-sidebar-pill';
@@ -52,6 +54,7 @@ export function initDesktop(): void {
     initShortcuts();
     initGuestBridge();
     initAppearance();
+    initHostDownloadDir();
     initMenuBar();
     initNativeTerminalHost();
     initLifecycle();
@@ -68,6 +71,7 @@ export function initDesktop(): void {
     const tauriApi = window.__TAURI__;
     if (tauriApi?.core?.invoke) {
         void updateAppearance();
+        void loadHostDownloadDir();
         void updateMenuBar();
         void probeNativeTerminalSupport();
         void refreshSshHosts();
@@ -95,6 +99,9 @@ export function initDesktop(): void {
                           applyHostVisibilityChange();
                       }
                   ),
+                  tauriEvent.listen('desktop-native-modal-closed', () => {
+                      syncHostNativeTerminalOverlayState();
+                  }),
                   tauriEvent.listen('workspace-stopping', showWorkspaceStopping),
                   tauriEvent.listen<string>('workspace-start-progress', event => {
                       if (desktopState.starting && !desktopState.handingOff) showStartupStage(event.payload);

@@ -350,6 +350,15 @@
 .settings-inline-code[hidden] {
     display: none;
 }
+.download-dir-path {
+    max-width: min(26rem, 100%);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.download-dir-actions {
+    flex: 0 0 auto;
+}
 .settings-tabs {
     display: inline-flex;
     flex-wrap: wrap;

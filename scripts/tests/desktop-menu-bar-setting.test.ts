@@ -391,6 +391,13 @@ describe('desktop menu bar residency setting (Playwright)', () => {
                   return { proxy_mode: 'auto', concurrency: 2, connections: [] };
                 case 'host_cat_relay_regions':
                   return { ok: false, configured: false, regions: [] };
+                case 'host_download_dir_get':
+                  return {
+                    path: '/Users/dev/Downloads',
+                    displayPath: '~/Downloads',
+                    isDefault: true,
+                    defaultPath: '/Users/dev/Downloads',
+                  };
                 default:
                   throw new Error(`Unexpected Tauri invoke in menu-bar test: ${cmd}`);
               }

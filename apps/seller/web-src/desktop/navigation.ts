@@ -4,6 +4,7 @@ import { cancelDocking, prefersReducedMotion } from './docking';
 import { buildSshGuestUrl, buildTargetGuestUrl, setTargetModeEditorOpen, setTargetRemoteTokenVisible, syncTargetUi, updateConnectivity } from './host-target';
 import { focusGuestFrame, loadGuest, sendToGuest, skipWorkspaceArrival } from './guest-bridge';
 import { loadVmLimits, render } from './lifecycle';
+import { loadHostDownloadDir } from './downloads';
 import { cancelShortcutRecording, renderShortcutsSettings } from './shortcuts';
 import {
     disarmHostCatClearKey,
@@ -143,6 +144,9 @@ export function openSettingsTab(tab: string, options: OpenSettingsTabOptions | H
     }
     syncSettingsOfflineBar();
     renderSidebarCatPill();
+    if (nextTab === 'general') {
+        void loadHostDownloadDir();
+    }
     if (nextTab === 'shortcuts') {
         renderShortcutsSettings();
     }

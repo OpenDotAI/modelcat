@@ -78,7 +78,13 @@ import {
     setHostTerminalRendererPref,
     syncHostNativeTerminalOverlayState,
 } from './native-terminal';
-import type { GuestMessage, HostCatRelayConfig, RuntimeHealth, WorkspaceArrivalTarget } from './types';
+import type {
+    GuestMessage,
+    HostCatRelayConfig,
+    HostDownloadFileResult,
+    RuntimeHealth,
+    WorkspaceArrivalTarget,
+} from './types';
 
 const LOCAL_GUEST_LOAD_TIMEOUT_MS = 10_000;
 const SSH_GUEST_LOAD_TIMEOUT_MS = 30_000;
@@ -549,6 +555,63 @@ export function initGuestBridge(): void {
             const trimmedUrl = message.url.trim();
             if (/^https?:\/\//i.test(trimmedUrl)) {
                 void invoke('host_open_external_url', { url: trimmedUrl }).catch(() => {});
+            }
+        } else if (desktopState.guestReady && message?.type === 'download-terminal-file') {
+            const requestId = message.requestId ?? null;
+            const originAtReq = desktopState.guestOrigin;
+            const loadSeqAtReq = guestLoadSeq;
+            const replyToSameGuest = (payload: Record<string, unknown>): void => {
+                if (
+                    !desktopState.guestReady
+                    || desktopState.guestOrigin !== originAtReq
+                    || guestLoadSeq !== loadSeqAtReq
+                ) {
+                    return;
+                }
+                sendToGuest(payload);
+            };
+            const rawPath = typeof message.path === 'string' ? message.path.trim() : '';
+            const rawCwd = typeof message.cwd === 'string' && message.cwd.trim() ? message.cwd.trim() : null;
+            const suggestedName = typeof message.suggestedName === 'string' && message.suggestedName.trim()
+                ? message.suggestedName.trim()
+                : null;
+            if (!rawPath) {
+                replyToSameGuest({
+                    type: 'download-terminal-file-result',
+                    requestId,
+                    ok: false,
+                    error: '文件路径为空',
+                });
+                return;
+            }
+            invoke<HostDownloadFileResult>('host_download_terminal_file', {
+                path: rawPath,
+                cwd: rawCwd,
+                suggestedName,
+            }).then(
+                result => {
+                    replyToSameGuest({
+                        type: 'download-terminal-file-result',
+                        requestId,
+                        ok: true,
+                        savedPath: result?.savedPath ?? '',
+                        fileName: result?.fileName ?? '',
+                        bytesWritten: typeof result?.bytesWritten === 'number' ? result.bytesWritten : 0,
+                    });
+                },
+                error => {
+                    replyToSameGuest({
+                        type: 'download-terminal-file-result',
+                        requestId,
+                        ok: false,
+                        error: String(error),
+                    });
+                }
+            );
+        } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'reveal-local-file') {
+            const rawPath = typeof message.path === 'string' ? message.path.trim() : '';
+            if (rawPath) {
+                void invoke('host_reveal_in_finder', { path: rawPath }).catch(() => {});
             }
         } else if (
             desktopState.guestReady

@@ -1271,6 +1271,7 @@ window.modelcatApiUrl = (path) => {
                     <button type="button" id="term-preview-back" class="quiet-button term-preview-back-btn" title="返回文件列表">← 列表</button>
                     <span id="term-preview-filename" class="term-preview-filename" title=""></span>
                     <div class="term-preview-detail-actions">
+                        <button type="button" id="term-preview-download" class="quiet-button term-preview-action-btn" title="下载文件到本地" disabled>下载</button>
                         <button type="button" id="term-preview-insert" class="quiet-button term-preview-action-btn" title="将路径插入当前终端">插入路径</button>
                         <button type="button" id="term-preview-copy" class="quiet-button term-preview-action-btn" title="复制完整路径">复制路径</button>
                         <button type="button" id="term-preview-detail-close" class="quiet-button icon-button term-preview-close-btn" title="关闭预览面板" aria-label="关闭预览面板">×</button>
@@ -1280,6 +1281,7 @@ window.modelcatApiUrl = (path) => {
                     <span id="term-preview-meta" class="term-preview-meta"></span>
                     <div id="term-preview-mode-actions" class="term-preview-mode-actions"></div>
                 </div>
+                <div id="term-preview-download-status" class="term-preview-download-status" role="status" aria-live="polite" hidden></div>
                 <div id="term-preview-content" class="term-preview-content"></div>
             </div>
         </aside>

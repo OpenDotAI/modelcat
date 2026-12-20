@@ -10,6 +10,19 @@ export interface MenuBarPreference {
     enabled: boolean;
     supported: boolean;
 }
+
+export interface HostDownloadDirInfo {
+    path: string;
+    displayPath: string;
+    isDefault: boolean;
+    defaultPath: string;
+}
+
+export interface HostDownloadFileResult {
+    savedPath: string;
+    fileName: string;
+    bytesWritten: number;
+}
 export type HostProxyMode = 'auto' | 'off' | 'custom';
 export type RefreshButtonState = 'idle' | 'spinning' | 'done' | 'error';
 export type BindingPanelMode = '' | 'file' | 'paste';
@@ -107,6 +120,9 @@ export interface GuestMessage {
     payload?: unknown;
     slotId?: unknown;
     renderer?: unknown;
+    path?: unknown;
+    cwd?: unknown;
+    suggestedName?: unknown;
     [key: string]: unknown;
 }
 

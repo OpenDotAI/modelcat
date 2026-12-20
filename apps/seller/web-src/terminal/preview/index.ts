@@ -49,12 +49,14 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
 
     const backBtn = byId<HTMLButtonElement>('term-preview-back');
     const filenameEl = byId<HTMLSpanElement>('term-preview-filename');
+    const downloadBtn = byId<HTMLButtonElement>('term-preview-download');
     const insertBtn = byId<HTMLButtonElement>('term-preview-insert');
     const copyBtn = byId<HTMLButtonElement>('term-preview-copy');
     const closeDetailBtn = byId<HTMLButtonElement>('term-preview-detail-close');
     const subbarEl = byId<HTMLDivElement>('term-preview-subbar');
     const metaEl = byId<HTMLSpanElement>('term-preview-meta');
     const modeActionsEl = byId<HTMLDivElement>('term-preview-mode-actions');
+    const downloadStatusEl = byId<HTMLDivElement>('term-preview-download-status');
     const contentEl = byId<HTMLDivElement>('term-preview-content');
 
     let drawerOpen = false;
@@ -275,11 +277,13 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         dom: {
             backBtn,
             filenameEl,
+            downloadBtn,
             insertBtn,
             copyBtn,
             subbarEl,
             metaEl,
             modeActionsEl,
+            downloadStatusEl,
             contentEl,
         },
         lightbox,
@@ -343,6 +347,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     closeBrowserBtn?.addEventListener('click', () => closeDrawer(true));
     closeDetailBtn?.addEventListener('click', () => closeDrawer(true));
     backBtn?.addEventListener('click', () => detail.returnToBrowser());
+    downloadBtn?.addEventListener('click', () => void detail.downloadCurrentFile());
     insertBtn?.addEventListener('click', () => detail.insertCurrentPath());
     copyBtn?.addEventListener('click', () => void detail.copyCurrentPath());
 

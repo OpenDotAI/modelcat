@@ -921,3 +921,265 @@ fn terminal_file_preview_and_clipboard_image_endpoints_enforce_auth_and_security
             });
     });
 }
+
+#[test]
+fn terminal_file_download_endpoint_streams_binaries_sanitizes_headers_and_enforces_security() {
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    // 1) Header sanitization & injection defense unit checks
+    assert_eq!(
+        build_download_content_disposition("release-0.3.0.dmg"),
+        "attachment; filename=\"release-0.3.0.dmg\"; filename*=UTF-8''release-0.3.0.dmg"
+    );
+    let unicode_disp = build_download_content_disposition("测试 包.dmg");
+    assert_eq!(
+        unicode_disp,
+        "attachment; filename=\"download.dmg\"; filename*=UTF-8''%E6%B5%8B%E8%AF%95%20%E5%8C%85.dmg"
+    );
+    for evil in [
+        "evil\r\nX-Injected: 1",
+        "bad\"quote;semi\\slash/name.bin",
+        "../../etc/passwd",
+        ".",
+        "..",
+        "\0\r\n",
+    ] {
+        let disp = build_download_content_disposition(evil);
+        assert!(disp.starts_with("attachment; filename=\""));
+        assert!(!disp.contains('\r') && !disp.contains('\n') && !disp.contains('\0'));
+        let sanitized = sanitize_download_filename(evil);
+        assert!(!sanitized.contains('/') && !sanitized.contains('\\'));
+        assert!(!sanitized.chars().any(char::is_control));
+    }
+
+    // Long multi-byte CJK filename stays within NAME_MAX byte budget and preserves extension
+    let long_cjk = format!("{}.dmg", "测试归档".repeat(40));
+    let clipped_cjk = sanitize_download_filename(&long_cjk);
+    assert!(clipped_cjk.len() <= 220);
+    assert!(clipped_cjk.ends_with(".dmg"));
+
+    // 2) End-to-end streaming HTTP tests via router
+    crate::testenv::with_temp_data_dir("terminal-file-download-security", || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async {
+                let app = App::open_for_mode(false).await.unwrap();
+                let r = router(Arc::clone(&app));
+                let workdir = std::env::temp_dir().join(format!(
+                    "modelcat-download-fixture-{}",
+                    uuid::Uuid::new_v4()
+                ));
+                std::fs::create_dir_all(workdir.join("subdir")).unwrap();
+
+                // 200 KiB deterministic binary payload spanning multiple 64 KiB stream chunks
+                let payload: Vec<u8> = (0..(200 * 1024usize))
+                    .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+                    .collect();
+                let unicode_name = "测试 包.dmg";
+                std::fs::write(workdir.join(unicode_name), &payload).unwrap();
+                std::fs::write(workdir.join(".env"), "SECRET=1\n").unwrap();
+                let token_path = app.data_dir_path().join("control.token");
+                std::fs::write(&token_path, "top-secret-token").unwrap();
+
+                let enc_dir = percent_encode_header_value(&workdir.to_string_lossy());
+                let enc_unicode = percent_encode_header_value(unicode_name);
+
+                // Unauthenticated request rejected with 401
+                let unauth = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/api/terminal/files/download?path={enc_unicode}&cwd={enc_dir}"
+                            ))
+                            .header("host", "127.0.0.1:19701")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+                // Non-loopback ConnectInfo rejected with 403
+                let mut non_loopback_req = Request::builder()
+                    .uri(format!(
+                        "/api/terminal/files/download?path={enc_unicode}&cwd={enc_dir}"
+                    ))
+                    .header("host", "127.0.0.1:19701")
+                    .header("authorization", format!("Bearer {}", app.token))
+                    .body(Body::empty())
+                    .unwrap();
+                non_loopback_req
+                    .extensions_mut()
+                    .insert(axum::extract::ConnectInfo(
+                        "192.168.1.99:55555".parse::<std::net::SocketAddr>().unwrap(),
+                    ));
+                let non_loopback_resp = r.clone().oneshot(non_loopback_req).await.unwrap();
+                assert_eq!(non_loopback_resp.status(), StatusCode::FORBIDDEN);
+
+                // Directory rejected with 400
+                let dir_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/api/terminal/files/download?path=subdir&cwd={enc_dir}"
+                            ))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(dir_resp.status(), StatusCode::BAD_REQUEST);
+
+                // Missing file rejected with 404
+                let missing_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/api/terminal/files/download?path=does-not-exist.bin&cwd={enc_dir}"
+                            ))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+                // Forbidden sensitive paths (.env and control.token via traversal/absolute) rejected with 403
+                let env_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/api/terminal/files/download?path=.env&cwd={enc_dir}"
+                            ))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(env_resp.status(), StatusCode::FORBIDDEN);
+
+                let traversal_env = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/api/terminal/files/download?path=../.env&cwd={enc_dir}/subdir"
+                            ))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(traversal_env.status(), StatusCode::FORBIDDEN);
+
+                let enc_token_path = percent_encode_header_value(&token_path.to_string_lossy());
+                let token_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/api/terminal/files/download?path={enc_token_path}"
+                            ))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(token_resp.status(), StatusCode::FORBIDDEN);
+
+                // Valid Unicode + spaced binary file streams byte-for-byte with safe headers
+                let ok_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/api/terminal/files/download?path={enc_unicode}&cwd={enc_dir}"
+                            ))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("accept-encoding", "gzip")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(ok_resp.status(), StatusCode::OK);
+                assert_eq!(
+                    ok_resp.headers().get("content-type").unwrap(),
+                    "application/octet-stream"
+                );
+                assert_eq!(
+                    ok_resp.headers().get("content-length").unwrap(),
+                    &payload.len().to_string()
+                );
+                assert_eq!(
+                    ok_resp.headers().get("cache-control").unwrap(),
+                    "no-store"
+                );
+                assert_eq!(
+                    ok_resp.headers().get("x-content-type-options").unwrap(),
+                    "nosniff"
+                );
+                assert!(
+                    ok_resp.headers().get("content-encoding").is_none(),
+                    "streaming octet-stream download must not be gzip-encoded"
+                );
+                let cd = ok_resp
+                    .headers()
+                    .get("content-disposition")
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert!(cd.starts_with("attachment; filename=\"download.dmg\"; "));
+                assert!(cd.contains("filename*=UTF-8''%E6%B5%8B%E8%AF%95%20%E5%8C%85.dmg"));
+
+                let downloaded = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                assert_eq!(downloaded.as_ref(), payload.as_slice());
+
+                // Named pipe (FIFO) must be rejected immediately with 400 (never block worker thread)
+                #[cfg(unix)]
+                {
+                    use std::ffi::CString;
+                    use std::os::unix::ffi::OsStrExt;
+                    let fifo_path = workdir.join("pipe.fifo");
+                    let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+                    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+                    assert_eq!(rc, 0, "mkfifo fixture failed");
+                    let fifo_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!(
+                                    "/api/terminal/files/download?path=pipe.fifo&cwd={enc_dir}"
+                                ))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(fifo_resp.status(), StatusCode::BAD_REQUEST);
+                }
+
+                let _ = std::fs::remove_dir_all(&workdir);
+            });
+    });
+}

@@ -60,8 +60,9 @@ use {
     terminal_api::{classify_egress_proxy_error, TerminalProxyFailureReason},
     terminal_clipboard::{prune_clipboard_images_dir_with_limits, CLIPBOARD_IMAGE_MAX_AGE},
     terminal_files::{
-        is_forbidden_preview_path, open_regular_preview_file_nofollow, percent_encode_header_value,
-        preview_home_dir, TERMINAL_TEXT_MAX_BYTES,
+        build_download_content_disposition, is_forbidden_preview_path,
+        open_regular_preview_file_nofollow, percent_encode_header_value, preview_home_dir,
+        sanitize_download_filename, TERMINAL_TEXT_MAX_BYTES,
     },
 };
 
@@ -149,6 +150,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/terminal/files", get(terminal_files::terminal_files_list))
         .route("/api/terminal/files-stat", post(terminal_files::terminal_files_stat))
         .route("/api/terminal/file-content", get(terminal_files::terminal_file_content))
+        .route("/api/terminal/files/download", get(terminal_files::terminal_file_download))
         .route(
             "/api/terminal/clipboard-image",
             post(terminal_clipboard::terminal_clipboard_image)
