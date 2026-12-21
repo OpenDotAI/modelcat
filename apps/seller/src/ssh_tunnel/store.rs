@@ -1,6 +1,6 @@
 use super::{
-    normalize_optional_token, validate_host_name, validate_optional_port, validate_ssh_target,
-    SshHostProfile, SshHostSaveInput,
+    normalize_optional_token, validate_host_name, validate_optional_connect_timeout,
+    validate_optional_port, validate_ssh_target, SshHostProfile, SshHostSaveInput,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -43,6 +43,12 @@ impl SshHostStore {
                     && validate_ssh_target(&item.ssh_target).is_ok()
                     && validate_host_name(&item.name, &item.ssh_target).is_ok()
             })
+            .map(|mut item| {
+                if validate_optional_connect_timeout(item.connect_timeout_secs).is_err() {
+                    item.connect_timeout_secs = None;
+                }
+                item
+            })
             .collect()
     }
 
@@ -82,6 +88,7 @@ impl SshHostStore {
         let name = validate_host_name(&input.name, &ssh_target)?;
         let ssh_port = validate_optional_port(input.ssh_port, "SSH 端口")?;
         let remote_port = validate_optional_port(input.remote_port, "远端 ModelCat 端口")?;
+        let connect_timeout_secs = validate_optional_connect_timeout(input.connect_timeout_secs)?;
         let incoming_token = normalize_optional_token(input.remote_token.as_deref())?;
 
         let mut hosts = self.load();
@@ -98,6 +105,7 @@ impl SshHostStore {
                 existing.ssh_target = ssh_target;
                 existing.ssh_port = ssh_port;
                 existing.remote_port = remote_port;
+                existing.connect_timeout_secs = connect_timeout_secs;
                 if input.clear_token {
                     existing.remote_token = None;
                 } else if let Some(tok) = incoming_token {
@@ -111,6 +119,7 @@ impl SshHostStore {
                     ssh_target,
                     ssh_port,
                     remote_port,
+                    connect_timeout_secs,
                     remote_token: if input.clear_token {
                         None
                     } else {
@@ -129,6 +138,7 @@ impl SshHostStore {
                 ssh_target,
                 ssh_port,
                 remote_port,
+                connect_timeout_secs,
                 remote_token: if input.clear_token {
                     None
                 } else {

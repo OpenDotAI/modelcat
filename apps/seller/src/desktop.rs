@@ -492,6 +492,8 @@ pub fn run() -> Result<()> {
             host_commands::ssh_host_save,
             host_commands::ssh_host_delete,
             host_commands::ssh_host_connect,
+            host_commands::ssh_host_cancel_connect,
+            host_commands::ssh_host_select_local,
             host_commands::ssh_host_disconnect,
             workspace_commands::host_workspace_config_get,
             workspace_commands::host_workspace_config_put,
@@ -682,6 +684,7 @@ pub fn run() -> Result<()> {
             let initial_mode = local_host.configure_path(target_config);
             let ssh_tunnel = app.state::<Arc<SshTunnelManager>>().inner().clone();
             ssh_tunnel.configure_path(ssh_hosts_config);
+            local_host.set_ssh_tunnel(Some(ssh_tunnel.clone()));
             sync_workspace_tools_menu_label(
                 app.handle(),
                 matches!(initial_mode, TargetMode::LegacyVm),

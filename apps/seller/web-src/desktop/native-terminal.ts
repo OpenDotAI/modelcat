@@ -10,6 +10,7 @@ export type TerminalRendererPreference = 'native' | 'web';
 
 export interface NativeTerminalSlotRect {
     slotId: string;
+    hostId?: string;
     sessionId: string;
     x: number;
     y: number;
@@ -17,6 +18,11 @@ export interface NativeTerminalSlotRect {
     height: number;
     focused: boolean;
     visible: boolean;
+}
+
+export interface NativeActiveSessionRef {
+    hostId?: string;
+    sessionId: string;
 }
 
 export interface NativeTerminalSyncPayload {
@@ -30,6 +36,7 @@ export interface NativeTerminalSyncPayload {
     liveResizing?: boolean;
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
+    activeSessions?: NativeActiveSessionRef[];
 }
 
 export interface GuestNativeTerminalSyncData {
@@ -40,6 +47,7 @@ export interface GuestNativeTerminalSyncData {
     liveResizing?: boolean;
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
+    activeSessions?: NativeActiveSessionRef[];
 }
 
 const NATIVE_RENDERER_STORAGE_KEY = 'modelcat_terminal_renderer_v1';
@@ -148,6 +156,10 @@ export function sendNativeTerminalCapabilityToGuest(): void {
 }
 
 export function computeHostOverlayBlocked(guestBlocked = false): boolean {
+    const activeSshDisconnectedAndHostingGuest = Boolean(
+        desktopState.activeSshHost?.disconnected
+        && desktopState.guestOrigin === desktopState.activeSshHost.origin
+    );
     return Boolean(
         guestBlocked
         || !desktopState.guestReady
@@ -160,7 +172,7 @@ export function computeHostOverlayBlocked(guestBlocked = false): boolean {
         || Boolean(desktopState.workspaceArrival)
         || desktopState.sshBusy
         || desktopState.stopping
-        || Boolean(desktopState.activeSshHost?.disconnected)
+        || activeSshDisconnectedAndHostingGuest
     );
 }
 
@@ -190,6 +202,7 @@ function translateSlotsToDesktopViewport(
         if (width < 4 || height < 4) continue;
         translated.push({
             slotId: String(slot.slotId || ''),
+            ...(typeof slot.hostId === 'string' && slot.hostId.trim() ? { hostId: slot.hostId.trim() } : {}),
             sessionId: String(slot.sessionId || ''),
             x: roundCoord(Math.max(0, (Number(slot.x) || 0) + offsetX)),
             y: roundCoord(Math.max(0, (Number(slot.y) || 0) + offsetY)),
@@ -212,9 +225,11 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
         const s = item as Record<string, unknown>;
         const slotId = typeof s.slotId === 'string' ? s.slotId : '';
         const sessionId = typeof s.sessionId === 'string' ? s.sessionId : '';
+        const hostId = typeof s.hostId === 'string' && s.hostId.trim() ? s.hostId.trim() : undefined;
         if (!slotId || !sessionId) continue;
         slots.push({
             slotId,
+            ...(hostId ? { hostId } : {}),
             sessionId,
             x: Number(s.x) || 0,
             y: Number(s.y) || 0,
@@ -241,6 +256,18 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
             }
         }
     }
+    let activeSessions: NativeActiveSessionRef[] | undefined;
+    if (Array.isArray(rec.activeSessions)) {
+        activeSessions = [];
+        for (const item of rec.activeSessions) {
+            if (!item || typeof item !== 'object') continue;
+            const ref = item as Record<string, unknown>;
+            const sid = typeof ref.sessionId === 'string' ? ref.sessionId.trim() : '';
+            if (!sid) continue;
+            const hid = typeof ref.hostId === 'string' && ref.hostId.trim() ? ref.hostId.trim() : undefined;
+            activeSessions.push({ ...(hid ? { hostId: hid } : {}), sessionId: sid });
+        }
+    }
     return {
         enabled: rec.enabled !== false,
         overlayBlocked: Boolean(rec.overlayBlocked),
@@ -249,6 +276,7 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
         liveResizing: Boolean(rec.liveResizing),
         slots,
         ...(activeSessionIds !== undefined ? { activeSessionIds } : {}),
+        ...(activeSessions !== undefined ? { activeSessions } : {}),
     };
 }
 
@@ -278,6 +306,7 @@ export function handleGuestNativeTerminalSync(rawPayload: unknown): void {
         liveResizing: Boolean(parsed.liveResizing),
         slots: translateSlotsToDesktopViewport(parsed.slots),
         ...(parsed.activeSessionIds !== undefined ? { activeSessionIds: parsed.activeSessionIds } : {}),
+        ...(parsed.activeSessions !== undefined ? { activeSessions: parsed.activeSessions } : {}),
     };
     dispatchSyncPayload(payload);
 }
@@ -313,13 +342,21 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         liveResizing: Boolean(lastGuestSync.liveResizing),
         slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
         ...(lastGuestSync.activeSessionIds !== undefined ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}),
+        ...(lastGuestSync.activeSessions !== undefined ? { activeSessions: lastGuestSync.activeSessions } : {}),
     }, !overlayBlocked);
 }
 
-export function handleGuestNativeTerminalFocus(slotId: string): void {
+export function handleGuestNativeTerminalFocus(
+    slotId: string,
+    opts: { hostId?: string; sessionId?: string } = {}
+): void {
     if (!nativeTerminalSupported || !slotId) return;
     if (computeHostOverlayBlocked(false)) return;
-    void invoke('host_native_terminal_focus', { slotId }).catch(() => {});
+    void invoke('host_native_terminal_focus', {
+        slotId,
+        ...(opts.hostId ? { hostId: opts.hostId } : {}),
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+    }).catch(() => {});
 }
 
 export function handleGuestNativeTerminalAction(payload: unknown): void {

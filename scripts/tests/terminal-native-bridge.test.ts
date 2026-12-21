@@ -1340,16 +1340,25 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
         return msgs.some((m) => m.type === 'native-terminal-event');
       });
 
-      // Switch to SSH Remote host -> detaches old local native terminals & resolves SSH controlBaseUrl + controlToken!
+      // Switch to SSH Remote host while on Terminal page -> Unified Multi-Host Terminal keeps
+      // localFrame mounted with ZERO reload/detach, sends modelcat:hosts-updated, and forwards
+      // mixed per-slot hostId ('local' + 'ssh-1') to host_native_terminal_sync!
       await page.click('#sidebar-host-menu button[data-ssh-host-id="ssh-1"]');
-      await page.waitForFunction((expectedOrigin: string) => {
-        const frame = document.getElementById('workspace-frame') as HTMLIFrameElement | null;
-        return Boolean(frame?.src.startsWith(expectedOrigin) && document.getElementById('docking-overlay')?.hidden);
-      }, sshOrigin, { timeout: 6000, polling: 25 });
+      await localFrame.waitForFunction(() => {
+        const msgs = (window as unknown as { __receivedHostMessages: Array<Record<string, unknown>> }).__receivedHostMessages;
+        return msgs.some((m) => m.type === 'modelcat:hosts-updated' && m.activeHostId === 'ssh-1');
+      }, undefined, { timeout: 6000, polling: 25 });
 
-      const sshFrame = page.frames().find((f) => f.url().startsWith(sshOrigin));
-      assert.ok(sshFrame, 'expected SSH guest iframe');
-      await sshFrame.evaluate(() => {
+      const frameSrcAfterSshConnect = await page.evaluate(() => {
+        const frame = document.getElementById('workspace-frame') as HTMLIFrameElement | null;
+        return frame?.src || '';
+      });
+      assert.ok(
+        frameSrcAfterSshConnect.startsWith(localOrigin),
+        `terminal page must stay on local origin for unified multi-host tabs, got: ${frameSrcAfterSshConnect}`,
+      );
+
+      await localFrame.evaluate(() => {
         window.parent.postMessage(
           {
             type: 'native-terminal-sync',
@@ -1358,16 +1367,25 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
               overlayBlocked: false,
               theme: 'dark',
               fontSize: 13,
-              slots: [{ slotId: 'slot-0', sessionId: 'sess-ssh', x: 0, y: 0, width: 600, height: 420, focused: true }],
+              slots: [
+                { slotId: 'slot-0', hostId: 'local', sessionId: 'sess-local', x: 0, y: 0, width: 300, height: 420, focused: false },
+                { slotId: 'slot-1', hostId: 'ssh-1', sessionId: 'sess-ssh', x: 304, y: 0, width: 300, height: 420, focused: true },
+              ],
             },
           },
           '*',
         );
       });
-      await page.waitForFunction((expectedOrigin: string) => {
+      await page.waitForFunction(() => {
         const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
-        return m.syncCalls.some((c) => c.controlBaseUrl === expectedOrigin && c.controlToken === 'ssh-secret-token');
-      }, sshOrigin);
+        const last = m.syncCalls[m.syncCalls.length - 1];
+        return Boolean(
+          last
+          && last.slots.length === 2
+          && (last.slots[0] as unknown as { hostId?: string }).hostId === 'local'
+          && (last.slots[1] as unknown as { hostId?: string }).hostId === 'ssh-1',
+        );
+      });
 
       // Navigate to Desktop Settings -> 通用: immediately blocks native overlay & renders 终端渲染引擎 switcher!
       await page.evaluate(() => {
@@ -1412,14 +1430,14 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
       assert.equal(afterFpsOn.stored, 'true');
       assert.equal(afterFpsOn.latestShowFpsHud, true);
 
-      const guestSawFpsOn = await sshFrame.evaluate(() => {
+      const guestSawFpsOn = await localFrame.evaluate(() => {
         const msgs = (window as unknown as { __receivedHostMessages: Array<Record<string, unknown>> }).__receivedHostMessages;
         return msgs.some((m) => m.type === 'terminal-fps-hud' && m.enabled === true);
       });
       assert.equal(guestSawFpsOn, true);
 
       // Guest toggles FPS HUD back off (e.g. via layout menu or Cmd+Option+F) -> syncs back to Settings & localStorage
-      await sshFrame.evaluate(() => {
+      await localFrame.evaluate(() => {
         window.parent.postMessage({ type: 'terminal-fps-hud-toggle', enabled: false }, '*');
       });
       await page.waitForFunction(() => {
@@ -1439,7 +1457,7 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
       assert.ok(afterSettingsToggle.detachCalls > settingsRowState.detachCallsBefore);
       assert.equal(afterSettingsToggle.stored, 'web');
 
-      const guestSawRendererChange = await sshFrame.evaluate(() => {
+      const guestSawRendererChange = await localFrame.evaluate(() => {
         const msgs = (window as unknown as { __receivedHostMessages: Array<Record<string, unknown>> }).__receivedHostMessages;
         return msgs.some((m) => m.type === 'native-terminal-renderer' && m.renderer === 'web');
       });

@@ -1,6 +1,8 @@
 import type { PaneFocusDirection, ShortcutActionId } from '../shortcuts';
+import { makeTabKey, normalizeHostId, parseTabKey } from './hosts';
 import { openTerminalExternalUrl } from './links';
 import type {
+    NativeActiveSessionRef,
     NativeTerminalActionPayload,
     NativeTerminalSlotRect,
     NativeTerminalSyncPayload,
@@ -193,7 +195,8 @@ export function registerNativeBridge(ctx: TerminalContext): void {
 
             slots.push({
                 slotId: `slot-${node.index}`,
-                sessionId,
+                hostId: tab.hostId,
+                sessionId: tab.remoteSessionId,
                 x: roundCoord(Math.max(0, rect.left)),
                 y: roundCoord(Math.max(0, rect.top)),
                 width: roundCoord(rect.width),
@@ -203,6 +206,19 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             });
         }
         return slots;
+    }
+
+    function collectActiveNativeSessions(): NativeActiveSessionRef[] {
+        const refs: NativeActiveSessionRef[] = [];
+        for (const tabKey of state.sessionsOrder) {
+            const tab = state.tabs.get(tabKey);
+            if (!tab || tab.disposed) continue;
+            refs.push({
+                hostId: tab.hostId,
+                sessionId: tab.remoteSessionId,
+            });
+        }
+        return refs;
     }
 
     function flushNativeLayoutSync(force = false): void {
@@ -220,6 +236,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             liveResizing,
             slots: collectVisibleNativeSlots(),
             activeSessionIds: [...state.sessionsOrder],
+            activeSessions: collectActiveNativeSessions(),
         };
         const key = JSON.stringify(payload);
         if (!force && key === lastSentSyncKey) return;
@@ -257,18 +274,39 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         if (!isNativeRendererActive() || isNativeOverlayBlocked()) return;
         if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
         const sid = state.slotSessionIds[slotIdx];
-        if (!sid || !state.tabs.has(sid)) return;
+        const tab = sid ? state.tabs.get(sid) : null;
+        if (!tab) return;
         postToParent({
             type: 'native-terminal-focus',
             slotId: `slot-${slotIdx}`,
+            hostId: tab.hostId,
+            sessionId: tab.remoteSessionId,
         });
     }
 
     function sendNativeTerminalAction(payload: NativeTerminalActionPayload): boolean {
         if (!isNativeRendererActive()) return false;
+        let outgoing: NativeTerminalActionPayload = payload;
+        if (payload.sessionId) {
+            const tab = state.tabs.get(payload.sessionId);
+            if (tab) {
+                outgoing = {
+                    ...payload,
+                    hostId: tab.hostId,
+                    sessionId: tab.remoteSessionId,
+                };
+            } else if (!payload.hostId) {
+                const parsed = parseTabKey(payload.sessionId);
+                outgoing = {
+                    ...payload,
+                    hostId: parsed.hostId,
+                    sessionId: parsed.sessionId,
+                };
+            }
+        }
         postToParent({
             type: 'native-terminal-action',
-            payload,
+            payload: outgoing,
         });
         return true;
     }
@@ -390,6 +428,24 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         }, 200);
     }
 
+    function resolveEventTabKey(ev: Record<string, unknown>): string {
+        const rawSessionId = typeof ev.sessionId === 'string'
+            ? ev.sessionId
+            : (typeof ev.session_id === 'string' ? ev.session_id : '');
+        if (!rawSessionId) return '';
+        const rawHost = ev.hostId ?? ev.host_id;
+        if (typeof rawHost === 'string' && rawHost.trim()) {
+            const key = makeTabKey(normalizeHostId(rawHost), rawSessionId);
+            if (state.tabs.has(key)) return key;
+            return key;
+        }
+        if (state.tabs.has(rawSessionId)) return rawSessionId;
+        for (const tab of state.tabs.values()) {
+            if (tab.remoteSessionId === rawSessionId) return tab.id;
+        }
+        return rawSessionId;
+    }
+
     function handleNativeTerminalEvent(rawEvent: unknown): void {
         if (!rawEvent || typeof rawEvent !== 'object') return;
         const ev = rawEvent as Record<string, unknown>;
@@ -399,16 +455,14 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         switch (eventType) {
             case 'slot_focused': {
                 let slotIdx = parseSlotIndex(ev.slotId ?? ev.slot_id, ev.slotIndex ?? ev.slot_index);
-                const rawSessionId = typeof ev.sessionId === 'string'
-                    ? ev.sessionId
-                    : (typeof ev.session_id === 'string' ? ev.session_id : '');
-                if (slotIdx < 0 && rawSessionId) {
-                    slotIdx = state.slotSessionIds.indexOf(rawSessionId);
+                const resolvedTabKey = resolveEventTabKey(ev);
+                if (slotIdx < 0 && resolvedTabKey) {
+                    slotIdx = state.slotSessionIds.indexOf(resolvedTabKey);
                 }
                 if (slotIdx >= 0 && slotIdx < actions.slotCount()) {
                     actions.focusSlot(slotIdx, false);
                 }
-                const ackId = rawSessionId || (slotIdx >= 0 ? state.slotSessionIds[slotIdx] : null);
+                const ackId = resolvedTabKey || (slotIdx >= 0 ? state.slotSessionIds[slotIdx] : null);
                 if (ackId) {
                     actions.acknowledgeSession(ackId);
                 }
@@ -426,10 +480,8 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                         ? ev.filePath
                         : (typeof ev.file_path === 'string' ? ev.file_path : ''));
                 if (!filePath) return;
-                const rawSessionId = typeof ev.sessionId === 'string'
-                    ? ev.sessionId
-                    : (typeof ev.session_id === 'string' ? ev.session_id : null);
-                const resolvedSessionId = rawSessionId ?? actions.getFocusedSessionIdForPreview();
+                const resolvedTabKey = resolveEventTabKey(ev) || null;
+                const resolvedSessionId = resolvedTabKey ?? actions.getFocusedSessionIdForPreview();
                 const tab = resolvedSessionId ? state.tabs.get(resolvedSessionId) : null;
                 void state.previewController?.openFilePath(filePath, tab?.session.cwd ?? null, {
                     sessionId: resolvedSessionId,
@@ -441,9 +493,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             case 'shortcut': {
                 const action = String(ev.action ?? ev.shortcut ?? '').trim();
                 if (!action) return;
-                const sessionId = typeof ev.sessionId === 'string'
-                    ? ev.sessionId
-                    : (typeof ev.session_id === 'string' ? ev.session_id : undefined);
+                const sessionId = resolveEventTabKey(ev) || undefined;
                 if (action === 'close_tab' || action === 'close_pane' || action === 'close_session') {
                     if (!actions.closeTopOpenGuestDialog() && !actions.closeTransientOverlay()) {
                         actions.closeFocusedSession();
@@ -541,22 +591,18 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             case 'paste_peek_action': {
                 const action = typeof ev.action === 'string' ? ev.action.trim().toLowerCase() : '';
                 if (!action) return;
-                const rawSessionId = typeof ev.sessionId === 'string'
-                    ? ev.sessionId
-                    : (typeof ev.session_id === 'string' ? ev.session_id : null);
+                const resolvedTabKey = resolveEventTabKey(ev) || null;
                 const rawPeekId = ev.peekId ?? ev.peek_id;
                 const peekId = typeof rawPeekId === 'number' && Number.isFinite(rawPeekId)
                     ? rawPeekId
                     : undefined;
-                state.previewController?.handleNativePastePeekAction?.(action, rawSessionId, peekId);
+                state.previewController?.handleNativePastePeekAction?.(action, resolvedTabKey, peekId);
                 return;
             }
             case 'session_activity': {
-                const rawSessionId = typeof ev.sessionId === 'string'
-                    ? ev.sessionId
-                    : (typeof ev.session_id === 'string' ? ev.session_id : null);
+                const resolvedTabKey = resolveEventTabKey(ev) || null;
                 scheduleSessionActivitySync();
-                state.previewController?.onNativeSessionActivity?.(rawSessionId);
+                state.previewController?.onNativeSessionActivity?.(resolvedTabKey);
                 return;
             }
         }

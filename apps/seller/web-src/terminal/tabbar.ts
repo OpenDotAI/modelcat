@@ -1,4 +1,5 @@
 import type { TerminalAgentState } from '../types';
+import { LOCAL_HOST_ID } from './hosts';
 import {
     LAYOUT_PRESETS,
     LAYOUT_PRESET_MAP,
@@ -92,6 +93,7 @@ export function registerTabBar(ctx: TerminalContext): void {
             state.collapsedSlots.clear();
             closeLayoutMenu(false);
         }
+        actions.renderHostPickers();
         state.previewController?.syncHasSessions(hasSessions);
         actions.syncPolling();
         actions.scheduleNativeLayoutSync();
@@ -210,10 +212,28 @@ export function registerTabBar(ctx: TerminalContext): void {
             }
             const titleKey = titleDir ? `${titleTool}\u0000${titleDir}` : titleTool;
 
+            const distinctHostIds = new Set<string>();
+            for (const entry of occupied) {
+                distinctHostIds.add(entry.tab.hostId);
+            }
+            const showHostBadge = occupied.some(e => actions.shouldShowHostBadge(e.tab.hostId));
+            let hostBadgeText = '';
+            let hostBadgeKind: 'local' | 'ssh' | 'mixed' = 'local';
+            if (showHostBadge) {
+                if (distinctHostIds.size > 1) {
+                    hostBadgeText = '多主机';
+                    hostBadgeKind = 'mixed';
+                } else if (focusedEntry) {
+                    hostBadgeText = actions.getHostLabel(focusedEntry.tab.hostId);
+                    hostBadgeKind = focusedEntry.tab.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
+                }
+            }
+
             const tooltipParts: string[] = [];
             if (!isWsMulti && focusedEntry) {
                 const s = focusedEntry.tab.session;
-                tooltipParts.push(`${s.title || titleTool} (${agentStateLabel(bestAgentState)})`);
+                const hostPrefix = showHostBadge ? `[${actions.getHostLabel(focusedEntry.tab.hostId)}] ` : '';
+                tooltipParts.push(`${hostPrefix}${s.title || titleTool} (${agentStateLabel(bestAgentState)})`);
                 if (s.cwd) tooltipParts.push(s.cwd);
                 if (s.last_line) tooltipParts.push(s.last_line);
             } else if (isWsMulti) {
@@ -222,7 +242,8 @@ export function registerTabBar(ctx: TerminalContext): void {
                     const s = entry.tab.session;
                     const tName = toolBadgeText(s.tool_kind);
                     const dName = pathBasename(s.cwd);
-                    tooltipParts.push(`${tName} ${dName} (${agentStateLabel(entry.agentState)})`);
+                    const hostPrefix = showHostBadge ? `[${actions.getHostLabel(entry.tab.hostId)}] ` : '';
+                    tooltipParts.push(`${hostPrefix}${tName} ${dName} (${agentStateLabel(entry.agentState)})`);
                 }
             } else {
                 tooltipParts.push('新工作区');
@@ -246,6 +267,10 @@ export function registerTabBar(ctx: TerminalContext): void {
                 dot.className = 'term-tab-dot';
                 dot.setAttribute('aria-hidden', 'true');
 
+                const hostBadge = document.createElement('span');
+                hostBadge.className = 'term-host-badge term-tab-host-badge';
+                hostBadge.hidden = true;
+
                 const titleSpan = document.createElement('span');
                 titleSpan.className = 'term-tab-title';
 
@@ -257,7 +282,7 @@ export function registerTabBar(ctx: TerminalContext): void {
                 tabStatePill.className = 'term-state-pill term-tab-state';
                 tabStatePill.hidden = true;
 
-                mainBtn.append(dot, titleSpan, splitBadge, tabStatePill);
+                mainBtn.append(dot, hostBadge, titleSpan, splitBadge, tabStatePill);
                 mainBtn.addEventListener('click', () => {
                     actions.activateWorkspace(wsId, { focus: true });
                     if (state.activeSessionId) {
@@ -366,12 +391,15 @@ export function registerTabBar(ctx: TerminalContext): void {
             item.dataset.agentState = bestAgentState;
             if (focusedEntry) {
                 item.dataset.sessionId = focusedEntry.sid;
+                item.dataset.hostId = focusedEntry.tab.hostId;
             } else {
                 delete item.dataset.sessionId;
+                delete item.dataset.hostId;
             }
 
             const mainBtn = item.querySelector<HTMLButtonElement>('.term-tab-main');
             const dotSpan = item.querySelector<HTMLSpanElement>('.term-tab-dot');
+            const hostBadgeSpan = item.querySelector<HTMLSpanElement>('.term-tab-host-badge');
             const titleSpan = item.querySelector<HTMLSpanElement>('.term-tab-title');
             const splitBadge = item.querySelector<HTMLSpanElement>('.term-tab-split-badge');
             const tabStatePill = item.querySelector<HTMLSpanElement>('.term-tab-state');
@@ -379,6 +407,18 @@ export function registerTabBar(ctx: TerminalContext): void {
 
             if (dotSpan) {
                 dotSpan.title = occupied.length > 0 ? agentStateLabel(bestAgentState) : '';
+            }
+            if (hostBadgeSpan) {
+                if (hostBadgeText) {
+                    hostBadgeSpan.hidden = false;
+                    hostBadgeSpan.dataset.hostKind = hostBadgeKind;
+                    if (hostBadgeSpan.textContent !== hostBadgeText) {
+                        hostBadgeSpan.textContent = hostBadgeText;
+                    }
+                } else {
+                    hostBadgeSpan.hidden = true;
+                    delete hostBadgeSpan.dataset.hostKind;
+                }
             }
             if (splitBadge) {
                 if (isWsMulti) {
@@ -452,6 +492,22 @@ export function registerTabBar(ctx: TerminalContext): void {
             dom.infoStatePillEl.hidden = true;
             dom.infoStatePillEl.textContent = '';
             delete dom.infoStatePillEl.dataset.agentState;
+        }
+        if (dom.infoHostBadgeEl) {
+            const showBadge = actions.shouldShowHostBadge(tab.hostId);
+            if (showBadge) {
+                const label = actions.getHostLabel(tab.hostId);
+                dom.infoHostBadgeEl.hidden = false;
+                dom.infoHostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
+                dom.infoHostBadgeEl.dataset.hostId = tab.hostId;
+                if (dom.infoHostBadgeEl.textContent !== label) {
+                    dom.infoHostBadgeEl.textContent = label;
+                }
+            } else {
+                dom.infoHostBadgeEl.hidden = true;
+                delete dom.infoHostBadgeEl.dataset.hostKind;
+                delete dom.infoHostBadgeEl.dataset.hostId;
+            }
         }
         if (dom.infoCwdEl) {
             dom.infoCwdEl.textContent = s.cwd || '—';

@@ -7,6 +7,7 @@ mod cat_check_api;
 mod compression;
 mod launcher_api;
 mod local_router;
+mod ssh_proxy;
 mod status;
 mod terminal_api;
 mod terminal_clipboard;
@@ -159,6 +160,15 @@ pub fn router(app: Arc<AppState>) -> Router {
             "/api/terminal/clipboard-image",
             post(terminal_clipboard::terminal_clipboard_image)
                 .layer(axum::extract::DefaultBodyLimit::max(24 << 20)),
+        )
+        .route(
+            "/api/ssh-proxy/:host_id/api/terminal/clipboard-image",
+            post(ssh_proxy::ssh_proxy_clipboard_image)
+                .layer(axum::extract::DefaultBodyLimit::max(24 << 20)),
+        )
+        .route(
+            "/api/ssh-proxy/:host_id/*rest",
+            axum::routing::any(ssh_proxy::ssh_proxy_http),
         )
         .route(
             "/api/terminal/ime-trace",

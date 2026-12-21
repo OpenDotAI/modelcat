@@ -129,6 +129,7 @@ function configureSiblingBundles(): void {
         },
         openEgress: openEgressPage,
         getCatEgressUrl: () => resolveCatEgressGatewayBase() + '/market?view=buyer&tab=egress',
+        getAuthToken: () => workspaceState.token || '',
         onBadgeChange(badge) {
             if (embedded) parent.postMessage({ type: 'terminal-badge', ...badge }, '*');
         },

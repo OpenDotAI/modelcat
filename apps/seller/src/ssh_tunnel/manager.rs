@@ -1,11 +1,13 @@
 use super::{
-    allocate_local_tunnel_port, build_ssh_forward_args, parse_ssh_config_aliases,
-    probe::format_ssh_stderr_error, probe_remote_modelcat, ssh_binary, SshConnectResult,
-    SshHostProfile, SshHostSaveInput, SshHostSaveResponse, SshHostStore, SshHostView,
-    SshHostsListResponse, SshTunnelStatus, SSH_HOSTS_FILE,
+    allocate_local_tunnel_port, build_ssh_forward_args_with_timeout, parse_ssh_config_aliases,
+    probe::format_ssh_stderr_error, probe_remote_modelcat_with_timeout, ssh_binary,
+    validate_optional_connect_timeout, SshConnectResult, SshHostProfile, SshHostSaveInput,
+    SshHostSaveResponse, SshHostStore, SshHostView, SshHostsListResponse, SshTunnelStatus,
+    DEFAULT_CONNECT_TIMEOUT_SECS, SSH_HOSTS_FILE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::{
+    collections::{HashMap, HashSet},
     io::Read,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -17,9 +19,9 @@ use std::{
 };
 
 const MAX_STDERR_BYTES: usize = 8192;
-const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(6);
 const TUNNEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HEALTHZ_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const CANCELLED_ERR_MSG: &str = "已取消连接";
 
 static HEALTHZ_PROBE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
@@ -106,6 +108,27 @@ impl ActiveTunnel {
             }
         }
     }
+
+    fn to_status(&self) -> SshTunnelStatus {
+        let alive = !self.disconnected;
+        SshTunnelStatus {
+            host_id: Some(self.host_id.clone()),
+            active_host_id: Some(self.host_id.clone()),
+            connected: alive,
+            origin: alive.then(|| self.origin.clone()),
+            local_port: alive.then_some(self.local_port),
+            web_assets_etag: if alive {
+                self.web_assets_etag.clone()
+            } else {
+                None
+            },
+            error: if alive {
+                None
+            } else {
+                self.last_error.clone()
+            },
+        }
+    }
 }
 
 impl Drop for ActiveTunnel {
@@ -114,12 +137,52 @@ impl Drop for ActiveTunnel {
     }
 }
 
+#[derive(Default)]
+struct TunnelState {
+    tunnels: HashMap<String, ActiveTunnel>,
+    active_host_id: Option<String>,
+}
+
+struct InFlightConnectGuard<'a> {
+    manager: &'a SshTunnelManager,
+    host_id: String,
+    attempt_gen: u64,
+}
+
+impl Drop for InFlightConnectGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .manager
+            .in_flight_connects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.host_id)
+            .is_some_and(|(gen, _)| *gen == self.attempt_gen)
+        {
+            map.remove(&self.host_id);
+        }
+    }
+}
+
+async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
 pub struct SshTunnelManager {
     config_path: RwLock<PathBuf>,
-    allowed_origin: RwLock<Option<String>>,
-    active: Mutex<Option<ActiveTunnel>>,
+    allowed_origins: RwLock<HashSet<String>>,
+    state: Mutex<TunnelState>,
     next_tunnel_gen: AtomicU64,
-    connect_lock: tokio::sync::Mutex<()>,
+    next_connect_gen: AtomicU64,
+    in_flight_connects: Mutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>,
 }
 
 impl Default for SshTunnelManager {
@@ -233,11 +296,69 @@ impl SshTunnelManager {
     pub fn new(config_path: PathBuf) -> Self {
         Self {
             config_path: RwLock::new(config_path),
-            allowed_origin: RwLock::new(None),
-            active: Mutex::new(None),
+            allowed_origins: RwLock::new(HashSet::new()),
+            state: Mutex::new(TunnelState::default()),
             next_tunnel_gen: AtomicU64::new(1),
-            connect_lock: tokio::sync::Mutex::new(()),
+            next_connect_gen: AtomicU64::new(1),
+            in_flight_connects: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn begin_connect_attempt(
+        &self,
+        host_id: &str,
+    ) -> (u64, tokio::sync::watch::Receiver<bool>) {
+        let attempt_gen = self.next_connect_gen.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let prev = {
+            let mut map = self
+                .in_flight_connects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(host_id.to_owned(), (attempt_gen, tx))
+        };
+        if let Some((_, prev_tx)) = prev {
+            let _ = prev_tx.send(true);
+        }
+        (attempt_gen, rx)
+    }
+
+    /// Cancel an in-flight SSH connect attempt for `host_id` (or ALL in-flight connects when `None`).
+    /// Never blocks on network I/O or any other host's connect attempt.
+    pub fn cancel_connect(&self, host_id: Option<&str>) -> bool {
+        let target = host_id.map(str::trim).filter(|s| !s.is_empty());
+        let senders: Vec<tokio::sync::watch::Sender<bool>> = {
+            let mut map = self
+                .in_flight_connects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match target {
+                Some(id) => map.remove(id).map(|(_, tx)| vec![tx]).unwrap_or_default(),
+                None => map.drain().map(|(_, (_, tx))| tx).collect(),
+            }
+        };
+        let cancelled = !senders.is_empty();
+        for tx in senders {
+            let _ = tx.send(true);
+        }
+        cancelled
+    }
+
+    fn is_connect_attempt_active(
+        &self,
+        host_id: &str,
+        attempt_gen: u64,
+        cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    ) -> bool {
+        if *cancel_rx.borrow() {
+            return false;
+        }
+        let map = self
+            .in_flight_connects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(host_id)
+            .is_some_and(|(gen, _)| *gen == attempt_gen)
     }
 
     pub fn configure_path(&self, path: PathBuf) {
@@ -254,35 +375,71 @@ impl SshTunnelManager {
     }
 
     pub fn is_origin_allowed(&self, origin: &str) -> bool {
-        self.allowed_origin
+        self.allowed_origins
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_deref()
-            .is_some_and(|allowed| allowed.eq_ignore_ascii_case(origin))
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(origin))
     }
 
-    fn set_allowed_origin(&self, origin: Option<String>) {
+    fn rebuild_allowed_origins(&self, st: &TunnelState) {
+        let next: HashSet<String> = st
+            .tunnels
+            .values()
+            .filter(|t| !t.disconnected)
+            .map(|t| t.origin.clone())
+            .collect();
         *self
-            .allowed_origin
+            .allowed_origins
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = origin;
+            .unwrap_or_else(|e| e.into_inner()) = next;
     }
 
-    /// Return `(origin, token, is_loopback)` when an SSH tunnel is actively alive.
-    pub fn active_endpoint(&self) -> Option<(String, String, bool)> {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let tunnel = guard.as_mut()?;
-        if !tunnel.poll_liveness() {
-            self.set_allowed_origin(None);
-            return None;
+    /// Return `(origin, token, is_loopback)` for a specific SSH host when its tunnel is alive.
+    pub fn endpoint_for_host(&self, host_id: &str) -> Option<(String, String, bool)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (alive, endpoint) = match st.tunnels.get_mut(host_id) {
+            Some(tunnel) => {
+                if tunnel.poll_liveness() {
+                    (true, Some((tunnel.origin.clone(), tunnel.token.clone(), true)))
+                } else {
+                    (false, None)
+                }
+            }
+            None => return None,
+        };
+        if !alive {
+            self.rebuild_allowed_origins(&st);
         }
-        Some((tunnel.origin.clone(), tunnel.token.clone(), true))
+        endpoint
+    }
+
+    /// Return `(origin, token, is_loopback)` when the currently selected sidebar SSH host's
+    /// tunnel is actively alive.
+    pub fn active_endpoint(&self) -> Option<(String, String, bool)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let active_id = st.active_host_id.clone()?;
+        let (alive, endpoint) = match st.tunnels.get_mut(&active_id) {
+            Some(tunnel) => {
+                if tunnel.poll_liveness() {
+                    (true, Some((tunnel.origin.clone(), tunnel.token.clone(), true)))
+                } else {
+                    (false, None)
+                }
+            }
+            None => return None,
+        };
+        if !alive {
+            self.rebuild_allowed_origins(&st);
+        }
+        endpoint
     }
 
     pub fn status(&self) -> SshTunnelStatus {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(tunnel) = guard.as_mut() else {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active_id) = st.active_host_id.clone() else {
             return SshTunnelStatus {
+                host_id: None,
                 active_host_id: None,
                 connected: false,
                 origin: None,
@@ -291,45 +448,79 @@ impl SshTunnelManager {
                 error: None,
             };
         };
-        let alive = tunnel.poll_liveness();
+        let (alive, status) = match st.tunnels.get_mut(&active_id) {
+            Some(tunnel) => {
+                let alive = tunnel.poll_liveness();
+                (alive, tunnel.to_status())
+            }
+            None => (
+                false,
+                SshTunnelStatus {
+                    host_id: Some(active_id.clone()),
+                    active_host_id: Some(active_id),
+                    connected: false,
+                    origin: None,
+                    local_port: None,
+                    web_assets_etag: None,
+                    error: None,
+                },
+            ),
+        };
         if !alive {
-            self.set_allowed_origin(None);
+            self.rebuild_allowed_origins(&st);
         }
-        SshTunnelStatus {
-            active_host_id: Some(tunnel.host_id.clone()),
-            connected: alive,
-            origin: alive.then(|| tunnel.origin.clone()),
-            local_port: alive.then_some(tunnel.local_port),
-            web_assets_etag: if alive {
-                tunnel.web_assets_etag.clone()
-            } else {
-                None
-            },
-            error: if alive {
-                None
-            } else {
-                tunnel.last_error.clone()
-            },
+        status
+    }
+
+    pub fn status_all(&self) -> Vec<SshTunnelStatus> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut any_died = false;
+        for tunnel in st.tunnels.values_mut() {
+            let was_live = !tunnel.disconnected;
+            if !tunnel.poll_liveness() && was_live {
+                any_died = true;
+            }
         }
+        if any_died {
+            self.rebuild_allowed_origins(&st);
+        }
+        let mut list: Vec<SshTunnelStatus> = st.tunnels.values().map(ActiveTunnel::to_status).collect();
+        list.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+        list
     }
 
     pub async fn probe_active_web_assets_etag(&self) -> Option<String> {
         let target = {
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            let tunnel = guard.as_mut()?;
-            if !tunnel.poll_liveness() {
-                self.set_allowed_origin(None);
-                return None;
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let active_id = st.active_host_id.clone()?;
+            let (alive, target) = match st.tunnels.get_mut(&active_id) {
+                Some(tunnel) => {
+                    if tunnel.poll_liveness() {
+                        (
+                            true,
+                            Some((
+                                tunnel.tunnel_gen,
+                                tunnel.host_id.clone(),
+                                tunnel.origin.clone(),
+                            )),
+                        )
+                    } else {
+                        (false, None)
+                    }
+                }
+                None => return None,
+            };
+            if !alive {
+                self.rebuild_allowed_origins(&st);
             }
-            (tunnel.tunnel_gen, tunnel.host_id.clone(), tunnel.origin.clone())
+            target?
         };
         let http = shared_healthz_probe_client().ok()?;
         let check = check_forwarded_healthz(&http, &target.2).await?;
         let etag = check.web_assets_etag?;
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tunnel) = guard.as_mut() {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tunnel) = st.tunnels.get_mut(&target.1) {
             if tunnel.tunnel_gen == target.0
-                && tunnel.host_id == target.1
                 && tunnel.origin == target.2
                 && !tunnel.disconnected
             {
@@ -341,37 +532,91 @@ impl SshTunnelManager {
     }
 
     pub fn list_response(&self) -> SshHostsListResponse {
-        let st = self.status();
+        let (active_status, tunnel_map, all_tunnels, connected_host_ids) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut any_died = false;
+            for tunnel in st.tunnels.values_mut() {
+                let was_live = !tunnel.disconnected;
+                if !tunnel.poll_liveness() && was_live {
+                    any_died = true;
+                }
+            }
+            if any_died {
+                self.rebuild_allowed_origins(&st);
+            }
+
+            let mut by_id: HashMap<String, SshTunnelStatus> =
+                HashMap::with_capacity(st.tunnels.len());
+            let mut connected_ids: Vec<String> = Vec::new();
+            for (id, tunnel) in &st.tunnels {
+                let ts = tunnel.to_status();
+                if ts.connected {
+                    connected_ids.push(id.clone());
+                }
+                by_id.insert(id.clone(), ts);
+            }
+            connected_ids.sort();
+
+            let active_st = match st.active_host_id.as_ref() {
+                Some(active_id) => by_id.get(active_id).cloned().unwrap_or(SshTunnelStatus {
+                    host_id: Some(active_id.clone()),
+                    active_host_id: Some(active_id.clone()),
+                    connected: false,
+                    origin: None,
+                    local_port: None,
+                    web_assets_etag: None,
+                    error: None,
+                }),
+                None => SshTunnelStatus {
+                    host_id: None,
+                    active_host_id: None,
+                    connected: false,
+                    origin: None,
+                    local_port: None,
+                    web_assets_etag: None,
+                    error: None,
+                },
+            };
+
+            let mut sorted_tunnels: Vec<SshTunnelStatus> = by_id.values().cloned().collect();
+            sorted_tunnels.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+            (active_st, by_id, sorted_tunnels, connected_ids)
+        };
+
         let profiles = self.store().load();
         let hosts = profiles
             .into_iter()
             .map(|p| {
-                let is_active = st.active_host_id.as_deref() == Some(p.id.as_str());
-                let connected = is_active && st.connected;
+                let ts = tunnel_map.get(&p.id);
+                let connected = ts.is_some_and(|t| t.connected);
                 SshHostView {
                     id: p.id,
                     name: p.name,
                     ssh_target: p.ssh_target,
                     ssh_port: p.ssh_port,
                     remote_port: p.remote_port,
+                    connect_timeout_secs: p.connect_timeout_secs,
                     has_saved_token: p
                         .remote_token
                         .as_deref()
                         .is_some_and(|t| !t.trim().is_empty()),
                     last_connected_at: p.last_connected_at,
                     connected,
-                    local_port: connected.then_some(st.local_port).flatten(),
-                    active_origin: if connected { st.origin.clone() } else { None },
+                    local_port: ts.and_then(|t| if t.connected { t.local_port } else { None }),
+                    active_origin: ts.and_then(|t| if t.connected { t.origin.clone() } else { None }),
+                    error: ts.and_then(|t| if t.connected { None } else { t.error.clone() }),
                 }
             })
             .collect();
         SshHostsListResponse {
             hosts,
-            active_host_id: st.active_host_id,
-            active_origin: st.origin,
-            connected: st.connected,
-            web_assets_etag: st.web_assets_etag,
-            error: st.error,
+            active_host_id: active_status.active_host_id,
+            active_origin: active_status.origin,
+            connected: active_status.connected,
+            web_assets_etag: active_status.web_assets_etag,
+            error: active_status.error,
+            connected_host_ids,
+            tunnels: all_tunnels,
             ssh_aliases: parse_ssh_config_aliases(),
         }
     }
@@ -387,58 +632,115 @@ impl SshTunnelManager {
             connected: list.connected,
             web_assets_etag: list.web_assets_etag,
             error: list.error,
+            connected_host_ids: list.connected_host_ids,
+            tunnels: list.tunnels,
             ssh_aliases: list.ssh_aliases,
         })
     }
 
-    pub async fn delete_host(&self, id: &str) -> Result<SshHostsListResponse> {
-        let _guard = self.connect_lock.lock().await;
-        let should_disconnect = self
-            .active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|t| t.host_id == id);
-        if should_disconnect {
-            self.disconnect_sync();
+    /// Switch the active sidebar host back to Local (`None`) WITHOUT tearing down
+    /// live background SSH tunnels so mixed Local + SSH terminal tabs remain alive.
+    pub fn select_local(&self) -> SshHostsListResponse {
+        let dead_tunnels: Vec<ActiveTunnel> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_host_id = None;
+            let dead_ids: Vec<String> = st
+                .tunnels
+                .iter_mut()
+                .filter_map(|(id, t)| (!t.poll_liveness()).then(|| id.clone()))
+                .collect();
+            let removed: Vec<ActiveTunnel> = dead_ids
+                .into_iter()
+                .filter_map(|id| st.tunnels.remove(&id))
+                .collect();
+            self.rebuild_allowed_origins(&st);
+            removed
+        };
+        for mut dead in dead_tunnels {
+            dead.kill_and_reap();
         }
-        self.store().delete(id)?;
-        Ok(self.list_response())
+        self.list_response()
     }
 
-    pub fn disconnect_sync(&self) {
-        let taken = {
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            self.set_allowed_origin(None);
-            guard.take()
+    /// Kill & reap ONLY `host_id`'s tunnel (and cancel any in-flight connect for `host_id`)
+    /// without touching or blocking on other hosts' live tunnels.
+    pub fn disconnect_host_sync(&self, host_id: &str) {
+        self.cancel_connect(Some(host_id));
+        let removed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active_host_id.as_deref() == Some(host_id) {
+                st.active_host_id = None;
+            }
+            let taken = st.tunnels.remove(host_id);
+            self.rebuild_allowed_origins(&st);
+            taken
         };
-        if let Some(mut tunnel) = taken {
+        if let Some(mut tunnel) = removed {
             tunnel.kill_and_reap();
         }
     }
 
-    fn commit_active_tunnel(&self, new_tunnel: ActiveTunnel) {
-        let origin = new_tunnel.origin.clone();
-        let old_tunnel = {
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            let previous = guard.replace(new_tunnel);
-            // Update allowed_origin while holding `self.active` so concurrent `status()`
-            // or `active_endpoint()` calls can never observe a stale/cleared origin.
-            self.set_allowed_origin(Some(origin));
+    pub async fn disconnect_host(&self, host_id: &str) -> SshHostsListResponse {
+        self.disconnect_host_sync(host_id);
+        self.list_response()
+    }
+
+    pub async fn delete_host(&self, id: &str) -> Result<SshHostsListResponse> {
+        self.disconnect_host_sync(id);
+        self.store().delete(id)?;
+        Ok(self.list_response())
+    }
+
+    /// Kill & reap ALL live tunnels and cancel ALL in-flight connects (used on app exit / Drop / explicit disconnect-all).
+    pub fn disconnect_sync(&self) {
+        self.cancel_connect(None);
+        let drained: Vec<ActiveTunnel> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_host_id = None;
+            let all = st.tunnels.drain().map(|(_, v)| v).collect();
+            self.rebuild_allowed_origins(&st);
+            all
+        };
+        for mut tunnel in drained {
+            tunnel.kill_and_reap();
+        }
+    }
+
+    pub async fn disconnect(&self) -> SshHostsListResponse {
+        self.disconnect_all().await
+    }
+
+    pub async fn disconnect_all(&self) -> SshHostsListResponse {
+        self.disconnect_sync();
+        self.list_response()
+    }
+
+    fn commit_tunnel(&self, new_tunnel: ActiveTunnel, activate_sidebar: bool) {
+        let host_id = new_tunnel.host_id.clone();
+        let old_same_host = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = st.tunnels.insert(host_id.clone(), new_tunnel);
+            if activate_sidebar {
+                st.active_host_id = Some(host_id);
+            }
+            // Update allowed_origins while holding `self.state` so concurrent `status()`,
+            // `endpoint_for_host()`, or `is_origin_allowed()` calls never observe a stale set.
+            self.rebuild_allowed_origins(&st);
             previous
         };
-        if let Some(mut previous) = old_tunnel {
+        if let Some(mut previous) = old_same_host {
             previous.kill_and_reap();
         }
     }
 
     /// Reconcile an existing live tunnel for the same host before allocating a fresh local port:
     /// - If the existing tunnel still forwards to `remote_port` and passes `/healthz` + `/api/status`
-    ///   with `token`, reuse it in place (refreshing the token and re-asserting `allowed_origin`
-    ///   atomically under `self.active`) so the deterministic local port never drifts.
+    ///   with `token`, reuse it in place (refreshing the token and re-asserting `allowed_origins`
+    ///   atomically under `self.state`) so the deterministic local port never drifts.
     /// - If the existing same-host tunnel is stale (remote port changed or health/auth fails after
     ///   a remote ModelCat restart), tear it down cleanly so `allocate_local_tunnel_port` can
     ///   reclaim the deterministic local port instead of falling back to an ephemeral port.
+    #[cfg(test)]
     pub(super) async fn try_reuse_or_reap_same_host_tunnel(
         &self,
         profile: &SshHostProfile,
@@ -446,33 +748,56 @@ impl SshTunnelManager {
         token: &str,
         http: &reqwest::Client,
     ) -> Option<SshConnectResult> {
+        self.try_reuse_or_reap_same_host_tunnel_with_mode(profile, remote_port, token, http, true)
+            .await
+    }
+
+    async fn try_reuse_or_reap_same_host_tunnel_with_mode(
+        &self,
+        profile: &SshHostProfile,
+        remote_port: u16,
+        token: &str,
+        http: &reqwest::Client,
+        activate_sidebar: bool,
+    ) -> Option<SshConnectResult> {
         let existing_live = {
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_mut() {
-                Some(existing) if existing.host_id == profile.id => {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let is_live = st
+                .tunnels
+                .get_mut(&profile.id)
+                .map(|existing| {
                     if existing.poll_liveness() {
-                        Some((
+                        Ok((
                             existing.origin.clone(),
                             existing.local_port,
                             existing.remote_port,
+                            existing.ssh_target.clone(),
                         ))
                     } else {
-                        let dead = guard.take();
-                        self.set_allowed_origin(None);
-                        drop(guard);
-                        if let Some(mut dead) = dead {
-                            dead.kill_and_reap();
-                        }
-                        None
+                        Err(())
                     }
+                });
+            match is_live {
+                Some(Ok(info)) => Some(info),
+                Some(Err(())) => {
+                    let dead = st.tunnels.remove(&profile.id);
+                    self.rebuild_allowed_origins(&st);
+                    drop(st);
+                    if let Some(mut dead) = dead {
+                        dead.kill_and_reap();
+                    }
+                    None
                 }
-                _ => None,
+                None => None,
             }
         };
 
-        let (existing_origin, existing_local_port, existing_remote_port) = existing_live?;
+        let (existing_origin, existing_local_port, existing_remote_port, existing_ssh_target) =
+            existing_live?;
 
-        let healthz = if existing_remote_port == remote_port {
+        let healthz = if existing_remote_port == remote_port
+            && existing_ssh_target == profile.ssh_target
+        {
             check_forwarded_healthz(http, &existing_origin).await
         } else {
             None
@@ -482,10 +807,9 @@ impl SshTunnelManager {
                 .await
                 .is_ok()
             {
-                let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = guard.as_mut() {
-                    if existing.host_id == profile.id
-                        && existing.local_port == existing_local_port
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let reused_origin = if let Some(existing) = st.tunnels.get_mut(&profile.id) {
+                    if existing.local_port == existing_local_port
                         && existing.remote_port == existing_remote_port
                         && existing.poll_liveness()
                     {
@@ -494,19 +818,28 @@ impl SshTunnelManager {
                         existing.web_assets_etag = healthz.web_assets_etag.clone();
                         existing.disconnected = false;
                         existing.last_error = None;
-                        let origin = existing.origin.clone();
-                        self.set_allowed_origin(Some(origin.clone()));
-                        return Some(SshConnectResult {
-                            host_id: profile.id.clone(),
-                            name: profile.name.clone(),
-                            ssh_target: profile.ssh_target.clone(),
-                            origin,
-                            token: token.to_owned(),
-                            remote_port,
-                            local_port: existing_local_port,
-                            web_assets_etag: healthz.web_assets_etag,
-                        });
+                        Some(existing.origin.clone())
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(origin) = reused_origin {
+                    if activate_sidebar {
+                        st.active_host_id = Some(profile.id.clone());
+                    }
+                    self.rebuild_allowed_origins(&st);
+                    return Some(SshConnectResult {
+                        host_id: profile.id.clone(),
+                        name: profile.name.clone(),
+                        ssh_target: profile.ssh_target.clone(),
+                        origin,
+                        token: token.to_owned(),
+                        remote_port,
+                        local_port: existing_local_port,
+                        web_assets_etag: healthz.web_assets_etag,
+                    });
                 }
             }
         }
@@ -514,13 +847,15 @@ impl SshTunnelManager {
         // Same-host tunnel is stale/unhealthy or targets an old remote port; reap it now
         // so the fresh tunnel reclaims the deterministic local port cleanly.
         let stale = {
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .as_ref()
-                .is_some_and(|t| t.host_id == profile.id && t.local_port == existing_local_port)
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st
+                .tunnels
+                .get(&profile.id)
+                .is_some_and(|t| t.local_port == existing_local_port)
             {
-                self.set_allowed_origin(None);
-                guard.take()
+                let removed = st.tunnels.remove(&profile.id);
+                self.rebuild_allowed_origins(&st);
+                removed
             } else {
                 None
             }
@@ -532,7 +867,7 @@ impl SshTunnelManager {
     }
 
     #[cfg(test)]
-    pub(super) fn install_test_tunnel(
+    pub(crate) fn install_test_tunnel(
         &self,
         host_id: &str,
         ssh_target: &str,
@@ -541,55 +876,103 @@ impl SshTunnelManager {
         token: &str,
         child: Child,
     ) {
-        let origin = format!("http://127.0.0.1:{local_port}");
-        let tunnel_gen = self.next_tunnel_gen.fetch_add(1, Ordering::SeqCst);
-        self.commit_active_tunnel(ActiveTunnel {
-            tunnel_gen,
-            host_id: host_id.to_owned(),
-            ssh_target: ssh_target.to_owned(),
+        self.install_test_tunnel_with_mode(
+            host_id,
+            ssh_target,
             local_port,
             remote_port,
-            origin,
-            token: token.to_owned(),
-            web_assets_etag: None,
+            token,
             child,
-            stderr_buf: Arc::new(Mutex::new(String::new())),
-            disconnected: false,
-            last_error: None,
-        });
+            true,
+        );
     }
 
-    pub async fn disconnect(&self) -> SshHostsListResponse {
-        let _guard = self.connect_lock.lock().await;
-        self.disconnect_sync();
-        self.list_response()
+    #[cfg(test)]
+    pub(crate) fn install_test_tunnel_with_mode(
+        &self,
+        host_id: &str,
+        ssh_target: &str,
+        local_port: u16,
+        remote_port: u16,
+        token: &str,
+        child: Child,
+        activate_sidebar: bool,
+    ) {
+        let origin = format!("http://127.0.0.1:{local_port}");
+        let tunnel_gen = self.next_tunnel_gen.fetch_add(1, Ordering::SeqCst);
+        self.commit_tunnel(
+            ActiveTunnel {
+                tunnel_gen,
+                host_id: host_id.to_owned(),
+                ssh_target: ssh_target.to_owned(),
+                local_port,
+                remote_port,
+                origin,
+                token: token.to_owned(),
+                web_assets_etag: None,
+                child,
+                stderr_buf: Arc::new(Mutex::new(String::new())),
+                disconnected: false,
+                last_error: None,
+            },
+            activate_sidebar,
+        );
     }
 
     pub async fn connect(&self, profile_id: &str) -> Result<SshConnectResult> {
-        let _guard = self.connect_lock.lock().await;
+        self.connect_with_mode(profile_id, true).await
+    }
+
+    pub async fn connect_with_mode(
+        &self,
+        profile_id: &str,
+        activate_sidebar: bool,
+    ) -> Result<SshConnectResult> {
         let profile = self
             .store()
             .get(profile_id)
             .ok_or_else(|| anyhow!("未找到对应的 SSH 主机配置"))?;
-        let res = self.connect_profile_locked(&profile).await?;
+        let (attempt_gen, cancel_rx) = self.begin_connect_attempt(&profile.id);
+        let _in_flight_guard = InFlightConnectGuard {
+            manager: self,
+            host_id: profile.id.clone(),
+            attempt_gen,
+        };
+        let res = self
+            .connect_profile_cancellable(&profile, activate_sidebar, attempt_gen, cancel_rx)
+            .await?;
         if let Err(error) = self.store().touch_last_connected(&profile.id) {
             tracing::warn!("failed to update SSH host last_connected_at: {error}");
         }
         Ok(res)
     }
 
-    async fn connect_profile_locked(&self, profile: &SshHostProfile) -> Result<SshConnectResult> {
+    async fn connect_profile_cancellable(
+        &self,
+        profile: &SshHostProfile,
+        activate_sidebar: bool,
+        attempt_gen: u64,
+        mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<SshConnectResult> {
+        if !self.is_connect_attempt_active(&profile.id, attempt_gen, &cancel_rx) {
+            bail!("{CANCELLED_ERR_MSG}");
+        }
+
+        let effective_timeout = validate_optional_connect_timeout(profile.connect_timeout_secs)?
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
+
         // Only clear an already-dead tunnel for the same host before probing so its deterministic
-        // local port can be reclaimed; never disconnect a live Host A before Host B is healthy.
+        // local port can be reclaimed; never disconnect any other host's live tunnel.
         let dead_same_host = {
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.as_mut() {
-                if existing.host_id == profile.id && !existing.poll_liveness() {
-                    self.set_allowed_origin(None);
-                    guard.take()
-                } else {
-                    None
-                }
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let is_dead = st
+                .tunnels
+                .get_mut(&profile.id)
+                .is_some_and(|existing| !existing.poll_liveness());
+            if is_dead {
+                let removed = st.tunnels.remove(&profile.id);
+                self.rebuild_allowed_origins(&st);
+                removed
             } else {
                 None
             }
@@ -598,33 +981,53 @@ impl SshTunnelManager {
             dead.kill_and_reap();
         }
 
-        let probe = probe_remote_modelcat(
-            &profile.ssh_target,
-            profile.ssh_port,
-            profile.remote_port,
-            profile.remote_token.as_deref(),
-        )
-        .await?;
+        let probe = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => bail!("{CANCELLED_ERR_MSG}"),
+            res = probe_remote_modelcat_with_timeout(
+                &profile.ssh_target,
+                profile.ssh_port,
+                profile.remote_port,
+                profile.remote_token.as_deref(),
+                Some(effective_timeout),
+            ) => res?,
+        };
+
+        if !self.is_connect_attempt_active(&profile.id, attempt_gen, &cancel_rx) {
+            bail!("{CANCELLED_ERR_MSG}");
+        }
 
         let http = loopback_http_client(Duration::from_secs(1))?;
 
-        // If reconnecting to the same host while its SSH child is still alive (e.g. remote
-        // ModelCat restarted without dropping sshd), reuse the live tunnel when healthy or reap
-        // it if stale so we reclaim the deterministic local port cleanly.
-        if let Some(reused) = self
-            .try_reuse_or_reap_same_host_tunnel(profile, probe.port, &probe.token, &http)
-            .await
-        {
+        // If reconnecting to the same host while its SSH child is still alive (e.g. background
+        // tunnel already up or remote ModelCat restarted without dropping sshd), reuse the live
+        // tunnel when healthy or reap it if stale so we reclaim the deterministic local port cleanly.
+        let reused = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => bail!("{CANCELLED_ERR_MSG}"),
+            res = self.try_reuse_or_reap_same_host_tunnel_with_mode(
+                profile,
+                probe.port,
+                &probe.token,
+                &http,
+                activate_sidebar,
+            ) => res,
+        };
+        if let Some(reused) = reused {
+            if !self.is_connect_attempt_active(&profile.id, attempt_gen, &cancel_rx) {
+                bail!("{CANCELLED_ERR_MSG}");
+            }
             return Ok(reused);
         }
 
         let local_port = allocate_local_tunnel_port(&profile.id)?;
 
-        let args = build_ssh_forward_args(
+        let args = build_ssh_forward_args_with_timeout(
             &profile.ssh_target,
             profile.ssh_port,
             local_port,
             probe.port,
+            effective_timeout,
         )?;
         let child = Command::new(ssh_binary())
             .args(&args)
@@ -639,10 +1042,13 @@ impl SshTunnelManager {
         let mut child_guard = ChildKillGuard::new(child);
         let stderr_buf = spawn_stderr_drain(child_guard.as_mut().and_then(|c| c.stderr.take()));
         let origin = format!("http://127.0.0.1:{local_port}");
-        let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
+        let deadline = Instant::now() + Duration::from_secs(u64::from(effective_timeout));
         let mut healthz: Option<HealthzCheck> = None;
 
         while Instant::now() < deadline {
+            if !self.is_connect_attempt_active(&profile.id, attempt_gen, &cancel_rx) {
+                bail!("{CANCELLED_ERR_MSG}");
+            }
             if let Some(Ok(Some(exit_status))) = child_guard.as_mut().map(Child::try_wait) {
                 // Give stderr reader a brief moment to finish draining the closed pipe.
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -655,11 +1061,20 @@ impl SshTunnelManager {
                     format_ssh_stderr_error(&profile.ssh_target, &stderr_text, exit_status.code())
                 );
             }
-            if let Some(check) = check_forwarded_healthz(&http, &origin).await {
+            let check = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_rx) => bail!("{CANCELLED_ERR_MSG}"),
+                res = check_forwarded_healthz(&http, &origin) => res,
+            };
+            if let Some(check) = check {
                 healthz = Some(check);
                 break;
             }
-            tokio::time::sleep(TUNNEL_POLL_INTERVAL).await;
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_rx) => bail!("{CANCELLED_ERR_MSG}"),
+                _ = tokio::time::sleep(TUNNEL_POLL_INTERVAL) => {}
+            }
         }
 
         let Some(healthz) = healthz else {
@@ -674,16 +1089,27 @@ impl SshTunnelManager {
                 );
             }
             bail!(
-                "SSH 隧道已建立，但未能在 6 秒内连通远端 ModelCat（127.0.0.1:{}）",
+                "SSH 隧道已建立，但未能在 {} 秒内连通远端 ModelCat（127.0.0.1:{}）",
+                effective_timeout,
                 probe.port
             );
         };
 
         // Verify the control token against the forwarded endpoint before committing.
-        verify_forwarded_auth(&http, &origin, &probe.token).await?;
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => bail!("{CANCELLED_ERR_MSG}"),
+            res = verify_forwarded_auth(&http, &origin, &probe.token) => res?,
+        }
 
-        // Host B is healthy and authenticated — atomically swap in Host B + allowed_origin
-        // before returning, then reap any previous tunnel.
+        // Final cancellation check right before committing so a late race can never publish a
+        // cancelled/deleted host tunnel.
+        if !self.is_connect_attempt_active(&profile.id, attempt_gen, &cancel_rx) {
+            bail!("{CANCELLED_ERR_MSG}");
+        }
+
+        // Host tunnel is healthy and authenticated — insert into concurrent tunnel map
+        // without disturbing any other host's live tunnel!
         let child = child_guard
             .take()
             .ok_or_else(|| anyhow!("SSH 隧道进程状态异常"))?;
@@ -703,7 +1129,7 @@ impl SshTunnelManager {
             disconnected: false,
             last_error: None,
         };
-        self.commit_active_tunnel(new_tunnel);
+        self.commit_tunnel(new_tunnel, activate_sidebar);
 
         Ok(SshConnectResult {
             host_id: profile.id.clone(),

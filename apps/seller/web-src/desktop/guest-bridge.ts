@@ -57,11 +57,14 @@ import {
 import {
     cancelSshAutoReconnect,
     closeSshHostMenu,
+    connectSshHostInBackground,
+    hasAnyConnectedSshTunnel,
     onSshInvoluntaryDisconnect,
     pauseSshAutoReconnectForHidden,
     pollSshTunnelHealthOnce,
     renderSshHostUi,
     resumeSshAutoReconnectOnVisible,
+    sendHostsUpdatedToGuest,
     startSshHealthPoll,
     stopSshHealthPoll,
     switchToLocalHost,
@@ -298,6 +301,9 @@ export function applyHostVisibilityChange(): void {
                 void pollSshTunnelHealthOnce();
                 startSshHealthPoll();
             }
+        } else if (hasAnyConnectedSshTunnel()) {
+            void pollSshTunnelHealthOnce();
+            startSshHealthPoll();
         }
         if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
         if (
@@ -457,6 +463,7 @@ export function initGuestBridge(): void {
             sendShortcutsToGuest();
             sendTerminalEgressDefaultToGuest();
             sendNativeTerminalCapabilityToGuest();
+            sendHostsUpdatedToGuest();
             sendToGuest({
                 type: 'visibility',
                 hidden: !isHostVisible(),
@@ -525,11 +532,49 @@ export function initGuestBridge(): void {
             if (!handled) {
                 invokeHideMainWindow();
             }
+        } else if (desktopState.guestReady && message?.type === 'modelcat:connect-ssh-host') {
+            const hostId = typeof message.hostId === 'string' ? message.hostId.trim() : '';
+            const activateSidebar = message.activateSidebar === true;
+            const requestId = message.requestId ?? null;
+            const originAtReq = desktopState.guestOrigin;
+            const loadSeqAtReq = guestLoadSeq;
+            const reply = (payload: Record<string, unknown>): void => {
+                if (
+                    !desktopState.guestReady
+                    || desktopState.guestOrigin !== originAtReq
+                    || guestLoadSeq !== loadSeqAtReq
+                ) {
+                    return;
+                }
+                sendToGuest(payload);
+            };
+            if (!hostId) {
+                reply({
+                    type: 'modelcat:connect-ssh-host:result',
+                    requestId,
+                    hostId,
+                    ok: false,
+                    error: '无效的主机标识',
+                });
+                return;
+            }
+            void connectSshHostInBackground(hostId, { activateSidebar }).then(result => {
+                reply({
+                    type: 'modelcat:connect-ssh-host:result',
+                    requestId,
+                    hostId,
+                    ok: result.ok,
+                    error: result.error,
+                });
+            });
         } else if (desktopState.guestReady && message?.type === 'native-terminal-sync') {
             handleGuestNativeTerminalSync(message.payload ?? message);
         } else if (desktopState.guestReady && message?.type === 'native-terminal-focus') {
             if (typeof message.slotId === 'string') {
-                handleGuestNativeTerminalFocus(message.slotId);
+                handleGuestNativeTerminalFocus(message.slotId, {
+                    hostId: typeof message.hostId === 'string' && message.hostId.trim() ? message.hostId.trim() : undefined,
+                    sessionId: typeof message.sessionId === 'string' && message.sessionId.trim() ? message.sessionId.trim() : undefined,
+                });
             }
         } else if (desktopState.guestReady && message?.type === 'native-terminal-action') {
             handleGuestNativeTerminalAction(message.payload ?? message);
@@ -581,6 +626,9 @@ export function initGuestBridge(): void {
             const suggestedName = typeof message.suggestedName === 'string' && message.suggestedName.trim()
                 ? message.suggestedName.trim()
                 : null;
+            const hostId = typeof message.hostId === 'string' && message.hostId.trim()
+                ? message.hostId.trim()
+                : null;
             if (!rawPath) {
                 replyToSameGuest({
                     type: 'download-terminal-file-result',
@@ -594,6 +642,7 @@ export function initGuestBridge(): void {
                 path: rawPath,
                 cwd: rawCwd,
                 suggestedName,
+                hostId,
             }).then(
                 result => {
                     replyToSameGuest({
@@ -703,12 +752,12 @@ export function initGuestBridge(): void {
             }
         } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'host') {
             if (message.action === 'ssh-disconnect') {
-                void switchToLocalHost();
+                void switchToLocalHost({ disconnectActive: true });
                 return;
             }
             if (message.action === 'stop') {
                 if (desktopState.activeSshHost) {
-                    void switchToLocalHost();
+                    void switchToLocalHost({ disconnectActive: true });
                 } else if (isLegacyVm() || isLocalHost()) void stopWorkspace();
                 else {
                     const feedback = byId('target-mode-status');

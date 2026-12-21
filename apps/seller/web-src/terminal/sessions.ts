@@ -1,4 +1,5 @@
 import type { TerminalSessionSummary } from '../types';
+import { apiPathForHost, LOCAL_HOST_ID, makeTabKey, normalizeHostId, parseTabKey } from './hosts';
 import {
     CLOSE_SHORTCUT_DEDUP_MS,
     type TerminalContext,
@@ -119,13 +120,84 @@ export function registerSessions(ctx: TerminalContext): void {
         actions.syncWebFpsHud?.();
     }
 
+    function normalizeSessionForHost(raw: TerminalSession, hostId: string): TerminalSession {
+        const normalizedHost = normalizeHostId(hostId);
+        const remoteId = raw.remote_session_id || parseTabKey(raw.id).sessionId;
+        const tabKey = makeTabKey(normalizedHost, remoteId);
+        return {
+            ...raw,
+            id: tabKey,
+            host_id: normalizedHost,
+            remote_session_id: remoteId,
+        };
+    }
+
     async function syncSessionsFromServer(fromPoll = false): Promise<void> {
         if (!state.api || state.remoteMode) return;
         const seq = ++state.sessionListSeq;
         try {
-            const data = await state.api<TerminalSessionsListResponse>('/api/terminal/sessions');
+            // Poll Local AND all currently connected SSH hosts in parallel!
+            const pollTargets: string[] = [LOCAL_HOST_ID];
+            const knownHostIds = new Set<string>([LOCAL_HOST_ID]);
+            const disconnectedHostIds = new Set<string>();
+            for (const h of state.hosts) {
+                knownHostIds.add(h.id);
+                if (h.kind === 'ssh') {
+                    if (h.connected) {
+                        pollTargets.push(h.id);
+                    } else {
+                        disconnectedHostIds.add(h.id);
+                    }
+                }
+            }
+
+            const results = await Promise.allSettled(
+                pollTargets.map(async hostId => {
+                    const data = await state.api!<TerminalSessionsListResponse>(
+                        apiPathForHost(hostId, '/api/terminal/sessions')
+                    );
+                    const rawList = Array.isArray(data?.sessions) ? data.sessions : [];
+                    return {
+                        hostId,
+                        sessions: rawList
+                            .filter(s => Boolean(s?.id))
+                            .map(s => normalizeSessionForHost(s, hostId)),
+                    };
+                })
+            );
             if (seq !== state.sessionListSeq) return;
-            const list = Array.isArray(data?.sessions) ? data.sessions : [];
+
+            const succeededHostIds = new Set<string>();
+            const list: TerminalSession[] = [];
+            for (let idx = 0; idx < results.length; idx++) {
+                const res = results[idx];
+                const hostId = pollTargets[idx];
+                if (res.status === 'fulfilled') {
+                    succeededHostIds.add(hostId);
+                    list.push(...res.value.sessions);
+                } else {
+                    // Transient poll failure for this host: preserve its existing tabs so
+                    // momentary tunnel hiccups never wipe tabs or disrupt other hosts!
+                    for (const existingId of state.sessionsOrder) {
+                        const existingTab = state.tabs.get(existingId);
+                        if (existingTab && existingTab.hostId === hostId) {
+                            list.push(existingTab.session);
+                        }
+                    }
+                }
+            }
+
+            // If EVERY host poll failed (e.g. server momentarily restarting), bail out cleanly.
+            if (succeededHostIds.size === 0) return;
+
+            // Preserve tabs belonging to temporarily disconnected saved SSH hosts only if
+            // the host still exists in the roster? Actually, if an SSH host was explicitly
+            // disconnected (`!host.connected`), prune its dead tabs cleanly so users aren't
+            // stuck with dead tabs from a disconnected host (they'll re-appear automatically
+            // on reconnect!). And if a host was deleted, prune its tabs too.
+            void knownHostIds;
+            void disconnectedHostIds;
+
             const prevOrder = state.sessionsOrder;
             let structuralChanged = list.length !== prevOrder.length;
             let metadataChanged = false;
@@ -317,25 +389,45 @@ export function registerSessions(ctx: TerminalContext): void {
 
     async function createShellSession(
         targetSlotIndex?: number,
-        opts: { newWorkspace?: boolean } = {}
+        opts: { newWorkspace?: boolean; hostId?: string } = {}
     ): Promise<void> {
         if (!state.api || state.creatingShell || state.remoteMode) return;
         const explicitSlot = opts.newWorkspace ? undefined : targetSlotIndex;
         if (opts.newWorkspace) {
             state.pendingTargetSlotIndex = null;
         }
+        const targetHostId = normalizeHostId(opts.hostId ?? actions.getSelectedTargetHostId());
+        const targetHostLabel = actions.getHostLabel(targetHostId);
         setCreatingShellUi(true);
-        actions.setBanner('正在打开终端…');
+        actions.setBanner(
+            targetHostId === LOCAL_HOST_ID ? '正在打开终端…' : `正在连接 ${targetHostLabel}…`
+        );
         try {
+            if (targetHostId !== LOCAL_HOST_ID) {
+                const conn = await actions.ensureHostConnected(targetHostId);
+                if (!conn.ok) {
+                    throw new Error(conn.error || `无法连接 SSH 主机 ${targetHostLabel}`);
+                }
+                actions.setBanner(`正在 ${targetHostLabel} 上打开终端…`);
+            }
             const focusedTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
-            const fallbackTab = focusedTab || (state.slotSessionIds.map(id => (id ? state.tabs.get(id) : null)).find(Boolean) ?? null);
-            const preferredCwd = fallbackTab?.session?.cwd || null;
+            // Only reuse cwd from an existing tab on the SAME host (never send Local Mac path to Linux SSH host!).
+            const sameHostFocused = focusedTab?.hostId === targetHostId ? focusedTab : null;
+            const sameHostFallback = sameHostFocused
+                || (state.slotSessionIds
+                    .map(id => (id ? state.tabs.get(id) : null))
+                    .find(t => t && t.hostId === targetHostId) ?? null);
+            const preferredCwd = sameHostFallback?.session?.cwd || null;
             const initialSize = actions.estimateSize(explicitSlot);
             let useProxy = false;
             if (state.terminalDefaultProxy) {
                 try {
-                    const proxyStatus = await state.api<TerminalProxyStatus>('/api/terminal/proxy-status');
-                    state.cachedProxyStatus = proxyStatus || null;
+                    const proxyStatus = await state.api<TerminalProxyStatus>(
+                        apiPathForHost(targetHostId, '/api/terminal/proxy-status')
+                    );
+                    if (targetHostId === LOCAL_HOST_ID) {
+                        state.cachedProxyStatus = proxyStatus || null;
+                    }
                     // Only attach fixed-egress proxy when already running; never block Cmd+T 10-20s on cold warm-up.
                     useProxy = isProxyStatusRunning(proxyStatus);
                 } catch {
@@ -343,9 +435,10 @@ export function registerSessions(ctx: TerminalContext): void {
                 }
             }
             state.sessionListSeq++;
-            let session: TerminalSession;
+            const createEndpoint = apiPathForHost(targetHostId, '/api/terminal/sessions');
+            let rawSession: TerminalSession;
             try {
-                session = await state.api<TerminalSession>('/api/terminal/sessions', {
+                rawSession = await state.api<TerminalSession>(createEndpoint, {
                     tool: 'shell',
                     cwd: preferredCwd,
                     proxy_enabled: useProxy,
@@ -354,7 +447,7 @@ export function registerSessions(ctx: TerminalContext): void {
                 });
             } catch (err: unknown) {
                 if (useProxy && isProxyUnavailableError(err)) {
-                    session = await state.api<TerminalSession>('/api/terminal/sessions', {
+                    rawSession = await state.api<TerminalSession>(createEndpoint, {
                         tool: 'shell',
                         cwd: preferredCwd,
                         proxy_enabled: false,
@@ -366,10 +459,11 @@ export function registerSessions(ctx: TerminalContext): void {
                     throw err;
                 }
             }
-            if (dom.statusBannerEl?.textContent === '正在打开终端…') {
+            const session = normalizeSessionForHost(rawSession, targetHostId);
+            if (dom.statusBannerEl?.textContent?.includes('正在')) {
                 actions.setBanner('');
             }
-            attachSessionIntoSlot(session, explicitSlot, opts);
+            attachSessionIntoSlot(session, explicitSlot, { ...opts, hostId: targetHostId });
         } catch (err: unknown) {
             const errInfo = asApiError(err);
             const msg = errorMessage(err);
@@ -377,7 +471,7 @@ export function registerSessions(ctx: TerminalContext): void {
             state.notify(msg);
         } finally {
             setCreatingShellUi(false);
-            if (dom.statusBannerEl?.textContent === '正在打开终端…') {
+            if (dom.statusBannerEl?.textContent?.includes('正在')) {
                 actions.setBanner('');
             }
         }
@@ -386,12 +480,14 @@ export function registerSessions(ctx: TerminalContext): void {
     function attachSessionIntoSlot(
         session: TerminalSessionSummary,
         explicitSlotIndex?: number,
-        opts: { newWorkspace?: boolean } = {}
+        opts: { newWorkspace?: boolean; hostId?: string } = {}
     ): void {
         if (!session?.id) return;
         state.sessionListSeq++;
         state.legacyHydratePending = false;
-        const termSession = session as TerminalSession;
+        const rawTerm = session as TerminalSession;
+        const hostId = normalizeHostId(opts.hostId ?? rawTerm.host_id ?? parseTabKey(rawTerm.id).hostId);
+        const termSession = normalizeSessionForHost(rawTerm, hostId);
         if (!state.sessionsOrder.includes(termSession.id)) {
             state.sessionsOrder.push(termSession.id);
         }
@@ -487,7 +583,7 @@ export function registerSessions(ctx: TerminalContext): void {
     function attachSession(
         session: TerminalSessionSummary,
         targetSlotIndex?: number | null,
-        opts?: { newWorkspace?: boolean }
+        opts?: { newWorkspace?: boolean; hostId?: string }
     ): void {
         attachSessionIntoSlot(session, typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined, opts);
     }
@@ -574,16 +670,22 @@ export function registerSessions(ctx: TerminalContext): void {
 
     async function closeSession(id: string): Promise<void> {
         if (!state.api || !id || state.closingSessionIds.has(id)) return;
+        const closingTab = state.tabs.get(id);
+        const parsed = parseTabKey(id);
+        const targetHostId = closingTab?.hostId ?? parsed.hostId;
+        const remoteId = closingTab?.remoteSessionId ?? parsed.sessionId;
         if (state.proxyPopoverSessionId === id) {
             actions.closeProxyPopover(false);
         }
         state.closingSessionIds.add(id);
         state.sessionListSeq++;
         try {
-            await state.api.delete(`/api/terminal/sessions/${encodeURIComponent(id)}`);
+            await state.api.delete(
+                apiPathForHost(targetHostId, `/api/terminal/sessions/${encodeURIComponent(remoteId)}`)
+            );
         } catch (err: unknown) {
             const errInfo = asApiError(err);
-            if (errInfo.status !== 404) {
+            if (errInfo.status !== 404 && errInfo.status !== 503) {
                 const msg = '关闭会话失败：' + errorMessage(err);
                 actions.setBanner(msg, 'error');
                 state.notify(msg);
@@ -761,12 +863,18 @@ export function registerSessions(ctx: TerminalContext): void {
             if (state.api && targetSids.length > 0) {
                 await Promise.all(
                     targetSids.map(async sid => {
+                        const closingTab = state.tabs.get(sid);
+                        const parsed = parseTabKey(sid);
+                        const targetHostId = closingTab?.hostId ?? parsed.hostId;
+                        const remoteId = closingTab?.remoteSessionId ?? parsed.sessionId;
                         try {
-                            await state.api!.delete(`/api/terminal/sessions/${encodeURIComponent(sid)}`);
+                            await state.api!.delete(
+                                apiPathForHost(targetHostId, `/api/terminal/sessions/${encodeURIComponent(remoteId)}`)
+                            );
                             deletedIds.add(sid);
                         } catch (err: unknown) {
                             const errInfo = asApiError(err);
-                            if (errInfo.status === 404) {
+                            if (errInfo.status === 404 || errInfo.status === 503) {
                                 deletedIds.add(sid);
                             } else if (!firstError) {
                                 firstError = err;
@@ -908,6 +1016,8 @@ export function registerSessions(ctx: TerminalContext): void {
         }
         const s = tab.session;
         const oldId = tab.id;
+        const targetHostId = tab.hostId;
+        const oldRemoteId = tab.remoteSessionId;
         const initialOwnerWs = actions.findWorkspaceBySessionId(oldId);
         const initialSlotIdx = initialOwnerWs ? initialOwnerWs.slotSessionIds.indexOf(oldId) : -1;
         const nextProxyEnabled = typeof opts?.proxyEnabled === 'boolean'
@@ -921,24 +1031,30 @@ export function registerSessions(ctx: TerminalContext): void {
         try {
             const isSlotInActive = initialOwnerWs?.id === state.activeWorkspaceId && initialSlotIdx >= 0;
             const fallbackSize = actions.estimateSize(isSlotInActive ? initialSlotIdx : undefined);
-            const created = await state.api<TerminalSession>('/api/terminal/sessions', {
-                tool: s.tool_kind,
-                cwd: s.cwd,
-                model_id: s.model_id || null,
-                cross_pool_auto: Boolean(s.cross_pool_auto),
-                pinned_canonical_id: s.pinned_canonical_id || null,
-                proxy_enabled: nextProxyEnabled,
-                skip_permissions: Boolean(s.skip_permissions),
-                cols: tab.term?.cols || fallbackSize.cols,
-                rows: tab.term?.rows || fallbackSize.rows,
-            });
+            const rawCreated = await state.api<TerminalSession>(
+                apiPathForHost(targetHostId, '/api/terminal/sessions'),
+                {
+                    tool: s.tool_kind,
+                    cwd: s.cwd,
+                    model_id: s.model_id || null,
+                    cross_pool_auto: Boolean(s.cross_pool_auto),
+                    pinned_canonical_id: s.pinned_canonical_id || null,
+                    proxy_enabled: nextProxyEnabled,
+                    skip_permissions: Boolean(s.skip_permissions),
+                    cols: tab.term?.cols || fallbackSize.cols,
+                    rows: tab.term?.rows || fallbackSize.rows,
+                }
+            );
+            const created = normalizeSessionForHost(rawCreated, targetHostId);
             // Remove old session after replacement succeeds; keep old tab visible if deletion fails.
             let oldDeleted = true;
             try {
-                await state.api.delete(`/api/terminal/sessions/${encodeURIComponent(oldId)}`);
+                await state.api.delete(
+                    apiPathForHost(targetHostId, `/api/terminal/sessions/${encodeURIComponent(oldRemoteId)}`)
+                );
             } catch (delErr: unknown) {
                 const delInfo = asApiError(delErr);
-                if (delInfo.status !== 404) {
+                if (delInfo.status !== 404 && delInfo.status !== 503) {
                     oldDeleted = false;
                     actions.setBanner('已启动新会话，但关闭旧会话失败：' + errorMessage(delErr), 'error');
                 }

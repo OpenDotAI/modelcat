@@ -1209,6 +1209,7 @@ window.modelcatApiUrl = (path) => {
                 <div id="term-layout-menu" class="term-layout-menu" role="menu" aria-label="分屏布局" hidden></div>
             </div>
             <button type="button" id="term-files-btn" class="quiet-button icon-button term-files-btn" data-icon="folder" title="文件与图片预览" aria-label="文件与图片预览" aria-pressed="false" aria-controls="term-preview-drawer"></button>
+            <div id="term-host-picker" class="term-host-picker term-host-picker-toolbar" role="group" aria-label="新建终端目标主机" hidden></div>
             <button type="button" id="term-quick-launch-btn" class="quiet-button icon-button term-new-btn term-quick-launch-btn" data-icon="play" title="启动 AI 工具" aria-label="启动 AI 工具"></button>
             <button type="button" id="term-new-shell" class="quiet-button icon-button term-new-btn" data-icon="plus" title="新建 Shell 会话" aria-label="新建 Shell 会话"></button>
         </div>
@@ -1216,6 +1217,7 @@ window.modelcatApiUrl = (path) => {
     <p id="term-status-banner" class="term-status-banner" role="status" hidden></p>
     <div id="term-infobar" class="term-infobar" hidden>
         <div class="term-info-meta">
+            <span id="term-info-host-badge" class="term-host-badge term-info-host-badge" hidden></span>
             <span id="term-info-state-pill" class="term-state-pill" hidden></span>
             <code id="term-info-cwd" class="term-info-cwd">—</code>
             <button type="button" id="term-info-proxy-badge" class="term-info-pill term-info-proxy" data-mode="direct" aria-haspopup="dialog" aria-expanded="false" aria-controls="term-proxy-popover" title="点击切换当前会话代理模式">本机直连</button>
@@ -1230,6 +1232,7 @@ window.modelcatApiUrl = (path) => {
         <div class="term-empty-icon" data-icon="terminal" aria-hidden="true"></div>
         <h3>暂无终端会话</h3>
         <p class="muted">直接启动 AI 开发工具，或新建终端。</p>
+        <div id="term-empty-host-picker" class="term-host-picker term-host-picker-empty" role="group" aria-label="选择目标主机" hidden></div>
         <div class="controls">
             <button type="button" id="term-empty-open-launcher" class="primary" data-icon="play">启动工具</button>
             <button type="button" id="term-empty-new-shell" class="quiet-button" data-icon="plus">新建终端</button>
@@ -1245,6 +1248,7 @@ window.modelcatApiUrl = (path) => {
                         <button type="button" id="term-preview-tab-artifacts" class="term-preview-mode-tab" data-tab="artifacts" aria-pressed="true"><span>会话产物</span><span id="term-preview-artifacts-count" class="term-preview-tab-count" hidden></span></button>
                         <button type="button" id="term-preview-tab-workspace" class="term-preview-mode-tab" data-tab="workspace" aria-pressed="false"><span>工作目录</span></button>
                     </div>
+                    <span id="term-preview-host-badge" class="term-host-badge term-preview-host-badge" hidden></span>
                     <button type="button" id="term-preview-close" class="quiet-button icon-button term-preview-close-btn" title="关闭预览面板" aria-label="关闭预览面板">×</button>
                 </header>
                 <div id="term-preview-workspace-bar" class="term-preview-workspace-bar" hidden>
@@ -1314,6 +1318,10 @@ window.modelcatApiUrl = (path) => {
                 <button type="button" id="term-ql-close" class="quiet-button icon-button term-ql-close" aria-label="关闭" title="关闭 (Esc)">×</button>
             </header>
             <div class="term-ql-body">
+                <div class="term-ql-field" id="term-ql-host-row" hidden>
+                    <span class="term-ql-label">目标主机</span>
+                    <div id="term-ql-host-picker" class="term-host-picker term-host-picker-ql" role="group" aria-label="选择启动目标主机"></div>
+                </div>
                 <div class="term-ql-field">
                     <div class="segments term-ql-tools" id="term-ql-tools" role="group" aria-label="选择开发工具">
                         <button type="button" data-ql-tool="agy" aria-pressed="true">Antigravity</button>

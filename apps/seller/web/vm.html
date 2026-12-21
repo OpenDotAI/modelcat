@@ -837,7 +837,7 @@
         </div>
         <button type="button" id="ssh-host-close" class="quiet-button host-config-close-btn" data-close-dialog aria-label="关闭" title="关闭">×</button>
     </header>
-    <form id="ssh-host-form" class="ssh-host-form">
+    <form id="ssh-host-form" class="ssh-host-form" novalidate>
         <div id="ssh-host-aliases-block" class="ssh-host-aliases-block" hidden>
             <span class="ssh-host-aliases-label">从 ~/.ssh/config 快速填入</span>
             <div id="ssh-host-alias-chips" class="ssh-host-alias-chips" role="group" aria-label="SSH 快捷主机"></div>
@@ -851,7 +851,7 @@
             <input id="ssh-host-target" class="ssh-mono-input" type="text" maxlength="255" placeholder="macmini 或 user@192.168.1.10" autocomplete="off" autocapitalize="none" spellcheck="false" required>
         </div>
         <details id="ssh-host-advanced" class="subtle-details ssh-host-advanced">
-            <summary>高级选项（端口与密钥）</summary>
+            <summary>高级选项（端口、超时与密钥）</summary>
             <div class="subtle-details-body ssh-host-advanced-body">
                 <div class="ssh-host-port-grid">
                     <div class="form-field">
@@ -864,8 +864,17 @@
                     </div>
                 </div>
                 <div class="form-field">
+                    <label for="ssh-host-timeout">连接超时（秒）</label>
+                    <input id="ssh-host-timeout" type="number" min="5" max="120" step="1" placeholder="15" autocomplete="off">
+                    <small class="field-hint">默认 15 秒，代理或跨网较慢时可调大（5 至 120 秒）</small>
+                </div>
+                <div class="form-field">
                     <label for="ssh-host-token">远端管理密钥</label>
                     <input id="ssh-host-token" class="ssh-mono-input" type="password" placeholder="留空自动读取" autocomplete="off" autocapitalize="none" spellcheck="false">
+                    <label id="ssh-host-clear-token-row" class="ssh-host-clear-token-row" for="ssh-host-clear-token" hidden>
+                        <input id="ssh-host-clear-token" type="checkbox">
+                        <span>清除已保存令牌</span>
+                    </label>
                 </div>
             </div>
         </details>

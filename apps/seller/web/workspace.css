@@ -14903,8 +14903,16 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 .ssh-host-menu-dot[data-tone="online"] {
     background: var(--signal);
 }
+.ssh-host-menu-dot[data-tone="connecting"] {
+    background: var(--link);
+    animation: ssh-dot-pulse 1.1s ease-in-out infinite;
+}
 .ssh-host-menu-dot[data-tone="error"] {
     background: var(--danger);
+}
+@keyframes ssh-dot-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
 }
 .ssh-host-menu-meta {
     flex: 1 1 auto;
@@ -15617,6 +15625,224 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 }
 .shortcut-row-builtin .shortcut-kbd {
     color: var(--muted);
+}
+
+.ssh-host-menu-actions {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+}
+.ssh-host-menu-edit {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink-tertiary);
+    cursor: pointer;
+    transition: background-color 110ms ease, color 110ms ease;
+}
+.ssh-host-menu-edit:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--ink);
+}
+.ssh-host-menu-edit:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+}
+.ssh-host-menu-disconnect {
+    flex: none;
+    height: 22px;
+    padding: 0 6px;
+    border: 1px solid var(--divider);
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 520;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+.ssh-host-menu-disconnect:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--ink);
+    border-color: var(--ink-tertiary);
+}
+.ssh-host-menu-disconnect:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+}
+.ssh-host-clear-token-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+}
+.ssh-host-clear-token-row[hidden] {
+    display: none;
+}
+.ssh-host-clear-token-row input[type="checkbox"] {
+    margin: 0;
+}
+.ssh-reconnect-bar[data-tone="connecting"] {
+    border-bottom-color: color-mix(in srgb, var(--link) 28%, var(--divider));
+    background: color-mix(in srgb, var(--link) 9%, var(--surface));
+}
+.ssh-reconnect-bar[data-tone="connecting"] .ssh-reconnect-dot {
+    background: var(--link);
+    animation: ssh-dot-pulse 1.1s ease-in-out infinite;
+}
+
+/* Unified Multi-Host Terminal: Host Badges & Target Host Pickers */
+.term-host-badge {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    max-width: 96px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 560;
+    line-height: 1;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    border: 1px solid var(--divider);
+    background: var(--surface-subtle);
+    color: var(--muted);
+}
+.term-host-badge[hidden] {
+    display: none;
+}
+.term-host-badge[data-host-kind="ssh"] {
+    border-color: color-mix(in srgb, var(--link) 34%, var(--divider));
+    background: color-mix(in srgb, var(--link) 11%, transparent);
+    color: var(--link);
+}
+.term-host-badge[data-host-kind="mixed"] {
+    border-color: color-mix(in srgb, var(--signal) 34%, var(--divider));
+    background: color-mix(in srgb, var(--signal) 11%, transparent);
+    color: var(--signal);
+}
+.term-tab-host-badge {
+    margin-right: 1px;
+}
+.term-info-host-badge {
+    margin-right: 4px;
+}
+.term-slot-host-badge {
+    margin-right: 2px;
+}
+.term-preview-host-badge {
+    margin-left: 4px;
+}
+
+.term-host-picker {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 2px;
+    border-radius: 8px;
+    border: 1px solid var(--divider);
+    background: var(--surface-subtle);
+}
+.term-host-picker[hidden] {
+    display: none;
+}
+.term-host-picker-compact {
+    flex-wrap: nowrap;
+    max-width: 240px;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+.term-host-picker-compact::-webkit-scrollbar {
+    display: none;
+}
+.term-host-picker-pill {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 520;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 110ms ease, color 110ms ease;
+}
+.term-host-picker-pill-compact {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 11.5px;
+}
+.term-host-picker-pill:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--ink);
+}
+.term-host-picker-pill[aria-pressed="true"] {
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.term-host-picker-pill[aria-pressed="true"][data-host-kind="ssh"] {
+    color: var(--link);
+}
+.term-host-picker-pill:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+}
+.term-host-picker-pill:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+.term-host-picker-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--ink-tertiary);
+}
+.term-host-picker-dot[data-tone="online"] {
+    background: var(--signal);
+}
+.term-host-picker-dot[data-tone="connecting"] {
+    background: var(--link);
+    animation: ssh-dot-pulse 1.1s ease-in-out infinite;
+}
+.term-empty-host-picker {
+    margin: 2px auto 6px;
+}
+.term-slot-empty-host-picker {
+    margin: 2px auto 6px;
+}
+.term-ql-host-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.term-ql-host-row[hidden] {
+    display: none;
 }
 
 :root[data-window-blurred="true"] .topology .topology-core::after,

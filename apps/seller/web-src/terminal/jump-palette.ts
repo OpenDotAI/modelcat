@@ -1,4 +1,5 @@
 import type { TerminalAgentState } from '../types';
+import { apiPathForHost, LOCAL_HOST_ID, normalizeHostId } from './hosts';
 import type {
     JumpFilterId,
     JumpPaletteEntry,
@@ -63,15 +64,23 @@ export function registerJumpPalette(ctx: TerminalContext): void {
             }
             if (state.api && !state.remoteMode) {
                 const ackSeq = ++state.sessionListSeq;
+                const hostId = tab.hostId;
+                const remoteSid = tab.remoteSessionId;
                 void state.api<{ ok?: boolean; session?: TerminalSession }>(
-                    `/api/terminal/sessions/${encodeURIComponent(sessionId)}/ack`,
+                    apiPathForHost(hostId, `/api/terminal/sessions/${encodeURIComponent(remoteSid)}/ack`),
                     {}
                 )
                     .then(res => {
                         if (res?.session && ackSeq === state.sessionListSeq) {
                             const latest = state.tabs.get(sessionId);
                             if (latest && !latest.disposed) {
-                                latest.session = { ...latest.session, ...res.session };
+                                latest.session = {
+                                    ...latest.session,
+                                    ...res.session,
+                                    id: latest.id,
+                                    hostId: latest.hostId,
+                                    remoteSessionId: latest.remoteSessionId,
+                                };
                             }
                         }
                     })
@@ -164,6 +173,16 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         dot.dataset.agentState = kind;
         dot.setAttribute('aria-hidden', 'true');
 
+        const hostId = normalizeHostId(session.hostId ?? state.tabs.get(session.id)?.hostId);
+        const showHost = actions.shouldShowHostBadge(hostId);
+        let hostBadge: HTMLSpanElement | null = null;
+        if (showHost) {
+            hostBadge = document.createElement('span');
+            hostBadge.className = 'term-host-badge term-toast-host-badge';
+            hostBadge.dataset.hostKind = hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
+            hostBadge.textContent = actions.getHostLabel(hostId);
+        }
+
         const toolSpan = document.createElement('span');
         toolSpan.className = 'term-toast-tool';
         toolSpan.textContent = toolBadgeText(session.tool_kind);
@@ -181,7 +200,11 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         ctaSpan.className = 'term-toast-cta';
         ctaSpan.textContent = '点击跳转 ›';
 
-        topRow.append(dot, toolSpan, dirSpan, pillSpan, ctaSpan);
+        if (hostBadge) {
+            topRow.append(dot, hostBadge, toolSpan, dirSpan, pillSpan, ctaSpan);
+        } else {
+            topRow.append(dot, toolSpan, dirSpan, pillSpan, ctaSpan);
+        }
         mainBtn.append(topRow);
 
         const snippet = (session.last_line || '').trim();
@@ -304,13 +327,16 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         const rawQuery = (dom.jumpInputEl?.value || '').trim().toLowerCase();
         const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
 
-        const matchedSessions = allSessions.filter(({ session, state: st }) => {
+        const matchedSessions = allSessions.filter(({ id, session, state: st }) => {
             if (state.jumpFilter !== 'all' && st !== state.jumpFilter) {
                 return false;
             }
             if (tokens.length === 0) return true;
             const proxy = formatProxyBadge(session, true).text;
+            const hostId = normalizeHostId(session.hostId ?? state.tabs.get(id)?.hostId);
             const haystack = [
+                actions.getHostLabel(hostId),
+                hostId,
                 toolBadgeText(session.tool_kind),
                 session.tool_kind || '',
                 session.title || '',
@@ -433,6 +459,16 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                 dot.dataset.agentState = entry.state;
                 dot.setAttribute('aria-hidden', 'true');
 
+                const hostId = normalizeHostId(s.hostId ?? state.tabs.get(entry.id)?.hostId);
+                const showHost = actions.shouldShowHostBadge(hostId);
+                let hostBadge: HTMLSpanElement | null = null;
+                if (showHost) {
+                    hostBadge = document.createElement('span');
+                    hostBadge.className = 'term-host-badge term-jp-host-badge';
+                    hostBadge.dataset.hostKind = hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
+                    hostBadge.textContent = actions.getHostLabel(hostId);
+                }
+
                 const toolEl = document.createElement('span');
                 toolEl.className = 'term-jp-tool';
                 toolEl.textContent = toolBadgeText(s.tool_kind);
@@ -460,7 +496,11 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                 egressTag.textContent = egressInfo.text;
                 badgesWrap.append(egressTag);
 
-                topRow.append(dot, toolEl, dirEl, badgesWrap);
+                if (hostBadge) {
+                    topRow.append(dot, hostBadge, toolEl, dirEl, badgesWrap);
+                } else {
+                    topRow.append(dot, toolEl, dirEl, badgesWrap);
+                }
 
                 const lineRow = document.createElement('code');
                 lineRow.className = 'term-jp-line';

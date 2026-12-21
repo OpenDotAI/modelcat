@@ -220,25 +220,70 @@ pub(super) async fn ssh_host_connect(
     window: tauri::WebviewWindow,
     ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
     id: String,
+    activate_sidebar: Option<bool>,
 ) -> std::result::Result<SshConnectResult, String> {
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口连接 SSH 主机".into());
     }
     ssh_tunnel
-        .connect(&id)
+        .connect_with_mode(&id, activate_sidebar.unwrap_or(true))
         .await
         .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+pub(super) async fn ssh_host_cancel_connect(
+    window: tauri::WebviewWindow,
+    ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
+    id: Option<String>,
+) -> std::result::Result<bool, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口取消 SSH 连接".into());
+    }
+    Ok(ssh_tunnel.cancel_connect(id.as_deref()))
+}
+
+#[tauri::command]
+pub(super) async fn ssh_host_select_local(
+    window: tauri::WebviewWindow,
+    ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
+) -> std::result::Result<SshHostsListResponse, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口切换主机".into());
+    }
+    Ok(ssh_tunnel.select_local())
 }
 
 #[tauri::command]
 pub(super) async fn ssh_host_disconnect(
     window: tauri::WebviewWindow,
     ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
+    id: Option<String>,
 ) -> std::result::Result<SshHostsListResponse, String> {
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口断开 SSH 连接".into());
     }
-    Ok(ssh_tunnel.disconnect().await)
+    if let Some(host_id) = id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Ok(ssh_tunnel.disconnect_host(host_id).await)
+    } else {
+        Ok(ssh_tunnel.disconnect().await)
+    }
+}
+
+pub(super) async fn resolve_local_workspace_endpoint(
+    local_host: &LocalHostState,
+    vm_state: &vm::VmState,
+) -> std::result::Result<(String, String, bool), String> {
+    if local_host.is_legacy_vm() {
+        let (origin, token) = vm_state
+            .active_management_endpoint()
+            .ok_or_else(|| "工作区未启动，启动后可读取或修改工作区配置".to_string())?;
+        return Ok((origin, token, true));
+    }
+    local_host
+        .active_workspace_api()
+        .await
+        .map_err(|error| format!("{error:#}"))
 }
 
 pub(super) async fn resolve_workspace_endpoint(
@@ -252,16 +297,7 @@ pub(super) async fn resolve_workspace_endpoint(
     if ssh_tunnel.status().active_host_id.is_some() {
         return Err("SSH 隧道已断开，请重新连接或切回本机".to_string());
     }
-    if local_host.is_legacy_vm() {
-        let (origin, token) = vm_state
-            .active_management_endpoint()
-            .ok_or_else(|| "工作区未启动，启动后可读取或修改工作区配置".to_string())?;
-        return Ok((origin, token, true));
-    }
-    local_host
-        .active_workspace_api()
-        .await
-        .map_err(|error| format!("{error:#}"))
+    resolve_local_workspace_endpoint(local_host, vm_state).await
 }
 
 static WORKSPACE_LOOPBACK_CLIENT: std::sync::OnceLock<reqwest::Client> =

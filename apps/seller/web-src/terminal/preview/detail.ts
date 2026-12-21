@@ -151,7 +151,16 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
     let currentFileName = '';
     let currentFileCwd: string | null = null;
     let currentDetailSessionId: string | null = null;
+    let currentDetailHostId = 'local';
     let activeImageObjectUrl: string | null = null;
+
+    function resolveApiPath(hostId: string, path: string): string {
+        return host.apiPathForHost ? host.apiPathForHost(hostId, path) : path;
+    }
+
+    function resolveHostIdForSession(sessionId: string | null): string {
+        return host.getSessionHostId?.(sessionId) ?? host.getFocusedSessionHostId?.() ?? 'local';
+    }
     let activeImageSessionId: string | null = null;
     let markdownRawMode = false;
     let textWrapMode = true;
@@ -359,6 +368,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         detailSeq += 1;
         revokeActiveImageUrl();
         currentDetailSessionId = null;
+        currentDetailHostId = host.getFocusedSessionHostId?.() || 'local';
         currentFileCwd = null;
         binaryDownloadBtn = null;
         clearDownloadStatus();
@@ -618,9 +628,11 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         if (!cleanPath) return;
 
         const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
+        const targetHostId = resolveHostIdForSession(sessionId);
         const isClip = isClipboardImagePath(cleanPath);
         detailReturnTab = isClip ? 'artifacts' : (opts?.returnTab ?? 'artifacts');
         currentDetailSessionId = sessionId;
+        currentDetailHostId = targetHostId;
 
         if (opts?.recordArtifact !== false && sessionId && detailReturnTab === 'artifacts') {
             deps.upsertSessionArtifact(sessionId, {
@@ -661,7 +673,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
 
         try {
             const payload = await api<LoadedPreviewPayload>(
-                `/api/terminal/file-content?${qs.toString()}`,
+                resolveApiPath(targetHostId, `/api/terminal/file-content?${qs.toString()}`),
                 undefined,
                 controller.signal,
                 async (response: Response): Promise<LoadedPreviewPayload> => {
@@ -768,6 +780,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         const targetPath = currentFilePath;
         const targetName = currentFileName || basenameOf(targetPath) || 'download';
         const targetCwd = currentFileCwd;
+        const targetHostId = currentDetailHostId || resolveHostIdForSession(currentDetailSessionId);
         downloadingPath = targetPath;
         clearDownloadStatus();
         syncDownloadButtons();
@@ -785,6 +798,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
                         {
                             type: 'download-terminal-file',
                             requestId,
+                            hostId: targetHostId,
                             path: targetPath,
                             cwd: targetCwd,
                             suggestedName: targetName,
@@ -814,7 +828,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             qs.set('path', targetPath);
             if (targetCwd) qs.set('cwd', targetCwd);
             const blob = await api<Blob>(
-                `/api/terminal/files/download?${qs.toString()}`,
+                resolveApiPath(targetHostId, `/api/terminal/files/download?${qs.toString()}`),
                 undefined,
                 undefined,
                 async (response: Response) => response.blob()
@@ -895,6 +909,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         detailReturnTab = 'artifacts';
         const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
         currentDetailSessionId = sessionId;
+        currentDetailHostId = resolveHostIdForSession(sessionId);
         const pinBottom = Boolean(opts?.pinBottom);
 
         if (!deps.getDrawerOpen()) {
@@ -939,7 +954,11 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             const uploadBody: Blob = (rawMime.startsWith('image/') || rawMime === 'application/octet-stream')
                 ? file
                 : file.slice(0, file.size, 'application/octet-stream');
-            const saved = await api<TerminalClipboardImageResponse>('/api/terminal/clipboard-image', uploadBody);
+            const targetHostId = resolveHostIdForSession(targetSessionId);
+            const saved = await api<TerminalClipboardImageResponse>(
+                resolveApiPath(targetHostId, '/api/terminal/clipboard-image'),
+                uploadBody
+            );
             if (saved.path) {
                 const escaped = shellEscapePath(saved.path);
                 const finalSize = Number.isFinite(saved.size) && saved.size > 0 ? saved.size : file.size;

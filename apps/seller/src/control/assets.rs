@@ -265,6 +265,10 @@ pub(super) fn public_routes() -> Router<Arc<App>> {
             get(super::terminal_ws::terminal_sessions_ws),
         )
         .route(
+            "/api/ssh-proxy/:host_id/api/terminal/sessions/:id/ws",
+            get(super::ssh_proxy::ssh_proxy_terminal_ws),
+        )
+        .route(
             "/healthz",
             get(|| async {
                 Json(json!({

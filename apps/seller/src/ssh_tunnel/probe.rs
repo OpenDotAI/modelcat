@@ -1,24 +1,41 @@
 use super::{
-    normalize_optional_token, ssh_binary, validate_optional_port, validate_ssh_target,
-    RemoteModelcatProbe,
+    normalize_optional_token, ssh_binary, validate_optional_connect_timeout,
+    validate_optional_port, validate_ssh_target, RemoteModelcatProbe,
+    DEFAULT_CONNECT_TIMEOUT_SECS,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{process::Stdio, time::Duration};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+const PROBE_HEADROOM_SECS: u64 = 4;
 
 pub fn build_ssh_probe_args(
     ssh_target: &str,
     ssh_port: Option<u16>,
     remote_cmd: &str,
 ) -> Result<Vec<String>> {
+    build_ssh_probe_args_with_timeout(
+        ssh_target,
+        ssh_port,
+        DEFAULT_CONNECT_TIMEOUT_SECS,
+        remote_cmd,
+    )
+}
+
+pub fn build_ssh_probe_args_with_timeout(
+    ssh_target: &str,
+    ssh_port: Option<u16>,
+    connect_timeout_secs: u16,
+    remote_cmd: &str,
+) -> Result<Vec<String>> {
     let target = validate_ssh_target(ssh_target)?;
     let port = validate_optional_port(ssh_port, "SSH 端口")?;
+    let timeout = validate_optional_connect_timeout(Some(connect_timeout_secs))?
+        .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
     let mut args = vec![
         "-o".into(),
         "BatchMode=yes".into(),
         "-o".into(),
-        "ConnectTimeout=8".into(),
+        format!("ConnectTimeout={timeout}"),
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
         "-T".into(),
@@ -39,8 +56,26 @@ pub fn build_ssh_forward_args(
     local_port: u16,
     remote_port: u16,
 ) -> Result<Vec<String>> {
+    build_ssh_forward_args_with_timeout(
+        ssh_target,
+        ssh_port,
+        local_port,
+        remote_port,
+        DEFAULT_CONNECT_TIMEOUT_SECS,
+    )
+}
+
+pub fn build_ssh_forward_args_with_timeout(
+    ssh_target: &str,
+    ssh_port: Option<u16>,
+    local_port: u16,
+    remote_port: u16,
+    connect_timeout_secs: u16,
+) -> Result<Vec<String>> {
     let target = validate_ssh_target(ssh_target)?;
     let port = validate_optional_port(ssh_port, "SSH 端口")?;
+    let timeout = validate_optional_connect_timeout(Some(connect_timeout_secs))?
+        .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
     ensure!(local_port > 0, "本地转发端口无效");
     ensure!(remote_port > 0, "远端转发端口无效");
     let mut args = vec![
@@ -51,7 +86,7 @@ pub fn build_ssh_forward_args(
         "-o".into(),
         "Compression=yes".into(),
         "-o".into(),
-        "ConnectTimeout=10".into(),
+        format!("ConnectTimeout={timeout}"),
         "-o".into(),
         "ExitOnForwardFailure=yes".into(),
         "-o".into(),
@@ -243,12 +278,25 @@ pub async fn probe_remote_modelcat(
     remote_port_hint: Option<u16>,
     manual_token: Option<&str>,
 ) -> Result<RemoteModelcatProbe> {
+    probe_remote_modelcat_with_timeout(ssh_target, ssh_port, remote_port_hint, manual_token, None)
+        .await
+}
+
+pub async fn probe_remote_modelcat_with_timeout(
+    ssh_target: &str,
+    ssh_port: Option<u16>,
+    remote_port_hint: Option<u16>,
+    manual_token: Option<&str>,
+    connect_timeout_secs: Option<u16>,
+) -> Result<RemoteModelcatProbe> {
     let target = validate_ssh_target(ssh_target)?;
     let port_override = validate_optional_port(ssh_port, "SSH 端口")?;
     let hint = validate_optional_port(remote_port_hint, "远端 ModelCat 端口")?;
+    let effective_timeout = validate_optional_connect_timeout(connect_timeout_secs)?
+        .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
     let manual = normalize_optional_token(manual_token)?;
     let remote_cmd = build_remote_probe_command(hint, manual.is_none());
-    let args = build_ssh_probe_args(&target, port_override, &remote_cmd)?;
+    let args = build_ssh_probe_args_with_timeout(&target, port_override, effective_timeout, &remote_cmd)?;
 
     let mut cmd = tokio::process::Command::new(ssh_binary());
     cmd.args(&args)
@@ -257,9 +305,10 @@ pub async fn probe_remote_modelcat(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let output = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
+    let probe_timeout = Duration::from_secs(u64::from(effective_timeout) + PROBE_HEADROOM_SECS);
+    let output = tokio::time::timeout(probe_timeout, cmd.output())
         .await
-        .map_err(|_| anyhow!("SSH 探测 {target} 超时，请检查网络或 SSH 配置"))?
+        .map_err(|_| anyhow!("SSH 探测 {target} 超时（{} 秒），请检查网络或适当调大连接超时", effective_timeout))?
         .with_context(|| format!("无法启动 SSH 客户端（{}）", ssh_binary()))?;
 
     let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();

@@ -2,7 +2,7 @@ import { byId, guest, invoke, navigation, status } from './dom';
 import { desktopState, usesGuest } from './state';
 import { beginDocking, cancelDocking } from './docking';
 import { buildSshGuestUrl, buildTargetGuestUrl, syncTargetUi } from './host-target';
-import { clearGuestLoadTimer, isHostVisible, loadGuest } from './guest-bridge';
+import { clearGuestLoadTimer, isHostVisible, loadGuest, sendToGuest } from './guest-bridge';
 import { render } from './lifecycle';
 import { getCurrentPage, openPage, savePage, setCurrentPage } from './navigation';
 import { syncHostCatRelayPanel } from './cat-relay';
@@ -17,6 +17,8 @@ import type {
     SshHostSaveInput,
     SshHostSaveResponse,
     SshHostsListResponse,
+    SshHostView,
+    TerminalHostInfo,
 } from './types';
 
 let sshDeleteArmedId: string | null = null;
@@ -24,10 +26,20 @@ let sshDeleteArmTimer = 0;
 let sshHealthPollTimer = 0;
 let sshHealthCheckInFlight = false;
 let sshDialogEditingId: string | null = null;
+let sshDialogEditingOriginal: SshHostView | null = null;
+let sshDialogConnectingHostId: string | null = null;
 let sshDialogAutoFilledName = '';
 let sshConnectSeq = 0;
 let sshConnectInFlight = false;
 let sshSwitchToLocalInFlight = false;
+let pendingSwitchHost: { id: string; name: string; seq: number } | null = null;
+const connectingHostIds = new Set<string>();
+const backgroundConnectingHostIds = new Set<string>();
+
+const EDIT_HOST_ICON_SVG =
+    '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6 2.5 13.5l.9-3.1 7.9-7.7Z"/>' +
+    '</svg>';
 
 const SSH_HEALTH_POLL_MS = 5000;
 const SSH_ONLINE_SETTLE_DELAY_MS = 500;
@@ -253,6 +265,68 @@ export function clearSshDeleteArm(): void {
     sshDeleteArmedId = null;
 }
 
+export function isGuestOnLocalOrigin(): boolean {
+    if (desktopState.targetMode !== 'local_host' || !desktopState.guestReady || !desktopState.guestOrigin) {
+        return false;
+    }
+    const localUrl = desktopState.targetInfo?.active_url;
+    if (!localUrl) return false;
+    try {
+        return new URL(localUrl).origin === desktopState.guestOrigin;
+    } catch {
+        return false;
+    }
+}
+
+export function hasAnyConnectedSshTunnel(): boolean {
+    if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) return true;
+    return desktopState.sshHosts.some(h => Boolean(h.connected));
+}
+
+export function buildTerminalHostsPayload(): { hosts: TerminalHostInfo[]; activeHostId: string } {
+    const localLabel = desktopState.targetMode === 'remote_vps' && desktopState.targetInfo?.remote_label?.trim()
+        ? desktopState.targetInfo.remote_label.trim()
+        : '本机';
+    const hosts: TerminalHostInfo[] = [
+        {
+            id: 'local',
+            label: localLabel,
+            kind: 'local',
+            connected: desktopState.targetMode === 'local_host'
+                ? Boolean(desktopState.running && !desktopState.bootFailed)
+                : Boolean(desktopState.running && !desktopState.bootFailed),
+        },
+    ];
+    for (const h of desktopState.sshHosts) {
+        const isActive = desktopState.activeSshHost?.host_id === h.id;
+        const isActiveDisconnected = Boolean(isActive && desktopState.activeSshHost?.disconnected);
+        const isActiveConnected = Boolean(isActive && !desktopState.activeSshHost?.disconnected);
+        hosts.push({
+            id: h.id,
+            label: h.name,
+            kind: 'ssh',
+            sshTarget: h.ssh_target,
+            connected: isActiveDisconnected ? false : (isActiveConnected || Boolean(h.connected)),
+            connecting: connectingHostIds.has(h.id) || backgroundConnectingHostIds.has(h.id),
+            error: isActiveDisconnected
+                ? (desktopState.activeSshHost?.error || h.error || undefined)
+                : (h.error || undefined),
+        });
+    }
+    const activeHostId = desktopState.activeSshHost?.host_id ?? 'local';
+    return { hosts, activeHostId };
+}
+
+export function sendHostsUpdatedToGuest(): void {
+    if (!desktopState.guestReady) return;
+    const payload = buildTerminalHostsPayload();
+    sendToGuest({
+        type: 'modelcat:hosts-updated',
+        hosts: payload.hosts,
+        activeHostId: payload.activeHostId,
+    });
+}
+
 export function stopSshHealthPoll(): void {
     clearInterval(sshHealthPollTimer);
     sshHealthPollTimer = 0;
@@ -260,7 +334,7 @@ export function stopSshHealthPoll(): void {
 
 export function startSshHealthPoll(): void {
     stopSshHealthPoll();
-    if (!desktopState.activeSshHost || desktopState.activeSshHost.disconnected || !isHostVisible()) return;
+    if (!hasAnyConnectedSshTunnel() || !isHostVisible()) return;
     sshHealthPollTimer = window.setInterval(() => {
         void pollSshTunnelHealthOnce();
     }, SSH_HEALTH_POLL_MS);
@@ -276,6 +350,16 @@ export function applySshHostsList(res: SshHostsListResponse | null | undefined):
     if (!res) return;
     desktopState.sshHosts = Array.isArray(res.hosts) ? res.hosts : [];
     desktopState.sshAliases = Array.isArray(res.ssh_aliases) ? res.ssh_aliases : [];
+    if (desktopState.activeSshHost) {
+        const updatedRecord = desktopState.sshHosts.find(h => h.id === desktopState.activeSshHost?.host_id);
+        if (updatedRecord && updatedRecord.name && updatedRecord.name !== desktopState.activeSshHost.name) {
+            desktopState.activeSshHost = {
+                ...desktopState.activeSshHost,
+                name: updatedRecord.name,
+                ssh_target: updatedRecord.ssh_target,
+            };
+        }
+    }
     if (desktopState.activeSshHost && !desktopState.sshBusy) {
         const stillMatches = res.active_host_id === desktopState.activeSshHost.host_id;
         if (!stillMatches || !res.connected) {
@@ -287,10 +371,15 @@ export function applySshHostsList(res: SshHostsListResponse | null | undefined):
                 loadTimedOut: false,
                 error: nextError,
             };
-            clearGuestLoadTimer();
-            cancelDocking();
-            stopSshHealthPoll();
-            detachAllNativeTerminals();
+            const hostedOnThisSsh = desktopState.guestOrigin === desktopState.activeSshHost.origin;
+            if (hostedOnThisSsh) {
+                clearGuestLoadTimer();
+                cancelDocking();
+                detachAllNativeTerminals();
+            }
+            if (!hasAnyConnectedSshTunnel()) {
+                stopSshHealthPoll();
+            }
             if (!wasAlreadyDisconnected) {
                 onSshInvoluntaryDisconnect();
             } else if (isNonRetryableSshError(nextError)) {
@@ -312,28 +401,36 @@ export function applySshHostsList(res: SshHostsListResponse | null | undefined):
                     loadTimedOut: false,
                     error: '',
                 };
-                clearGuestLoadTimer();
-                detachAllNativeTerminals();
-                desktopState.guestReady = false;
-                desktopState.guestOrigin = '';
-                if (usesGuest(getCurrentPage())) {
-                    render();
-                    loadGuest(
-                        buildSshGuestUrl(desktopState.activeSshHost),
-                        getCurrentPage(),
-                        false,
-                        true
-                    );
-                } else if (guest) {
-                    guest.src = 'about:blank';
+                if (desktopState.guestOrigin === desktopState.activeSshHost.origin) {
+                    clearGuestLoadTimer();
+                    detachAllNativeTerminals();
+                    desktopState.guestReady = false;
+                    desktopState.guestOrigin = '';
+                    if (usesGuest(getCurrentPage()) && getCurrentPage() !== 'terminal') {
+                        render();
+                        loadGuest(
+                            buildSshGuestUrl(desktopState.activeSshHost),
+                            getCurrentPage(),
+                            false,
+                            true
+                        );
+                    } else if (guest) {
+                        guest.src = 'about:blank';
+                    }
                 }
             }
         }
+    }
+    if (hasAnyConnectedSshTunnel() && isHostVisible() && !sshHealthPollTimer) {
+        startSshHealthPoll();
+    } else if (!hasAnyConnectedSshTunnel()) {
+        stopSshHealthPoll();
     }
     renderSshHostUi();
     if (desktopState.sshMenuOpen) renderSshHostMenu();
     const dialog = byId<HTMLDialogElement>('ssh-host-dialog');
     if (dialog?.open) renderSshAliasChips();
+    sendHostsUpdatedToGuest();
 }
 
 export async function refreshSshHosts(): Promise<SshHostsListResponse | null> {
@@ -348,12 +445,13 @@ export async function refreshSshHosts(): Promise<SshHostsListResponse | null> {
 }
 
 export async function pollSshTunnelHealthOnce(): Promise<void> {
-    if (sshHealthCheckInFlight || desktopState.sshBusy || !desktopState.activeSshHost || desktopState.activeSshHost.disconnected || !isHostVisible()) {
+    if (sshHealthCheckInFlight || desktopState.sshBusy || !hasAnyConnectedSshTunnel() || !isHostVisible()) {
         return;
     }
     sshHealthCheckInFlight = true;
     try {
-        const res = await invoke<SshHostsListResponse>('ssh_hosts_list', { probeAssets: true });
+        const probeAssets = Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
+        const res = await invoke<SshHostsListResponse>('ssh_hosts_list', { probeAssets });
         applySshHostsList(res);
     } catch {
         // Ignore transient IPC error while polling.
@@ -362,17 +460,50 @@ export async function pollSshTunnelHealthOnce(): Promise<void> {
     }
 }
 
+export async function cancelSshConnect(hostId?: string | null): Promise<void> {
+    const targetId = typeof hostId === 'string' && hostId.trim() ? hostId.trim() : null;
+    if (!targetId || pendingSwitchHost?.id === targetId) {
+        if (pendingSwitchHost || sshConnectInFlight) {
+            sshConnectSeq += 1;
+            sshConnectInFlight = false;
+            pendingSwitchHost = null;
+            sshAutoReconnect.resetAttemptsAfterBusy = false;
+        }
+    }
+    if (targetId) {
+        connectingHostIds.delete(targetId);
+        backgroundConnectingHostIds.delete(targetId);
+        if (sshDialogConnectingHostId === targetId) {
+            sshDialogConnectingHostId = null;
+        }
+    } else {
+        connectingHostIds.clear();
+        backgroundConnectingHostIds.clear();
+        sshDialogConnectingHostId = null;
+    }
+    desktopState.sshBusy = sshSwitchToLocalInFlight;
+    renderSshHostUi();
+    if (desktopState.sshMenuOpen) renderSshHostMenu();
+    sendHostsUpdatedToGuest();
+    try {
+        await invoke<boolean>('ssh_host_cancel_connect', { id: targetId });
+    } catch {
+        // Best-effort cancellation (e.g. mock test environments without ssh_host_cancel_connect).
+    }
+}
+
 export function renderSshHostUi(): void {
     const switcherBtn = byId<HTMLButtonElement>('sidebar-host-switcher');
     const labelEl = byId('sidebar-host-label');
     const badgeEl = byId('sidebar-host-badge');
+    const isConnectingAny = pendingSwitchHost !== null || connectingHostIds.size > 0;
     if (switcherBtn && labelEl && badgeEl) {
         const isSsh = desktopState.activeSshHost !== null;
         const localName = desktopState.targetMode === 'remote_vps' && desktopState.targetInfo?.remote_label?.trim()
             ? desktopState.targetInfo.remote_label.trim()
             : '本机';
         const displayName = isSsh ? desktopState.activeSshHost!.name : localName;
-        const state = desktopState.sshBusy
+        const state = (sshSwitchToLocalInFlight || isConnectingAny || desktopState.sshBusy)
             ? 'connecting'
             : isSsh
                 ? (desktopState.activeSshHost!.disconnected ? 'error' : 'online')
@@ -380,16 +511,20 @@ export function renderSshHostUi(): void {
 
         switcherBtn.dataset.mode = isSsh ? 'ssh' : 'local';
         switcherBtn.dataset.state = state;
-        switcherBtn.disabled = desktopState.sshBusy;
+        // NEVER disable the host switcher while an SSH host is connecting (Bug #3):
+        // the user must always be able to switch hosts, cancel, or keep working!
+        switcherBtn.disabled = sshSwitchToLocalInFlight;
         switcherBtn.setAttribute('aria-expanded', String(desktopState.sshMenuOpen));
         if (labelEl.textContent !== displayName) labelEl.textContent = displayName;
         badgeEl.hidden = !isSsh;
 
-        const tooltip = isSsh
-            ? (desktopState.activeSshHost!.disconnected
-                ? `SSH 连接已断开：${desktopState.activeSshHost!.name}（${desktopState.activeSshHost!.ssh_target}）`
-                : `当前 SSH 主机：${desktopState.activeSshHost!.name}（${desktopState.activeSshHost!.ssh_target}），点击切换`)
-            : `当前主机：${displayName}，点击切换本机或 SSH 远端主机`;
+        const tooltip = pendingSwitchHost
+            ? `正在连接 ${pendingSwitchHost.name}… 点击可切换其他主机或取消`
+            : isSsh
+                ? (desktopState.activeSshHost!.disconnected
+                    ? `SSH 连接已断开：${desktopState.activeSshHost!.name}（${desktopState.activeSshHost!.ssh_target}）`
+                    : `当前 SSH 主机：${desktopState.activeSshHost!.name}（${desktopState.activeSshHost!.ssh_target}），点击切换`)
+                : `当前主机：${displayName}，点击切换本机或 SSH 远端主机`;
         switcherBtn.title = tooltip;
         switcherBtn.setAttribute('aria-label', tooltip);
     }
@@ -399,11 +534,35 @@ export function renderSshHostUi(): void {
     const reconnectRetry = byId<HTMLButtonElement>('ssh-reconnect-retry');
     const reconnectLocal = byId<HTMLButtonElement>('ssh-reconnect-local');
     if (reconnectBar) {
-        const showDisconnected = Boolean(desktopState.activeSshHost && desktopState.activeSshHost.disconnected);
-        const showSwitchError = !showDisconnected && Boolean(desktopState.sshSwitchError);
-        const showBar = showDisconnected || showSwitchError;
+        const showConnecting = Boolean(pendingSwitchHost);
+        const showDisconnected = !showConnecting && Boolean(desktopState.activeSshHost && desktopState.activeSshHost.disconnected);
+        const showSwitchError = !showConnecting && !showDisconnected && Boolean(desktopState.sshSwitchError);
+        const showBar = showConnecting || showDisconnected || showSwitchError;
         reconnectBar.hidden = !showBar;
-        if (showDisconnected && desktopState.activeSshHost) {
+        if (showConnecting && pendingSwitchHost) {
+            const reconnectingDisconnectedActive = Boolean(
+                desktopState.activeSshHost
+                && desktopState.activeSshHost.disconnected
+                && desktopState.activeSshHost.host_id === pendingSwitchHost.id
+            );
+            reconnectBar.dataset.tone = 'connecting';
+            if (reconnectText) {
+                reconnectText.textContent = reconnectingDisconnectedActive
+                    ? `正在重连 ${pendingSwitchHost.name}…`
+                    : `正在连接 ${pendingSwitchHost.name}…`;
+            }
+            if (reconnectRetry) {
+                reconnectRetry.hidden = !reconnectingDisconnectedActive;
+                reconnectRetry.disabled = true;
+                reconnectRetry.textContent = '正在重连…';
+            }
+            if (reconnectLocal) {
+                reconnectLocal.disabled = sshSwitchToLocalInFlight;
+                reconnectLocal.textContent = reconnectingDisconnectedActive ? '切回本机' : '取消连接';
+                reconnectLocal.dataset.action = reconnectingDisconnectedActive ? 'switch-local' : 'cancel-connect';
+            }
+        } else if (showDisconnected && desktopState.activeSshHost) {
+            delete reconnectBar.dataset.tone;
             const active = desktopState.activeSshHost;
             const baseError = active.error.trim() || 'SSH 隧道已断开';
             const nonRetryable = isNonRetryableSshError(baseError);
@@ -424,30 +583,35 @@ export function renderSshHostUi(): void {
                 }
             }
             if (reconnectRetry) {
-                reconnectRetry.disabled = desktopState.sshBusy;
-                reconnectRetry.textContent = desktopState.sshBusy
-                    ? '正在重连…'
-                    : scheduled
-                        ? '立即重连'
-                        : '重新连接';
+                reconnectRetry.hidden = false;
+                reconnectRetry.disabled = sshSwitchToLocalInFlight;
+                reconnectRetry.textContent = scheduled ? '立即重连' : '重新连接';
             }
             if (reconnectLocal) {
-                reconnectLocal.disabled = sshSwitchToLocalInFlight || (desktopState.sshBusy && !sshConnectInFlight);
+                reconnectLocal.disabled = sshSwitchToLocalInFlight;
                 reconnectLocal.textContent = '切回本机';
+                delete reconnectLocal.dataset.action;
             }
         } else if (showSwitchError && desktopState.sshSwitchError) {
+            delete reconnectBar.dataset.tone;
             const currentLabel = desktopState.activeSshHost ? desktopState.activeSshHost.name : '本机';
             if (reconnectText) {
                 reconnectText.textContent = `连接 ${desktopState.sshSwitchError.hostName} 失败（已保持 ${currentLabel} 连接）：${desktopState.sshSwitchError.message}`;
             }
             if (reconnectRetry) {
-                reconnectRetry.disabled = desktopState.sshBusy;
-                reconnectRetry.textContent = desktopState.sshBusy ? '正在连接…' : '重试连接';
+                reconnectRetry.hidden = false;
+                reconnectRetry.disabled = sshSwitchToLocalInFlight;
+                reconnectRetry.textContent = '重试连接';
             }
             if (reconnectLocal) {
                 reconnectLocal.disabled = false;
                 reconnectLocal.textContent = '关闭提示';
+                delete reconnectLocal.dataset.action;
             }
+        } else {
+            delete reconnectBar.dataset.tone;
+            if (reconnectRetry) reconnectRetry.hidden = false;
+            if (reconnectLocal) delete reconnectLocal.dataset.action;
         }
     }
     syncMenuBarStatus();
@@ -506,15 +670,22 @@ export function renderSshHostMenu(): void {
     localItem.append(localDot, localMeta, localCheck);
     localItem.addEventListener('click', () => {
         closeSshHostMenu();
+        if (pendingSwitchHost) {
+            void cancelSshConnect(pendingSwitchHost.id);
+        }
         if (desktopState.activeSshHost) {
-            void switchToLocalHost();
+            void switchToLocalHost({ disconnectActive: false });
         }
     });
     menu.append(localItem);
 
     for (const host of desktopState.sshHosts) {
         const isCurrent = desktopState.activeSshHost?.host_id === host.id;
-        const isConnected = isCurrent && !desktopState.activeSshHost?.disconnected;
+        const isCurrentDisconnected = isCurrent && Boolean(desktopState.activeSshHost?.disconnected);
+        const isTunnelLive = isCurrent
+            ? !desktopState.activeSshHost?.disconnected
+            : Boolean(host.connected);
+        const isConnecting = connectingHostIds.has(host.id) || backgroundConnectingHostIds.has(host.id);
         const isArmed = sshDeleteArmedId === host.id;
 
         const row = document.createElement('div');
@@ -527,12 +698,16 @@ export function renderSshHostMenu(): void {
         itemBtn.setAttribute('role', 'menuitemradio');
         itemBtn.setAttribute('aria-checked', String(isCurrent));
         itemBtn.dataset.sshHostId = host.id;
-        itemBtn.disabled = desktopState.sshBusy;
+        itemBtn.disabled = sshSwitchToLocalInFlight;
         if (isCurrent) itemBtn.dataset.active = 'true';
 
         const dot = document.createElement('span');
         dot.className = 'ssh-host-menu-dot';
-        dot.dataset.tone = isConnected ? 'online' : (isCurrent && desktopState.activeSshHost?.disconnected ? 'error' : 'idle');
+        dot.dataset.tone = isConnecting
+            ? 'connecting'
+            : isTunnelLive
+                ? 'online'
+                : (isCurrentDisconnected ? 'error' : 'idle');
         dot.setAttribute('aria-hidden', 'true');
 
         const meta = document.createElement('span');
@@ -542,7 +717,7 @@ export function renderSshHostMenu(): void {
         nameEl.textContent = host.name;
         const subEl = document.createElement('span');
         subEl.className = 'ssh-host-menu-sub';
-        subEl.textContent = host.ssh_target;
+        subEl.textContent = isConnecting ? `正在连接 ${host.ssh_target}…` : host.ssh_target;
         meta.append(nameEl, subEl);
 
         const check = document.createElement('span');
@@ -553,17 +728,68 @@ export function renderSshHostMenu(): void {
         itemBtn.append(dot, meta, check);
         itemBtn.addEventListener('click', () => {
             closeSshHostMenu();
-            if (!isConnected) {
+            if (!isCurrent || isCurrentDisconnected) {
                 void connectSshHost(host.id);
             }
         });
+
+        const rowActions = document.createElement('div');
+        rowActions.className = 'ssh-host-menu-actions';
+
+        if (isConnecting && !isArmed) {
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'ssh-host-menu-disconnect';
+            cancelBtn.dataset.cancelSshHost = host.id;
+            cancelBtn.textContent = '取消';
+            cancelBtn.title = `取消连接 ${host.name}`;
+            cancelBtn.setAttribute('aria-label', `取消连接 ${host.name}`);
+            cancelBtn.addEventListener('click', event => {
+                event.stopPropagation();
+                clearSshDeleteArm();
+                void cancelSshConnect(host.id);
+            });
+            rowActions.append(cancelBtn);
+        } else if (isTunnelLive && !isArmed) {
+            const discBtn = document.createElement('button');
+            discBtn.type = 'button';
+            discBtn.className = 'ssh-host-menu-disconnect';
+            discBtn.dataset.disconnectSshHost = host.id;
+            discBtn.disabled = sshSwitchToLocalInFlight;
+            discBtn.textContent = '断开';
+            discBtn.title = `断开 ${host.name} 的 SSH 隧道`;
+            discBtn.setAttribute('aria-label', `断开 ${host.name}`);
+            discBtn.addEventListener('click', event => {
+                event.stopPropagation();
+                clearSshDeleteArm();
+                void disconnectSshHost(host.id);
+            });
+            rowActions.append(discBtn);
+        }
+
+        if (!isArmed) {
+            const editBtn = document.createElement('button');
+            editBtn.type = 'button';
+            editBtn.className = 'ssh-host-menu-edit';
+            editBtn.dataset.editSshHost = host.id;
+            editBtn.disabled = sshSwitchToLocalInFlight;
+            editBtn.title = '编辑主机';
+            editBtn.setAttribute('aria-label', `编辑 ${host.name}`);
+            editBtn.innerHTML = EDIT_HOST_ICON_SVG;
+            editBtn.addEventListener('click', event => {
+                event.stopPropagation();
+                closeSshHostMenu();
+                openSshHostDialog(host);
+            });
+            rowActions.append(editBtn);
+        }
 
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = isArmed ? 'ssh-host-menu-del armed' : 'ssh-host-menu-del';
         delBtn.dataset.deleteSshHost = host.id;
         delBtn.dataset.armed = String(isArmed);
-        delBtn.disabled = desktopState.sshBusy;
+        delBtn.disabled = sshSwitchToLocalInFlight;
         delBtn.textContent = isArmed ? '确认删除' : '×';
         delBtn.title = isArmed ? '再次点击确认删除此 SSH 主机' : '删除 SSH 主机';
         delBtn.setAttribute('aria-label', isArmed ? `确认删除 ${host.name}` : `删除 ${host.name}`);
@@ -583,7 +809,8 @@ export function renderSshHostMenu(): void {
             void deleteSshHost(host.id);
         });
 
-        row.append(itemBtn, delBtn);
+        rowActions.append(delBtn);
+        row.append(itemBtn, rowActions);
         menu.append(row);
     }
 
@@ -608,7 +835,7 @@ export function renderSshHostMenu(): void {
 export function openSshHostMenu(): void {
     const menu = byId('sidebar-host-menu');
     const trigger = byId<HTMLButtonElement>('sidebar-host-switcher');
-    if (!menu || !trigger || desktopState.sshBusy) return;
+    if (!menu || !trigger || sshSwitchToLocalInFlight) return;
     desktopState.sshMenuOpen = true;
     clearSshDeleteArm();
     renderSshHostMenu();
@@ -665,7 +892,7 @@ export function renderSshAliasChips(): void {
     }
 }
 
-export function setSshDialogBusy(busyState: boolean): void {
+export function setSshDialogBusy(busyState: boolean, busyLabel?: string): void {
     const form = byId<HTMLFormElement>('ssh-host-form');
     const submitBtn = byId<HTMLButtonElement>('ssh-host-submit');
     const cancelBtn = byId<HTMLButtonElement>('ssh-host-cancel');
@@ -676,23 +903,75 @@ export function setSshDialogBusy(busyState: boolean): void {
             el.disabled = busyState;
         }
     }
-    if (cancelBtn) cancelBtn.disabled = busyState;
-    if (closeBtn) closeBtn.disabled = busyState;
+    // NEVER lock Cancel or Close while connecting (Bug #3): user can always abort immediately.
+    if (cancelBtn) {
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = busyState ? '取消连接' : '取消';
+    }
+    if (closeBtn) closeBtn.disabled = false;
     if (submitBtn) {
         submitBtn.disabled = busyState;
-        submitBtn.textContent = busyState ? '正在建立 SSH 隧道…' : '连接并保存';
+        const idleLabel = sshDialogEditingId ? '保存修改' : '连接并保存';
+        submitBtn.textContent = busyState ? (busyLabel || '正在建立 SSH 隧道…') : idleLabel;
     }
 }
 
-export function openSshHostDialog(): void {
+export function openSshHostDialog(host?: SshHostView): void {
     const dialog = byId<HTMLDialogElement>('ssh-host-dialog');
     if (!dialog) return;
-    sshDialogEditingId = null;
+    const isEdit = Boolean(host);
+    sshDialogEditingId = host ? host.id : null;
+    sshDialogEditingOriginal = host ? { ...host } : null;
+    sshDialogConnectingHostId = null;
     sshDialogAutoFilledName = '';
     const form = byId<HTMLFormElement>('ssh-host-form');
     form?.reset();
+
+    const titleEl = byId('ssh-host-dialog-title');
+    if (titleEl) {
+        titleEl.textContent = isEdit ? '编辑 SSH 主机' : '添加 SSH 主机';
+    }
+    const nameInput = byId<HTMLInputElement>('ssh-host-name');
+    const targetInput = byId<HTMLInputElement>('ssh-host-target');
+    const portInput = byId<HTMLInputElement>('ssh-host-port');
+    const remotePortInput = byId<HTMLInputElement>('ssh-host-remote-port');
+    const timeoutInput = byId<HTMLInputElement>('ssh-host-timeout');
+    const tokenInput = byId<HTMLInputElement>('ssh-host-token');
+    const clearTokenRow = byId('ssh-host-clear-token-row');
+    const clearTokenInput = byId<HTMLInputElement>('ssh-host-clear-token');
     const adv = byId<HTMLDetailsElement>('ssh-host-advanced');
-    if (adv) adv.open = false;
+
+    if (host) {
+        if (nameInput) nameInput.value = host.name || '';
+        if (targetInput) targetInput.value = host.ssh_target || '';
+        if (portInput) portInput.value = host.ssh_port != null ? String(host.ssh_port) : '';
+        if (remotePortInput) remotePortInput.value = host.remote_port != null ? String(host.remote_port) : '';
+        if (timeoutInput) timeoutInput.value = host.connect_timeout_secs != null ? String(host.connect_timeout_secs) : '';
+        if (tokenInput) {
+            tokenInput.value = '';
+            tokenInput.placeholder = host.has_saved_token ? '已保存令牌（留空保持不变）' : '留空自动读取';
+        }
+        if (clearTokenRow) clearTokenRow.hidden = !host.has_saved_token;
+        if (clearTokenInput) clearTokenInput.checked = false;
+        if (adv) {
+            adv.open = Boolean(
+                host.ssh_port != null
+                || host.remote_port != null
+                || host.connect_timeout_secs != null
+                || host.has_saved_token
+            );
+        }
+    } else {
+        if (timeoutInput) timeoutInput.value = '';
+        if (tokenInput) {
+            tokenInput.value = '';
+            tokenInput.placeholder = '留空自动读取';
+        }
+        if (clearTokenRow) clearTokenRow.hidden = true;
+        if (clearTokenInput) clearTokenInput.checked = false;
+        if (adv) adv.open = false;
+    }
+
     setSshDialogError('');
     setSshDialogBusy(false);
     renderSshAliasChips();
@@ -700,17 +979,130 @@ export function openSshHostDialog(): void {
     void refreshSshHosts().then(() => {
         if (dialog.open) renderSshAliasChips();
     });
-    const targetInput = byId<HTMLInputElement>('ssh-host-target');
     requestAnimationFrame(() => {
-        targetInput?.focus({ preventScroll: true });
+        (isEdit ? nameInput : targetInput)?.focus({ preventScroll: true });
     });
+}
+
+export async function connectSshHostInBackground(
+    id: string,
+    opts: { activateSidebar?: boolean } = {}
+): Promise<{ ok: boolean; error?: string }> {
+    if (!id) return { ok: false, error: '无效的主机标识' };
+    if (opts.activateSidebar) {
+        const ok = await connectSshHost(id);
+        return ok
+            ? { ok: true }
+            : { ok: false, error: desktopState.sshSwitchError?.message || desktopState.activeSshHost?.error || '连接 SSH 主机失败' };
+    }
+    if (!isNavigatorOnline()) {
+        return { ok: false, error: '当前网络已断开，请恢复网络后重试' };
+    }
+    backgroundConnectingHostIds.add(id);
+    sendHostsUpdatedToGuest();
+    try {
+        await invoke<SshConnectResult>('ssh_host_connect', { id, activateSidebar: false });
+        const list = await invoke<SshHostsListResponse>('ssh_hosts_list');
+        applySshHostsList(list);
+        if (isHostVisible()) {
+            startSshHealthPoll();
+        }
+        return { ok: true };
+    } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error || '无法建立 SSH 隧道');
+        return { ok: false, error: msg };
+    } finally {
+        backgroundConnectingHostIds.delete(id);
+        sendHostsUpdatedToGuest();
+    }
+}
+
+export async function disconnectSshHost(id: string): Promise<void> {
+    if (sshSwitchToLocalInFlight || !id) return;
+    if (pendingSwitchHost?.id === id) {
+        await cancelSshConnect(id);
+    }
+    const wasActiveSidebar = desktopState.activeSshHost?.host_id === id;
+    const hostedOnThisSsh = Boolean(
+        wasActiveSidebar
+        && desktopState.activeSshHost
+        && desktopState.guestOrigin === desktopState.activeSshHost.origin
+    );
+    if (wasActiveSidebar) {
+        cancelSshAutoReconnect();
+    }
+    closeSshHostMenu();
+    renderSshHostUi();
+    try {
+        const list = await invoke<SshHostsListResponse>('ssh_host_disconnect', { id });
+        if (wasActiveSidebar) {
+            desktopState.activeSshHost = null;
+        }
+        applySshHostsList(list);
+        if (wasActiveSidebar && hostedOnThisSsh) {
+            clearGuestLoadTimer();
+            detachAllNativeTerminals();
+            desktopState.guestReady = false;
+            desktopState.guestOrigin = '';
+            guest?.removeAttribute('src');
+            resetHostNodeCaches();
+            if (desktopState.targetMode === 'local_host') {
+                const started = await invoke<HostTargetView>('host_start_local');
+                desktopState.targetInfo = started;
+                syncTargetUi(started);
+                desktopState.verified = true;
+                desktopState.ready = true;
+                desktopState.running = true;
+                desktopState.bootFailed = false;
+                desktopState.runtimeHealth = { vm_running: true, node_running: true };
+                render();
+                if (usesGuest(getCurrentPage())) {
+                    beginDocking('stage', '切回本机');
+                    loadGuest(buildTargetGuestUrl(started), getCurrentPage(), false, false);
+                }
+            } else {
+                render();
+            }
+        } else if (wasActiveSidebar) {
+            resetHostNodeCaches();
+            render();
+        }
+    } catch (error) {
+        const targetHost = desktopState.sshHosts.find(h => h.id === id);
+        desktopState.sshSwitchError = {
+            hostId: id,
+            hostName: targetHost?.name || targetHost?.ssh_target || '目标主机',
+            message: '断开失败：' + String(error),
+        };
+    } finally {
+        if (hasAnyConnectedSshTunnel() && isHostVisible()) {
+            startSshHealthPoll();
+        } else {
+            stopSshHealthPoll();
+        }
+        renderSshHostUi();
+        sendHostsUpdatedToGuest();
+    }
 }
 
 export async function connectSshHost(
     id: string,
-    opts: { fromDialog?: boolean; auto?: boolean } = {}
+    opts: { fromDialog?: boolean; auto?: boolean; activateSidebar?: boolean } = {}
 ): Promise<boolean> {
-    if (desktopState.sshBusy) return false;
+    if (opts.activateSidebar === false) {
+        const res = await connectSshHostInBackground(id, { activateSidebar: false });
+        if (!res.ok && opts.fromDialog) {
+            throw new Error(res.error || '无法建立 SSH 隧道');
+        }
+        return res.ok;
+    }
+    if (sshSwitchToLocalInFlight) return false;
+    // Switching to another host while an earlier host connect is pending cancels the prior attempt!
+    if (pendingSwitchHost && pendingSwitchHost.id !== id) {
+        void cancelSshConnect(pendingSwitchHost.id);
+    } else if (pendingSwitchHost && pendingSwitchHost.id === id) {
+        return false;
+    }
     if (!opts.fromDialog && !isNavigatorOnline()) {
         if (desktopState.activeSshHost && desktopState.activeSshHost.host_id === id) {
             desktopState.activeSshHost = {
@@ -725,9 +1117,10 @@ export async function connectSshHost(
             sshAutoReconnect.pendingOnVisible = false;
             closeSshHostMenu();
             cancelDocking();
-            stopSshHealthPoll();
+            if (!hasAnyConnectedSshTunnel()) stopSshHealthPoll();
             render();
             renderSshHostUi();
+            sendHostsUpdatedToGuest();
         } else {
             const targetHost = desktopState.sshHosts.find(h => h.id === id);
             desktopState.sshSwitchError = {
@@ -748,20 +1141,26 @@ export async function connectSshHost(
     } else {
         cancelSshAutoReconnect();
     }
+    const targetHostMeta = desktopState.sshHosts.find(h => h.id === id);
+    const targetName = targetHostMeta?.name || targetHostMeta?.ssh_target || id;
     const mySeq = ++sshConnectSeq;
     sshConnectInFlight = true;
-    desktopState.sshBusy = true;
+    pendingSwitchHost = { id, name: targetName, seq: mySeq };
+    connectingHostIds.add(id);
     desktopState.sshSwitchError = null;
-    clearGuestLoadTimer();
+    const stayOnLocalTerminal = getCurrentPage() === 'terminal' && isGuestOnLocalOrigin();
     stopSshHealthPoll();
     closeSshHostMenu();
     renderSshHostUi();
+    sendHostsUpdatedToGuest();
     let scheduleAfterFailure = false;
     try {
-        const res = await invoke<SshConnectResult>('ssh_host_connect', { id });
+        const res = await invoke<SshConnectResult>('ssh_host_connect', { id, activateSidebar: true });
         if (mySeq !== sshConnectSeq) {
-            if (!desktopState.activeSshHost && !sshConnectInFlight) {
-                void invoke<SshHostsListResponse>('ssh_host_disconnect').catch(() => {});
+            // Cancelled or superseded while connect was in flight — never hijack the user's current view,
+            // and reap any late-resolved orphaned tunnel if not already active on this host.
+            if (!desktopState.activeSshHost || desktopState.activeSshHost.host_id !== id) {
+                void invoke<SshHostsListResponse>('ssh_host_disconnect', { id }).catch(() => {});
             }
             return false;
         }
@@ -780,12 +1179,35 @@ export async function connectSshHost(
             loadTimedOut: false,
             error: '',
         };
+        desktopState.sshHosts = desktopState.sshHosts.map(h =>
+            h.id === res.host_id
+                ? { ...h, name: res.name, ssh_target: res.ssh_target, connected: true, local_port: res.local_port, active_origin: res.origin, error: null }
+                : h
+        );
+        resetHostNodeCaches();
+
+        // Keep Unified Multi-Host Terminal alive on local origin with ZERO iframe reload & ZERO native detach!
+        if (stayOnLocalTerminal && getCurrentPage() === 'terminal' && isGuestOnLocalOrigin()) {
+            desktopState.verified = true;
+            desktopState.ready = true;
+            desktopState.running = true;
+            desktopState.busy = false;
+            desktopState.stopping = false;
+            desktopState.starting = false;
+            desktopState.startFailed = false;
+            desktopState.bootFailed = false;
+            if (status) status.textContent = '';
+            render();
+            sendHostsUpdatedToGuest();
+            void refreshSshHosts();
+            return true;
+        }
+
         clearGuestLoadTimer();
         detachAllNativeTerminals();
         desktopState.guestReady = false;
         desktopState.guestOrigin = '';
         guest?.removeAttribute('src');
-        resetHostNodeCaches();
         navigation.setTerminalBadge?.({ count: 0, unread: false });
         updateMenuBarTerminalCounts({ count: 0, blockedCount: 0, workingCount: 0, doneCount: 0 });
 
@@ -808,6 +1230,21 @@ export async function connectSshHost(
         };
         if (status) status.textContent = '';
         savePage();
+
+        // In local_host mode, ALWAYS host the Terminal page on the local origin so Local + SSH tabs coexist!
+        if (targetPage === 'terminal' && desktopState.targetMode === 'local_host') {
+            const started = desktopState.targetInfo?.active_url
+                ? desktopState.targetInfo
+                : await invoke<HostTargetView>('host_start_local');
+            desktopState.targetInfo = started;
+            syncTargetUi(started);
+            beginDocking('stage', '打开终端');
+            render();
+            loadGuest(buildTargetGuestUrl(started), 'terminal', false, false);
+            void refreshSshHosts();
+            return true;
+        }
+
         beginDocking('stage', '连接 ' + res.name);
         render();
         loadGuest(buildSshGuestUrl(desktopState.activeSshHost), getCurrentPage(), false, true);
@@ -847,13 +1284,16 @@ export async function connectSshHost(
         }
         return false;
     } finally {
+        connectingHostIds.delete(id);
         if (mySeq === sshConnectSeq) {
             sshConnectInFlight = false;
+            pendingSwitchHost = null;
             const resetAfterBusy = sshAutoReconnect.resetAttemptsAfterBusy;
             sshAutoReconnect.resetAttemptsAfterBusy = false;
-            desktopState.sshBusy = false;
-            if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
-                cancelSshAutoReconnect();
+            if (hasAnyConnectedSshTunnel()) {
+                if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+                    cancelSshAutoReconnect();
+                }
                 startSshHealthPoll();
             } else {
                 stopSshHealthPoll();
@@ -866,59 +1306,86 @@ export async function connectSshHost(
                 }
             }
             renderSshHostUi();
+            if (desktopState.sshMenuOpen) renderSshHostMenu();
+            sendHostsUpdatedToGuest();
         }
     }
 }
 
-export async function switchToLocalHost(): Promise<void> {
+export async function switchToLocalHost(opts: { disconnectActive?: boolean } = {}): Promise<void> {
     if (sshSwitchToLocalInFlight) return;
     const preemptingConnect = sshConnectInFlight;
-    if (desktopState.sshBusy && !preemptingConnect) return;
     if (preemptingConnect) {
+        const cancelId = pendingSwitchHost?.id ?? null;
         sshConnectSeq += 1;
         sshConnectInFlight = false;
+        pendingSwitchHost = null;
+        if (cancelId) connectingHostIds.delete(cancelId);
         sshAutoReconnect.resetAttemptsAfterBusy = false;
+        void invoke<boolean>('ssh_host_cancel_connect', { id: cancelId }).catch(() => {});
     }
+    const shouldDisconnect = Boolean(opts.disconnectActive) || preemptingConnect;
     cancelSshAutoReconnect();
     desktopState.sshSwitchError = null;
     closeSshHostMenu();
-    stopSshHealthPoll();
     if (!desktopState.activeSshHost) {
-        if (preemptingConnect) {
-            desktopState.sshBusy = false;
-        }
         renderSshHostUi();
+        sendHostsUpdatedToGuest();
         return;
     }
 
+    const activeId = desktopState.activeSshHost.host_id;
+    const stayOnLocalTerminal = !shouldDisconnect
+        && getCurrentPage() === 'terminal'
+        && isGuestOnLocalOrigin();
+
     sshSwitchToLocalInFlight = true;
     desktopState.sshBusy = true;
-    clearGuestLoadTimer();
-    stopSshHealthPoll();
-    detachAllNativeTerminals();
-    desktopState.guestReady = false;
-    desktopState.guestOrigin = '';
+    if (!stayOnLocalTerminal) {
+        clearGuestLoadTimer();
+        stopSshHealthPoll();
+        detachAllNativeTerminals();
+        desktopState.guestReady = false;
+        desktopState.guestOrigin = '';
+    }
     renderSshHostUi();
     try {
         if (preemptingConnect) {
             void invoke<SshHostsListResponse>('ssh_host_disconnect').catch(() => {});
-        } else {
+        } else if (shouldDisconnect) {
             try {
-                const list = await invoke<SshHostsListResponse>('ssh_host_disconnect');
+                const list = await invoke<SshHostsListResponse>('ssh_host_disconnect', { id: activeId });
                 desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
                 desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
             } catch {
                 // Best-effort disconnect.
             }
+        } else {
+            // Non-destructive switch: keep all live SSH tunnels running in background!
+            try {
+                const list = await invoke<SshHostsListResponse>('ssh_host_select_local');
+                desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
+                desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
+            } catch {
+                // Fallback if running against a test mock without ssh_host_select_local.
+            }
         }
         desktopState.activeSshHost = null;
         cancelSshAutoReconnect();
+        resetHostNodeCaches();
+
+        if (stayOnLocalTerminal) {
+            desktopState.runtimeHealth = { vm_running: true, node_running: true };
+            render();
+            sendHostsUpdatedToGuest();
+            return;
+        }
+
         clearGuestLoadTimer();
         stopSshHealthPoll();
         desktopState.guestReady = false;
         desktopState.guestOrigin = '';
         guest?.removeAttribute('src');
-        resetHostNodeCaches();
         navigation.setTerminalBadge?.({ count: 0, unread: false });
         updateMenuBarTerminalCounts({ count: 0, blockedCount: 0, workingCount: 0, doneCount: 0 });
 
@@ -971,17 +1438,21 @@ export async function switchToLocalHost(): Promise<void> {
     } finally {
         sshSwitchToLocalInFlight = false;
         desktopState.sshBusy = false;
-        if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+        if (hasAnyConnectedSshTunnel() && isHostVisible()) {
             startSshHealthPoll();
         } else {
             stopSshHealthPoll();
         }
         renderSshHostUi();
+        sendHostsUpdatedToGuest();
     }
 }
 
 export async function deleteSshHost(id: string): Promise<void> {
-    if (desktopState.sshBusy) return;
+    if (sshSwitchToLocalInFlight) return;
+    if (pendingSwitchHost?.id === id) {
+        await cancelSshConnect(id);
+    }
     const wasActive = desktopState.activeSshHost?.host_id === id;
     if (wasActive) {
         cancelSshAutoReconnect();
@@ -989,7 +1460,6 @@ export async function deleteSshHost(id: string): Promise<void> {
     if (desktopState.sshSwitchError?.hostId === id) {
         desktopState.sshSwitchError = null;
     }
-    desktopState.sshBusy = true;
     renderSshHostUi();
     if (desktopState.sshMenuOpen) renderSshHostMenu();
     let shouldSwitchLocal = false;
@@ -1009,12 +1479,12 @@ export async function deleteSshHost(id: string): Promise<void> {
             message: '删除失败：' + String(error),
         };
     } finally {
-        desktopState.sshBusy = false;
         renderSshHostUi();
         if (desktopState.sshMenuOpen) renderSshHostMenu();
+        sendHostsUpdatedToGuest();
     }
     if (shouldSwitchLocal) {
-        await switchToLocalHost();
+        await switchToLocalHost({ disconnectActive: false });
     }
 }
 
@@ -1046,19 +1516,23 @@ export function initSshHosts(): void {
 
     byId('ssh-reconnect-local')?.addEventListener('click', () => {
         if (desktopState.activeSshHost && desktopState.activeSshHost.disconnected) {
-            void switchToLocalHost();
+            void switchToLocalHost({ disconnectActive: true });
+        } else if (pendingSwitchHost) {
+            void cancelSshConnect(pendingSwitchHost.id);
         } else if (desktopState.sshSwitchError) {
             desktopState.sshSwitchError = null;
             renderSshHostUi();
         }
     });
 
-    byId<HTMLDialogElement>('ssh-host-dialog')?.addEventListener('cancel', event => {
-        if (desktopState.sshBusy) event.preventDefault();
-    });
-
     byId<HTMLDialogElement>('ssh-host-dialog')?.addEventListener('close', () => {
+        if (sshDialogConnectingHostId) {
+            const cancelId = sshDialogConnectingHostId;
+            sshDialogConnectingHostId = null;
+            void cancelSshConnect(cancelId);
+        }
         sshDialogEditingId = null;
+        sshDialogEditingOriginal = null;
         sshDialogAutoFilledName = '';
         setSshDialogError('');
         setSshDialogBusy(false);
@@ -1069,15 +1543,33 @@ export function initSshHosts(): void {
         renderSshAliasChips();
     });
 
+    byId<HTMLInputElement>('ssh-host-token')?.addEventListener('input', () => {
+        const tokenInput = byId<HTMLInputElement>('ssh-host-token');
+        const clearTokenInput = byId<HTMLInputElement>('ssh-host-clear-token');
+        if (tokenInput?.value.trim() && clearTokenInput?.checked) {
+            clearTokenInput.checked = false;
+        }
+    });
+
+    byId<HTMLInputElement>('ssh-host-clear-token')?.addEventListener('change', () => {
+        const tokenInput = byId<HTMLInputElement>('ssh-host-token');
+        const clearTokenInput = byId<HTMLInputElement>('ssh-host-clear-token');
+        if (clearTokenInput?.checked && tokenInput) {
+            tokenInput.value = '';
+        }
+    });
+
     byId<HTMLFormElement>('ssh-host-form')?.addEventListener('submit', async event => {
         event.preventDefault();
-        if (desktopState.sshBusy) return;
+        if (sshDialogConnectingHostId) return;
 
         const nameInput = byId<HTMLInputElement>('ssh-host-name');
         const targetInput = byId<HTMLInputElement>('ssh-host-target');
         const portInput = byId<HTMLInputElement>('ssh-host-port');
         const remotePortInput = byId<HTMLInputElement>('ssh-host-remote-port');
+        const timeoutInput = byId<HTMLInputElement>('ssh-host-timeout');
         const tokenInput = byId<HTMLInputElement>('ssh-host-token');
+        const clearTokenInput = byId<HTMLInputElement>('ssh-host-clear-token');
 
         const sshTarget = (targetInput?.value || '').trim();
         if (!sshTarget) {
@@ -1101,11 +1593,23 @@ export function initSshHosts(): void {
             return parsed;
         };
 
+        const parseOptionalTimeout = (el: HTMLInputElement | null): number | null => {
+            const raw = (el?.value || '').trim();
+            if (!raw) return null;
+            const parsed = Number.parseInt(raw, 10);
+            if (!Number.isInteger(parsed) || String(parsed) !== raw || parsed < 5 || parsed > 120) {
+                throw new Error('连接超时必须为 5 到 120 秒之间的整数');
+            }
+            return parsed;
+        };
+
         let sshPort: number | null = null;
         let remotePort: number | null = null;
+        let connectTimeoutSecs: number | null = null;
         try {
             sshPort = parseOptionalPort(portInput, 'SSH 端口');
             remotePort = parseOptionalPort(remotePortInput, '远端 ModelCat 端口');
+            connectTimeoutSecs = parseOptionalTimeout(timeoutInput);
         } catch (validationError) {
             setSshDialogError(validationError instanceof Error ? validationError.message : String(validationError));
             return;
@@ -1113,9 +1617,39 @@ export function initSshHosts(): void {
 
         const name = (nameInput?.value || '').trim() || sshTarget;
         const remoteToken = (tokenInput?.value || '').trim() || null;
+        const clearToken = Boolean(sshDialogEditingId && clearTokenInput?.checked && !remoteToken);
+        const isEditMode = sshDialogEditingId !== null;
+        const original = sshDialogEditingOriginal;
+
+        // Changing only `name` or `connect_timeout_secs` keeps an already-connected live tunnel intact!
+        const connectionParamsChanged = !isEditMode
+            || !original
+            || original.ssh_target !== sshTarget
+            || (original.ssh_port ?? null) !== sshPort
+            || (original.remote_port ?? null) !== remotePort
+            || remoteToken !== null
+            || clearToken;
+
+        const wasActiveSidebar = Boolean(
+            isEditMode && desktopState.activeSshHost?.host_id === sshDialogEditingId
+        );
+        const wasConnected = Boolean(
+            isEditMode && (
+                (wasActiveSidebar && !desktopState.activeSshHost?.disconnected)
+                || original?.connected
+            )
+        );
 
         setSshDialogError('');
-        setSshDialogBusy(true);
+        setSshDialogBusy(
+            true,
+            !isEditMode
+                ? '正在建立 SSH 隧道…'
+                : connectionParamsChanged && wasConnected
+                    ? '正在保存并重连…'
+                    : '正在保存…'
+        );
+        const dialog = byId<HTMLDialogElement>('ssh-host-dialog');
         try {
             const payload: SshHostSaveInput = {
                 id: sshDialogEditingId,
@@ -1123,20 +1657,39 @@ export function initSshHosts(): void {
                 ssh_target: sshTarget,
                 ssh_port: sshPort,
                 remote_port: remotePort,
+                connect_timeout_secs: connectTimeoutSecs,
                 remote_token: remoteToken,
-                clear_token: false,
+                clear_token: clearToken,
             };
             const saved = await invoke<SshHostSaveResponse>('ssh_host_save', { host: payload });
             sshDialogEditingId = saved.id;
             applySshHostsList(saved);
-            await connectSshHost(saved.id, { fromDialog: true });
-            const dialog = byId<HTMLDialogElement>('ssh-host-dialog');
+
+            if (!isEditMode) {
+                sshDialogConnectingHostId = saved.id;
+                const ok = await connectSshHost(saved.id, { fromDialog: true, activateSidebar: true });
+                if (!ok || !dialog?.open) return;
+            } else if (connectionParamsChanged && wasConnected) {
+                sshDialogConnectingHostId = saved.id;
+                // Tear down the old tunnel first so changed ssh_target/port/token take effect cleanly.
+                try {
+                    await invoke<SshHostsListResponse>('ssh_host_disconnect', { id: saved.id });
+                } catch {
+                    // Proceed to fresh connect even if old tunnel already exited.
+                }
+                const ok = await connectSshHost(saved.id, { fromDialog: true, activateSidebar: wasActiveSidebar });
+                if (!ok || !dialog?.open) return;
+            }
+            sshDialogConnectingHostId = null;
             sshDialogEditingId = null;
+            sshDialogEditingOriginal = null;
             if (dialog?.open) dialog.close();
         } catch (error) {
+            if (!dialog?.open) return;
             const msg = error instanceof Error ? error.message : String(error);
             setSshDialogError(msg);
         } finally {
+            sshDialogConnectingHostId = null;
             setSshDialogBusy(false);
         }
     });

@@ -11,6 +11,8 @@ pub struct SshHostProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connected_at: Option<String>,
@@ -24,6 +26,7 @@ impl fmt::Debug for SshHostProfile {
             .field("ssh_target", &self.ssh_target)
             .field("ssh_port", &self.ssh_port)
             .field("remote_port", &self.remote_port)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
             .field(
                 "remote_token",
                 &self.remote_token.as_ref().map(|_| "[REDACTED]"),
@@ -42,6 +45,8 @@ pub struct SshHostView {
     pub ssh_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u16>,
     pub has_saved_token: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_connected_at: Option<String>,
@@ -50,6 +55,8 @@ pub struct SshHostView {
     pub local_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +69,10 @@ pub struct SshHostsListResponse {
     pub web_assets_etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub connected_host_ids: Vec<String>,
+    #[serde(default)]
+    pub tunnels: Vec<SshTunnelStatus>,
     pub ssh_aliases: Vec<String>,
 }
 
@@ -76,6 +87,8 @@ pub struct SshHostSaveInput {
     #[serde(default)]
     pub remote_port: Option<u16>,
     #[serde(default)]
+    pub connect_timeout_secs: Option<u16>,
+    #[serde(default)]
     pub remote_token: Option<String>,
     #[serde(default)]
     pub clear_token: bool,
@@ -89,6 +102,7 @@ impl fmt::Debug for SshHostSaveInput {
             .field("ssh_target", &self.ssh_target)
             .field("ssh_port", &self.ssh_port)
             .field("remote_port", &self.remote_port)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
             .field(
                 "remote_token",
                 &self.remote_token.as_ref().map(|_| "[REDACTED]"),
@@ -109,6 +123,10 @@ pub struct SshHostSaveResponse {
     pub web_assets_etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub connected_host_ids: Vec<String>,
+    #[serde(default)]
+    pub tunnels: Vec<SshTunnelStatus>,
     pub ssh_aliases: Vec<String>,
 }
 
@@ -142,6 +160,8 @@ impl fmt::Debug for SshConnectResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshTunnelStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub active_host_id: Option<String>,
     pub connected: bool,
     pub origin: Option<String>,

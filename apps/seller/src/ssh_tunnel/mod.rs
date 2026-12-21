@@ -7,7 +7,10 @@ mod types;
 mod tests;
 
 pub use manager::SshTunnelManager;
-pub use probe::{build_ssh_forward_args, build_ssh_probe_args, probe_remote_modelcat};
+pub use probe::{
+    build_ssh_forward_args, build_ssh_forward_args_with_timeout, build_ssh_probe_args,
+    build_ssh_probe_args_with_timeout, probe_remote_modelcat, probe_remote_modelcat_with_timeout,
+};
 pub use store::SshHostStore;
 pub use types::{
     RemoteModelcatProbe, SshConnectResult, SshHostProfile, SshHostSaveInput, SshHostSaveResponse,
@@ -18,6 +21,9 @@ use anyhow::{ensure, Context, Result};
 use std::{collections::HashSet, net::TcpListener};
 
 pub const SSH_HOSTS_FILE: &str = "ssh_hosts.json";
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u16 = 15;
+pub const MIN_CONNECT_TIMEOUT_SECS: u16 = 5;
+pub const MAX_CONNECT_TIMEOUT_SECS: u16 = 120;
 const MAX_SSH_ALIASES: usize = 20;
 const SSH_TUNNEL_PORT_MIN: u16 = 29100;
 const SSH_TUNNEL_PORT_COUNT: u64 = 900; // 29100..=29999
@@ -95,6 +101,18 @@ pub(super) fn validate_optional_port(port: Option<u16>, label: &str) -> Result<O
     if let Some(p) = port {
         ensure!(p > 0, "{label}必须在 1 到 65535 之间");
         Ok(Some(p))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn validate_optional_connect_timeout(secs: Option<u16>) -> Result<Option<u16>> {
+    if let Some(s) = secs {
+        ensure!(
+            (MIN_CONNECT_TIMEOUT_SECS..=MAX_CONNECT_TIMEOUT_SECS).contains(&s),
+            "连接超时必须为 5 到 120 秒之间的整数"
+        );
+        Ok(Some(s))
     } else {
         Ok(None)
     }

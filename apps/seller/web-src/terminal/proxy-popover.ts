@@ -1,3 +1,4 @@
+import { apiPathForHost } from './hosts';
 import type { TerminalContext, TerminalProxyStatus } from './types';
 import { isProxyStatusAvailable } from './utils';
 
@@ -163,11 +164,14 @@ export function registerProxyPopover(ctx: TerminalContext): void {
 
         const tab = state.tabs.get(sessionId);
         const needsStatusProbe = Boolean(tab && !tab.session.proxy_enabled && state.api);
+        if (needsStatusProbe) {
+            state.cachedProxyStatus = null;
+        }
         state.proxyPopoverLoading = needsStatusProbe;
         renderProxyPopover();
 
-        if (needsStatusProbe && state.api) {
-            void state.api<TerminalProxyStatus>('/api/terminal/proxy-status')
+        if (needsStatusProbe && tab && state.api) {
+            void state.api<TerminalProxyStatus>(apiPathForHost(tab.hostId, '/api/terminal/proxy-status'))
                 .then(status => {
                     if (seq !== state.proxyPopoverSeq || !state.proxyPopoverOpen) return;
                     state.cachedProxyStatus = status || null;

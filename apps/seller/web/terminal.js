@@ -2399,7 +2399,14 @@
     let currentFileName = "";
     let currentFileCwd = null;
     let currentDetailSessionId = null;
+    let currentDetailHostId = "local";
     let activeImageObjectUrl = null;
+    function resolveApiPath(hostId, path) {
+      return host.apiPathForHost ? host.apiPathForHost(hostId, path) : path;
+    }
+    function resolveHostIdForSession(sessionId) {
+      return host.getSessionHostId?.(sessionId) ?? host.getFocusedSessionHostId?.() ?? "local";
+    }
     let activeImageSessionId = null;
     let markdownRawMode = false;
     let textWrapMode = true;
@@ -2583,6 +2590,7 @@
       detailSeq += 1;
       revokeActiveImageUrl();
       currentDetailSessionId = null;
+      currentDetailHostId = host.getFocusedSessionHostId?.() || "local";
       currentFileCwd = null;
       binaryDownloadBtn = null;
       clearDownloadStatus();
@@ -2799,9 +2807,11 @@
       const cleanPath = sanitizePreviewFilePath(rawPath);
       if (!cleanPath) return;
       const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
+      const targetHostId = resolveHostIdForSession(sessionId);
       const isClip = isClipboardImagePath(cleanPath);
       detailReturnTab = isClip ? "artifacts" : opts?.returnTab ?? "artifacts";
       currentDetailSessionId = sessionId;
+      currentDetailHostId = targetHostId;
       if (opts?.recordArtifact !== false && sessionId && detailReturnTab === "artifacts") {
         deps.upsertSessionArtifact(sessionId, {
           path: cleanPath,
@@ -2837,7 +2847,7 @@
       if (cwd) qs.set("cwd", cwd);
       try {
         const payload = await api(
-          `/api/terminal/file-content?${qs.toString()}`,
+          resolveApiPath(targetHostId, `/api/terminal/file-content?${qs.toString()}`),
           void 0,
           controller.signal,
           async (response) => {
@@ -2936,6 +2946,7 @@
       const targetPath = currentFilePath;
       const targetName = currentFileName || basenameOf(targetPath) || "download";
       const targetCwd = currentFileCwd;
+      const targetHostId = currentDetailHostId || resolveHostIdForSession(currentDetailSessionId);
       downloadingPath = targetPath;
       clearDownloadStatus();
       syncDownloadButtons();
@@ -2952,6 +2963,7 @@
               {
                 type: "download-terminal-file",
                 requestId,
+                hostId: targetHostId,
                 path: targetPath,
                 cwd: targetCwd,
                 suggestedName: targetName
@@ -2980,7 +2992,7 @@
         qs.set("path", targetPath);
         if (targetCwd) qs.set("cwd", targetCwd);
         const blob = await api(
-          `/api/terminal/files/download?${qs.toString()}`,
+          resolveApiPath(targetHostId, `/api/terminal/files/download?${qs.toString()}`),
           void 0,
           void 0,
           async (response) => response.blob()
@@ -3053,6 +3065,7 @@
       detailReturnTab = "artifacts";
       const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
       currentDetailSessionId = sessionId;
+      currentDetailHostId = resolveHostIdForSession(sessionId);
       const pinBottom = Boolean(opts?.pinBottom);
       if (!deps.getDrawerOpen()) {
         deps.openDrawerForDetail(pinBottom);
@@ -3083,7 +3096,11 @@
       try {
         const rawMime = (file.type || "").trim().toLowerCase();
         const uploadBody = rawMime.startsWith("image/") || rawMime === "application/octet-stream" ? file : file.slice(0, file.size, "application/octet-stream");
-        const saved = await api("/api/terminal/clipboard-image", uploadBody);
+        const targetHostId = resolveHostIdForSession(targetSessionId);
+        const saved = await api(
+          resolveApiPath(targetHostId, "/api/terminal/clipboard-image"),
+          uploadBody
+        );
         if (saved.path) {
           const escaped = shellEscapePath(saved.path);
           const finalSize = Number.isFinite(saved.size) && saved.size > 0 ? saved.size : file.size;
@@ -3472,11 +3489,6 @@
     if (/^\x1b\[\??\d+(?:;\d+)*\$y$/.test(chunk)) return true;
     if (/^\x1b\](?:4|10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\)$/.test(chunk)) return true;
     return false;
-  }
-  function wsUrlForSession(id, ticket) {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const basePath = window.MODELCAT_BASE_PATH || "";
-    return `${proto}//${location.host}${basePath}/api/terminal/sessions/${encodeURIComponent(id)}/ws?ticket=${encodeURIComponent(ticket)}`;
   }
   var utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
   function utf8ByteLength(str) {
@@ -4116,6 +4128,7 @@
     let filterMode = "all";
     let followSessionCwd = true;
     let currentDir = "";
+    let currentDirHostId = host.getFocusedSessionHostId?.() || "local";
     let parentDir = null;
     let dirEntries = [];
     let browserLoading = false;
@@ -4125,6 +4138,15 @@
     let artifactsSeq = 0;
     let artifactsAbort = null;
     let nativeActivityRefreshTimer = 0;
+    function resolveApiPath(hostId, path) {
+      return host.apiPathForHost ? host.apiPathForHost(hostId, path) : path;
+    }
+    function hostIdForSession(sessionId) {
+      return host.getSessionHostId?.(sessionId) ?? host.getFocusedSessionHostId?.() ?? "local";
+    }
+    function remoteSessionIdFor(sessionId) {
+      return host.getRemoteSessionId?.(sessionId) || sessionId;
+    }
     const sessionArtifacts = /* @__PURE__ */ new Map();
     const pendingArtifactBatches = /* @__PURE__ */ new Map();
     const closedSessionIds = /* @__PURE__ */ new Set();
@@ -4227,8 +4249,10 @@
       artifactsAbort = controller;
       const seq = ++artifactsSeq;
       try {
+        const targetHostId = hostIdForSession(sessionId);
+        const remoteSid = remoteSessionIdFor(sessionId);
         const resp = await api(
-          `/api/terminal/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+          resolveApiPath(targetHostId, `/api/terminal/sessions/${encodeURIComponent(remoteSid)}/artifacts`),
           void 0,
           controller.signal
         );
@@ -4605,17 +4629,19 @@
       browserLoading = true;
       browserError = "";
       if (browserTab === "workspace") renderWorkspaceList();
+      const targetHostId = host.getFocusedSessionHostId?.() || "local";
       const qs = new URLSearchParams();
       if (targetDir.trim()) qs.set("dir", targetDir.trim());
       qs.set("limit", "250");
       try {
         const res = await api(
-          `/api/terminal/files?${qs.toString()}`,
+          resolveApiPath(targetHostId, `/api/terminal/files?${qs.toString()}`),
           void 0,
           controller.signal
         );
         if (seq !== browserSeq) return;
         currentDir = res.dir || targetDir;
+        currentDirHostId = targetHostId;
         parentDir = res.parent ?? null;
         dirEntries = Array.isArray(res.entries) ? res.entries : [];
         browserLoading = false;
@@ -4665,10 +4691,14 @@
       const api = host.getApi();
       if (!api) return;
       try {
-        const resp = await api("/api/terminal/files-stat", {
-          paths,
-          cwd
-        });
+        const targetHostId = hostIdForSession(sessionId);
+        const resp = await api(
+          resolveApiPath(targetHostId, "/api/terminal/files-stat"),
+          {
+            paths,
+            cwd
+          }
+        );
         if (closedSessionIds.has(sessionId)) return;
         const existing = Array.isArray(resp?.existing) ? resp.existing : [];
         for (const item of existing) {
@@ -4760,13 +4790,30 @@
       recordTerminalOutputLine,
       syncServerArtifacts,
       onNativeSessionActivity,
-      onFocusedSessionChanged(cwd) {
+      resetDirectoryForHostChange() {
+        browserAbort?.abort();
+        abortArtifactsSync();
+        browserSeq += 1;
+        followSessionCwd = true;
+        currentDir = "";
+        currentDirHostId = host.getFocusedSessionHostId?.() || "local";
+        parentDir = null;
+        dirEntries = [];
+        browserLoading = false;
+        browserError = "";
+      },
+      onFocusedSessionChanged(cwd, hostChanged = false) {
         abortArtifactsSync();
         syncArtifactsCountBadge();
         if (!isDrawerOpen() || getViewMode() !== "browser") return;
         if (browserTab === "artifacts") {
           renderArtifactsList();
           void syncServerArtifacts();
+          return;
+        }
+        const focusedHostId = host.getFocusedSessionHostId?.() || "local";
+        if (hostChanged || currentDirHostId !== focusedHostId) {
+          void loadDirectory(cwd || "");
           return;
         }
         if (followSessionCwd && cwd && cwd !== currentDir) {
@@ -4831,6 +4878,7 @@
     const artifactsTabBtn = byId("term-preview-tab-artifacts");
     const artifactsCountEl = byId("term-preview-artifacts-count");
     const workspaceTabBtn = byId("term-preview-tab-workspace");
+    const previewHostBadgeEl = byId("term-preview-host-badge");
     const workspaceBarEl = byId("term-preview-workspace-bar");
     const upBtn = byId("term-preview-up");
     const homeBtn = byId("term-preview-home");
@@ -4854,10 +4902,29 @@
     const contentEl = byId("term-preview-content");
     let drawerOpen = false;
     let viewMode = "browser";
+    let lastFocusedHostId = host.getFocusedSessionHostId?.() || "local";
     let geometryRaf = 0;
     let geometryGen = 0;
     let pendingGeometryPinBottom = false;
     let pendingCloseReset = false;
+    function syncPreviewHostBadge() {
+      if (!previewHostBadgeEl) return;
+      const hostId = host.getFocusedSessionHostId?.() || "local";
+      const show = Boolean(host.isMultiHost?.()) || hostId !== "local";
+      if (show) {
+        const label = host.getHostLabel?.(hostId) || (hostId === "local" ? "本机" : hostId);
+        previewHostBadgeEl.hidden = false;
+        previewHostBadgeEl.dataset.hostKind = hostId === "local" ? "local" : "ssh";
+        previewHostBadgeEl.dataset.hostId = hostId;
+        if (previewHostBadgeEl.textContent !== label) {
+          previewHostBadgeEl.textContent = label;
+        }
+      } else {
+        previewHostBadgeEl.hidden = true;
+        delete previewHostBadgeEl.dataset.hostKind;
+        delete previewHostBadgeEl.dataset.hostId;
+      }
+    }
     const lightbox = createImageLightboxController({
       getCurrentFilePath: () => pastePeek.getStandaloneLightboxPath() || detail.getCurrentFilePath(),
       isPageVisible: () => host.isPageVisible(),
@@ -5075,6 +5142,7 @@
     function openDrawer(opts) {
       if (host.isRemoteMode() || !host.hasSessions()) return;
       pastePeek.dismissPastePeek();
+      syncPreviewHostBadge();
       const wasOpen = drawerOpen;
       drawerOpen = true;
       if (!wasOpen) {
@@ -5214,7 +5282,20 @@
         if (peekSid && sessionId !== peekSid) {
           pastePeek.dismissPastePeek();
         }
-        artifacts.onFocusedSessionChanged(cwd);
+        const nextHostId = host.getSessionHostId?.(sessionId) ?? host.getFocusedSessionHostId?.() ?? "local";
+        const hostChanged = nextHostId !== lastFocusedHostId;
+        lastFocusedHostId = nextHostId;
+        syncPreviewHostBadge();
+        if (hostChanged) {
+          artifacts.resetDirectoryForHostChange();
+          if (viewMode === "detail") {
+            detail.resetDetailState();
+          }
+        }
+        artifacts.onFocusedSessionChanged(cwd, hostChanged);
+      },
+      onHostsUpdated() {
+        syncPreviewHostBadge();
       },
       onSessionClosed(sessionId) {
         if (pastePeek.getPeekSessionId() === sessionId) {
@@ -7219,6 +7300,328 @@
     actions.scrollFocusedToBottomForPreview = scrollFocusedToBottomForPreview;
   }
 
+  // terminal/hosts.ts
+  var LOCAL_HOST_ID = "local";
+  var SSH_TAB_KEY_PREFIX = "ssh:";
+  var CONNECT_SSH_HOST_TIMEOUT_MS = 135e3;
+  function normalizeHostId(raw) {
+    if (typeof raw !== "string") return LOCAL_HOST_ID;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === LOCAL_HOST_ID) return LOCAL_HOST_ID;
+    return trimmed;
+  }
+  function makeTabKey(hostId, remoteSessionId) {
+    const normalized = normalizeHostId(hostId);
+    if (normalized === LOCAL_HOST_ID) {
+      return remoteSessionId;
+    }
+    return `${SSH_TAB_KEY_PREFIX}${normalized}:${remoteSessionId}`;
+  }
+  function parseTabKey(tabKey) {
+    if (tabKey.startsWith(SSH_TAB_KEY_PREFIX)) {
+      const rest = tabKey.slice(SSH_TAB_KEY_PREFIX.length);
+      const sepIdx = rest.indexOf(":");
+      if (sepIdx > 0 && sepIdx + 1 < rest.length) {
+        return {
+          hostId: normalizeHostId(rest.slice(0, sepIdx)),
+          sessionId: rest.slice(sepIdx + 1)
+        };
+      }
+    }
+    return {
+      hostId: LOCAL_HOST_ID,
+      sessionId: tabKey
+    };
+  }
+  function apiPathForHost(hostId, path) {
+    const normalized = normalizeHostId(hostId);
+    const cleanPath = path.startsWith("/") ? path : `/${path}`;
+    if (normalized === LOCAL_HOST_ID) {
+      return cleanPath;
+    }
+    return `/api/ssh-proxy/${encodeURIComponent(normalized)}${cleanPath}`;
+  }
+  function wsUrlForHostSession(hostId, remoteSessionId, ticket, localAuthToken) {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const basePath = window.MODELCAT_BASE_PATH || "";
+    const normalized = normalizeHostId(hostId);
+    if (normalized === LOCAL_HOST_ID) {
+      return `${proto}//${location.host}${basePath}/api/terminal/sessions/${encodeURIComponent(remoteSessionId)}/ws?ticket=${encodeURIComponent(ticket)}`;
+    }
+    const qs = new URLSearchParams();
+    if (ticket) qs.set("ticket", ticket);
+    if (localAuthToken) qs.set("token", localAuthToken);
+    return `${proto}//${location.host}${basePath}/api/ssh-proxy/${encodeURIComponent(normalized)}/api/terminal/sessions/${encodeURIComponent(remoteSessionId)}/ws?${qs.toString()}`;
+  }
+  var ALLOWED_HOST_MESSAGE_ORIGINS = /* @__PURE__ */ new Set([
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "null"
+  ]);
+  function registerHostsController(ctx) {
+    const { dom, state, actions } = ctx;
+    let connectReqSeq = 0;
+    const pendingHostConnects = /* @__PURE__ */ new Map();
+    function getHosts() {
+      return state.hosts;
+    }
+    function isMultiHostAvailable() {
+      return state.hosts.length > 1;
+    }
+    function getHostById(hostId) {
+      const normalized = normalizeHostId(hostId);
+      return state.hosts.find((h) => h.id === normalized);
+    }
+    function getHostLabel(hostId) {
+      const normalized = normalizeHostId(hostId);
+      const found = getHostById(normalized);
+      if (found?.label) return found.label;
+      return normalized === LOCAL_HOST_ID ? "本机" : normalized;
+    }
+    function shouldShowHostBadge(hostId) {
+      if (state.hosts.length > 1) return true;
+      return Boolean(hostId && normalizeHostId(hostId) !== LOCAL_HOST_ID);
+    }
+    function getSelectedTargetHostId() {
+      const normalized = normalizeHostId(state.selectedTargetHostId);
+      if (state.hosts.some((h) => h.id === normalized)) {
+        return normalized;
+      }
+      return LOCAL_HOST_ID;
+    }
+    function setSelectedTargetHostId(hostId) {
+      const normalized = normalizeHostId(hostId);
+      const valid = state.hosts.some((h) => h.id === normalized) ? normalized : LOCAL_HOST_ID;
+      if (state.selectedTargetHostId === valid) return;
+      state.selectedTargetHostId = valid;
+      renderHostPickers();
+      if (state.quickLaunchOpen) {
+        actions.onQuickLaunchHostChanged?.();
+      }
+    }
+    function renderPickerInto(container, opts) {
+      if (!container) return;
+      if (!isMultiHostAvailable()) {
+        container.hidden = true;
+        container.replaceChildren();
+        return;
+      }
+      container.hidden = false;
+      const frag = document.createDocumentFragment();
+      for (const host of state.hosts) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = opts.compact ? "term-host-picker-pill term-host-picker-pill-compact" : "term-host-picker-pill";
+        btn.dataset.hostId = host.id;
+        btn.dataset.hostKind = host.kind;
+        btn.dataset.connected = String(host.connected);
+        btn.dataset.connecting = String(Boolean(host.connecting));
+        const selected = host.id === opts.selectedHostId;
+        btn.setAttribute("aria-pressed", String(selected));
+        btn.disabled = Boolean(opts.disabled) || Boolean(host.connecting);
+        const dot = document.createElement("span");
+        dot.className = "term-host-picker-dot";
+        dot.dataset.tone = host.connecting ? "connecting" : host.connected ? "online" : "idle";
+        dot.setAttribute("aria-hidden", "true");
+        const label = document.createElement("span");
+        label.className = "term-host-picker-label";
+        label.textContent = host.connecting ? `${host.label} 连接中` : host.label;
+        btn.title = host.kind === "local" ? "在本机打开终端" : host.connected ? `在 ${host.label}（${host.sshTarget || host.id}）打开终端` : `点击连接并在 ${host.label}（${host.sshTarget || host.id}）打开终端`;
+        btn.append(dot, label);
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          opts.onSelect(host.id);
+        });
+        frag.append(btn);
+      }
+      container.replaceChildren(frag);
+    }
+    function renderHostPickers() {
+      const selected = getSelectedTargetHostId();
+      renderPickerInto(dom.hostPickerEl, {
+        selectedHostId: selected,
+        onSelect: (hostId) => setSelectedTargetHostId(hostId),
+        compact: true,
+        disabled: state.remoteMode
+      });
+      renderPickerInto(dom.emptyHostPickerEl, {
+        selectedHostId: selected,
+        onSelect: (hostId) => setSelectedTargetHostId(hostId),
+        compact: false,
+        disabled: state.remoteMode
+      });
+      if (dom.qlHostRowEl && dom.qlHostPickerEl) {
+        dom.qlHostRowEl.hidden = !isMultiHostAvailable();
+        renderPickerInto(dom.qlHostPickerEl, {
+          selectedHostId: selected,
+          onSelect: (hostId) => setSelectedTargetHostId(hostId),
+          compact: false,
+          disabled: state.remoteMode
+        });
+      }
+      for (const node of state.slotNodes) {
+        if (node.emptyHostPickerEl) {
+          renderPickerInto(node.emptyHostPickerEl, {
+            selectedHostId: selected,
+            onSelect: (hostId) => setSelectedTargetHostId(hostId),
+            compact: true,
+            disabled: state.remoteMode
+          });
+        }
+      }
+    }
+    function ensureHostConnected(hostId) {
+      const normalized = normalizeHostId(hostId);
+      if (normalized === LOCAL_HOST_ID) {
+        return Promise.resolve({ ok: true });
+      }
+      const host = getHostById(normalized);
+      if (host?.connected) {
+        return Promise.resolve({ ok: true });
+      }
+      if (!window.parent || window.parent === window || typeof window.parent.postMessage !== "function") {
+        return Promise.resolve({ ok: false, error: "SSH 主机未连接" });
+      }
+      const requestId = `ssh-conn-${++connectReqSeq}-${Date.now()}`;
+      if (host) {
+        host.connecting = true;
+        renderHostPickers();
+      }
+      return new Promise((resolve) => {
+        const timer = window.setTimeout(() => {
+          pendingHostConnects.delete(requestId);
+          const latest = getHostById(normalized);
+          if (latest) {
+            latest.connecting = false;
+            renderHostPickers();
+          }
+          resolve({ ok: false, error: "连接 SSH 主机超时，请重试" });
+        }, CONNECT_SSH_HOST_TIMEOUT_MS);
+        pendingHostConnects.set(requestId, { hostId: normalized, resolve, timer });
+        window.parent.postMessage(
+          {
+            type: "modelcat:connect-ssh-host",
+            requestId,
+            hostId: normalized,
+            activateSidebar: false
+          },
+          "*"
+        );
+      });
+    }
+    function setHostsRoster(rawHosts, rawActiveHostId) {
+      const incoming = Array.isArray(rawHosts) ? rawHosts : [];
+      const normalizedHosts = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const item of incoming) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item;
+        const id = normalizeHostId(rec.id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const kind = id === LOCAL_HOST_ID || rec.kind === "local" ? "local" : "ssh";
+        const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : kind === "local" ? "本机" : id;
+        normalizedHosts.push({
+          id,
+          label,
+          kind,
+          sshTarget: typeof rec.sshTarget === "string" ? rec.sshTarget : void 0,
+          connected: Boolean(rec.connected),
+          connecting: Boolean(rec.connecting),
+          error: typeof rec.error === "string" && rec.error.trim() ? rec.error.trim() : void 0
+        });
+      }
+      if (!seen.has(LOCAL_HOST_ID)) {
+        normalizedHosts.unshift({
+          id: LOCAL_HOST_ID,
+          label: "本机",
+          kind: "local",
+          connected: true
+        });
+      }
+      const prevConnectedSet = new Set(state.hosts.filter((h) => h.connected).map((h) => h.id));
+      const prevIdsSet = new Set(state.hosts.map((h) => h.id));
+      const nextConnectedSet = new Set(normalizedHosts.filter((h) => h.connected).map((h) => h.id));
+      const prevSidebarHostId = state.activeSidebarHostId;
+      const nextSidebarHostId = rawActiveHostId !== void 0 ? normalizeHostId(rawActiveHostId) : state.activeSidebarHostId;
+      state.hosts = normalizedHosts;
+      state.activeSidebarHostId = normalizedHosts.some((h) => h.id === nextSidebarHostId) ? nextSidebarHostId : LOCAL_HOST_ID;
+      if (nextSidebarHostId !== prevSidebarHostId) {
+        state.selectedTargetHostId = state.activeSidebarHostId;
+      } else if (!normalizedHosts.some((h) => h.id === state.selectedTargetHostId)) {
+        state.selectedTargetHostId = LOCAL_HOST_ID;
+      }
+      let topologyChanged = prevConnectedSet.size !== nextConnectedSet.size || prevIdsSet.size !== normalizedHosts.length;
+      if (!topologyChanged) {
+        for (const id of nextConnectedSet) {
+          if (!prevConnectedSet.has(id)) {
+            topologyChanged = true;
+            break;
+          }
+        }
+      }
+      renderHostPickers();
+      actions.renderTabBar?.();
+      actions.renderSlotHeaders?.();
+      actions.renderInfoBar?.();
+      state.previewController?.onHostsUpdated?.();
+      if (state.quickLaunchOpen) {
+        actions.renderQuickLaunch?.();
+      }
+      if (state.jumpPaletteOpen) {
+        actions.renderJumpPaletteList?.(false);
+      }
+      if (topologyChanged && state.api && !state.remoteMode) {
+        void actions.syncSessionsFromServer?.(false);
+      }
+    }
+    window.addEventListener("message", (event) => {
+      const isEmbeddedFrame = window.self !== window.top;
+      if (isEmbeddedFrame) {
+        if (event.source !== window.parent) return;
+      } else if (event.source !== window && event.source !== window.parent) {
+        return;
+      }
+      const originAllowed = ALLOWED_HOST_MESSAGE_ORIGINS.has(event.origin) || event.origin === window.location.origin;
+      if (!originAllowed) return;
+      const msg = event.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "modelcat:hosts-updated") {
+        setHostsRoster(msg.hosts, msg.activeHostId);
+      } else if (msg.type === "modelcat:connect-ssh-host:result") {
+        const reqId = msg.requestId !== void 0 && msg.requestId !== null ? String(msg.requestId) : "";
+        const pending = reqId ? pendingHostConnects.get(reqId) : void 0;
+        if (!pending) return;
+        pendingHostConnects.delete(reqId);
+        window.clearTimeout(pending.timer);
+        const host = getHostById(pending.hostId);
+        if (host) {
+          host.connecting = false;
+          if (msg.ok) {
+            host.connected = true;
+            host.error = void 0;
+          }
+          renderHostPickers();
+        }
+        pending.resolve({
+          ok: Boolean(msg.ok),
+          error: typeof msg.error === "string" && msg.error ? msg.error : void 0
+        });
+      }
+    });
+    actions.getHosts = getHosts;
+    actions.isMultiHostAvailable = isMultiHostAvailable;
+    actions.getHostById = getHostById;
+    actions.getHostLabel = getHostLabel;
+    actions.shouldShowHostBadge = shouldShowHostBadge;
+    actions.getSelectedTargetHostId = getSelectedTargetHostId;
+    actions.setSelectedTargetHostId = setSelectedTargetHostId;
+    actions.renderHostPickers = renderHostPickers;
+    actions.ensureHostConnected = ensureHostConnected;
+    actions.setHostsRoster = setHostsRoster;
+  }
+
   // terminal/links.ts
   var TERMINAL_WEB_LINK_RE = /(https?|HTTPS?):\/\/[^\s"'!*(){}|\\^<>`]*[^\s"':,.!?{}|\\^~[\]`()<>]/g;
   function openTerminalExternalUrl(uri) {
@@ -7600,7 +8003,8 @@
         if (rect.width < 4 || rect.height < 4) continue;
         slots.push({
           slotId: `slot-${node.index}`,
-          sessionId,
+          hostId: tab.hostId,
+          sessionId: tab.remoteSessionId,
           x: roundCoord(Math.max(0, rect.left)),
           y: roundCoord(Math.max(0, rect.top)),
           width: roundCoord(rect.width),
@@ -7610,6 +8014,18 @@
         });
       }
       return slots;
+    }
+    function collectActiveNativeSessions() {
+      const refs = [];
+      for (const tabKey of state.sessionsOrder) {
+        const tab = state.tabs.get(tabKey);
+        if (!tab || tab.disposed) continue;
+        refs.push({
+          hostId: tab.hostId,
+          sessionId: tab.remoteSessionId
+        });
+      }
+      return refs;
     }
     function flushNativeLayoutSync(force = false) {
       if (!isNativeRendererActive()) return;
@@ -7624,7 +8040,8 @@
         fontSize: state.currentTermFontSize,
         liveResizing,
         slots: collectVisibleNativeSlots(),
-        activeSessionIds: [...state.sessionsOrder]
+        activeSessionIds: [...state.sessionsOrder],
+        activeSessions: collectActiveNativeSessions()
       };
       const key = JSON.stringify(payload);
       if (!force && key === lastSentSyncKey) return;
@@ -7660,17 +8077,38 @@
       if (!isNativeRendererActive() || isNativeOverlayBlocked()) return;
       if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
       const sid = state.slotSessionIds[slotIdx];
-      if (!sid || !state.tabs.has(sid)) return;
+      const tab = sid ? state.tabs.get(sid) : null;
+      if (!tab) return;
       postToParent({
         type: "native-terminal-focus",
-        slotId: `slot-${slotIdx}`
+        slotId: `slot-${slotIdx}`,
+        hostId: tab.hostId,
+        sessionId: tab.remoteSessionId
       });
     }
     function sendNativeTerminalAction(payload) {
       if (!isNativeRendererActive()) return false;
+      let outgoing = payload;
+      if (payload.sessionId) {
+        const tab = state.tabs.get(payload.sessionId);
+        if (tab) {
+          outgoing = {
+            ...payload,
+            hostId: tab.hostId,
+            sessionId: tab.remoteSessionId
+          };
+        } else if (!payload.hostId) {
+          const parsed = parseTabKey(payload.sessionId);
+          outgoing = {
+            ...payload,
+            hostId: parsed.hostId,
+            sessionId: parsed.sessionId
+          };
+        }
+      }
       postToParent({
         type: "native-terminal-action",
-        payload
+        payload: outgoing
       });
       return true;
     }
@@ -7776,6 +8214,21 @@
         void actions.syncSessionsFromServer(true);
       }, 200);
     }
+    function resolveEventTabKey(ev) {
+      const rawSessionId = typeof ev.sessionId === "string" ? ev.sessionId : typeof ev.session_id === "string" ? ev.session_id : "";
+      if (!rawSessionId) return "";
+      const rawHost = ev.hostId ?? ev.host_id;
+      if (typeof rawHost === "string" && rawHost.trim()) {
+        const key = makeTabKey(normalizeHostId(rawHost), rawSessionId);
+        if (state.tabs.has(key)) return key;
+        return key;
+      }
+      if (state.tabs.has(rawSessionId)) return rawSessionId;
+      for (const tab of state.tabs.values()) {
+        if (tab.remoteSessionId === rawSessionId) return tab.id;
+      }
+      return rawSessionId;
+    }
     function handleNativeTerminalEvent(rawEvent) {
       if (!rawEvent || typeof rawEvent !== "object") return;
       const ev = rawEvent;
@@ -7784,14 +8237,14 @@
       switch (eventType) {
         case "slot_focused": {
           let slotIdx = parseSlotIndex(ev.slotId ?? ev.slot_id, ev.slotIndex ?? ev.slot_index);
-          const rawSessionId = typeof ev.sessionId === "string" ? ev.sessionId : typeof ev.session_id === "string" ? ev.session_id : "";
-          if (slotIdx < 0 && rawSessionId) {
-            slotIdx = state.slotSessionIds.indexOf(rawSessionId);
+          const resolvedTabKey = resolveEventTabKey(ev);
+          if (slotIdx < 0 && resolvedTabKey) {
+            slotIdx = state.slotSessionIds.indexOf(resolvedTabKey);
           }
           if (slotIdx >= 0 && slotIdx < actions.slotCount()) {
             actions.focusSlot(slotIdx, false);
           }
-          const ackId = rawSessionId || (slotIdx >= 0 ? state.slotSessionIds[slotIdx] : null);
+          const ackId = resolvedTabKey || (slotIdx >= 0 ? state.slotSessionIds[slotIdx] : null);
           if (ackId) {
             actions.acknowledgeSession(ackId);
           }
@@ -7805,8 +8258,8 @@
         case "open_file": {
           const filePath = typeof ev.path === "string" ? ev.path : typeof ev.filePath === "string" ? ev.filePath : typeof ev.file_path === "string" ? ev.file_path : "";
           if (!filePath) return;
-          const rawSessionId = typeof ev.sessionId === "string" ? ev.sessionId : typeof ev.session_id === "string" ? ev.session_id : null;
-          const resolvedSessionId = rawSessionId ?? actions.getFocusedSessionIdForPreview();
+          const resolvedTabKey = resolveEventTabKey(ev) || null;
+          const resolvedSessionId = resolvedTabKey ?? actions.getFocusedSessionIdForPreview();
           const tab = resolvedSessionId ? state.tabs.get(resolvedSessionId) : null;
           void state.previewController?.openFilePath(filePath, tab?.session.cwd ?? null, {
             sessionId: resolvedSessionId,
@@ -7818,7 +8271,7 @@
         case "shortcut": {
           const action = String(ev.action ?? ev.shortcut ?? "").trim();
           if (!action) return;
-          const sessionId = typeof ev.sessionId === "string" ? ev.sessionId : typeof ev.session_id === "string" ? ev.session_id : void 0;
+          const sessionId = resolveEventTabKey(ev) || void 0;
           if (action === "close_tab" || action === "close_pane" || action === "close_session") {
             if (!actions.closeTopOpenGuestDialog() && !actions.closeTransientOverlay()) {
               actions.closeFocusedSession();
@@ -7905,16 +8358,16 @@
         case "paste_peek_action": {
           const action = typeof ev.action === "string" ? ev.action.trim().toLowerCase() : "";
           if (!action) return;
-          const rawSessionId = typeof ev.sessionId === "string" ? ev.sessionId : typeof ev.session_id === "string" ? ev.session_id : null;
+          const resolvedTabKey = resolveEventTabKey(ev) || null;
           const rawPeekId = ev.peekId ?? ev.peek_id;
           const peekId = typeof rawPeekId === "number" && Number.isFinite(rawPeekId) ? rawPeekId : void 0;
-          state.previewController?.handleNativePastePeekAction?.(action, rawSessionId, peekId);
+          state.previewController?.handleNativePastePeekAction?.(action, resolvedTabKey, peekId);
           return;
         }
         case "session_activity": {
-          const rawSessionId = typeof ev.sessionId === "string" ? ev.sessionId : typeof ev.session_id === "string" ? ev.session_id : null;
+          const resolvedTabKey = resolveEventTabKey(ev) || null;
           scheduleSessionActivitySync();
-          state.previewController?.onNativeSessionActivity?.(rawSessionId);
+          state.previewController?.onNativeSessionActivity?.(resolvedTabKey);
           return;
         }
       }
@@ -8162,10 +8615,13 @@
       dom.proxyPopoverEl.hidden = false;
       const tab = state.tabs.get(sessionId);
       const needsStatusProbe = Boolean(tab && !tab.session.proxy_enabled && state.api);
+      if (needsStatusProbe) {
+        state.cachedProxyStatus = null;
+      }
       state.proxyPopoverLoading = needsStatusProbe;
       renderProxyPopover();
-      if (needsStatusProbe && state.api) {
-        void state.api("/api/terminal/proxy-status").then((status) => {
+      if (needsStatusProbe && tab && state.api) {
+        void state.api(apiPathForHost(tab.hostId, "/api/terminal/proxy-status")).then((status) => {
           if (seq !== state.proxyPopoverSeq || !state.proxyPopoverOpen) return;
           state.cachedProxyStatus = status || null;
           state.proxyPopoverLoading = false;
@@ -8937,7 +9393,7 @@
       tab.connecting = true;
       try {
         const ticketResp = await state.api(
-          `/api/terminal/sessions/${encodeURIComponent(tab.id)}/ticket`,
+          apiPathForHost(tab.hostId, `/api/terminal/sessions/${encodeURIComponent(tab.remoteSessionId)}/ticket`),
           {}
         );
         if (tab.disposed || !shouldStreamTab(tab)) {
@@ -8946,7 +9402,10 @@
         }
         const ticket = ticketResp?.ticket;
         if (!ticket) throw new Error("未能获取终端连接凭据");
-        const ws = new WebSocket(wsUrlForSession(tab.id, ticket));
+        const localAuthToken = state.callbacks.getAuthToken?.() || "";
+        const ws = new WebSocket(
+          wsUrlForHostSession(tab.hostId, tab.remoteSessionId, ticket, localAuthToken)
+        );
         ws.binaryType = "arraybuffer";
         tab.ws = ws;
         tab.wsConnectTimer = window.setTimeout(() => {
@@ -9097,7 +9556,13 @@
               }
             } else if (msg?.type === "ready" && msg.session) {
               const readySeq = ++tab.replaySeq;
-              tab.session = { ...tab.session, ...msg.session };
+              tab.session = {
+                ...tab.session,
+                ...msg.session,
+                id: tab.id,
+                host_id: tab.hostId,
+                remote_session_id: tab.remoteSessionId
+              };
               if (typeof msg.session.kitty_keyboard_active === "boolean") {
                 tab.kittyKeyboardActive = msg.session.kitty_keyboard_active;
               }
@@ -9274,9 +9739,19 @@
         }
         term.open(paneInnerEl);
       }
+      const parsedKey = parseTabKey(session.id);
+      const hostId = normalizeHostId(session.host_id ?? parsedKey.hostId);
+      const remoteSessionId = session.remote_session_id || parsedKey.sessionId;
       const entry = {
         id: session.id,
-        session: { ...session },
+        hostId,
+        remoteSessionId,
+        session: {
+          ...session,
+          id: session.id,
+          host_id: hostId,
+          remote_session_id: remoteSessionId
+        },
         paneEl,
         paneInnerEl,
         scrollToBottomBtn,
@@ -9661,6 +10136,9 @@
     const dotEl = document.createElement("span");
     dotEl.className = "term-slot-dot";
     dotEl.setAttribute("aria-hidden", "true");
+    const hostBadgeEl = document.createElement("span");
+    hostBadgeEl.className = "term-host-badge term-slot-host-badge";
+    hostBadgeEl.hidden = true;
     const titleEl = document.createElement("span");
     titleEl.className = "term-slot-title";
     const statePillEl = document.createElement("span");
@@ -9673,7 +10151,7 @@
     proxyEl.setAttribute("aria-expanded", "false");
     proxyEl.setAttribute("aria-controls", "term-proxy-popover");
     proxyEl.hidden = true;
-    metaEl.append(dotEl, titleEl, statePillEl, proxyEl);
+    metaEl.append(dotEl, hostBadgeEl, titleEl, statePillEl, proxyEl);
     const actionsEl = document.createElement("div");
     actionsEl.className = "term-slot-actions";
     const collapseBtn = document.createElement("button");
@@ -9736,6 +10214,11 @@
     const emptyHint = document.createElement("p");
     emptyHint.className = "term-slot-empty-label";
     emptyHint.textContent = "空闲窗格";
+    const emptyHostPickerEl = document.createElement("div");
+    emptyHostPickerEl.className = "term-host-picker term-host-picker-compact term-slot-empty-host-picker";
+    emptyHostPickerEl.setAttribute("role", "group");
+    emptyHostPickerEl.setAttribute("aria-label", "窗格新建终端主机");
+    emptyHostPickerEl.hidden = true;
     const emptyActions = document.createElement("div");
     emptyActions.className = "term-slot-empty-actions";
     const emptyNewBtn = document.createElement("button");
@@ -9752,7 +10235,7 @@
     const emptyAttachWrapEl = document.createElement("div");
     emptyAttachWrapEl.className = "term-slot-attach-list";
     emptyAttachWrapEl.hidden = true;
-    emptySlotEl.append(emptyHint, emptyActions, emptyAttachWrapEl);
+    emptySlotEl.append(emptyHint, emptyHostPickerEl, emptyActions, emptyAttachWrapEl);
     bodyEl.append(emptySlotEl);
     slotEl.append(railBtn, headEl, bodyEl);
     const node = {
@@ -9763,6 +10246,7 @@
       headEl,
       metaEl,
       dotEl,
+      hostBadgeEl,
       titleEl,
       statePillEl,
       proxyEl,
@@ -9777,6 +10261,7 @@
       railTitleEl,
       bodyEl,
       emptyEl: emptySlotEl,
+      emptyHostPickerEl,
       emptyNewBtn,
       emptyLauncherBtn: emptyLauncherBtnSlot,
       emptyAttachWrapEl,
@@ -9933,7 +10418,7 @@
     }
     const sig = unassigned.map((id) => {
       const t = state.tabs.get(id);
-      return `${id}:${t?.session.tool_kind || ""}:${t?.session.cwd || ""}`;
+      return `${id}:${t?.hostId || ""}:${t ? actions.getHostLabel(t.hostId) : ""}:${t?.session.tool_kind || ""}:${t?.session.cwd || ""}`;
     }).join("|");
     if (node.emptyAttachWrapEl.dataset.sig === sig && !node.emptyAttachWrapEl.hidden) {
       return;
@@ -9953,7 +10438,16 @@
       pill.type = "button";
       pill.className = "quiet-button term-slot-attach-pill";
       pill.dataset.slotAttachSession = sid;
-      pill.title = `移入此窗格：${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
+      const showHost = actions.shouldShowHostBadge(t.hostId);
+      const hostLabel = showHost ? actions.getHostLabel(t.hostId) : "";
+      pill.title = `移入此窗格：${hostLabel ? `[${hostLabel}] ` : ""}${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
+      if (showHost) {
+        const hostBadge = document.createElement("span");
+        hostBadge.className = "term-host-badge term-slot-attach-host";
+        hostBadge.dataset.hostKind = t.hostId === LOCAL_HOST_ID ? "local" : "ssh";
+        hostBadge.textContent = hostLabel;
+        pill.append(hostBadge);
+      }
       const toolSpan = document.createElement("span");
       toolSpan.className = "term-slot-attach-tool";
       toolSpan.textContent = toolBadgeText(t.session.tool_kind);
@@ -9980,7 +10474,8 @@
         if (!t) continue;
         const opt = document.createElement("option");
         opt.value = sid;
-        opt.textContent = `${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
+        const hostPrefix = actions.shouldShowHostBadge(t.hostId) ? `[${actions.getHostLabel(t.hostId)}] ` : "";
+        opt.textContent = `${hostPrefix}${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
         select.append(opt);
       }
       select.addEventListener("change", () => {
@@ -10040,8 +10535,21 @@
         const statusAttr = isExited ? "exited" : tab.unread ? "unread" : "running";
         node.slotEl.dataset.status = statusAttr;
         node.slotEl.dataset.agentState = agentState;
+        node.slotEl.dataset.hostId = tab.hostId;
         node.headEl.dataset.agentState = agentState;
         node.dotEl.title = agentStateLabel(agentState);
+        const showHostBadge = actions.shouldShowHostBadge(tab.hostId);
+        const hostLabel = showHostBadge ? actions.getHostLabel(tab.hostId) : "";
+        if (showHostBadge) {
+          node.hostBadgeEl.hidden = false;
+          node.hostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? "local" : "ssh";
+          if (node.hostBadgeEl.textContent !== hostLabel) {
+            node.hostBadgeEl.textContent = hostLabel;
+          }
+        } else {
+          node.hostBadgeEl.hidden = true;
+          delete node.hostBadgeEl.dataset.hostKind;
+        }
         const toolName = toolBadgeText(s.tool_kind);
         const dirName = pathBasename(s.cwd);
         const titleKey = `${toolName}\0${dirName}`;
@@ -10071,7 +10579,8 @@
           node.statePillEl.hidden = true;
           delete node.statePillEl.dataset.agentState;
         }
-        const tooltipLines = [`${s.title || toolName} (${agentStateLabel(agentState)})`];
+        const hostPrefix = showHostBadge ? `[${hostLabel}] ` : "";
+        const tooltipLines = [`${hostPrefix}${s.title || toolName} (${agentStateLabel(agentState)})`];
         if (s.cwd) tooltipLines.push(s.cwd);
         if (s.last_line) tooltipLines.push(s.last_line);
         const tooltip = tooltipLines.join("\n");
@@ -10092,13 +10601,16 @@
         if (node.railTitleEl.textContent !== railLabel) {
           node.railTitleEl.textContent = railLabel;
         }
-        node.railBtn.title = `展开 ${railLabel}（${agentStateLabel(agentState)}）`;
+        node.railBtn.title = `展开 ${hostPrefix}${railLabel}（${agentStateLabel(agentState)}）`;
         node.railBtn.setAttribute("aria-label", `展开窗格 ${railLabel}`);
       } else {
         node.slotEl.dataset.status = "empty";
         delete node.slotEl.dataset.agentState;
+        delete node.slotEl.dataset.hostId;
         delete node.headEl.dataset.agentState;
         node.dotEl.title = "";
+        node.hostBadgeEl.hidden = true;
+        delete node.hostBadgeEl.dataset.hostKind;
         node.statePillEl.hidden = true;
         delete node.statePillEl.dataset.agentState;
         if (node.titleEl.dataset.titleKey !== "__empty__") {
@@ -10127,6 +10639,7 @@
         renderEmptySlotAttachOptions(ctx, node, unassigned);
       }
     }
+    actions.renderHostPickers();
   }
   function parkTabPane(ctx, tab) {
     const { dom, actions } = ctx;
@@ -11024,6 +11537,7 @@
         state.collapsedSlots.clear();
         closeLayoutMenu(false);
       }
+      actions.renderHostPickers();
       state.previewController?.syncHasSessions(hasSessions);
       actions.syncPolling();
       actions.scheduleNativeLayoutSync();
@@ -11122,10 +11636,27 @@
           titleDir = pathBasename(focusedEntry.tab.session.cwd);
         }
         const titleKey = titleDir ? `${titleTool}\0${titleDir}` : titleTool;
+        const distinctHostIds = /* @__PURE__ */ new Set();
+        for (const entry of occupied) {
+          distinctHostIds.add(entry.tab.hostId);
+        }
+        const showHostBadge = occupied.some((e) => actions.shouldShowHostBadge(e.tab.hostId));
+        let hostBadgeText = "";
+        let hostBadgeKind = "local";
+        if (showHostBadge) {
+          if (distinctHostIds.size > 1) {
+            hostBadgeText = "多主机";
+            hostBadgeKind = "mixed";
+          } else if (focusedEntry) {
+            hostBadgeText = actions.getHostLabel(focusedEntry.tab.hostId);
+            hostBadgeKind = focusedEntry.tab.hostId === LOCAL_HOST_ID ? "local" : "ssh";
+          }
+        }
         const tooltipParts = [];
         if (!isWsMulti && focusedEntry) {
           const s = focusedEntry.tab.session;
-          tooltipParts.push(`${s.title || titleTool} (${agentStateLabel(bestAgentState)})`);
+          const hostPrefix = showHostBadge ? `[${actions.getHostLabel(focusedEntry.tab.hostId)}] ` : "";
+          tooltipParts.push(`${hostPrefix}${s.title || titleTool} (${agentStateLabel(bestAgentState)})`);
           if (s.cwd) tooltipParts.push(s.cwd);
           if (s.last_line) tooltipParts.push(s.last_line);
         } else if (isWsMulti) {
@@ -11134,7 +11665,8 @@
             const s = entry.tab.session;
             const tName = toolBadgeText(s.tool_kind);
             const dName = pathBasename(s.cwd);
-            tooltipParts.push(`${tName} ${dName} (${agentStateLabel(entry.agentState)})`);
+            const hostPrefix = showHostBadge ? `[${actions.getHostLabel(entry.tab.hostId)}] ` : "";
+            tooltipParts.push(`${hostPrefix}${tName} ${dName} (${agentStateLabel(entry.agentState)})`);
           }
         } else {
           tooltipParts.push("新工作区");
@@ -11154,6 +11686,9 @@
           const dot = document.createElement("span");
           dot.className = "term-tab-dot";
           dot.setAttribute("aria-hidden", "true");
+          const hostBadge = document.createElement("span");
+          hostBadge.className = "term-host-badge term-tab-host-badge";
+          hostBadge.hidden = true;
           const titleSpan2 = document.createElement("span");
           titleSpan2.className = "term-tab-title";
           const splitBadge2 = document.createElement("span");
@@ -11162,7 +11697,7 @@
           const tabStatePill2 = document.createElement("span");
           tabStatePill2.className = "term-state-pill term-tab-state";
           tabStatePill2.hidden = true;
-          mainBtn2.append(dot, titleSpan2, splitBadge2, tabStatePill2);
+          mainBtn2.append(dot, hostBadge, titleSpan2, splitBadge2, tabStatePill2);
           mainBtn2.addEventListener("click", () => {
             actions.activateWorkspace(wsId, { focus: true });
             if (state.activeSessionId) {
@@ -11261,17 +11796,32 @@
         item.dataset.agentState = bestAgentState;
         if (focusedEntry) {
           item.dataset.sessionId = focusedEntry.sid;
+          item.dataset.hostId = focusedEntry.tab.hostId;
         } else {
           delete item.dataset.sessionId;
+          delete item.dataset.hostId;
         }
         const mainBtn = item.querySelector(".term-tab-main");
         const dotSpan = item.querySelector(".term-tab-dot");
+        const hostBadgeSpan = item.querySelector(".term-tab-host-badge");
         const titleSpan = item.querySelector(".term-tab-title");
         const splitBadge = item.querySelector(".term-tab-split-badge");
         const tabStatePill = item.querySelector(".term-tab-state");
         const closeTabBtn = item.querySelector(".term-tab-close");
         if (dotSpan) {
           dotSpan.title = occupied.length > 0 ? agentStateLabel(bestAgentState) : "";
+        }
+        if (hostBadgeSpan) {
+          if (hostBadgeText) {
+            hostBadgeSpan.hidden = false;
+            hostBadgeSpan.dataset.hostKind = hostBadgeKind;
+            if (hostBadgeSpan.textContent !== hostBadgeText) {
+              hostBadgeSpan.textContent = hostBadgeText;
+            }
+          } else {
+            hostBadgeSpan.hidden = true;
+            delete hostBadgeSpan.dataset.hostKind;
+          }
         }
         if (splitBadge) {
           if (isWsMulti) {
@@ -11336,6 +11886,22 @@
         dom.infoStatePillEl.hidden = true;
         dom.infoStatePillEl.textContent = "";
         delete dom.infoStatePillEl.dataset.agentState;
+      }
+      if (dom.infoHostBadgeEl) {
+        const showBadge = actions.shouldShowHostBadge(tab.hostId);
+        if (showBadge) {
+          const label = actions.getHostLabel(tab.hostId);
+          dom.infoHostBadgeEl.hidden = false;
+          dom.infoHostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? "local" : "ssh";
+          dom.infoHostBadgeEl.dataset.hostId = tab.hostId;
+          if (dom.infoHostBadgeEl.textContent !== label) {
+            dom.infoHostBadgeEl.textContent = label;
+          }
+        } else {
+          dom.infoHostBadgeEl.hidden = true;
+          delete dom.infoHostBadgeEl.dataset.hostKind;
+          delete dom.infoHostBadgeEl.dataset.hostId;
+        }
       }
       if (dom.infoCwdEl) {
         dom.infoCwdEl.textContent = s.cwd || "—";
@@ -11518,8 +12084,190 @@
   }
 
   // terminal/quick-launch.ts
+  var REMOTE_QL_TOOL_META = {
+    agy: {
+      label: "Antigravity",
+      cliBin: "agy",
+      installCmd: "npm i -g @google/antigravity",
+      skipPermTitle: "跳过命令执行和文件修改确认"
+    },
+    codex: {
+      label: "Codex",
+      cliBin: "codex",
+      installCmd: "npm i -g @openai/codex",
+      skipPermTitle: "以完全自动模式启动 Codex"
+    },
+    claude: {
+      label: "Claude Code",
+      cliBin: "claude",
+      installCmd: "npm i -g @anthropic-ai/claude-code",
+      skipPermTitle: "跳过 Claude Code 权限确认"
+    }
+  };
   function registerQuickLaunch(ctx) {
     const { dom, state, actions } = ctx;
+    const remoteQlByHost = /* @__PURE__ */ new Map();
+    let remoteQlLoadSeq = 0;
+    function isRemoteTargetHost() {
+      return actions.getSelectedTargetHostId() !== LOCAL_HOST_ID;
+    }
+    function getOrCreateRemoteQl(hostId) {
+      let entry = remoteQlByHost.get(hostId);
+      if (!entry) {
+        let defaultDir = "";
+        for (const sid of state.sessionsOrder) {
+          const t = state.tabs.get(sid);
+          if (t && t.hostId === hostId && t.session.cwd) {
+            defaultDir = t.session.cwd;
+            break;
+          }
+        }
+        entry = {
+          hostId,
+          loading: false,
+          launching: false,
+          activeTool: "agy",
+          projectDir: defaultDir,
+          selectedModel: "",
+          skipPermissions: false,
+          errorText: "",
+          models: [],
+          cliStatus: {},
+          recentDirs: defaultDir ? [defaultDir] : []
+        };
+        remoteQlByHost.set(hostId, entry);
+      }
+      return entry;
+    }
+    function buildRemoteQuickLaunchState(hostId) {
+      const remote = getOrCreateRemoteQl(hostId);
+      const toolMeta = REMOTE_QL_TOOL_META[remote.activeTool];
+      const cli = remote.cliStatus[remote.activeTool];
+      const cliMissing = Boolean(cli && !cli.installed);
+      const hostLabel = actions.getHostLabel(hostId);
+      const hostInfo = actions.getHostById(hostId);
+      const selectedModelObj = remote.selectedModel ? remote.models.find((m) => m.id === remote.selectedModel) : null;
+      const grouped = /* @__PURE__ */ new Map();
+      for (const m of remote.models) {
+        const list = grouped.get(m.groupLabel) || [];
+        list.push({
+          value: m.id,
+          displayName: m.label,
+          sourceBadge: m.badge,
+          groupLabel: m.groupLabel,
+          isAuto: false
+        });
+        grouped.set(m.groupLabel, list);
+      }
+      const pickerGroups = Array.from(grouped.entries()).map(([label, items]) => ({
+        id: label,
+        label,
+        items
+      }));
+      const autoItem = {
+        value: "",
+        displayName: "自动选择（远端推荐）",
+        sourceBadge: hostLabel,
+        groupLabel: "",
+        isAuto: true
+      };
+      const dirReady = Boolean(remote.projectDir.trim());
+      const canLaunch = !remote.loading && !remote.launching && !cliMissing && dirReady && Boolean(hostInfo?.connected);
+      let disabledReason = "";
+      if (remote.loading) disabledReason = `正在连接并读取 ${hostLabel} 配置…`;
+      else if (!hostInfo?.connected) disabledReason = `${hostLabel} 尚未连接`;
+      else if (cliMissing) disabledReason = `${hostLabel} 未检测到 ${toolMeta.cliBin}`;
+      else if (!dirReady) disabledReason = "请先输入远端主机目录";
+      return {
+        activeTool: remote.activeTool,
+        toolLabel: toolMeta.label,
+        projectDir: remote.projectDir,
+        recentDirs: remote.recentDirs,
+        canPickDir: false,
+        isRemote: false,
+        hasUsableAccount: true,
+        hasAnyToolAccount: true,
+        launching: remote.launching,
+        canLaunch,
+        disabledReason,
+        skipPermissions: remote.skipPermissions,
+        skipPermissionsTitle: toolMeta.skipPermTitle,
+        cliMissing,
+        cliMissingText: cliMissing ? `${hostLabel} 未检测到 ${toolMeta.cliBin} 命令` : "",
+        cliInstallCommand: cli?.installCommand || toolMeta.installCmd,
+        errorText: remote.errorText,
+        errorCode: "",
+        errorEgressReason: "",
+        selectedModel: remote.selectedModel,
+        selectedModelDisplay: selectedModelObj ? selectedModelObj.label : "自动选择（远端推荐）",
+        selectedModelBadge: selectedModelObj ? selectedModelObj.badge : hostLabel,
+        selectedModelIsAuto: !selectedModelObj,
+        selectedModelStale: false,
+        pickerAutoItem: autoItem,
+        pickerGroups
+      };
+    }
+    async function loadRemoteQuickLaunchInfo(hostId) {
+      if (!state.api) return;
+      const remote = getOrCreateRemoteQl(hostId);
+      const seq = ++remoteQlLoadSeq;
+      remote.loading = true;
+      remote.errorText = "";
+      renderQuickLaunch();
+      const connected = await actions.ensureHostConnected(hostId);
+      if (seq !== remoteQlLoadSeq) return;
+      if (!connected.ok) {
+        remote.loading = false;
+        remote.errorText = connected.error || `无法连接 ${actions.getHostLabel(hostId)}`;
+        renderQuickLaunch();
+        return;
+      }
+      const [termRes, statusRes, filesRes] = await Promise.allSettled([
+        state.api(apiPathForHost(hostId, "/api/launcher/terminals")),
+        state.api(apiPathForHost(hostId, "/api/status")),
+        state.api(apiPathForHost(hostId, "/api/terminal/files?limit=1"))
+      ]);
+      if (seq !== remoteQlLoadSeq) return;
+      if (termRes.status === "fulfilled" && termRes.value) {
+        const rawMap = termRes.value.cli || termRes.value.tools || {};
+        for (const tid of ["agy", "codex", "claude"]) {
+          const info = rawMap[tid];
+          if (info && typeof info.installed === "boolean") {
+            remote.cliStatus[tid] = {
+              installed: info.installed,
+              installCommand: info.install_command
+            };
+          }
+        }
+      }
+      if (statusRes.status === "fulfilled" && statusRes.value) {
+        const rawModels = Array.isArray(statusRes.value.models) ? statusRes.value.models : Array.isArray(statusRes.value.pool?.models) ? statusRes.value.pool.models : [];
+        const seen = /* @__PURE__ */ new Set();
+        const parsed = [];
+        for (const m of rawModels) {
+          const id = String(m?.id || "").trim();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          const label = String(m?.display_name || m?.name || id).trim();
+          const groupLabel = String(m?.provider || m?.source || "远端可用模型").trim();
+          parsed.push({ id, label, groupLabel, badge: actions.getHostLabel(hostId) });
+        }
+        remote.models = parsed;
+      }
+      if (filesRes.status === "fulfilled" && filesRes.value?.dir) {
+        const dir = String(filesRes.value.dir).trim();
+        if (dir) {
+          if (!remote.projectDir.trim()) {
+            remote.projectDir = dir;
+          }
+          if (!remote.recentDirs.includes(dir)) {
+            remote.recentDirs = [dir, ...remote.recentDirs].slice(0, 5);
+          }
+        }
+      }
+      remote.loading = false;
+      renderQuickLaunch();
+    }
     function isQlModelPickerOpen() {
       return Boolean(dom.qlModelPanel && !dom.qlModelPanel.hidden);
     }
@@ -11691,6 +12439,13 @@
       dom.qlModelSearch.focus({ preventScroll: true });
     }
     function selectQlModelValue(value) {
+      if (isRemoteTargetHost()) {
+        const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
+        remote.selectedModel = value;
+        closeQlModelPicker(true);
+        renderQuickLaunch();
+        return;
+      }
       window.modelcatLauncher?.setQuickLaunchModel?.(value);
       closeQlModelPicker(true);
       renderQuickLaunch();
@@ -11723,6 +12478,12 @@
         const norm = normalizeDirForChipMatch(dir);
         chip.setAttribute("aria-pressed", String(Boolean(current) && norm === current));
         chip.addEventListener("click", () => {
+          if (isRemoteTargetHost()) {
+            const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
+            remote.projectDir = dir;
+            renderQuickLaunch();
+            return;
+          }
           window.modelcatLauncher?.setQuickLaunchProjectDir?.(dir, { immediate: true });
         });
         dom.qlRecentDirsEl.append(chip);
@@ -11761,12 +12522,21 @@
     }
     function renderQuickLaunch() {
       if (!state.quickLaunchOpen || !dom.qlOverlayEl) return;
-      const launcher = window.modelcatLauncher;
-      if (!launcher?.getQuickLaunchState) return;
-      const qlState = launcher.getQuickLaunchState();
+      actions.renderHostPickers();
+      const targetHostId = actions.getSelectedTargetHostId();
+      const isRemoteTarget = targetHostId !== LOCAL_HOST_ID;
+      let qlState;
+      if (isRemoteTarget) {
+        qlState = buildRemoteQuickLaunchState(targetHostId);
+      } else {
+        const launcher = window.modelcatLauncher;
+        if (!launcher?.getQuickLaunchState) return;
+        qlState = launcher.getQuickLaunchState();
+      }
       state.qlLastState = qlState;
       if (dom.qlTitleEl) {
-        const titleText = !state.quickLaunchNewWorkspace && state.quickLaunchTargetSlotIndex !== null && actions.isMultiPane() ? `在窗格 ${state.quickLaunchTargetSlotIndex + 1} 启动工具` : "启动工具";
+        const hostSuffix = actions.shouldShowHostBadge(targetHostId) ? `（${actions.getHostLabel(targetHostId)}）` : "";
+        const titleText = !state.quickLaunchNewWorkspace && state.quickLaunchTargetSlotIndex !== null && actions.isMultiPane() ? `在窗格 ${state.quickLaunchTargetSlotIndex + 1} 启动工具${hostSuffix}` : `启动工具${hostSuffix}`;
         if (dom.qlTitleEl.textContent !== titleText) dom.qlTitleEl.textContent = titleText;
       }
       if (dom.qlToolsEl) {
@@ -11780,7 +12550,7 @@
         if (dom.qlDirInput.value !== qlState.projectDir) {
           dom.qlDirInput.value = qlState.projectDir;
         }
-        dom.qlDirInput.placeholder = state.isSshHost ? "/Users/you/workspace/my-project（远端主机目录）" : "/Users/you/workspace/my-project";
+        dom.qlDirInput.placeholder = isRemoteTarget || state.isSshHost ? "/Users/you/workspace/my-project（远端主机目录）" : "/Users/you/workspace/my-project";
         dom.qlDirInput.disabled = qlState.launching;
       }
       if (dom.qlChooseDirBtn) {
@@ -11890,9 +12660,14 @@
       closeQlModelPicker(false);
       state.qlUnsubscribe?.();
       state.qlUnsubscribe = window.modelcatLauncher.subscribeQuickLaunch(() => {
-        renderQuickLaunch();
+        if (!isRemoteTargetHost()) {
+          renderQuickLaunch();
+        }
       });
       window.modelcatLauncher.prepareQuickLaunch();
+      if (isRemoteTargetHost()) {
+        void loadRemoteQuickLaunchInfo(actions.getSelectedTargetHostId());
+      }
       renderQuickLaunch();
       dom.qlOverlayEl.hidden = false;
       requestAnimationFrame(() => {
@@ -11928,14 +12703,83 @@
         }
       }
     }
+    function onQuickLaunchHostChanged() {
+      if (!state.quickLaunchOpen) return;
+      closeQlModelPicker(false);
+      state.qlLastRecentSig = "";
+      if (isRemoteTargetHost()) {
+        void loadRemoteQuickLaunchInfo(actions.getSelectedTargetHostId());
+      } else {
+        renderQuickLaunch();
+      }
+    }
     async function submitQuickLaunch() {
       if (!state.quickLaunchOpen) return;
-      const launcher = window.modelcatLauncher;
-      if (!launcher?.launchEmbeddedFromQuickLaunch) return;
+      const targetHostId = actions.getSelectedTargetHostId();
       const targetSlot = state.quickLaunchNewWorkspace ? null : state.quickLaunchTargetSlotIndex;
       if (targetSlot === null) {
         state.pendingTargetSlotIndex = null;
       }
+      if (targetHostId !== LOCAL_HOST_ID) {
+        if (!state.api) return;
+        const remote = getOrCreateRemoteQl(targetHostId);
+        if (remote.launching || remote.loading) return;
+        const dir = remote.projectDir.trim();
+        if (!dir) {
+          remote.errorText = "请先输入远端主机目录";
+          renderQuickLaunch();
+          return;
+        }
+        remote.launching = true;
+        remote.errorText = "";
+        renderQuickLaunch();
+        try {
+          const connected = await actions.ensureHostConnected(targetHostId);
+          if (!connected.ok) {
+            remote.errorText = connected.error || `无法连接 ${actions.getHostLabel(targetHostId)}`;
+            return;
+          }
+          const est = actions.estimateSize(targetSlot ?? void 0);
+          const created = await state.api(
+            apiPathForHost(targetHostId, "/api/terminal/sessions"),
+            {
+              tool: remote.activeTool,
+              cwd: dir,
+              model_id: remote.selectedModel || null,
+              cross_pool_auto: false,
+              proxy_enabled: false,
+              skip_permissions: remote.skipPermissions,
+              cols: est.cols,
+              rows: est.rows
+            }
+          );
+          if (!remote.recentDirs.includes(dir)) {
+            remote.recentDirs = [dir, ...remote.recentDirs].slice(0, 5);
+          }
+          const sessionPayload = {
+            ...created,
+            hostId: targetHostId,
+            remoteSessionId: created.id
+          };
+          actions.attachSession(sessionPayload, targetSlot ?? void 0, {
+            hostId: targetHostId,
+            newWorkspace: state.quickLaunchNewWorkspace
+          });
+          closeQuickLaunch(false);
+          const attachedTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
+          if (attachedTab) {
+            actions.focusTerminalEntry(attachedTab);
+          }
+        } catch (err) {
+          remote.errorText = "启动失败：" + (err instanceof Error ? err.message : String(err));
+        } finally {
+          remote.launching = false;
+          renderQuickLaunch();
+        }
+        return;
+      }
+      const launcher = window.modelcatLauncher;
+      if (!launcher?.launchEmbeddedFromQuickLaunch) return;
       const result = await launcher.launchEmbeddedFromQuickLaunch({ targetSlotIndex: targetSlot });
       if (result.ok) {
         closeQuickLaunch(false);
@@ -12024,6 +12868,13 @@
           const rawTool = btn.dataset.qlTool;
           if (rawTool === "agy" || rawTool === "codex" || rawTool === "claude") {
             closeQlModelPicker(false);
+            if (isRemoteTargetHost()) {
+              const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
+              remote.activeTool = rawTool;
+              remote.errorText = "";
+              renderQuickLaunch();
+              return;
+            }
             window.modelcatLauncher?.setQuickLaunchTool?.(rawTool);
           }
         });
@@ -12031,12 +12882,25 @@
     }
     dom.qlDirInput?.addEventListener("input", () => {
       if (dom.qlDirInput) {
+        if (isRemoteTargetHost()) {
+          const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
+          remote.projectDir = dom.qlDirInput.value;
+          renderQuickLaunch();
+          return;
+        }
         window.modelcatLauncher?.setQuickLaunchProjectDir?.(dom.qlDirInput.value);
       }
     });
     dom.qlDirInput?.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.isComposing && !isQlModelPickerOpen() && dom.qlDirInput) {
         event.preventDefault();
+        if (isRemoteTargetHost()) {
+          const currentRemote = buildRemoteQuickLaunchState(actions.getSelectedTargetHostId());
+          if (currentRemote.canLaunch) {
+            void submitQuickLaunch();
+          }
+          return;
+        }
         const currentState = window.modelcatLauncher?.getQuickLaunchState?.();
         if (currentState?.canLaunch) {
           void submitQuickLaunch();
@@ -12058,6 +12922,12 @@
     });
     dom.qlSkipPermissionsToggle?.addEventListener("change", () => {
       if (dom.qlSkipPermissionsToggle) {
+        if (isRemoteTargetHost()) {
+          const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
+          remote.skipPermissions = Boolean(dom.qlSkipPermissionsToggle.checked);
+          renderQuickLaunch();
+          return;
+        }
         window.modelcatLauncher?.setQuickLaunchSkipPermissions?.(Boolean(dom.qlSkipPermissionsToggle.checked));
       }
     });
@@ -12137,6 +13007,7 @@
     actions.isQlModelPickerOpen = isQlModelPickerOpen;
     actions.closeQlModelPicker = closeQlModelPicker;
     actions.renderQuickLaunch = renderQuickLaunch;
+    actions.onQuickLaunchHostChanged = onQuickLaunchHostChanged;
     actions.resolveToolbarQuickLaunchSlot = resolveToolbarQuickLaunchSlot;
     actions.openQuickLaunch = openQuickLaunch;
     actions.closeQuickLaunch = closeQuickLaunch;
@@ -12186,14 +13057,22 @@
         }
         if (state.api && !state.remoteMode) {
           const ackSeq = ++state.sessionListSeq;
+          const hostId = tab.hostId;
+          const remoteSid = tab.remoteSessionId;
           void state.api(
-            `/api/terminal/sessions/${encodeURIComponent(sessionId)}/ack`,
+            apiPathForHost(hostId, `/api/terminal/sessions/${encodeURIComponent(remoteSid)}/ack`),
             {}
           ).then((res) => {
             if (res?.session && ackSeq === state.sessionListSeq) {
               const latest = state.tabs.get(sessionId);
               if (latest && !latest.disposed) {
-                latest.session = { ...latest.session, ...res.session };
+                latest.session = {
+                  ...latest.session,
+                  ...res.session,
+                  id: latest.id,
+                  hostId: latest.hostId,
+                  remoteSessionId: latest.remoteSessionId
+                };
               }
             }
           }).catch(() => {
@@ -12269,6 +13148,15 @@
       dot.className = "term-toast-dot";
       dot.dataset.agentState = kind;
       dot.setAttribute("aria-hidden", "true");
+      const hostId = normalizeHostId(session.hostId ?? state.tabs.get(session.id)?.hostId);
+      const showHost = actions.shouldShowHostBadge(hostId);
+      let hostBadge = null;
+      if (showHost) {
+        hostBadge = document.createElement("span");
+        hostBadge.className = "term-host-badge term-toast-host-badge";
+        hostBadge.dataset.hostKind = hostId === LOCAL_HOST_ID ? "local" : "ssh";
+        hostBadge.textContent = actions.getHostLabel(hostId);
+      }
       const toolSpan = document.createElement("span");
       toolSpan.className = "term-toast-tool";
       toolSpan.textContent = toolBadgeText(session.tool_kind);
@@ -12282,7 +13170,11 @@
       const ctaSpan = document.createElement("span");
       ctaSpan.className = "term-toast-cta";
       ctaSpan.textContent = "点击跳转 ›";
-      topRow.append(dot, toolSpan, dirSpan, pillSpan, ctaSpan);
+      if (hostBadge) {
+        topRow.append(dot, hostBadge, toolSpan, dirSpan, pillSpan, ctaSpan);
+      } else {
+        topRow.append(dot, toolSpan, dirSpan, pillSpan, ctaSpan);
+      }
       mainBtn.append(topRow);
       const snippet = (session.last_line || "").trim();
       if (snippet) {
@@ -12392,13 +13284,16 @@
       }
       const rawQuery = (dom.jumpInputEl?.value || "").trim().toLowerCase();
       const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
-      const matchedSessions = allSessions.filter(({ session, state: st }) => {
+      const matchedSessions = allSessions.filter(({ id, session, state: st }) => {
         if (state.jumpFilter !== "all" && st !== state.jumpFilter) {
           return false;
         }
         if (tokens.length === 0) return true;
         const proxy = formatProxyBadge(session, true).text;
+        const hostId = normalizeHostId(session.hostId ?? state.tabs.get(id)?.hostId);
         const haystack = [
+          actions.getHostLabel(hostId),
+          hostId,
           toolBadgeText(session.tool_kind),
           session.tool_kind || "",
           session.title || "",
@@ -12497,6 +13392,15 @@
           dot.className = "term-jp-dot";
           dot.dataset.agentState = entry.state;
           dot.setAttribute("aria-hidden", "true");
+          const hostId = normalizeHostId(s.hostId ?? state.tabs.get(entry.id)?.hostId);
+          const showHost = actions.shouldShowHostBadge(hostId);
+          let hostBadge = null;
+          if (showHost) {
+            hostBadge = document.createElement("span");
+            hostBadge.className = "term-host-badge term-jp-host-badge";
+            hostBadge.dataset.hostKind = hostId === LOCAL_HOST_ID ? "local" : "ssh";
+            hostBadge.textContent = actions.getHostLabel(hostId);
+          }
           const toolEl = document.createElement("span");
           toolEl.className = "term-jp-tool";
           toolEl.textContent = toolBadgeText(s.tool_kind);
@@ -12519,7 +13423,11 @@
           egressTag.dataset.mode = egressInfo.mode;
           egressTag.textContent = egressInfo.text;
           badgesWrap.append(egressTag);
-          topRow.append(dot, toolEl, dirEl, badgesWrap);
+          if (hostBadge) {
+            topRow.append(dot, hostBadge, toolEl, dirEl, badgesWrap);
+          } else {
+            topRow.append(dot, toolEl, dirEl, badgesWrap);
+          }
           const lineRow = document.createElement("code");
           lineRow.className = "term-jp-line";
           const preview = (s.last_line || "").trim();
@@ -12766,13 +13674,67 @@
       actions.scheduleNativeLayoutSync({ immediate: true });
       actions.syncWebFpsHud?.();
     }
+    function normalizeSessionForHost(raw, hostId) {
+      const normalizedHost = normalizeHostId(hostId);
+      const remoteId = raw.remote_session_id || parseTabKey(raw.id).sessionId;
+      const tabKey = makeTabKey(normalizedHost, remoteId);
+      return {
+        ...raw,
+        id: tabKey,
+        host_id: normalizedHost,
+        remote_session_id: remoteId
+      };
+    }
     async function syncSessionsFromServer(fromPoll = false) {
       if (!state.api || state.remoteMode) return;
       const seq = ++state.sessionListSeq;
       try {
-        const data = await state.api("/api/terminal/sessions");
+        const pollTargets = [LOCAL_HOST_ID];
+        const knownHostIds = /* @__PURE__ */ new Set([LOCAL_HOST_ID]);
+        const disconnectedHostIds = /* @__PURE__ */ new Set();
+        for (const h of state.hosts) {
+          knownHostIds.add(h.id);
+          if (h.kind === "ssh") {
+            if (h.connected) {
+              pollTargets.push(h.id);
+            } else {
+              disconnectedHostIds.add(h.id);
+            }
+          }
+        }
+        const results = await Promise.allSettled(
+          pollTargets.map(async (hostId) => {
+            const data = await state.api(
+              apiPathForHost(hostId, "/api/terminal/sessions")
+            );
+            const rawList = Array.isArray(data?.sessions) ? data.sessions : [];
+            return {
+              hostId,
+              sessions: rawList.filter((s) => Boolean(s?.id)).map((s) => normalizeSessionForHost(s, hostId))
+            };
+          })
+        );
         if (seq !== state.sessionListSeq) return;
-        const list = Array.isArray(data?.sessions) ? data.sessions : [];
+        const succeededHostIds = /* @__PURE__ */ new Set();
+        const list = [];
+        for (let idx = 0; idx < results.length; idx++) {
+          const res = results[idx];
+          const hostId = pollTargets[idx];
+          if (res.status === "fulfilled") {
+            succeededHostIds.add(hostId);
+            list.push(...res.value.sessions);
+          } else {
+            for (const existingId of state.sessionsOrder) {
+              const existingTab = state.tabs.get(existingId);
+              if (existingTab && existingTab.hostId === hostId) {
+                list.push(existingTab.session);
+              }
+            }
+          }
+        }
+        if (succeededHostIds.size === 0) return;
+        void knownHostIds;
+        void disconnectedHostIds;
         const prevOrder = state.sessionsOrder;
         let structuralChanged = list.length !== prevOrder.length;
         let metadataChanged = false;
@@ -12928,27 +13890,44 @@
       if (opts.newWorkspace) {
         state.pendingTargetSlotIndex = null;
       }
+      const targetHostId = normalizeHostId(opts.hostId ?? actions.getSelectedTargetHostId());
+      const targetHostLabel = actions.getHostLabel(targetHostId);
       setCreatingShellUi(true);
-      actions.setBanner("正在打开终端…");
+      actions.setBanner(
+        targetHostId === LOCAL_HOST_ID ? "正在打开终端…" : `正在连接 ${targetHostLabel}…`
+      );
       try {
+        if (targetHostId !== LOCAL_HOST_ID) {
+          const conn = await actions.ensureHostConnected(targetHostId);
+          if (!conn.ok) {
+            throw new Error(conn.error || `无法连接 SSH 主机 ${targetHostLabel}`);
+          }
+          actions.setBanner(`正在 ${targetHostLabel} 上打开终端…`);
+        }
         const focusedTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
-        const fallbackTab = focusedTab || (state.slotSessionIds.map((id) => id ? state.tabs.get(id) : null).find(Boolean) ?? null);
-        const preferredCwd = fallbackTab?.session?.cwd || null;
+        const sameHostFocused = focusedTab?.hostId === targetHostId ? focusedTab : null;
+        const sameHostFallback = sameHostFocused || (state.slotSessionIds.map((id) => id ? state.tabs.get(id) : null).find((t) => t && t.hostId === targetHostId) ?? null);
+        const preferredCwd = sameHostFallback?.session?.cwd || null;
         const initialSize = actions.estimateSize(explicitSlot);
         let useProxy = false;
         if (state.terminalDefaultProxy) {
           try {
-            const proxyStatus = await state.api("/api/terminal/proxy-status");
-            state.cachedProxyStatus = proxyStatus || null;
+            const proxyStatus = await state.api(
+              apiPathForHost(targetHostId, "/api/terminal/proxy-status")
+            );
+            if (targetHostId === LOCAL_HOST_ID) {
+              state.cachedProxyStatus = proxyStatus || null;
+            }
             useProxy = isProxyStatusRunning(proxyStatus);
           } catch {
             useProxy = false;
           }
         }
         state.sessionListSeq++;
-        let session;
+        const createEndpoint = apiPathForHost(targetHostId, "/api/terminal/sessions");
+        let rawSession;
         try {
-          session = await state.api("/api/terminal/sessions", {
+          rawSession = await state.api(createEndpoint, {
             tool: "shell",
             cwd: preferredCwd,
             proxy_enabled: useProxy,
@@ -12957,7 +13936,7 @@
           });
         } catch (err) {
           if (useProxy && isProxyUnavailableError(err)) {
-            session = await state.api("/api/terminal/sessions", {
+            rawSession = await state.api(createEndpoint, {
               tool: "shell",
               cwd: preferredCwd,
               proxy_enabled: false,
@@ -12969,10 +13948,11 @@
             throw err;
           }
         }
-        if (dom.statusBannerEl?.textContent === "正在打开终端…") {
+        const session = normalizeSessionForHost(rawSession, targetHostId);
+        if (dom.statusBannerEl?.textContent?.includes("正在")) {
           actions.setBanner("");
         }
-        attachSessionIntoSlot(session, explicitSlot, opts);
+        attachSessionIntoSlot(session, explicitSlot, { ...opts, hostId: targetHostId });
       } catch (err) {
         const errInfo = asApiError(err);
         const msg = errorMessage(err);
@@ -12980,7 +13960,7 @@
         state.notify(msg);
       } finally {
         setCreatingShellUi(false);
-        if (dom.statusBannerEl?.textContent === "正在打开终端…") {
+        if (dom.statusBannerEl?.textContent?.includes("正在")) {
           actions.setBanner("");
         }
       }
@@ -12989,7 +13969,9 @@
       if (!session?.id) return;
       state.sessionListSeq++;
       state.legacyHydratePending = false;
-      const termSession = session;
+      const rawTerm = session;
+      const hostId = normalizeHostId(opts.hostId ?? rawTerm.host_id ?? parseTabKey(rawTerm.id).hostId);
+      const termSession = normalizeSessionForHost(rawTerm, hostId);
       if (!state.sessionsOrder.includes(termSession.id)) {
         state.sessionsOrder.push(termSession.id);
       }
@@ -13145,16 +14127,22 @@
     }
     async function closeSession(id) {
       if (!state.api || !id || state.closingSessionIds.has(id)) return;
+      const closingTab = state.tabs.get(id);
+      const parsed = parseTabKey(id);
+      const targetHostId = closingTab?.hostId ?? parsed.hostId;
+      const remoteId = closingTab?.remoteSessionId ?? parsed.sessionId;
       if (state.proxyPopoverSessionId === id) {
         actions.closeProxyPopover(false);
       }
       state.closingSessionIds.add(id);
       state.sessionListSeq++;
       try {
-        await state.api.delete(`/api/terminal/sessions/${encodeURIComponent(id)}`);
+        await state.api.delete(
+          apiPathForHost(targetHostId, `/api/terminal/sessions/${encodeURIComponent(remoteId)}`)
+        );
       } catch (err) {
         const errInfo = asApiError(err);
-        if (errInfo.status !== 404) {
+        if (errInfo.status !== 404 && errInfo.status !== 503) {
           const msg = "关闭会话失败：" + errorMessage(err);
           actions.setBanner(msg, "error");
           state.notify(msg);
@@ -13312,12 +14300,18 @@
         if (state.api && targetSids.length > 0) {
           await Promise.all(
             targetSids.map(async (sid) => {
+              const closingTab = state.tabs.get(sid);
+              const parsed = parseTabKey(sid);
+              const targetHostId = closingTab?.hostId ?? parsed.hostId;
+              const remoteId = closingTab?.remoteSessionId ?? parsed.sessionId;
               try {
-                await state.api.delete(`/api/terminal/sessions/${encodeURIComponent(sid)}`);
+                await state.api.delete(
+                  apiPathForHost(targetHostId, `/api/terminal/sessions/${encodeURIComponent(remoteId)}`)
+                );
                 deletedIds.add(sid);
               } catch (err) {
                 const errInfo = asApiError(err);
-                if (errInfo.status === 404) {
+                if (errInfo.status === 404 || errInfo.status === 503) {
                   deletedIds.add(sid);
                 } else if (!firstError) {
                   firstError = err;
@@ -13449,6 +14443,8 @@
       }
       const s = tab.session;
       const oldId = tab.id;
+      const targetHostId = tab.hostId;
+      const oldRemoteId = tab.remoteSessionId;
       const initialOwnerWs = actions.findWorkspaceBySessionId(oldId);
       const initialSlotIdx = initialOwnerWs ? initialOwnerWs.slotSessionIds.indexOf(oldId) : -1;
       const nextProxyEnabled = typeof opts?.proxyEnabled === "boolean" ? opts.proxyEnabled : Boolean(s.proxy_enabled);
@@ -13459,23 +14455,29 @@
       try {
         const isSlotInActive = initialOwnerWs?.id === state.activeWorkspaceId && initialSlotIdx >= 0;
         const fallbackSize = actions.estimateSize(isSlotInActive ? initialSlotIdx : void 0);
-        const created = await state.api("/api/terminal/sessions", {
-          tool: s.tool_kind,
-          cwd: s.cwd,
-          model_id: s.model_id || null,
-          cross_pool_auto: Boolean(s.cross_pool_auto),
-          pinned_canonical_id: s.pinned_canonical_id || null,
-          proxy_enabled: nextProxyEnabled,
-          skip_permissions: Boolean(s.skip_permissions),
-          cols: tab.term?.cols || fallbackSize.cols,
-          rows: tab.term?.rows || fallbackSize.rows
-        });
+        const rawCreated = await state.api(
+          apiPathForHost(targetHostId, "/api/terminal/sessions"),
+          {
+            tool: s.tool_kind,
+            cwd: s.cwd,
+            model_id: s.model_id || null,
+            cross_pool_auto: Boolean(s.cross_pool_auto),
+            pinned_canonical_id: s.pinned_canonical_id || null,
+            proxy_enabled: nextProxyEnabled,
+            skip_permissions: Boolean(s.skip_permissions),
+            cols: tab.term?.cols || fallbackSize.cols,
+            rows: tab.term?.rows || fallbackSize.rows
+          }
+        );
+        const created = normalizeSessionForHost(rawCreated, targetHostId);
         let oldDeleted = true;
         try {
-          await state.api.delete(`/api/terminal/sessions/${encodeURIComponent(oldId)}`);
+          await state.api.delete(
+            apiPathForHost(targetHostId, `/api/terminal/sessions/${encodeURIComponent(oldRemoteId)}`)
+          );
         } catch (delErr) {
           const delInfo = asApiError(delErr);
-          if (delInfo.status !== 404) {
+          if (delInfo.status !== 404 && delInfo.status !== 503) {
             oldDeleted = false;
             actions.setBanner("已启动新会话，但关闭旧会话失败：" + errorMessage(delErr), "error");
           }
@@ -13576,7 +14578,9 @@
       layoutBtn: byId("term-layout-btn"),
       layoutMenuEl: byId("term-layout-menu"),
       filesBtn: byId("term-files-btn"),
+      hostPickerEl: byId("term-host-picker"),
       infoBarEl: byId("term-infobar"),
+      infoHostBadgeEl: byId("term-info-host-badge"),
       infoStatePillEl: byId("term-info-state-pill"),
       infoCwdEl: byId("term-info-cwd"),
       infoProxyBadgeEl: byId("term-info-proxy-badge"),
@@ -13586,6 +14590,7 @@
       closeBtn: byId("term-action-close"),
       workspaceBodyEl: byId("term-workspace-body"),
       emptyEl: byId("term-empty"),
+      emptyHostPickerEl: byId("term-empty-host-picker"),
       emptyNewShellBtn: byId("term-empty-new-shell"),
       emptyLauncherBtn: byId("term-empty-open-launcher"),
       statusBannerEl: byId("term-status-banner"),
@@ -13599,6 +14604,8 @@
       qlBackdropEl: qlOverlayEl?.querySelector(".term-ql-backdrop") ?? null,
       qlTitleEl: byId("term-ql-title"),
       qlCloseBtn: byId("term-ql-close"),
+      qlHostRowEl: byId("term-ql-host-row"),
+      qlHostPickerEl: byId("term-ql-host-picker"),
       qlToolsEl: byId("term-ql-tools"),
       qlDirInput: byId("term-ql-dir"),
       qlChooseDirBtn: byId("term-ql-choose-dir"),
@@ -13625,6 +14632,16 @@
     const state = {
       isMac,
       isSshHost: new URLSearchParams(location.search).get("ssh") === "1",
+      hosts: [
+        {
+          id: LOCAL_HOST_ID,
+          label: "本机",
+          kind: "local",
+          connected: true
+        }
+      ],
+      activeSidebarHostId: LOCAL_HOST_ID,
+      selectedTargetHostId: LOCAL_HOST_ID,
       shortcutsConfig: loadShortcutsConfig(isMac),
       currentTermFontSize: loadTerminalFontSize(),
       api: null,
@@ -14156,6 +15173,7 @@
     actions.executeShortcutAction = executeShortcutAction;
     actions.switchToTabByNumber = switchToTabByNumber;
     actions.cycleTerminalTab = cycleTerminalTab;
+    registerHostsController(ctx);
     registerNativeBridge(ctx);
     registerFpsHud(ctx);
     registerGeometry(ctx);
@@ -14427,6 +15445,23 @@
           const targetId = actions.getFocusedSessionIdForPreview();
           return targetId ? state.tabs.get(targetId)?.session.cwd ?? null : null;
         },
+        getFocusedSessionHostId: () => {
+          const targetId = actions.getFocusedSessionIdForPreview();
+          return targetId ? state.tabs.get(targetId)?.hostId ?? LOCAL_HOST_ID : LOCAL_HOST_ID;
+        },
+        getSessionHostId: (sessionId) => {
+          if (!sessionId) return LOCAL_HOST_ID;
+          const tab = state.tabs.get(sessionId);
+          return tab ? tab.hostId : normalizeHostId(LOCAL_HOST_ID);
+        },
+        getRemoteSessionId: (sessionId) => {
+          if (!sessionId) return null;
+          const tab = state.tabs.get(sessionId);
+          return tab ? tab.remoteSessionId : sessionId;
+        },
+        getHostLabel: (hostId) => actions.getHostLabel(hostId),
+        isMultiHost: () => actions.isMultiHostAvailable(),
+        apiPathForHost: (hostId, path) => apiPathForHost(hostId, path),
         focusSlotElement: (target) => {
           if (!(target instanceof Element)) return;
           const slotEl = target.closest(".term-slot");
@@ -14555,6 +15590,9 @@
         actions.reconcileNativeRendererMode();
         actions.syncPolling();
         actions.syncTabStreams();
+      },
+      setHostsRoster(hosts, activeHostId) {
+        actions.setHostsRoster(hosts, activeHostId);
       },
       attachSession: actions.attachSession,
       closeTopOpenGuestDialog: actions.closeTopOpenGuestDialog,

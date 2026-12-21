@@ -384,6 +384,7 @@ export interface TerminalCallbacks {
   openTerminalPage?: () => void;
   openEgress?: () => void;
   getCatEgressUrl?: () => string;
+  getAuthToken?: () => string;
   onBadgeChange?: (badge: TerminalBadgePayload) => void;
   [key: string]: unknown;
 }
@@ -391,7 +392,12 @@ export interface TerminalCallbacks {
 export interface ModelcatTerminal {
   configure(call: ApiCallFn, toast?: NotifyFn, opts?: TerminalCallbacks): void;
   setRemoteMode(isRemote: boolean): void;
-  attachSession(session: TerminalSessionSummary, targetSlotIndex?: number | null): void;
+  setHostsRoster?(hosts: unknown, activeHostId?: unknown): void;
+  attachSession(
+    session: TerminalSessionSummary,
+    targetSlotIndex?: number | null,
+    opts?: { newWorkspace?: boolean; hostId?: string }
+  ): void;
   closeTopOpenGuestDialog?(): boolean;
   wasCloseShortcutRecentlyHandled?(): boolean;
   closeFocusedSession?(): boolean;

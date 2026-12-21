@@ -37,6 +37,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     const artifactsTabBtn = byId<HTMLButtonElement>('term-preview-tab-artifacts');
     const artifactsCountEl = byId<HTMLSpanElement>('term-preview-artifacts-count');
     const workspaceTabBtn = byId<HTMLButtonElement>('term-preview-tab-workspace');
+    const previewHostBadgeEl = byId<HTMLSpanElement>('term-preview-host-badge');
     const workspaceBarEl = byId<HTMLDivElement>('term-preview-workspace-bar');
 
     const upBtn = byId<HTMLButtonElement>('term-preview-up');
@@ -63,10 +64,30 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
 
     let drawerOpen = false;
     let viewMode: 'browser' | 'detail' = 'browser';
+    let lastFocusedHostId = host.getFocusedSessionHostId?.() || 'local';
     let geometryRaf = 0;
     let geometryGen = 0;
     let pendingGeometryPinBottom = false;
     let pendingCloseReset = false;
+
+    function syncPreviewHostBadge(): void {
+        if (!previewHostBadgeEl) return;
+        const hostId = host.getFocusedSessionHostId?.() || 'local';
+        const show = Boolean(host.isMultiHost?.()) || hostId !== 'local';
+        if (show) {
+            const label = host.getHostLabel?.(hostId) || (hostId === 'local' ? '本机' : hostId);
+            previewHostBadgeEl.hidden = false;
+            previewHostBadgeEl.dataset.hostKind = hostId === 'local' ? 'local' : 'ssh';
+            previewHostBadgeEl.dataset.hostId = hostId;
+            if (previewHostBadgeEl.textContent !== label) {
+                previewHostBadgeEl.textContent = label;
+            }
+        } else {
+            previewHostBadgeEl.hidden = true;
+            delete previewHostBadgeEl.dataset.hostKind;
+            delete previewHostBadgeEl.dataset.hostId;
+        }
+    }
 
     const lightbox = createImageLightboxController({
         getCurrentFilePath: () => pastePeek.getStandaloneLightboxPath() || detail.getCurrentFilePath(),
@@ -309,6 +330,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     function openDrawer(opts?: { forceRefresh?: boolean }): void {
         if (host.isRemoteMode() || !host.hasSessions()) return;
         pastePeek.dismissPastePeek();
+        syncPreviewHostBadge();
         const wasOpen = drawerOpen;
         drawerOpen = true;
         if (!wasOpen) {
@@ -474,7 +496,20 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             if (peekSid && sessionId !== peekSid) {
                 pastePeek.dismissPastePeek();
             }
-            artifacts.onFocusedSessionChanged(cwd);
+            const nextHostId = host.getSessionHostId?.(sessionId) ?? host.getFocusedSessionHostId?.() ?? 'local';
+            const hostChanged = nextHostId !== lastFocusedHostId;
+            lastFocusedHostId = nextHostId;
+            syncPreviewHostBadge();
+            if (hostChanged) {
+                artifacts.resetDirectoryForHostChange();
+                if (viewMode === 'detail') {
+                    detail.resetDetailState();
+                }
+            }
+            artifacts.onFocusedSessionChanged(cwd, hostChanged);
+        },
+        onHostsUpdated(): void {
+            syncPreviewHostBadge();
         },
         onSessionClosed(sessionId: string): void {
             if (pastePeek.getPeekSessionId() === sessionId) {

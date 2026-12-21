@@ -1,4 +1,5 @@
 import { formatShortcutBinding } from '../shortcuts';
+import { LOCAL_HOST_ID } from './hosts';
 import {
     SLOT_ICONS,
     TERM_SLOT_DRAG_MIME,
@@ -36,6 +37,10 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
     dotEl.className = 'term-slot-dot';
     dotEl.setAttribute('aria-hidden', 'true');
 
+    const hostBadgeEl = document.createElement('span');
+    hostBadgeEl.className = 'term-host-badge term-slot-host-badge';
+    hostBadgeEl.hidden = true;
+
     const titleEl = document.createElement('span');
     titleEl.className = 'term-slot-title';
 
@@ -51,7 +56,7 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
     proxyEl.setAttribute('aria-controls', 'term-proxy-popover');
     proxyEl.hidden = true;
 
-    metaEl.append(dotEl, titleEl, statePillEl, proxyEl);
+    metaEl.append(dotEl, hostBadgeEl, titleEl, statePillEl, proxyEl);
 
     const actionsEl = document.createElement('div');
     actionsEl.className = 'term-slot-actions';
@@ -130,6 +135,12 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
     emptyHint.className = 'term-slot-empty-label';
     emptyHint.textContent = '空闲窗格';
 
+    const emptyHostPickerEl = document.createElement('div');
+    emptyHostPickerEl.className = 'term-host-picker term-host-picker-compact term-slot-empty-host-picker';
+    emptyHostPickerEl.setAttribute('role', 'group');
+    emptyHostPickerEl.setAttribute('aria-label', '窗格新建终端主机');
+    emptyHostPickerEl.hidden = true;
+
     const emptyActions = document.createElement('div');
     emptyActions.className = 'term-slot-empty-actions';
 
@@ -151,7 +162,7 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
     emptyAttachWrapEl.className = 'term-slot-attach-list';
     emptyAttachWrapEl.hidden = true;
 
-    emptySlotEl.append(emptyHint, emptyActions, emptyAttachWrapEl);
+    emptySlotEl.append(emptyHint, emptyHostPickerEl, emptyActions, emptyAttachWrapEl);
     bodyEl.append(emptySlotEl);
 
     slotEl.append(railBtn, headEl, bodyEl);
@@ -164,6 +175,7 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
         headEl,
         metaEl,
         dotEl,
+        hostBadgeEl,
         titleEl,
         statePillEl,
         proxyEl,
@@ -178,6 +190,7 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
         railTitleEl,
         bodyEl,
         emptyEl: emptySlotEl,
+        emptyHostPickerEl,
         emptyNewBtn,
         emptyLauncherBtn: emptyLauncherBtnSlot,
         emptyAttachWrapEl,
@@ -363,7 +376,7 @@ export function renderEmptySlotAttachOptions(
     const sig = unassigned
         .map(id => {
             const t = state.tabs.get(id);
-            return `${id}:${t?.session.tool_kind || ''}:${t?.session.cwd || ''}`;
+            return `${id}:${t?.hostId || ''}:${t ? actions.getHostLabel(t.hostId) : ''}:${t?.session.tool_kind || ''}:${t?.session.cwd || ''}`;
         })
         .join('|');
     if (node.emptyAttachWrapEl.dataset.sig === sig && !node.emptyAttachWrapEl.hidden) {
@@ -385,7 +398,16 @@ export function renderEmptySlotAttachOptions(
         pill.type = 'button';
         pill.className = 'quiet-button term-slot-attach-pill';
         pill.dataset.slotAttachSession = sid;
-        pill.title = `移入此窗格：${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
+        const showHost = actions.shouldShowHostBadge(t.hostId);
+        const hostLabel = showHost ? actions.getHostLabel(t.hostId) : '';
+        pill.title = `移入此窗格：${hostLabel ? `[${hostLabel}] ` : ''}${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
+        if (showHost) {
+            const hostBadge = document.createElement('span');
+            hostBadge.className = 'term-host-badge term-slot-attach-host';
+            hostBadge.dataset.hostKind = t.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
+            hostBadge.textContent = hostLabel;
+            pill.append(hostBadge);
+        }
         const toolSpan = document.createElement('span');
         toolSpan.className = 'term-slot-attach-tool';
         toolSpan.textContent = toolBadgeText(t.session.tool_kind);
@@ -413,7 +435,10 @@ export function renderEmptySlotAttachOptions(
             if (!t) continue;
             const opt = document.createElement('option');
             opt.value = sid;
-            opt.textContent = `${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
+            const hostPrefix = actions.shouldShowHostBadge(t.hostId)
+                ? `[${actions.getHostLabel(t.hostId)}] `
+                : '';
+            opt.textContent = `${hostPrefix}${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
             select.append(opt);
         }
         select.addEventListener('change', () => {
@@ -489,8 +514,22 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
             const statusAttr = isExited ? 'exited' : (tab.unread ? 'unread' : 'running');
             node.slotEl.dataset.status = statusAttr;
             node.slotEl.dataset.agentState = agentState;
+            node.slotEl.dataset.hostId = tab.hostId;
             node.headEl.dataset.agentState = agentState;
             node.dotEl.title = agentStateLabel(agentState);
+
+            const showHostBadge = actions.shouldShowHostBadge(tab.hostId);
+            const hostLabel = showHostBadge ? actions.getHostLabel(tab.hostId) : '';
+            if (showHostBadge) {
+                node.hostBadgeEl.hidden = false;
+                node.hostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
+                if (node.hostBadgeEl.textContent !== hostLabel) {
+                    node.hostBadgeEl.textContent = hostLabel;
+                }
+            } else {
+                node.hostBadgeEl.hidden = true;
+                delete node.hostBadgeEl.dataset.hostKind;
+            }
 
             const toolName = toolBadgeText(s.tool_kind);
             const dirName = pathBasename(s.cwd);
@@ -525,7 +564,8 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
                 delete node.statePillEl.dataset.agentState;
             }
 
-            const tooltipLines = [`${s.title || toolName} (${agentStateLabel(agentState)})`];
+            const hostPrefix = showHostBadge ? `[${hostLabel}] ` : '';
+            const tooltipLines = [`${hostPrefix}${s.title || toolName} (${agentStateLabel(agentState)})`];
             if (s.cwd) tooltipLines.push(s.cwd);
             if (s.last_line) tooltipLines.push(s.last_line);
             const tooltip = tooltipLines.join('\n');
@@ -549,13 +589,16 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
             if (node.railTitleEl.textContent !== railLabel) {
                 node.railTitleEl.textContent = railLabel;
             }
-            node.railBtn.title = `展开 ${railLabel}（${agentStateLabel(agentState)}）`;
+            node.railBtn.title = `展开 ${hostPrefix}${railLabel}（${agentStateLabel(agentState)}）`;
             node.railBtn.setAttribute('aria-label', `展开窗格 ${railLabel}`);
         } else {
             node.slotEl.dataset.status = 'empty';
             delete node.slotEl.dataset.agentState;
+            delete node.slotEl.dataset.hostId;
             delete node.headEl.dataset.agentState;
             node.dotEl.title = '';
+            node.hostBadgeEl.hidden = true;
+            delete node.hostBadgeEl.dataset.hostKind;
             node.statePillEl.hidden = true;
             delete node.statePillEl.dataset.agentState;
             if (node.titleEl.dataset.titleKey !== '__empty__') {
@@ -586,6 +629,7 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
             renderEmptySlotAttachOptions(ctx, node, unassigned);
         }
     }
+    actions.renderHostPickers();
 }
 
 export function parkTabPane(ctx: TerminalContext, tab: TabEntry): void {

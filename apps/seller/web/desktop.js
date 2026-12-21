@@ -5746,10 +5746,16 @@
   var sshHealthPollTimer = 0;
   var sshHealthCheckInFlight = false;
   var sshDialogEditingId = null;
+  var sshDialogEditingOriginal = null;
+  var sshDialogConnectingHostId = null;
   var sshDialogAutoFilledName = "";
   var sshConnectSeq = 0;
   var sshConnectInFlight = false;
   var sshSwitchToLocalInFlight = false;
+  var pendingSwitchHost = null;
+  var connectingHostIds = /* @__PURE__ */ new Set();
+  var backgroundConnectingHostIds = /* @__PURE__ */ new Set();
+  var EDIT_HOST_ICON_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6 2.5 13.5l.9-3.1 7.9-7.7Z"/></svg>';
   var SSH_HEALTH_POLL_MS = 5e3;
   var SSH_ONLINE_SETTLE_DELAY_MS = 500;
   var SSH_AUTO_RECONNECT_BACKOFF_MS = [2e3, 5e3, 1e4, 2e4, 3e4];
@@ -5950,13 +5956,65 @@
     sshDeleteArmTimer = 0;
     sshDeleteArmedId = null;
   }
+  function isGuestOnLocalOrigin() {
+    if (desktopState.targetMode !== "local_host" || !desktopState.guestReady || !desktopState.guestOrigin) {
+      return false;
+    }
+    const localUrl = desktopState.targetInfo?.active_url;
+    if (!localUrl) return false;
+    try {
+      return new URL(localUrl).origin === desktopState.guestOrigin;
+    } catch {
+      return false;
+    }
+  }
+  function hasAnyConnectedSshTunnel() {
+    if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) return true;
+    return desktopState.sshHosts.some((h) => Boolean(h.connected));
+  }
+  function buildTerminalHostsPayload() {
+    const localLabel = desktopState.targetMode === "remote_vps" && desktopState.targetInfo?.remote_label?.trim() ? desktopState.targetInfo.remote_label.trim() : "本机";
+    const hosts = [
+      {
+        id: "local",
+        label: localLabel,
+        kind: "local",
+        connected: desktopState.targetMode === "local_host" ? Boolean(desktopState.running && !desktopState.bootFailed) : Boolean(desktopState.running && !desktopState.bootFailed)
+      }
+    ];
+    for (const h of desktopState.sshHosts) {
+      const isActive = desktopState.activeSshHost?.host_id === h.id;
+      const isActiveDisconnected = Boolean(isActive && desktopState.activeSshHost?.disconnected);
+      const isActiveConnected = Boolean(isActive && !desktopState.activeSshHost?.disconnected);
+      hosts.push({
+        id: h.id,
+        label: h.name,
+        kind: "ssh",
+        sshTarget: h.ssh_target,
+        connected: isActiveDisconnected ? false : isActiveConnected || Boolean(h.connected),
+        connecting: connectingHostIds.has(h.id) || backgroundConnectingHostIds.has(h.id),
+        error: isActiveDisconnected ? desktopState.activeSshHost?.error || h.error || void 0 : h.error || void 0
+      });
+    }
+    const activeHostId = desktopState.activeSshHost?.host_id ?? "local";
+    return { hosts, activeHostId };
+  }
+  function sendHostsUpdatedToGuest() {
+    if (!desktopState.guestReady) return;
+    const payload = buildTerminalHostsPayload();
+    sendToGuest({
+      type: "modelcat:hosts-updated",
+      hosts: payload.hosts,
+      activeHostId: payload.activeHostId
+    });
+  }
   function stopSshHealthPoll() {
     clearInterval(sshHealthPollTimer);
     sshHealthPollTimer = 0;
   }
   function startSshHealthPoll() {
     stopSshHealthPoll();
-    if (!desktopState.activeSshHost || desktopState.activeSshHost.disconnected || !isHostVisible()) return;
+    if (!hasAnyConnectedSshTunnel() || !isHostVisible()) return;
     sshHealthPollTimer = window.setInterval(() => {
       void pollSshTunnelHealthOnce();
     }, SSH_HEALTH_POLL_MS);
@@ -5970,6 +6028,16 @@
     if (!res) return;
     desktopState.sshHosts = Array.isArray(res.hosts) ? res.hosts : [];
     desktopState.sshAliases = Array.isArray(res.ssh_aliases) ? res.ssh_aliases : [];
+    if (desktopState.activeSshHost) {
+      const updatedRecord = desktopState.sshHosts.find((h) => h.id === desktopState.activeSshHost?.host_id);
+      if (updatedRecord && updatedRecord.name && updatedRecord.name !== desktopState.activeSshHost.name) {
+        desktopState.activeSshHost = {
+          ...desktopState.activeSshHost,
+          name: updatedRecord.name,
+          ssh_target: updatedRecord.ssh_target
+        };
+      }
+    }
     if (desktopState.activeSshHost && !desktopState.sshBusy) {
       const stillMatches = res.active_host_id === desktopState.activeSshHost.host_id;
       if (!stillMatches || !res.connected) {
@@ -5981,10 +6049,15 @@
           loadTimedOut: false,
           error: nextError
         };
-        clearGuestLoadTimer();
-        cancelDocking();
-        stopSshHealthPoll();
-        detachAllNativeTerminals();
+        const hostedOnThisSsh = desktopState.guestOrigin === desktopState.activeSshHost.origin;
+        if (hostedOnThisSsh) {
+          clearGuestLoadTimer();
+          cancelDocking();
+          detachAllNativeTerminals();
+        }
+        if (!hasAnyConnectedSshTunnel()) {
+          stopSshHealthPoll();
+        }
         if (!wasAlreadyDisconnected) {
           onSshInvoluntaryDisconnect();
         } else if (isNonRetryableSshError(nextError)) {
@@ -6006,28 +6079,36 @@
             loadTimedOut: false,
             error: ""
           };
-          clearGuestLoadTimer();
-          detachAllNativeTerminals();
-          desktopState.guestReady = false;
-          desktopState.guestOrigin = "";
-          if (usesGuest(getCurrentPage())) {
-            render();
-            loadGuest(
-              buildSshGuestUrl(desktopState.activeSshHost),
-              getCurrentPage(),
-              false,
-              true
-            );
-          } else if (guest) {
-            guest.src = "about:blank";
+          if (desktopState.guestOrigin === desktopState.activeSshHost.origin) {
+            clearGuestLoadTimer();
+            detachAllNativeTerminals();
+            desktopState.guestReady = false;
+            desktopState.guestOrigin = "";
+            if (usesGuest(getCurrentPage()) && getCurrentPage() !== "terminal") {
+              render();
+              loadGuest(
+                buildSshGuestUrl(desktopState.activeSshHost),
+                getCurrentPage(),
+                false,
+                true
+              );
+            } else if (guest) {
+              guest.src = "about:blank";
+            }
           }
         }
       }
+    }
+    if (hasAnyConnectedSshTunnel() && isHostVisible() && !sshHealthPollTimer) {
+      startSshHealthPoll();
+    } else if (!hasAnyConnectedSshTunnel()) {
+      stopSshHealthPoll();
     }
     renderSshHostUi();
     if (desktopState.sshMenuOpen) renderSshHostMenu();
     const dialog = byId("ssh-host-dialog");
     if (dialog?.open) renderSshAliasChips();
+    sendHostsUpdatedToGuest();
   }
   async function refreshSshHosts() {
     if (!window.__TAURI__?.core?.invoke) return null;
@@ -6040,34 +6121,66 @@
     }
   }
   async function pollSshTunnelHealthOnce() {
-    if (sshHealthCheckInFlight || desktopState.sshBusy || !desktopState.activeSshHost || desktopState.activeSshHost.disconnected || !isHostVisible()) {
+    if (sshHealthCheckInFlight || desktopState.sshBusy || !hasAnyConnectedSshTunnel() || !isHostVisible()) {
       return;
     }
     sshHealthCheckInFlight = true;
     try {
-      const res = await invoke("ssh_hosts_list", { probeAssets: true });
+      const probeAssets = Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
+      const res = await invoke("ssh_hosts_list", { probeAssets });
       applySshHostsList(res);
     } catch {
     } finally {
       sshHealthCheckInFlight = false;
     }
   }
+  async function cancelSshConnect(hostId) {
+    const targetId = typeof hostId === "string" && hostId.trim() ? hostId.trim() : null;
+    if (!targetId || pendingSwitchHost?.id === targetId) {
+      if (pendingSwitchHost || sshConnectInFlight) {
+        sshConnectSeq += 1;
+        sshConnectInFlight = false;
+        pendingSwitchHost = null;
+        sshAutoReconnect.resetAttemptsAfterBusy = false;
+      }
+    }
+    if (targetId) {
+      connectingHostIds.delete(targetId);
+      backgroundConnectingHostIds.delete(targetId);
+      if (sshDialogConnectingHostId === targetId) {
+        sshDialogConnectingHostId = null;
+      }
+    } else {
+      connectingHostIds.clear();
+      backgroundConnectingHostIds.clear();
+      sshDialogConnectingHostId = null;
+    }
+    desktopState.sshBusy = sshSwitchToLocalInFlight;
+    renderSshHostUi();
+    if (desktopState.sshMenuOpen) renderSshHostMenu();
+    sendHostsUpdatedToGuest();
+    try {
+      await invoke("ssh_host_cancel_connect", { id: targetId });
+    } catch {
+    }
+  }
   function renderSshHostUi() {
     const switcherBtn = byId("sidebar-host-switcher");
     const labelEl = byId("sidebar-host-label");
     const badgeEl = byId("sidebar-host-badge");
+    const isConnectingAny = pendingSwitchHost !== null || connectingHostIds.size > 0;
     if (switcherBtn && labelEl && badgeEl) {
       const isSsh = desktopState.activeSshHost !== null;
       const localName = desktopState.targetMode === "remote_vps" && desktopState.targetInfo?.remote_label?.trim() ? desktopState.targetInfo.remote_label.trim() : "本机";
       const displayName = isSsh ? desktopState.activeSshHost.name : localName;
-      const state = desktopState.sshBusy ? "connecting" : isSsh ? desktopState.activeSshHost.disconnected ? "error" : "online" : desktopState.running && !desktopState.bootFailed ? "online" : "idle";
+      const state = sshSwitchToLocalInFlight || isConnectingAny || desktopState.sshBusy ? "connecting" : isSsh ? desktopState.activeSshHost.disconnected ? "error" : "online" : desktopState.running && !desktopState.bootFailed ? "online" : "idle";
       switcherBtn.dataset.mode = isSsh ? "ssh" : "local";
       switcherBtn.dataset.state = state;
-      switcherBtn.disabled = desktopState.sshBusy;
+      switcherBtn.disabled = sshSwitchToLocalInFlight;
       switcherBtn.setAttribute("aria-expanded", String(desktopState.sshMenuOpen));
       if (labelEl.textContent !== displayName) labelEl.textContent = displayName;
       badgeEl.hidden = !isSsh;
-      const tooltip = isSsh ? desktopState.activeSshHost.disconnected ? `SSH 连接已断开：${desktopState.activeSshHost.name}（${desktopState.activeSshHost.ssh_target}）` : `当前 SSH 主机：${desktopState.activeSshHost.name}（${desktopState.activeSshHost.ssh_target}），点击切换` : `当前主机：${displayName}，点击切换本机或 SSH 远端主机`;
+      const tooltip = pendingSwitchHost ? `正在连接 ${pendingSwitchHost.name}… 点击可切换其他主机或取消` : isSsh ? desktopState.activeSshHost.disconnected ? `SSH 连接已断开：${desktopState.activeSshHost.name}（${desktopState.activeSshHost.ssh_target}）` : `当前 SSH 主机：${desktopState.activeSshHost.name}（${desktopState.activeSshHost.ssh_target}），点击切换` : `当前主机：${displayName}，点击切换本机或 SSH 远端主机`;
       switcherBtn.title = tooltip;
       switcherBtn.setAttribute("aria-label", tooltip);
     }
@@ -6076,11 +6189,31 @@
     const reconnectRetry = byId("ssh-reconnect-retry");
     const reconnectLocal = byId("ssh-reconnect-local");
     if (reconnectBar) {
-      const showDisconnected = Boolean(desktopState.activeSshHost && desktopState.activeSshHost.disconnected);
-      const showSwitchError = !showDisconnected && Boolean(desktopState.sshSwitchError);
-      const showBar = showDisconnected || showSwitchError;
+      const showConnecting = Boolean(pendingSwitchHost);
+      const showDisconnected = !showConnecting && Boolean(desktopState.activeSshHost && desktopState.activeSshHost.disconnected);
+      const showSwitchError = !showConnecting && !showDisconnected && Boolean(desktopState.sshSwitchError);
+      const showBar = showConnecting || showDisconnected || showSwitchError;
       reconnectBar.hidden = !showBar;
-      if (showDisconnected && desktopState.activeSshHost) {
+      if (showConnecting && pendingSwitchHost) {
+        const reconnectingDisconnectedActive = Boolean(
+          desktopState.activeSshHost && desktopState.activeSshHost.disconnected && desktopState.activeSshHost.host_id === pendingSwitchHost.id
+        );
+        reconnectBar.dataset.tone = "connecting";
+        if (reconnectText) {
+          reconnectText.textContent = reconnectingDisconnectedActive ? `正在重连 ${pendingSwitchHost.name}…` : `正在连接 ${pendingSwitchHost.name}…`;
+        }
+        if (reconnectRetry) {
+          reconnectRetry.hidden = !reconnectingDisconnectedActive;
+          reconnectRetry.disabled = true;
+          reconnectRetry.textContent = "正在重连…";
+        }
+        if (reconnectLocal) {
+          reconnectLocal.disabled = sshSwitchToLocalInFlight;
+          reconnectLocal.textContent = reconnectingDisconnectedActive ? "切回本机" : "取消连接";
+          reconnectLocal.dataset.action = reconnectingDisconnectedActive ? "switch-local" : "cancel-connect";
+        }
+      } else if (showDisconnected && desktopState.activeSshHost) {
+        delete reconnectBar.dataset.tone;
         const active = desktopState.activeSshHost;
         const baseError = active.error.trim() || "SSH 隧道已断开";
         const nonRetryable = isNonRetryableSshError(baseError);
@@ -6099,26 +6232,35 @@
           }
         }
         if (reconnectRetry) {
-          reconnectRetry.disabled = desktopState.sshBusy;
-          reconnectRetry.textContent = desktopState.sshBusy ? "正在重连…" : scheduled ? "立即重连" : "重新连接";
+          reconnectRetry.hidden = false;
+          reconnectRetry.disabled = sshSwitchToLocalInFlight;
+          reconnectRetry.textContent = scheduled ? "立即重连" : "重新连接";
         }
         if (reconnectLocal) {
-          reconnectLocal.disabled = sshSwitchToLocalInFlight || desktopState.sshBusy && !sshConnectInFlight;
+          reconnectLocal.disabled = sshSwitchToLocalInFlight;
           reconnectLocal.textContent = "切回本机";
+          delete reconnectLocal.dataset.action;
         }
       } else if (showSwitchError && desktopState.sshSwitchError) {
+        delete reconnectBar.dataset.tone;
         const currentLabel = desktopState.activeSshHost ? desktopState.activeSshHost.name : "本机";
         if (reconnectText) {
           reconnectText.textContent = `连接 ${desktopState.sshSwitchError.hostName} 失败（已保持 ${currentLabel} 连接）：${desktopState.sshSwitchError.message}`;
         }
         if (reconnectRetry) {
-          reconnectRetry.disabled = desktopState.sshBusy;
-          reconnectRetry.textContent = desktopState.sshBusy ? "正在连接…" : "重试连接";
+          reconnectRetry.hidden = false;
+          reconnectRetry.disabled = sshSwitchToLocalInFlight;
+          reconnectRetry.textContent = "重试连接";
         }
         if (reconnectLocal) {
           reconnectLocal.disabled = false;
           reconnectLocal.textContent = "关闭提示";
+          delete reconnectLocal.dataset.action;
         }
+      } else {
+        delete reconnectBar.dataset.tone;
+        if (reconnectRetry) reconnectRetry.hidden = false;
+        if (reconnectLocal) delete reconnectLocal.dataset.action;
       }
     }
     syncMenuBarStatus();
@@ -6168,14 +6310,19 @@
     localItem.append(localDot, localMeta, localCheck);
     localItem.addEventListener("click", () => {
       closeSshHostMenu();
+      if (pendingSwitchHost) {
+        void cancelSshConnect(pendingSwitchHost.id);
+      }
       if (desktopState.activeSshHost) {
-        void switchToLocalHost();
+        void switchToLocalHost({ disconnectActive: false });
       }
     });
     menu.append(localItem);
     for (const host of desktopState.sshHosts) {
       const isCurrent = desktopState.activeSshHost?.host_id === host.id;
-      const isConnected = isCurrent && !desktopState.activeSshHost?.disconnected;
+      const isCurrentDisconnected = isCurrent && Boolean(desktopState.activeSshHost?.disconnected);
+      const isTunnelLive = isCurrent ? !desktopState.activeSshHost?.disconnected : Boolean(host.connected);
+      const isConnecting = connectingHostIds.has(host.id) || backgroundConnectingHostIds.has(host.id);
       const isArmed = sshDeleteArmedId === host.id;
       const row = document.createElement("div");
       row.className = "ssh-host-menu-row";
@@ -6186,11 +6333,11 @@
       itemBtn.setAttribute("role", "menuitemradio");
       itemBtn.setAttribute("aria-checked", String(isCurrent));
       itemBtn.dataset.sshHostId = host.id;
-      itemBtn.disabled = desktopState.sshBusy;
+      itemBtn.disabled = sshSwitchToLocalInFlight;
       if (isCurrent) itemBtn.dataset.active = "true";
       const dot = document.createElement("span");
       dot.className = "ssh-host-menu-dot";
-      dot.dataset.tone = isConnected ? "online" : isCurrent && desktopState.activeSshHost?.disconnected ? "error" : "idle";
+      dot.dataset.tone = isConnecting ? "connecting" : isTunnelLive ? "online" : isCurrentDisconnected ? "error" : "idle";
       dot.setAttribute("aria-hidden", "true");
       const meta = document.createElement("span");
       meta.className = "ssh-host-menu-meta";
@@ -6199,7 +6346,7 @@
       nameEl.textContent = host.name;
       const subEl = document.createElement("span");
       subEl.className = "ssh-host-menu-sub";
-      subEl.textContent = host.ssh_target;
+      subEl.textContent = isConnecting ? `正在连接 ${host.ssh_target}…` : host.ssh_target;
       meta.append(nameEl, subEl);
       const check = document.createElement("span");
       check.className = "ssh-host-menu-check";
@@ -6208,16 +6355,64 @@
       itemBtn.append(dot, meta, check);
       itemBtn.addEventListener("click", () => {
         closeSshHostMenu();
-        if (!isConnected) {
+        if (!isCurrent || isCurrentDisconnected) {
           void connectSshHost(host.id);
         }
       });
+      const rowActions = document.createElement("div");
+      rowActions.className = "ssh-host-menu-actions";
+      if (isConnecting && !isArmed) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "ssh-host-menu-disconnect";
+        cancelBtn.dataset.cancelSshHost = host.id;
+        cancelBtn.textContent = "取消";
+        cancelBtn.title = `取消连接 ${host.name}`;
+        cancelBtn.setAttribute("aria-label", `取消连接 ${host.name}`);
+        cancelBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          clearSshDeleteArm();
+          void cancelSshConnect(host.id);
+        });
+        rowActions.append(cancelBtn);
+      } else if (isTunnelLive && !isArmed) {
+        const discBtn = document.createElement("button");
+        discBtn.type = "button";
+        discBtn.className = "ssh-host-menu-disconnect";
+        discBtn.dataset.disconnectSshHost = host.id;
+        discBtn.disabled = sshSwitchToLocalInFlight;
+        discBtn.textContent = "断开";
+        discBtn.title = `断开 ${host.name} 的 SSH 隧道`;
+        discBtn.setAttribute("aria-label", `断开 ${host.name}`);
+        discBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          clearSshDeleteArm();
+          void disconnectSshHost(host.id);
+        });
+        rowActions.append(discBtn);
+      }
+      if (!isArmed) {
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "ssh-host-menu-edit";
+        editBtn.dataset.editSshHost = host.id;
+        editBtn.disabled = sshSwitchToLocalInFlight;
+        editBtn.title = "编辑主机";
+        editBtn.setAttribute("aria-label", `编辑 ${host.name}`);
+        editBtn.innerHTML = EDIT_HOST_ICON_SVG;
+        editBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          closeSshHostMenu();
+          openSshHostDialog(host);
+        });
+        rowActions.append(editBtn);
+      }
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = isArmed ? "ssh-host-menu-del armed" : "ssh-host-menu-del";
       delBtn.dataset.deleteSshHost = host.id;
       delBtn.dataset.armed = String(isArmed);
-      delBtn.disabled = desktopState.sshBusy;
+      delBtn.disabled = sshSwitchToLocalInFlight;
       delBtn.textContent = isArmed ? "确认删除" : "×";
       delBtn.title = isArmed ? "再次点击确认删除此 SSH 主机" : "删除 SSH 主机";
       delBtn.setAttribute("aria-label", isArmed ? `确认删除 ${host.name}` : `删除 ${host.name}`);
@@ -6236,7 +6431,8 @@
         clearSshDeleteArm();
         void deleteSshHost(host.id);
       });
-      row.append(itemBtn, delBtn);
+      rowActions.append(delBtn);
+      row.append(itemBtn, rowActions);
       menu.append(row);
     }
     const divider = document.createElement("div");
@@ -6258,7 +6454,7 @@
   function openSshHostMenu() {
     const menu = byId("sidebar-host-menu");
     const trigger = byId("sidebar-host-switcher");
-    if (!menu || !trigger || desktopState.sshBusy) return;
+    if (!menu || !trigger || sshSwitchToLocalInFlight) return;
     desktopState.sshMenuOpen = true;
     clearSshDeleteArm();
     renderSshHostMenu();
@@ -6312,7 +6508,7 @@
       container.append(chip);
     }
   }
-  function setSshDialogBusy(busyState) {
+  function setSshDialogBusy(busyState, busyLabel) {
     const form = byId("ssh-host-form");
     const submitBtn = byId("ssh-host-submit");
     const cancelBtn = byId("ssh-host-cancel");
@@ -6323,22 +6519,67 @@
         el.disabled = busyState;
       }
     }
-    if (cancelBtn) cancelBtn.disabled = busyState;
-    if (closeBtn) closeBtn.disabled = busyState;
+    if (cancelBtn) {
+      cancelBtn.disabled = false;
+      cancelBtn.textContent = busyState ? "取消连接" : "取消";
+    }
+    if (closeBtn) closeBtn.disabled = false;
     if (submitBtn) {
       submitBtn.disabled = busyState;
-      submitBtn.textContent = busyState ? "正在建立 SSH 隧道…" : "连接并保存";
+      const idleLabel = sshDialogEditingId ? "保存修改" : "连接并保存";
+      submitBtn.textContent = busyState ? busyLabel || "正在建立 SSH 隧道…" : idleLabel;
     }
   }
-  function openSshHostDialog() {
+  function openSshHostDialog(host) {
     const dialog = byId("ssh-host-dialog");
     if (!dialog) return;
-    sshDialogEditingId = null;
+    const isEdit = Boolean(host);
+    sshDialogEditingId = host ? host.id : null;
+    sshDialogEditingOriginal = host ? { ...host } : null;
+    sshDialogConnectingHostId = null;
     sshDialogAutoFilledName = "";
     const form = byId("ssh-host-form");
     form?.reset();
+    const titleEl = byId("ssh-host-dialog-title");
+    if (titleEl) {
+      titleEl.textContent = isEdit ? "编辑 SSH 主机" : "添加 SSH 主机";
+    }
+    const nameInput = byId("ssh-host-name");
+    const targetInput = byId("ssh-host-target");
+    const portInput = byId("ssh-host-port");
+    const remotePortInput = byId("ssh-host-remote-port");
+    const timeoutInput = byId("ssh-host-timeout");
+    const tokenInput = byId("ssh-host-token");
+    const clearTokenRow = byId("ssh-host-clear-token-row");
+    const clearTokenInput = byId("ssh-host-clear-token");
     const adv = byId("ssh-host-advanced");
-    if (adv) adv.open = false;
+    if (host) {
+      if (nameInput) nameInput.value = host.name || "";
+      if (targetInput) targetInput.value = host.ssh_target || "";
+      if (portInput) portInput.value = host.ssh_port != null ? String(host.ssh_port) : "";
+      if (remotePortInput) remotePortInput.value = host.remote_port != null ? String(host.remote_port) : "";
+      if (timeoutInput) timeoutInput.value = host.connect_timeout_secs != null ? String(host.connect_timeout_secs) : "";
+      if (tokenInput) {
+        tokenInput.value = "";
+        tokenInput.placeholder = host.has_saved_token ? "已保存令牌（留空保持不变）" : "留空自动读取";
+      }
+      if (clearTokenRow) clearTokenRow.hidden = !host.has_saved_token;
+      if (clearTokenInput) clearTokenInput.checked = false;
+      if (adv) {
+        adv.open = Boolean(
+          host.ssh_port != null || host.remote_port != null || host.connect_timeout_secs != null || host.has_saved_token
+        );
+      }
+    } else {
+      if (timeoutInput) timeoutInput.value = "";
+      if (tokenInput) {
+        tokenInput.value = "";
+        tokenInput.placeholder = "留空自动读取";
+      }
+      if (clearTokenRow) clearTokenRow.hidden = true;
+      if (clearTokenInput) clearTokenInput.checked = false;
+      if (adv) adv.open = false;
+    }
     setSshDialogError("");
     setSshDialogBusy(false);
     renderSshAliasChips();
@@ -6346,13 +6587,116 @@
     void refreshSshHosts().then(() => {
       if (dialog.open) renderSshAliasChips();
     });
-    const targetInput = byId("ssh-host-target");
     requestAnimationFrame(() => {
-      targetInput?.focus({ preventScroll: true });
+      (isEdit ? nameInput : targetInput)?.focus({ preventScroll: true });
     });
   }
+  async function connectSshHostInBackground(id, opts = {}) {
+    if (!id) return { ok: false, error: "无效的主机标识" };
+    if (opts.activateSidebar) {
+      const ok = await connectSshHost(id);
+      return ok ? { ok: true } : { ok: false, error: desktopState.sshSwitchError?.message || desktopState.activeSshHost?.error || "连接 SSH 主机失败" };
+    }
+    if (!isNavigatorOnline()) {
+      return { ok: false, error: "当前网络已断开，请恢复网络后重试" };
+    }
+    backgroundConnectingHostIds.add(id);
+    sendHostsUpdatedToGuest();
+    try {
+      await invoke("ssh_host_connect", { id, activateSidebar: false });
+      const list = await invoke("ssh_hosts_list");
+      applySshHostsList(list);
+      if (isHostVisible()) {
+        startSshHealthPoll();
+      }
+      return { ok: true };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error || "无法建立 SSH 隧道");
+      return { ok: false, error: msg };
+    } finally {
+      backgroundConnectingHostIds.delete(id);
+      sendHostsUpdatedToGuest();
+    }
+  }
+  async function disconnectSshHost(id) {
+    if (sshSwitchToLocalInFlight || !id) return;
+    if (pendingSwitchHost?.id === id) {
+      await cancelSshConnect(id);
+    }
+    const wasActiveSidebar = desktopState.activeSshHost?.host_id === id;
+    const hostedOnThisSsh = Boolean(
+      wasActiveSidebar && desktopState.activeSshHost && desktopState.guestOrigin === desktopState.activeSshHost.origin
+    );
+    if (wasActiveSidebar) {
+      cancelSshAutoReconnect();
+    }
+    closeSshHostMenu();
+    renderSshHostUi();
+    try {
+      const list = await invoke("ssh_host_disconnect", { id });
+      if (wasActiveSidebar) {
+        desktopState.activeSshHost = null;
+      }
+      applySshHostsList(list);
+      if (wasActiveSidebar && hostedOnThisSsh) {
+        clearGuestLoadTimer();
+        detachAllNativeTerminals();
+        desktopState.guestReady = false;
+        desktopState.guestOrigin = "";
+        guest?.removeAttribute("src");
+        resetHostNodeCaches();
+        if (desktopState.targetMode === "local_host") {
+          const started = await invoke("host_start_local");
+          desktopState.targetInfo = started;
+          syncTargetUi(started);
+          desktopState.verified = true;
+          desktopState.ready = true;
+          desktopState.running = true;
+          desktopState.bootFailed = false;
+          desktopState.runtimeHealth = { vm_running: true, node_running: true };
+          render();
+          if (usesGuest(getCurrentPage())) {
+            beginDocking("stage", "切回本机");
+            loadGuest(buildTargetGuestUrl(started), getCurrentPage(), false, false);
+          }
+        } else {
+          render();
+        }
+      } else if (wasActiveSidebar) {
+        resetHostNodeCaches();
+        render();
+      }
+    } catch (error) {
+      const targetHost = desktopState.sshHosts.find((h) => h.id === id);
+      desktopState.sshSwitchError = {
+        hostId: id,
+        hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
+        message: "断开失败：" + String(error)
+      };
+    } finally {
+      if (hasAnyConnectedSshTunnel() && isHostVisible()) {
+        startSshHealthPoll();
+      } else {
+        stopSshHealthPoll();
+      }
+      renderSshHostUi();
+      sendHostsUpdatedToGuest();
+    }
+  }
   async function connectSshHost(id, opts = {}) {
-    if (desktopState.sshBusy) return false;
+    if (opts.activateSidebar === false) {
+      const res = await connectSshHostInBackground(id, { activateSidebar: false });
+      if (!res.ok && opts.fromDialog) {
+        throw new Error(res.error || "无法建立 SSH 隧道");
+      }
+      return res.ok;
+    }
+    if (sshSwitchToLocalInFlight) return false;
+    if (pendingSwitchHost && pendingSwitchHost.id !== id) {
+      void cancelSshConnect(pendingSwitchHost.id);
+    } else if (pendingSwitchHost && pendingSwitchHost.id === id) {
+      return false;
+    }
     if (!opts.fromDialog && !isNavigatorOnline()) {
       if (desktopState.activeSshHost && desktopState.activeSshHost.host_id === id) {
         desktopState.activeSshHost = {
@@ -6367,9 +6711,10 @@
         sshAutoReconnect.pendingOnVisible = false;
         closeSshHostMenu();
         cancelDocking();
-        stopSshHealthPoll();
+        if (!hasAnyConnectedSshTunnel()) stopSshHealthPoll();
         render();
         renderSshHostUi();
+        sendHostsUpdatedToGuest();
       } else {
         const targetHost = desktopState.sshHosts.find((h) => h.id === id);
         desktopState.sshSwitchError = {
@@ -6390,20 +6735,24 @@
     } else {
       cancelSshAutoReconnect();
     }
+    const targetHostMeta = desktopState.sshHosts.find((h) => h.id === id);
+    const targetName = targetHostMeta?.name || targetHostMeta?.ssh_target || id;
     const mySeq = ++sshConnectSeq;
     sshConnectInFlight = true;
-    desktopState.sshBusy = true;
+    pendingSwitchHost = { id, name: targetName, seq: mySeq };
+    connectingHostIds.add(id);
     desktopState.sshSwitchError = null;
-    clearGuestLoadTimer();
+    const stayOnLocalTerminal = getCurrentPage() === "terminal" && isGuestOnLocalOrigin();
     stopSshHealthPoll();
     closeSshHostMenu();
     renderSshHostUi();
+    sendHostsUpdatedToGuest();
     let scheduleAfterFailure = false;
     try {
-      const res = await invoke("ssh_host_connect", { id });
+      const res = await invoke("ssh_host_connect", { id, activateSidebar: true });
       if (mySeq !== sshConnectSeq) {
-        if (!desktopState.activeSshHost && !sshConnectInFlight) {
-          void invoke("ssh_host_disconnect").catch(() => {
+        if (!desktopState.activeSshHost || desktopState.activeSshHost.host_id !== id) {
+          void invoke("ssh_host_disconnect", { id }).catch(() => {
           });
         }
         return false;
@@ -6423,12 +6772,30 @@
         loadTimedOut: false,
         error: ""
       };
+      desktopState.sshHosts = desktopState.sshHosts.map(
+        (h) => h.id === res.host_id ? { ...h, name: res.name, ssh_target: res.ssh_target, connected: true, local_port: res.local_port, active_origin: res.origin, error: null } : h
+      );
+      resetHostNodeCaches();
+      if (stayOnLocalTerminal && getCurrentPage() === "terminal" && isGuestOnLocalOrigin()) {
+        desktopState.verified = true;
+        desktopState.ready = true;
+        desktopState.running = true;
+        desktopState.busy = false;
+        desktopState.stopping = false;
+        desktopState.starting = false;
+        desktopState.startFailed = false;
+        desktopState.bootFailed = false;
+        if (status) status.textContent = "";
+        render();
+        sendHostsUpdatedToGuest();
+        void refreshSshHosts();
+        return true;
+      }
       clearGuestLoadTimer();
       detachAllNativeTerminals();
       desktopState.guestReady = false;
       desktopState.guestOrigin = "";
       guest?.removeAttribute("src");
-      resetHostNodeCaches();
       navigation.setTerminalBadge?.({ count: 0, unread: false });
       updateMenuBarTerminalCounts({ count: 0, blockedCount: 0, workingCount: 0, doneCount: 0 });
       const targetPage = SSH_GUEST_PAGES.has(getCurrentPage()) ? getCurrentPage() : "terminal";
@@ -6450,6 +6817,16 @@
       };
       if (status) status.textContent = "";
       savePage();
+      if (targetPage === "terminal" && desktopState.targetMode === "local_host") {
+        const started = desktopState.targetInfo?.active_url ? desktopState.targetInfo : await invoke("host_start_local");
+        desktopState.targetInfo = started;
+        syncTargetUi(started);
+        beginDocking("stage", "打开终端");
+        render();
+        loadGuest(buildTargetGuestUrl(started), "terminal", false, false);
+        void refreshSshHosts();
+        return true;
+      }
       beginDocking("stage", "连接 " + res.name);
       render();
       loadGuest(buildSshGuestUrl(desktopState.activeSshHost), getCurrentPage(), false, true);
@@ -6489,13 +6866,16 @@
       }
       return false;
     } finally {
+      connectingHostIds.delete(id);
       if (mySeq === sshConnectSeq) {
         sshConnectInFlight = false;
+        pendingSwitchHost = null;
         const resetAfterBusy = sshAutoReconnect.resetAttemptsAfterBusy;
         sshAutoReconnect.resetAttemptsAfterBusy = false;
-        desktopState.sshBusy = false;
-        if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
-          cancelSshAutoReconnect();
+        if (hasAnyConnectedSshTunnel()) {
+          if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+            cancelSshAutoReconnect();
+          }
           startSshHealthPoll();
         } else {
           stopSshHealthPoll();
@@ -6506,44 +6886,59 @@
           }
         }
         renderSshHostUi();
+        if (desktopState.sshMenuOpen) renderSshHostMenu();
+        sendHostsUpdatedToGuest();
       }
     }
   }
-  async function switchToLocalHost() {
+  async function switchToLocalHost(opts = {}) {
     if (sshSwitchToLocalInFlight) return;
     const preemptingConnect = sshConnectInFlight;
-    if (desktopState.sshBusy && !preemptingConnect) return;
     if (preemptingConnect) {
+      const cancelId = pendingSwitchHost?.id ?? null;
       sshConnectSeq += 1;
       sshConnectInFlight = false;
+      pendingSwitchHost = null;
+      if (cancelId) connectingHostIds.delete(cancelId);
       sshAutoReconnect.resetAttemptsAfterBusy = false;
+      void invoke("ssh_host_cancel_connect", { id: cancelId }).catch(() => {
+      });
     }
+    const shouldDisconnect = Boolean(opts.disconnectActive) || preemptingConnect;
     cancelSshAutoReconnect();
     desktopState.sshSwitchError = null;
     closeSshHostMenu();
-    stopSshHealthPoll();
     if (!desktopState.activeSshHost) {
-      if (preemptingConnect) {
-        desktopState.sshBusy = false;
-      }
       renderSshHostUi();
+      sendHostsUpdatedToGuest();
       return;
     }
+    const activeId = desktopState.activeSshHost.host_id;
+    const stayOnLocalTerminal = !shouldDisconnect && getCurrentPage() === "terminal" && isGuestOnLocalOrigin();
     sshSwitchToLocalInFlight = true;
     desktopState.sshBusy = true;
-    clearGuestLoadTimer();
-    stopSshHealthPoll();
-    detachAllNativeTerminals();
-    desktopState.guestReady = false;
-    desktopState.guestOrigin = "";
+    if (!stayOnLocalTerminal) {
+      clearGuestLoadTimer();
+      stopSshHealthPoll();
+      detachAllNativeTerminals();
+      desktopState.guestReady = false;
+      desktopState.guestOrigin = "";
+    }
     renderSshHostUi();
     try {
       if (preemptingConnect) {
         void invoke("ssh_host_disconnect").catch(() => {
         });
+      } else if (shouldDisconnect) {
+        try {
+          const list = await invoke("ssh_host_disconnect", { id: activeId });
+          desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
+          desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
+        } catch {
+        }
       } else {
         try {
-          const list = await invoke("ssh_host_disconnect");
+          const list = await invoke("ssh_host_select_local");
           desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
           desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
         } catch {
@@ -6551,12 +6946,18 @@
       }
       desktopState.activeSshHost = null;
       cancelSshAutoReconnect();
+      resetHostNodeCaches();
+      if (stayOnLocalTerminal) {
+        desktopState.runtimeHealth = { vm_running: true, node_running: true };
+        render();
+        sendHostsUpdatedToGuest();
+        return;
+      }
       clearGuestLoadTimer();
       stopSshHealthPoll();
       desktopState.guestReady = false;
       desktopState.guestOrigin = "";
       guest?.removeAttribute("src");
-      resetHostNodeCaches();
       navigation.setTerminalBadge?.({ count: 0, unread: false });
       updateMenuBarTerminalCounts({ count: 0, blockedCount: 0, workingCount: 0, doneCount: 0 });
       if (desktopState.targetMode === "local_host") {
@@ -6608,16 +7009,20 @@
     } finally {
       sshSwitchToLocalInFlight = false;
       desktopState.sshBusy = false;
-      if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+      if (hasAnyConnectedSshTunnel() && isHostVisible()) {
         startSshHealthPoll();
       } else {
         stopSshHealthPoll();
       }
       renderSshHostUi();
+      sendHostsUpdatedToGuest();
     }
   }
   async function deleteSshHost(id) {
-    if (desktopState.sshBusy) return;
+    if (sshSwitchToLocalInFlight) return;
+    if (pendingSwitchHost?.id === id) {
+      await cancelSshConnect(id);
+    }
     const wasActive = desktopState.activeSshHost?.host_id === id;
     if (wasActive) {
       cancelSshAutoReconnect();
@@ -6625,7 +7030,6 @@
     if (desktopState.sshSwitchError?.hostId === id) {
       desktopState.sshSwitchError = null;
     }
-    desktopState.sshBusy = true;
     renderSshHostUi();
     if (desktopState.sshMenuOpen) renderSshHostMenu();
     let shouldSwitchLocal = false;
@@ -6645,12 +7049,12 @@
         message: "删除失败：" + String(error)
       };
     } finally {
-      desktopState.sshBusy = false;
       renderSshHostUi();
       if (desktopState.sshMenuOpen) renderSshHostMenu();
+      sendHostsUpdatedToGuest();
     }
     if (shouldSwitchLocal) {
-      await switchToLocalHost();
+      await switchToLocalHost({ disconnectActive: false });
     }
   }
   function initSshHosts() {
@@ -6677,17 +7081,22 @@
     });
     byId("ssh-reconnect-local")?.addEventListener("click", () => {
       if (desktopState.activeSshHost && desktopState.activeSshHost.disconnected) {
-        void switchToLocalHost();
+        void switchToLocalHost({ disconnectActive: true });
+      } else if (pendingSwitchHost) {
+        void cancelSshConnect(pendingSwitchHost.id);
       } else if (desktopState.sshSwitchError) {
         desktopState.sshSwitchError = null;
         renderSshHostUi();
       }
     });
-    byId("ssh-host-dialog")?.addEventListener("cancel", (event) => {
-      if (desktopState.sshBusy) event.preventDefault();
-    });
     byId("ssh-host-dialog")?.addEventListener("close", () => {
+      if (sshDialogConnectingHostId) {
+        const cancelId = sshDialogConnectingHostId;
+        sshDialogConnectingHostId = null;
+        void cancelSshConnect(cancelId);
+      }
       sshDialogEditingId = null;
+      sshDialogEditingOriginal = null;
       sshDialogAutoFilledName = "";
       setSshDialogError("");
       setSshDialogBusy(false);
@@ -6696,14 +7105,30 @@
       setSshDialogError("");
       renderSshAliasChips();
     });
+    byId("ssh-host-token")?.addEventListener("input", () => {
+      const tokenInput = byId("ssh-host-token");
+      const clearTokenInput = byId("ssh-host-clear-token");
+      if (tokenInput?.value.trim() && clearTokenInput?.checked) {
+        clearTokenInput.checked = false;
+      }
+    });
+    byId("ssh-host-clear-token")?.addEventListener("change", () => {
+      const tokenInput = byId("ssh-host-token");
+      const clearTokenInput = byId("ssh-host-clear-token");
+      if (clearTokenInput?.checked && tokenInput) {
+        tokenInput.value = "";
+      }
+    });
     byId("ssh-host-form")?.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (desktopState.sshBusy) return;
+      if (sshDialogConnectingHostId) return;
       const nameInput = byId("ssh-host-name");
       const targetInput = byId("ssh-host-target");
       const portInput = byId("ssh-host-port");
       const remotePortInput = byId("ssh-host-remote-port");
+      const timeoutInput = byId("ssh-host-timeout");
       const tokenInput = byId("ssh-host-token");
+      const clearTokenInput = byId("ssh-host-clear-token");
       const sshTarget = (targetInput?.value || "").trim();
       if (!sshTarget) {
         setSshDialogError("请输入 SSH 主机（例如 macmini 或 user@192.168.1.10）");
@@ -6724,19 +7149,44 @@
         }
         return parsed;
       };
+      const parseOptionalTimeout = (el) => {
+        const raw = (el?.value || "").trim();
+        if (!raw) return null;
+        const parsed = Number.parseInt(raw, 10);
+        if (!Number.isInteger(parsed) || String(parsed) !== raw || parsed < 5 || parsed > 120) {
+          throw new Error("连接超时必须为 5 到 120 秒之间的整数");
+        }
+        return parsed;
+      };
       let sshPort = null;
       let remotePort = null;
+      let connectTimeoutSecs = null;
       try {
         sshPort = parseOptionalPort(portInput, "SSH 端口");
         remotePort = parseOptionalPort(remotePortInput, "远端 ModelCat 端口");
+        connectTimeoutSecs = parseOptionalTimeout(timeoutInput);
       } catch (validationError) {
         setSshDialogError(validationError instanceof Error ? validationError.message : String(validationError));
         return;
       }
       const name = (nameInput?.value || "").trim() || sshTarget;
       const remoteToken = (tokenInput?.value || "").trim() || null;
+      const clearToken = Boolean(sshDialogEditingId && clearTokenInput?.checked && !remoteToken);
+      const isEditMode = sshDialogEditingId !== null;
+      const original = sshDialogEditingOriginal;
+      const connectionParamsChanged = !isEditMode || !original || original.ssh_target !== sshTarget || (original.ssh_port ?? null) !== sshPort || (original.remote_port ?? null) !== remotePort || remoteToken !== null || clearToken;
+      const wasActiveSidebar = Boolean(
+        isEditMode && desktopState.activeSshHost?.host_id === sshDialogEditingId
+      );
+      const wasConnected = Boolean(
+        isEditMode && (wasActiveSidebar && !desktopState.activeSshHost?.disconnected || original?.connected)
+      );
       setSshDialogError("");
-      setSshDialogBusy(true);
+      setSshDialogBusy(
+        true,
+        !isEditMode ? "正在建立 SSH 隧道…" : connectionParamsChanged && wasConnected ? "正在保存并重连…" : "正在保存…"
+      );
+      const dialog = byId("ssh-host-dialog");
       try {
         const payload = {
           id: sshDialogEditingId,
@@ -6744,20 +7194,36 @@
           ssh_target: sshTarget,
           ssh_port: sshPort,
           remote_port: remotePort,
+          connect_timeout_secs: connectTimeoutSecs,
           remote_token: remoteToken,
-          clear_token: false
+          clear_token: clearToken
         };
         const saved = await invoke("ssh_host_save", { host: payload });
         sshDialogEditingId = saved.id;
         applySshHostsList(saved);
-        await connectSshHost(saved.id, { fromDialog: true });
-        const dialog = byId("ssh-host-dialog");
+        if (!isEditMode) {
+          sshDialogConnectingHostId = saved.id;
+          const ok = await connectSshHost(saved.id, { fromDialog: true, activateSidebar: true });
+          if (!ok || !dialog?.open) return;
+        } else if (connectionParamsChanged && wasConnected) {
+          sshDialogConnectingHostId = saved.id;
+          try {
+            await invoke("ssh_host_disconnect", { id: saved.id });
+          } catch {
+          }
+          const ok = await connectSshHost(saved.id, { fromDialog: true, activateSidebar: wasActiveSidebar });
+          if (!ok || !dialog?.open) return;
+        }
+        sshDialogConnectingHostId = null;
         sshDialogEditingId = null;
+        sshDialogEditingOriginal = null;
         if (dialog?.open) dialog.close();
       } catch (error) {
+        if (!dialog?.open) return;
         const msg = error instanceof Error ? error.message : String(error);
         setSshDialogError(msg);
       } finally {
+        sshDialogConnectingHostId = null;
         setSshDialogBusy(false);
       }
     });
@@ -8281,7 +8747,10 @@
       returnPath.length = 0;
     }
     savePage();
-    if (usesGuest(page) && desktopState.guestReady) {
+    const wantsLocalForTerminal = page === "terminal" && desktopState.targetMode === "local_host";
+    const wantsActiveSshOrigin = !wantsLocalForTerminal && Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
+    const guestOriginMatchesPage = desktopState.guestReady && (wantsLocalForTerminal ? isGuestOnLocalOrigin() : wantsActiveSshOrigin ? desktopState.guestOrigin === desktopState.activeSshHost?.origin : !desktopState.activeSshHost || isGuestOnLocalOrigin());
+    if (usesGuest(page) && guestOriginMatchesPage) {
       if (!document.body.hasAttribute("data-guest-visible")) {
         render();
       } else {
@@ -8297,20 +8766,26 @@
       sendToGuest({ type: "page", page, focus: moveFocus, restore: serializableRestore });
       return;
     }
+    if (usesGuest(page) && desktopState.guestReady && !guestOriginMatchesPage) {
+      detachAllNativeTerminals();
+      desktopState.guestReady = false;
+      desktopState.guestOrigin = "";
+    }
     render();
     if (usesGuest(page)) {
       if (desktopState.opening || desktopState.guestOrigin) return;
-      if (desktopState.activeSshHost) {
-        if (!desktopState.activeSshHost.disconnected) {
-          loadGuest(buildSshGuestUrl(desktopState.activeSshHost), usesGuest(page) ? page : destination, false, true);
-        }
+      if (wantsActiveSshOrigin && desktopState.activeSshHost) {
+        loadGuest(buildSshGuestUrl(desktopState.activeSshHost), usesGuest(page) ? page : destination, false, true);
+        return;
+      }
+      if (desktopState.activeSshHost && !wantsLocalForTerminal) {
         return;
       }
       desktopState.opening = true;
       try {
         let url = "";
         if (desktopState.targetMode === "local_host") {
-          const started = await invoke("host_start_local");
+          const started = desktopState.targetInfo?.active_url && desktopState.targetInfo?.healthy !== false ? desktopState.targetInfo : await invoke("host_start_local");
           desktopState.targetInfo = started;
           syncTargetUi(started);
           url = buildTargetGuestUrl(started);
@@ -8551,8 +9026,11 @@
     });
   }
   function computeHostOverlayBlocked(guestBlocked = false) {
+    const activeSshDisconnectedAndHostingGuest = Boolean(
+      desktopState.activeSshHost?.disconnected && desktopState.guestOrigin === desktopState.activeSshHost.origin
+    );
     return Boolean(
-      guestBlocked || !desktopState.guestReady || getCurrentPage() !== "terminal" || !usesGuest(getCurrentPage()) || !isHostVisible() || desktopState.sshMenuOpen || Boolean(document.querySelector("dialog[open]")) || getDockingState() !== "idle" || Boolean(desktopState.workspaceArrival) || desktopState.sshBusy || desktopState.stopping || Boolean(desktopState.activeSshHost?.disconnected)
+      guestBlocked || !desktopState.guestReady || getCurrentPage() !== "terminal" || !usesGuest(getCurrentPage()) || !isHostVisible() || desktopState.sshMenuOpen || Boolean(document.querySelector("dialog[open]")) || getDockingState() !== "idle" || Boolean(desktopState.workspaceArrival) || desktopState.sshBusy || desktopState.stopping || activeSshDisconnectedAndHostingGuest
     );
   }
   function resolveActiveControlTarget() {
@@ -8578,6 +9056,7 @@
       if (width < 4 || height < 4) continue;
       translated.push({
         slotId: String(slot.slotId || ""),
+        ...typeof slot.hostId === "string" && slot.hostId.trim() ? { hostId: slot.hostId.trim() } : {},
         sessionId: String(slot.sessionId || ""),
         x: roundCoord(Math.max(0, (Number(slot.x) || 0) + offsetX)),
         y: roundCoord(Math.max(0, (Number(slot.y) || 0) + offsetY)),
@@ -8599,9 +9078,11 @@
       const s = item;
       const slotId = typeof s.slotId === "string" ? s.slotId : "";
       const sessionId = typeof s.sessionId === "string" ? s.sessionId : "";
+      const hostId = typeof s.hostId === "string" && s.hostId.trim() ? s.hostId.trim() : void 0;
       if (!slotId || !sessionId) continue;
       slots.push({
         slotId,
+        ...hostId ? { hostId } : {},
         sessionId,
         x: Number(s.x) || 0,
         y: Number(s.y) || 0,
@@ -8624,6 +9105,18 @@
         }
       }
     }
+    let activeSessions;
+    if (Array.isArray(rec.activeSessions)) {
+      activeSessions = [];
+      for (const item of rec.activeSessions) {
+        if (!item || typeof item !== "object") continue;
+        const ref = item;
+        const sid = typeof ref.sessionId === "string" ? ref.sessionId.trim() : "";
+        if (!sid) continue;
+        const hid = typeof ref.hostId === "string" && ref.hostId.trim() ? ref.hostId.trim() : void 0;
+        activeSessions.push({ ...hid ? { hostId: hid } : {}, sessionId: sid });
+      }
+    }
     return {
       enabled: rec.enabled !== false,
       overlayBlocked: Boolean(rec.overlayBlocked),
@@ -8631,7 +9124,8 @@
       fontSize,
       liveResizing: Boolean(rec.liveResizing),
       slots,
-      ...activeSessionIds !== void 0 ? { activeSessionIds } : {}
+      ...activeSessionIds !== void 0 ? { activeSessionIds } : {},
+      ...activeSessions !== void 0 ? { activeSessions } : {}
     };
   }
   function dispatchSyncPayload(payload, force = false) {
@@ -8659,7 +9153,8 @@
       showFpsHud: hostShowFpsHud,
       liveResizing: Boolean(parsed.liveResizing),
       slots: translateSlotsToDesktopViewport(parsed.slots),
-      ...parsed.activeSessionIds !== void 0 ? { activeSessionIds: parsed.activeSessionIds } : {}
+      ...parsed.activeSessionIds !== void 0 ? { activeSessionIds: parsed.activeSessionIds } : {},
+      ...parsed.activeSessions !== void 0 ? { activeSessions: parsed.activeSessions } : {}
     };
     dispatchSyncPayload(payload);
   }
@@ -8693,13 +9188,18 @@
       showFpsHud: hostShowFpsHud,
       liveResizing: Boolean(lastGuestSync.liveResizing),
       slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
-      ...lastGuestSync.activeSessionIds !== void 0 ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}
+      ...lastGuestSync.activeSessionIds !== void 0 ? { activeSessionIds: lastGuestSync.activeSessionIds } : {},
+      ...lastGuestSync.activeSessions !== void 0 ? { activeSessions: lastGuestSync.activeSessions } : {}
     }, !overlayBlocked);
   }
-  function handleGuestNativeTerminalFocus(slotId) {
+  function handleGuestNativeTerminalFocus(slotId, opts = {}) {
     if (!nativeTerminalSupported || !slotId) return;
     if (computeHostOverlayBlocked(false)) return;
-    void invoke("host_native_terminal_focus", { slotId }).catch(() => {
+    void invoke("host_native_terminal_focus", {
+      slotId,
+      ...opts.hostId ? { hostId: opts.hostId } : {},
+      ...opts.sessionId ? { sessionId: opts.sessionId } : {}
+    }).catch(() => {
     });
   }
   function handleGuestNativeTerminalAction(payload) {
@@ -9146,6 +9646,9 @@
           void pollSshTunnelHealthOnce();
           startSshHealthPoll();
         }
+      } else if (hasAnyConnectedSshTunnel()) {
+        void pollSshTunnelHealthOnce();
+        startSshHealthPoll();
       }
       if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
       if (getCurrentPage() === "remote" && isHostCatRelayOnline() && remoteAccessState.localBridge?.bound && !remoteAccessState.localBridge.private_bridge_paused) {
@@ -9285,6 +9788,7 @@
         sendShortcutsToGuest();
         sendTerminalEgressDefaultToGuest();
         sendNativeTerminalCapabilityToGuest();
+        sendHostsUpdatedToGuest();
         sendToGuest({
           type: "visibility",
           hidden: !isHostVisible(),
@@ -9351,11 +9855,45 @@
         if (!handled) {
           invokeHideMainWindow();
         }
+      } else if (desktopState.guestReady && message?.type === "modelcat:connect-ssh-host") {
+        const hostId = typeof message.hostId === "string" ? message.hostId.trim() : "";
+        const activateSidebar = message.activateSidebar === true;
+        const requestId = message.requestId ?? null;
+        const originAtReq = desktopState.guestOrigin;
+        const loadSeqAtReq = guestLoadSeq;
+        const reply = (payload) => {
+          if (!desktopState.guestReady || desktopState.guestOrigin !== originAtReq || guestLoadSeq !== loadSeqAtReq) {
+            return;
+          }
+          sendToGuest(payload);
+        };
+        if (!hostId) {
+          reply({
+            type: "modelcat:connect-ssh-host:result",
+            requestId,
+            hostId,
+            ok: false,
+            error: "无效的主机标识"
+          });
+          return;
+        }
+        void connectSshHostInBackground(hostId, { activateSidebar }).then((result) => {
+          reply({
+            type: "modelcat:connect-ssh-host:result",
+            requestId,
+            hostId,
+            ok: result.ok,
+            error: result.error
+          });
+        });
       } else if (desktopState.guestReady && message?.type === "native-terminal-sync") {
         handleGuestNativeTerminalSync(message.payload ?? message);
       } else if (desktopState.guestReady && message?.type === "native-terminal-focus") {
         if (typeof message.slotId === "string") {
-          handleGuestNativeTerminalFocus(message.slotId);
+          handleGuestNativeTerminalFocus(message.slotId, {
+            hostId: typeof message.hostId === "string" && message.hostId.trim() ? message.hostId.trim() : void 0,
+            sessionId: typeof message.sessionId === "string" && message.sessionId.trim() ? message.sessionId.trim() : void 0
+          });
         }
       } else if (desktopState.guestReady && message?.type === "native-terminal-action") {
         handleGuestNativeTerminalAction(message.payload ?? message);
@@ -9399,6 +9937,7 @@
         const rawPath = typeof message.path === "string" ? message.path.trim() : "";
         const rawCwd = typeof message.cwd === "string" && message.cwd.trim() ? message.cwd.trim() : null;
         const suggestedName = typeof message.suggestedName === "string" && message.suggestedName.trim() ? message.suggestedName.trim() : null;
+        const hostId = typeof message.hostId === "string" && message.hostId.trim() ? message.hostId.trim() : null;
         if (!rawPath) {
           replyToSameGuest({
             type: "download-terminal-file-result",
@@ -9411,7 +9950,8 @@
         invoke("host_download_terminal_file", {
           path: rawPath,
           cwd: rawCwd,
-          suggestedName
+          suggestedName,
+          hostId
         }).then(
           (result) => {
             replyToSameGuest({
@@ -9516,12 +10056,12 @@
         }
       } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === "host") {
         if (message.action === "ssh-disconnect") {
-          void switchToLocalHost();
+          void switchToLocalHost({ disconnectActive: true });
           return;
         }
         if (message.action === "stop") {
           if (desktopState.activeSshHost) {
-            void switchToLocalHost();
+            void switchToLocalHost({ disconnectActive: true });
           } else if (isLegacyVm() || isLocalHost()) void stopWorkspace();
           else {
             const feedback = byId("target-mode-status");

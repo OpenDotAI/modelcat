@@ -533,6 +533,11 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                     local_port: cfg.sshPort,
                     web_assets_etag: mock.sshWebAssetsEtag,
                   };
+                case 'ssh_host_cancel_connect':
+                  return true;
+                case 'ssh_host_select_local':
+                  mock.sshActiveHostId = null;
+                  return buildSshList();
                 case 'ssh_host_disconnect':
                   mock.sshDisconnectCalls += 1;
                   if (mock.holdDisconnect) {
@@ -1788,8 +1793,9 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       await h.releaseSshWorkspaceReady(initialFrame);
       await h.page.clock.runFor(1500);
 
-      // Navigate to terminal page so we verify reload preserves the active guest page ('terminal').
-      await h.page.click('[data-nav-id="terminal"]');
+      // Navigate to an SSH management page ('models') so we verify reload preserves the active SSH guest page
+      // ('terminal' intentionally routes to local origin to support unified Local + SSH multi-host tabs).
+      await h.page.click('[data-nav-id="models"]');
       await h.page.clock.runFor(200);
 
       const beforeSnap = await h.snapshot();
@@ -1808,7 +1814,7 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       await h.page.clock.runFor(5_200);
       assert.equal((await h.snapshot()).guestSrc, beforeSnap.guestSrc, 'transient null etag must not reload guest');
 
-      // Remote daemon upgraded -> new non-empty web_assets_etag triggers clean reload preserving page=terminal.
+      // Remote daemon upgraded -> new non-empty web_assets_etag triggers clean reload preserving page=models.
       await h.page.evaluate(() => {
         const mock = (window as unknown as { __TEST_TAURI__: { sshWebAssetsEtag: string | null } }).__TEST_TAURI__;
         mock.sshWebAssetsEtag = 'bbbbbbbbbbbbbbbb';
@@ -1826,7 +1832,7 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
 
       const reloadedSnap = await h.snapshot();
       const reloadedUrl = new URL(reloadedSnap.guestSrc);
-      assert.equal(reloadedUrl.searchParams.get('page'), 'terminal', 'reload must preserve current page');
+      assert.equal(reloadedUrl.searchParams.get('page'), 'models', 'reload must preserve current page');
       assert.notEqual(reloadedUrl.searchParams.get('r'), rBefore, 'reload must bump r= cache-buster');
 
       let reloadedFrame: PlaywrightFrame | undefined;
@@ -1870,10 +1876,28 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       await h.page.clock.runFor(1500);
 
       await h.page.click('[data-nav-id="terminal"]');
-      await h.page.clock.runFor(200);
+      await h.page.clock.runFor(400);
 
-      // Install a listener inside the mock guest iframe to capture shortcut-close-terminal and reply handled:true.
-      await initialFrame.evaluate(() => {
+      // Terminal page intentionally hosts on local origin for unified multi-host tabs; find active terminal frame.
+      let terminalFrame: PlaywrightFrame | undefined;
+      const frameDeadline = Date.now() + 5000;
+      while (Date.now() < frameDeadline) {
+        terminalFrame = h.page.frames().find((f) => {
+          try {
+            const u = new URL(f.url());
+            return u.origin === `http://127.0.0.1:${localGuestPort}` && u.searchParams.get('page') === 'terminal';
+          } catch {
+            return false;
+          }
+        });
+        if (terminalFrame) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(terminalFrame, 'expected active local unified terminal guest iframe');
+      await h.page.clock.runFor(1500);
+
+      // Install a listener inside the active terminal guest iframe to capture shortcut-close-terminal and reply handled:true.
+      await terminalFrame.evaluate(() => {
         const w = window as unknown as { __closeRequests?: unknown[] };
         w.__closeRequests = [];
         window.addEventListener('message', (ev) => {
@@ -1904,7 +1928,7 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
 
       await h.page.clock.runFor(800);
 
-      const closeRequests = await initialFrame.evaluate(
+      const closeRequests = await terminalFrame.evaluate(
         () => (window as unknown as { __closeRequests?: unknown[] }).__closeRequests || [],
       );
       const hideCalls = await h.page.evaluate(

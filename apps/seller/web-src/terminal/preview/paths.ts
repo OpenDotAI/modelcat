@@ -116,6 +116,12 @@ export interface TerminalPreviewHost {
     hasSessions: () => boolean;
     getFocusedSessionId: () => string | null;
     getFocusedSessionCwd: () => string | null;
+    getFocusedSessionHostId?: () => string;
+    getSessionHostId?: (sessionId: string | null) => string;
+    getRemoteSessionId?: (sessionId: string | null) => string | null;
+    getHostLabel?: (hostId: string) => string;
+    isMultiHost?: () => boolean;
+    apiPathForHost?: (hostId: string, path: string) => string;
     focusSlotElement: (target: EventTarget | null) => void;
     insertInputToFocused: (data: string) => boolean;
     focusActiveTerminal: () => void;
@@ -144,6 +150,7 @@ export interface TerminalPreviewController {
     toggle: () => void;
     openFilePath: (rawPath: string, baseCwd?: string | null, opts?: OpenFilePreviewOptions) => Promise<void>;
     onFocusedSessionChanged: (sessionId: string | null, cwd: string | null) => void;
+    onHostsUpdated?: () => void;
     onSessionClosed: (sessionId: string) => void;
     recordTerminalOutputLine: (sessionId: string, strippedLine: string, cwd: string | null) => void;
     onNativeSessionActivity?: (sessionId?: string | null) => void;

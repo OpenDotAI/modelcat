@@ -29,8 +29,8 @@ import {
 import { catAccountState, renderSidebarCatPill } from './cat-account';
 import { clearHostRemoteConnectPoll, closeHostBindingPanel, disarmHostNodeUnbind } from './remote-access';
 import { syncHostWorkspaceConfigPanel } from './workspace-config';
-import { renderSshHostUi } from './ssh-hosts';
-import { syncHostNativeTerminalOverlayState } from './native-terminal';
+import { isGuestOnLocalOrigin, renderSshHostUi } from './ssh-hosts';
+import { detachAllNativeTerminals, syncHostNativeTerminalOverlayState } from './native-terminal';
 import { loadHostUpdateStatus } from './updater';
 import type { HostTargetView, NavigationOrigin, OpenPageOptions, OpenSettingsTabOptions, SettingsTab } from './types';
 
@@ -295,7 +295,17 @@ export async function openPage(
         returnPath.length = 0;
     }
     savePage();
-    if (usesGuest(page) && desktopState.guestReady) {
+    const wantsLocalForTerminal = page === 'terminal' && desktopState.targetMode === 'local_host';
+    const wantsActiveSshOrigin = !wantsLocalForTerminal
+        && Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
+    const guestOriginMatchesPage = desktopState.guestReady && (
+        wantsLocalForTerminal
+            ? isGuestOnLocalOrigin()
+            : wantsActiveSshOrigin
+                ? desktopState.guestOrigin === desktopState.activeSshHost?.origin
+                : (!desktopState.activeSshHost || isGuestOnLocalOrigin())
+    );
+    if (usesGuest(page) && guestOriginMatchesPage) {
         if (!document.body.hasAttribute('data-guest-visible')) {
             render();
         } else {
@@ -313,20 +323,28 @@ export async function openPage(
         sendToGuest({ type: 'page', page, focus: moveFocus, restore: serializableRestore });
         return;
     }
+    if (usesGuest(page) && desktopState.guestReady && !guestOriginMatchesPage) {
+        detachAllNativeTerminals();
+        desktopState.guestReady = false;
+        desktopState.guestOrigin = '';
+    }
     render();
     if (usesGuest(page)) {
         if (desktopState.opening || desktopState.guestOrigin) return;
-        if (desktopState.activeSshHost) {
-            if (!desktopState.activeSshHost.disconnected) {
-                loadGuest(buildSshGuestUrl(desktopState.activeSshHost), usesGuest(page) ? page : destination, false, true);
-            }
+        if (wantsActiveSshOrigin && desktopState.activeSshHost) {
+            loadGuest(buildSshGuestUrl(desktopState.activeSshHost), usesGuest(page) ? page : destination, false, true);
+            return;
+        }
+        if (desktopState.activeSshHost && !wantsLocalForTerminal) {
             return;
         }
         desktopState.opening = true;
         try {
             let url: string | null = '';
             if (desktopState.targetMode === 'local_host') {
-                const started = await invoke<HostTargetView>('host_start_local');
+                const started = desktopState.targetInfo?.active_url && desktopState.targetInfo?.healthy !== false
+                    ? desktopState.targetInfo
+                    : await invoke<HostTargetView>('host_start_local');
                 desktopState.targetInfo = started;
                 syncTargetUi(started);
                 url = buildTargetGuestUrl(started);

@@ -80,7 +80,8 @@ export interface PreviewArtifactsController {
     recordTerminalOutputLine: (sessionId: string, strippedLine: string, cwd: string | null) => void;
     syncServerArtifacts: (sessionId?: string | null) => Promise<void>;
     onNativeSessionActivity: (sessionId?: string | null) => void;
-    onFocusedSessionChanged: (cwd: string | null) => void;
+    onFocusedSessionChanged: (cwd: string | null, hostChanged?: boolean) => void;
+    resetDirectoryForHostChange: () => void;
     onSessionClosed: (sessionId: string) => void;
     refreshForDrawerOpen: (wasOpen: boolean, forceRefresh?: boolean) => void;
     refreshOnHasSessions: () => void;
@@ -122,6 +123,7 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
     let filterMode: 'all' | 'images' = 'all';
     let followSessionCwd = true;
     let currentDir = '';
+    let currentDirHostId = host.getFocusedSessionHostId?.() || 'local';
     let parentDir: string | null = null;
     let dirEntries: TerminalFileEntry[] = [];
     let browserLoading = false;
@@ -131,6 +133,18 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
     let artifactsSeq = 0;
     let artifactsAbort: AbortController | null = null;
     let nativeActivityRefreshTimer = 0;
+
+    function resolveApiPath(hostId: string, path: string): string {
+        return host.apiPathForHost ? host.apiPathForHost(hostId, path) : path;
+    }
+
+    function hostIdForSession(sessionId: string | null): string {
+        return host.getSessionHostId?.(sessionId) ?? host.getFocusedSessionHostId?.() ?? 'local';
+    }
+
+    function remoteSessionIdFor(sessionId: string): string {
+        return host.getRemoteSessionId?.(sessionId) || sessionId;
+    }
 
     const sessionArtifacts = new Map<string, SessionArtifactItem[]>();
     const pendingArtifactBatches = new Map<string, PendingArtifactBatch>();
@@ -263,8 +277,10 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
         const seq = ++artifactsSeq;
 
         try {
+            const targetHostId = hostIdForSession(sessionId);
+            const remoteSid = remoteSessionIdFor(sessionId);
             const resp = await api<TerminalSessionArtifactsResponse>(
-                `/api/terminal/sessions/${encodeURIComponent(sessionId)}/artifacts`,
+                resolveApiPath(targetHostId, `/api/terminal/sessions/${encodeURIComponent(remoteSid)}/artifacts`),
                 undefined,
                 controller.signal
             );
@@ -707,18 +723,20 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
         browserError = '';
         if (browserTab === 'workspace') renderWorkspaceList();
 
+        const targetHostId = host.getFocusedSessionHostId?.() || 'local';
         const qs = new URLSearchParams();
         if (targetDir.trim()) qs.set('dir', targetDir.trim());
         qs.set('limit', '250');
 
         try {
             const res = await api<TerminalFilesListResponse>(
-                `/api/terminal/files?${qs.toString()}`,
+                resolveApiPath(targetHostId, `/api/terminal/files?${qs.toString()}`),
                 undefined,
                 controller.signal
             );
             if (seq !== browserSeq) return;
             currentDir = res.dir || targetDir;
+            currentDirHostId = targetHostId;
             parentDir = res.parent ?? null;
             dirEntries = Array.isArray(res.entries) ? res.entries : [];
             browserLoading = false;
@@ -775,10 +793,14 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
         if (!api) return;
 
         try {
-            const resp = await api<TerminalFilesStatResponse>('/api/terminal/files-stat', {
-                paths,
-                cwd,
-            });
+            const targetHostId = hostIdForSession(sessionId);
+            const resp = await api<TerminalFilesStatResponse>(
+                resolveApiPath(targetHostId, '/api/terminal/files-stat'),
+                {
+                    paths,
+                    cwd,
+                }
+            );
             if (closedSessionIds.has(sessionId)) return;
             const existing = Array.isArray(resp?.existing) ? resp.existing : [];
             for (const item of existing) {
@@ -876,13 +898,30 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
         recordTerminalOutputLine,
         syncServerArtifacts,
         onNativeSessionActivity,
-        onFocusedSessionChanged(cwd: string | null): void {
+        resetDirectoryForHostChange(): void {
+            browserAbort?.abort();
+            abortArtifactsSync();
+            browserSeq += 1;
+            followSessionCwd = true;
+            currentDir = '';
+            currentDirHostId = host.getFocusedSessionHostId?.() || 'local';
+            parentDir = null;
+            dirEntries = [];
+            browserLoading = false;
+            browserError = '';
+        },
+        onFocusedSessionChanged(cwd: string | null, hostChanged = false): void {
             abortArtifactsSync();
             syncArtifactsCountBadge();
             if (!isDrawerOpen() || getViewMode() !== 'browser') return;
             if (browserTab === 'artifacts') {
                 renderArtifactsList();
                 void syncServerArtifacts();
+                return;
+            }
+            const focusedHostId = host.getFocusedSessionHostId?.() || 'local';
+            if (hostChanged || currentDirHostId !== focusedHostId) {
+                void loadDirectory(cwd || '');
                 return;
             }
             if (followSessionCwd && cwd && cwd !== currentDir) {

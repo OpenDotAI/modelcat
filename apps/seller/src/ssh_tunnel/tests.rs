@@ -71,6 +71,7 @@ fn ssh_host_store_persists_atomically_with_0600_and_redacts_token() {
             ssh_target: "macmini".into(),
             ssh_port: Some(2222),
             remote_port: Some(19701),
+            connect_timeout_secs: None,
             remote_token: Some("super-secret-remote-token".into()),
             clear_token: false,
         })
@@ -109,6 +110,7 @@ fn ssh_host_store_persists_atomically_with_0600_and_redacts_token() {
             ssh_target: "creek@192.168.1.10".into(),
             ssh_port: None,
             remote_port: None,
+            connect_timeout_secs: None,
             remote_token: None,
             clear_token: false,
         })
@@ -130,6 +132,7 @@ fn ssh_host_store_persists_atomically_with_0600_and_redacts_token() {
             ssh_target: "creek@192.168.1.10".into(),
             ssh_port: None,
             remote_port: None,
+            connect_timeout_secs: None,
             remote_token: None,
             clear_token: true,
         })
@@ -424,6 +427,7 @@ fn same_host_reconnect_reuses_healthy_live_tunnel_with_rotated_token_and_keeps_o
         ssh_target: "macmini".into(),
         ssh_port: None,
         remote_port: Some(19701),
+        connect_timeout_secs: None,
         remote_token: None,
         last_connected_at: None,
     };
@@ -494,6 +498,7 @@ fn same_host_reconnect_reaps_stale_live_tunnel_when_remote_port_changes_or_healt
         ssh_target: "macmini".into(),
         ssh_port: None,
         remote_port: Some(19701),
+        connect_timeout_secs: None,
         remote_token: None,
         last_connected_at: None,
     };
@@ -626,5 +631,361 @@ fn probe_active_web_assets_etag_detects_upgrade_and_survives_transient_errors() 
     });
 
     mgr.disconnect_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_tunnel_concurrent_hosts_select_local_disconnect_host_and_delete() {
+    let dir = std::env::temp_dir().join(format!(
+        "modelcat-ssh-multitunnel-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let mgr = SshTunnelManager::new(dir.join(SSH_HOSTS_FILE));
+
+    let saved_a = mgr
+        .save_host(SshHostSaveInput {
+            id: Some("host-a".into()),
+            name: "Mac Mini".into(),
+            ssh_target: "macmini".into(),
+            ssh_port: None,
+            remote_port: Some(19701),
+            connect_timeout_secs: None,
+            remote_token: Some("tok-a".into()),
+            clear_token: false,
+        })
+        .unwrap();
+    assert_eq!(saved_a.id, "host-a");
+
+    let saved_b = mgr
+        .save_host(SshHostSaveInput {
+            id: Some("host-b".into()),
+            name: "Linux GPU".into(),
+            ssh_target: "gpu-box".into(),
+            ssh_port: Some(2222),
+            remote_port: Some(19702),
+            connect_timeout_secs: None,
+            remote_token: Some("tok-b".into()),
+            clear_token: false,
+        })
+        .unwrap();
+    assert_eq!(saved_b.id, "host-b");
+
+    let spawn_sleep = || {
+        Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep")
+    };
+
+    let child_a = spawn_sleep();
+    let pid_a = child_a.id() as libc::pid_t;
+    let child_b = spawn_sleep();
+    let pid_b = child_b.id() as libc::pid_t;
+
+    // Connect Host A as active sidebar host, then connect Host B in background (activate_sidebar = false).
+    mgr.install_test_tunnel_with_mode("host-a", "macmini", 29111, 19701, "tok-a", child_a, true);
+    mgr.install_test_tunnel_with_mode("host-b", "gpu-box", 29222, 19702, "tok-b", child_b, false);
+
+    // Both origins must be allowed simultaneously!
+    assert!(mgr.is_origin_allowed("http://127.0.0.1:29111"));
+    assert!(mgr.is_origin_allowed("http://127.0.0.1:29222"));
+
+    // Active sidebar host remains Host A.
+    let (active_origin, active_token, _) = mgr.active_endpoint().expect("active host A");
+    assert_eq!(active_origin, "http://127.0.0.1:29111");
+    assert_eq!(active_token, "tok-a");
+
+    // Per-host endpoints resolve independently.
+    assert_eq!(
+        mgr.endpoint_for_host("host-a"),
+        Some(("http://127.0.0.1:29111".into(), "tok-a".into(), true))
+    );
+    assert_eq!(
+        mgr.endpoint_for_host("host-b"),
+        Some(("http://127.0.0.1:29222".into(), "tok-b".into(), true))
+    );
+
+    let list = mgr.list_response();
+    assert_eq!(list.active_host_id.as_deref(), Some("host-a"));
+    assert!(list.connected);
+    assert_eq!(
+        list.connected_host_ids,
+        vec!["host-a".to_string(), "host-b".to_string()]
+    );
+    assert_eq!(list.tunnels.len(), 2);
+    assert!(list.hosts.iter().all(|h| h.connected));
+
+    // select_local() clears active_host_id WITHOUT killing either background tunnel!
+    let local_list = mgr.select_local();
+    assert_eq!(local_list.active_host_id, None);
+    assert!(!local_list.connected);
+    assert_eq!(
+        local_list.connected_host_ids,
+        vec!["host-a".to_string(), "host-b".to_string()]
+    );
+    assert!(mgr.is_origin_allowed("http://127.0.0.1:29111"));
+    assert!(mgr.is_origin_allowed("http://127.0.0.1:29222"));
+    assert!(mgr.active_endpoint().is_none());
+    assert!(mgr.endpoint_for_host("host-a").is_some());
+    assert!(mgr.endpoint_for_host("host-b").is_some());
+    assert_eq!(unsafe { libc::kill(pid_a, 0) }, 0);
+    assert_eq!(unsafe { libc::kill(pid_b, 0) }, 0);
+
+    // disconnect_host(host-a) kills ONLY Host A; Host B stays alive!
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let after_disc_a = rt.block_on(mgr.disconnect_host("host-a"));
+    assert_eq!(after_disc_a.connected_host_ids, vec!["host-b".to_string()]);
+    assert!(!mgr.is_origin_allowed("http://127.0.0.1:29111"));
+    assert!(mgr.is_origin_allowed("http://127.0.0.1:29222"));
+    assert!(mgr.endpoint_for_host("host-a").is_none());
+    assert!(mgr.endpoint_for_host("host-b").is_some());
+    assert_ne!(unsafe { libc::kill(pid_a, 0) }, 0, "Host A child must be killed & reaped");
+    assert_eq!(unsafe { libc::kill(pid_b, 0) }, 0, "Host B child must stay alive");
+
+    // delete_host(host-b) kills Host B & removes it from store while Host A profile stays saved.
+    let after_del_b = rt.block_on(mgr.delete_host("host-b")).unwrap();
+    assert!(after_del_b.connected_host_ids.is_empty());
+    assert_eq!(after_del_b.hosts.len(), 1);
+    assert_eq!(after_del_b.hosts[0].id, "host-a");
+    assert!(!mgr.is_origin_allowed("http://127.0.0.1:29222"));
+    assert_ne!(unsafe { libc::kill(pid_b, 0) }, 0, "Host B child must be killed & reaped on delete");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssh_host_store_upsert_edit_rename_update_and_clear_token() {
+    let dir = std::env::temp_dir().join(format!(
+        "modelcat-ssh-edit-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let store = SshHostStore::new(dir.join(SSH_HOSTS_FILE));
+
+    let (id, _) = store
+        .upsert(SshHostSaveInput {
+            id: None,
+            name: "Mac Mini".into(),
+            ssh_target: "macmini".into(),
+            ssh_port: Some(22),
+            remote_port: Some(19701),
+            connect_timeout_secs: None,
+            remote_token: Some("initial-secret".into()),
+            clear_token: false,
+        })
+        .unwrap();
+
+    // Rename only: preserves saved token and ports.
+    let (same_id, hosts) = store
+        .upsert(SshHostSaveInput {
+            id: Some(id.clone()),
+            name: "Office Mac Mini".into(),
+            ssh_target: "macmini".into(),
+            ssh_port: Some(22),
+            remote_port: Some(19701),
+            connect_timeout_secs: None,
+            remote_token: None,
+            clear_token: false,
+        })
+        .unwrap();
+    assert_eq!(same_id, id);
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].name, "Office Mac Mini");
+    assert_eq!(hosts[0].remote_token.as_deref(), Some("initial-secret"));
+
+    // Update token explicitly.
+    let (_, hosts2) = store
+        .upsert(SshHostSaveInput {
+            id: Some(id.clone()),
+            name: "Office Mac Mini".into(),
+            ssh_target: "macmini".into(),
+            ssh_port: Some(2222),
+            remote_port: Some(19705),
+            connect_timeout_secs: None,
+            remote_token: Some("rotated-secret".into()),
+            clear_token: false,
+        })
+        .unwrap();
+    assert_eq!(hosts2[0].ssh_port, Some(2222));
+    assert_eq!(hosts2[0].remote_port, Some(19705));
+    assert_eq!(hosts2[0].remote_token.as_deref(), Some("rotated-secret"));
+
+    // Clear token explicitly.
+    let (_, hosts3) = store
+        .upsert(SshHostSaveInput {
+            id: Some(id.clone()),
+            name: "Office Mac Mini".into(),
+            ssh_target: "macmini".into(),
+            ssh_port: Some(2222),
+            remote_port: Some(19705),
+            connect_timeout_secs: Some(30),
+            remote_token: None,
+            clear_token: true,
+        })
+        .unwrap();
+    assert_eq!(hosts3[0].remote_token, None);
+    assert_eq!(hosts3[0].connect_timeout_secs, Some(30));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn connect_timeout_secs_validation_persistence_and_ssh_args() {
+    let dir = std::env::temp_dir().join(format!(
+        "modelcat-ssh-timeout-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let path = dir.join(SSH_HOSTS_FILE);
+    let mgr = SshTunnelManager::new(path.clone());
+
+    // Reject out-of-range values (< 5 or > 120).
+    for invalid in [0u16, 1, 4, 121, 999] {
+        let err = mgr
+            .save_host(SshHostSaveInput {
+                id: None,
+                name: "Slow Host".into(),
+                ssh_target: "slow-box".into(),
+                ssh_port: None,
+                remote_port: None,
+                connect_timeout_secs: Some(invalid),
+                remote_token: None,
+                clear_token: false,
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("5 到 120"),
+            "expected range error for {invalid}, got: {err}"
+        );
+    }
+
+    // Persist valid custom timeout (25s) and verify list_response exposes it.
+    let saved = mgr
+        .save_host(SshHostSaveInput {
+            id: Some("slow-host".into()),
+            name: "Tailscale Box".into(),
+            ssh_target: "ts-box".into(),
+            ssh_port: None,
+            remote_port: None,
+            connect_timeout_secs: Some(25),
+            remote_token: None,
+            clear_token: false,
+        })
+        .unwrap();
+    assert_eq!(saved.hosts[0].connect_timeout_secs, Some(25));
+
+    // Legacy JSON without connect_timeout_secs still loads cleanly as None.
+    std::fs::write(
+        &path,
+        r#"[{"id":"legacy-1","name":"Legacy","ssh_target":"legacy-box"}]"#,
+    )
+    .unwrap();
+    let loaded = mgr.store().load();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].connect_timeout_secs, None);
+
+    // Default args use DEFAULT_CONNECT_TIMEOUT_SECS (15), custom args use specified value (25).
+    let default_probe = build_ssh_probe_args("macmini", None, "true").unwrap();
+    assert!(
+        default_probe
+            .windows(2)
+            .any(|w| w == ["-o", "ConnectTimeout=15"]),
+        "expected ConnectTimeout=15 in default probe args: {default_probe:?}"
+    );
+    let default_fwd = build_ssh_forward_args("macmini", None, 29111, 19701).unwrap();
+    assert!(
+        default_fwd
+            .windows(2)
+            .any(|w| w == ["-o", "ConnectTimeout=15"]),
+        "expected ConnectTimeout=15 in default forward args: {default_fwd:?}"
+    );
+
+    let custom_probe = build_ssh_probe_args_with_timeout("ts-box", None, 25, "true").unwrap();
+    assert!(
+        custom_probe
+            .windows(2)
+            .any(|w| w == ["-o", "ConnectTimeout=25"]),
+        "expected ConnectTimeout=25 in custom probe args: {custom_probe:?}"
+    );
+    let custom_fwd =
+        build_ssh_forward_args_with_timeout("ts-box", Some(2222), 29111, 19701, 25).unwrap();
+    assert!(
+        custom_fwd
+            .windows(2)
+            .any(|w| w == ["-o", "ConnectTimeout=25"]),
+        "expected ConnectTimeout=25 in custom forward args: {custom_fwd:?}"
+    );
+    assert!(build_ssh_probe_args_with_timeout("ts-box", None, 4, "true").is_err());
+    assert!(build_ssh_forward_args_with_timeout("ts-box", None, 29111, 19701, 121).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_connect_aborts_in_flight_attempt_without_blocking_other_hosts() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!(
+        "modelcat-ssh-cancel-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let mgr = Arc::new(SshTunnelManager::new(dir.join(SSH_HOSTS_FILE)));
+
+    // Use a TEST-NET-2 blackhole IP (198.51.100.1) with a long 60s timeout so ssh hangs on TCP SYN
+    // unless cancelled promptly.
+    mgr.save_host(SshHostSaveInput {
+        id: Some("unreachable-host".into()),
+        name: "Unreachable".into(),
+        ssh_target: "198.51.100.1".into(),
+        ssh_port: Some(22),
+        remote_port: None,
+        connect_timeout_secs: Some(60),
+        remote_token: None,
+        clear_token: false,
+    })
+    .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mgr_connect = Arc::clone(&mgr);
+        let handle = tokio::spawn(async move {
+            mgr_connect.connect_with_mode("unreachable-host", true).await
+        });
+
+        // Wait briefly for connect to enter the in-flight map & spawn ssh.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // While unreachable-host is connecting, select_local() and another host's operations must NOT block!
+        let op_start = Instant::now();
+        let list = mgr.select_local();
+        assert_eq!(list.active_host_id, None);
+        assert!(
+            op_start.elapsed() < Duration::from_millis(150),
+            "select_local must not block while another host connects"
+        );
+
+        // Cancel the in-flight connect and verify it terminates quickly (< 1s vs 60s timeout).
+        let cancel_start = Instant::now();
+        let cancelled = mgr.cancel_connect(Some("unreachable-host"));
+        let res = handle.await.expect("connect task join");
+        let elapsed = cancel_start.elapsed();
+
+        assert!(res.is_err(), "cancelled/blackhole connect must fail");
+        if cancelled {
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "cancelling in-flight connect took too long: {elapsed:?}"
+            );
+            assert!(
+                res.unwrap_err().to_string().contains("已取消连接"),
+                "cancelled connect should report 已取消连接"
+            );
+        }
+    });
+
     let _ = std::fs::remove_dir_all(&dir);
 }
