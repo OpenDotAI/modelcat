@@ -3506,12 +3506,12 @@
     hostCatGatewayUserToggled = toggled;
   }
   function setHostCatRelaySaveStatus(text, tone = "", actions = null) {
-    const statusEl = byId("host-cat-relay-save-status");
-    if (!statusEl) return;
-    statusEl.replaceChildren();
+    const statusEl2 = byId("host-cat-relay-save-status");
+    if (!statusEl2) return;
+    statusEl2.replaceChildren();
     const clean = String(text || "");
     if (clean) {
-      statusEl.append(document.createTextNode(clean));
+      statusEl2.append(document.createTextNode(clean));
     }
     if (Array.isArray(actions) && actions.length) {
       for (const action of actions) {
@@ -3523,19 +3523,19 @@
           a.target = "_blank";
           a.rel = "noopener noreferrer";
           a.textContent = action.label;
-          statusEl.append(" ", a);
+          statusEl2.append(" ", a);
         } else if (typeof action.onClick === "function") {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = action.className || "egress-inline-link host-cat-save-action";
           btn.textContent = action.label;
           btn.addEventListener("click", action.onClick);
-          statusEl.append(" ", btn);
+          statusEl2.append(" ", btn);
         }
       }
     }
-    if (tone) statusEl.dataset.tone = tone;
-    else statusEl.removeAttribute("data-tone");
+    if (tone) statusEl2.dataset.tone = tone;
+    else statusEl2.removeAttribute("data-tone");
   }
   function syncHostCatRelayKeyToggle() {
     const input = byId("host-cat-relay-key-input");
@@ -5108,13 +5108,13 @@
   }
   function showStartupStage(message) {
     clearTimeout(desktopState.stageTimer);
-    const statusEl = status;
-    if (!statusEl || statusEl.textContent === message) return;
+    const statusEl2 = status;
+    if (!statusEl2 || statusEl2.textContent === message) return;
     const show = () => {
       desktopState.stageShownAt = performance.now();
-      statusEl.textContent = message;
+      statusEl2.textContent = message;
       if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        statusEl.animate(
+        statusEl2.animate(
           [{ opacity: 0.45, transform: "translateY(3px)" }, { opacity: 1, transform: "none" }],
           { duration: 160, easing: "ease-out" }
         );
@@ -7635,6 +7635,196 @@
     });
   }
 
+  // desktop/external-editor.ts
+  var selectEl = byId("external-editor-select");
+  var customRowEl = byId("external-editor-custom-row");
+  var customInputEl = byId("external-editor-custom-input");
+  var customSaveBtn = byId("external-editor-custom-save");
+  var statusEl = byId("external-editor-status");
+  var busy = false;
+  var currentInfo2 = null;
+  var statusResetTimer = 0;
+  function setStatus(message, tone = "error") {
+    if (!statusEl) return;
+    window.clearTimeout(statusResetTimer);
+    statusResetTimer = 0;
+    if (!message) {
+      statusEl.textContent = "";
+      statusEl.hidden = true;
+      delete statusEl.dataset.tone;
+      return;
+    }
+    statusEl.textContent = message;
+    statusEl.dataset.tone = tone;
+    statusEl.hidden = false;
+    if (tone === "ok") {
+      statusResetTimer = window.setTimeout(() => {
+        if (statusEl.dataset.tone === "ok") {
+          statusEl.hidden = true;
+          statusEl.textContent = "";
+        }
+      }, 2600);
+    }
+  }
+  function sendExternalEditorInfoToGuest() {
+    const editorId = currentInfo2?.editorId || "system";
+    const editorLabel = currentInfo2?.editorLabel || "系统默认应用";
+    sendToGuest({
+      type: "modelcat:external-editor-info",
+      editorId,
+      editorLabel
+    });
+  }
+  function syncCustomRowVisibility(selectedId) {
+    const isCustom = selectedId === "custom";
+    if (customRowEl) {
+      customRowEl.hidden = !isCustom;
+    }
+    if (customInputEl) {
+      customInputEl.disabled = busy || !isCustom;
+    }
+    if (customSaveBtn) {
+      customSaveBtn.disabled = busy || !isCustom;
+    }
+  }
+  function renderExternalEditor(info) {
+    currentInfo2 = info;
+    if (selectEl) {
+      selectEl.replaceChildren();
+      const options = info?.availableEditors ?? [
+        { id: "system", label: "系统默认应用", installed: true, supportsRemoteSsh: false }
+      ];
+      for (const item of options) {
+        const option = document.createElement("option");
+        option.value = item.id;
+        const showInstalledTag = item.id !== "system" && item.id !== "custom" && item.installed;
+        option.textContent = showInstalledTag ? `${item.label}（已安装）` : item.label;
+        selectEl.append(option);
+      }
+      selectEl.value = info?.editorId || "system";
+      selectEl.disabled = busy || !info;
+    }
+    if (customInputEl && info?.customApp !== void 0 && info.customApp !== null) {
+      if (document.activeElement !== customInputEl) {
+        customInputEl.value = info.customApp;
+      }
+    }
+    syncCustomRowVisibility(selectEl?.value || info?.editorId || "system");
+  }
+  async function loadHostExternalEditor() {
+    if (!window.__TAURI__?.core?.invoke) return;
+    if (busy) return;
+    busy = true;
+    if (selectEl) selectEl.disabled = true;
+    syncCustomRowVisibility(selectEl?.value || currentInfo2?.editorId || "system");
+    setStatus("");
+    try {
+      const info = await invoke("host_external_editor_get");
+      busy = false;
+      renderExternalEditor(info);
+      sendExternalEditorInfoToGuest();
+    } catch (failure) {
+      busy = false;
+      renderExternalEditor(currentInfo2);
+      setStatus(String(failure), "error");
+    }
+  }
+  async function saveExternalEditor(editorId, customApp) {
+    if (!window.__TAURI__?.core?.invoke || busy) return;
+    busy = true;
+    if (selectEl) selectEl.disabled = true;
+    syncCustomRowVisibility(editorId);
+    setStatus("");
+    try {
+      const updated = await invoke("host_external_editor_set", {
+        editorId,
+        customApp
+      });
+      busy = false;
+      renderExternalEditor(updated);
+      sendExternalEditorInfoToGuest();
+      setStatus(`已切换为「${updated.editorLabel}」`, "ok");
+    } catch (failure) {
+      busy = false;
+      renderExternalEditor(currentInfo2);
+      setStatus(String(failure), "error");
+    }
+  }
+  function handleGuestOpenExternalFile(message, replyToSameGuest) {
+    const requestId = message.requestId ?? null;
+    const rawPath = typeof message.path === "string" ? message.path.trim() : "";
+    const rawCwd = typeof message.cwd === "string" && message.cwd.trim() ? message.cwd.trim() : null;
+    const rawHostId = typeof message.hostId === "string" && message.hostId.trim() ? message.hostId.trim() : null;
+    if (!rawPath) {
+      replyToSameGuest({
+        type: "modelcat:open-terminal-file-external-result",
+        requestId,
+        ok: false,
+        error: "文件路径为空"
+      });
+      return;
+    }
+    invoke("host_open_terminal_file_external", {
+      path: rawPath,
+      cwd: rawCwd,
+      hostId: rawHostId
+    }).then(
+      (result) => {
+        replyToSameGuest({
+          type: "modelcat:open-terminal-file-external-result",
+          requestId,
+          ok: true,
+          mode: result?.mode ?? "local",
+          editorLabel: result?.editorLabel ?? currentInfo2?.editorLabel ?? "系统默认应用",
+          targetDisplay: result?.targetDisplay ?? rawPath
+        });
+      },
+      (error) => {
+        replyToSameGuest({
+          type: "modelcat:open-terminal-file-external-result",
+          requestId,
+          ok: false,
+          error: String(error)
+        });
+      }
+    );
+  }
+  function initHostExternalEditor() {
+    selectEl?.addEventListener("change", () => {
+      const nextId = selectEl.value;
+      setStatus("");
+      syncCustomRowVisibility(nextId);
+      if (nextId === "custom") {
+        if (customInputEl) {
+          if (!customInputEl.value.trim() && currentInfo2?.customApp) {
+            customInputEl.value = currentInfo2.customApp;
+          }
+          customInputEl.focus({ preventScroll: true });
+        }
+        return;
+      }
+      const preservedCustom = customInputEl?.value.trim() || currentInfo2?.customApp || null;
+      void saveExternalEditor(nextId, preservedCustom);
+    });
+    const submitCustom = () => {
+      const raw = customInputEl?.value.trim() || "";
+      if (!raw) {
+        setStatus("请输入应用名称，例如 Windsurf 或 Nova", "error");
+        customInputEl?.focus({ preventScroll: true });
+        return;
+      }
+      void saveExternalEditor("custom", raw);
+    };
+    customSaveBtn?.addEventListener("click", submitCustom);
+    customInputEl?.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        submitCustom();
+      }
+    });
+  }
+
   // desktop/shortcuts.ts
   var shortcutsState = {
     recordingAction: null,
@@ -8612,6 +8802,7 @@
     renderSidebarCatPill();
     if (nextTab === "general") {
       void loadHostDownloadDir();
+      void loadHostExternalEditor();
     }
     if (nextTab === "shortcuts") {
       renderShortcutsSettings();
@@ -9789,6 +9980,7 @@
         sendTerminalEgressDefaultToGuest();
         sendNativeTerminalCapabilityToGuest();
         sendHostsUpdatedToGuest();
+        sendExternalEditorInfoToGuest();
         sendToGuest({
           type: "visibility",
           hidden: !isHostVisible(),
@@ -9972,6 +10164,16 @@
             });
           }
         );
+      } else if (desktopState.guestReady && message?.type === "modelcat:open-terminal-file-external") {
+        const originAtReq = desktopState.guestOrigin;
+        const loadSeqAtReq = guestLoadSeq;
+        const replyToSameGuest = (payload) => {
+          if (!desktopState.guestReady || desktopState.guestOrigin !== originAtReq || guestLoadSeq !== loadSeqAtReq) {
+            return;
+          }
+          sendToGuest(payload);
+        };
+        handleGuestOpenExternalFile(message, replyToSameGuest);
       } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === "reveal-local-file") {
         const rawPath = typeof message.path === "string" ? message.path.trim() : "";
         if (rawPath) {
@@ -10242,15 +10444,15 @@
       if (folderStateEl) {
         folderStateEl.textContent = status2 ? status2.authorized ? "工作区内的 /workspace，可读写" : "在工作区内保存此工具读写的项目文件" : workspaceRunning ? "正在读取目录状态" : "启动工作区后可创建专用目录";
       }
-      const busy = Boolean(operation);
+      const busy2 = Boolean(operation);
       for (const id of ["authorize", "tool-start", "stop", "restart"]) {
         const btn = byId2(id);
-        if (btn) btn.disabled = busy;
+        if (btn) btn.disabled = busy2;
       }
-      if (autostartEl2) autostartEl2.disabled = busy || !status2?.authorized;
+      if (autostartEl2) autostartEl2.disabled = busy2 || !status2?.authorized;
       if (internetEl2) {
         internetEl2.checked = status2?.internet ?? true;
-        internetEl2.disabled = busy || !status2?.authorized || running;
+        internetEl2.disabled = busy2 || !status2?.authorized || running;
       }
       if (networkHintEl) {
         networkHintEl.textContent = running ? "停止工具后可更改" : "关闭后仅可通过 ModelCat 调用模型";
@@ -10471,6 +10673,7 @@
     initGuestBridge();
     initAppearance();
     initHostDownloadDir();
+    initHostExternalEditor();
     initMenuBar();
     initNativeTerminalHost();
     initLifecycle();
@@ -10487,6 +10690,7 @@
     if (tauriApi?.core?.invoke) {
       void updateAppearance();
       void loadHostDownloadDir();
+      void loadHostExternalEditor();
       void updateMenuBar();
       void probeNativeTerminalSupport();
       void refreshSshHosts();

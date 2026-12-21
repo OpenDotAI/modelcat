@@ -1,4 +1,5 @@
 import type { NotifyFn } from '../../types';
+import { renderHighlightedCodeView } from './highlight';
 
 export type RichPreviewKind = 'html' | 'json' | 'jsonl';
 
@@ -21,6 +22,7 @@ export interface RichPreviewRenderContext {
     notify: NotifyFn;
     getTextWrapMode: () => boolean;
     setTextWrapMode: (next: boolean) => void;
+    onBodyRendered?: (opts: { findSupported: boolean; fullscreenSupported: boolean }) => void;
 }
 
 const MAX_TREE_NODES = 3000;
@@ -111,16 +113,21 @@ function createSegmentedPair(
 
 function createSourceCodeView(
     rawText: string,
+    filename: string,
+    langHint: string,
     ctx: RichPreviewRenderContext
-): { pre: HTMLPreElement; wrapBtn: HTMLButtonElement } {
-    const pre = document.createElement('pre');
-    pre.className = 'term-preview-code';
-    pre.textContent = rawText;
+): { el: HTMLDivElement; wrapBtn: HTMLButtonElement } {
+    const highlighted = renderHighlightedCodeView(rawText, {
+        filename,
+        langHint,
+        wrap: ctx.getTextWrapMode(),
+    });
+    const el = highlighted.el;
 
     const wrapBtn = createModeButton('');
     const syncWrap = (): void => {
         const wrap = ctx.getTextWrapMode();
-        pre.dataset.wrap = String(wrap);
+        el.dataset.wrap = String(wrap);
         wrapBtn.textContent = wrap ? '取消换行' : '自动换行';
         wrapBtn.setAttribute('aria-pressed', String(wrap));
     };
@@ -130,7 +137,7 @@ function createSourceCodeView(
     });
     syncWrap();
 
-    return { pre, wrapBtn };
+    return { el, wrapBtn };
 }
 
 // ============================================================================
@@ -188,11 +195,13 @@ export function renderHtmlRichPreview(
 
             wrap.append(iframe);
             ctx.contentEl.append(wrap);
+            ctx.onBodyRendered?.({ findSupported: false, fullscreenSupported: true });
         } else {
             ctx.setContentMode(null);
-            const { pre, wrapBtn } = createSourceCodeView(rawHtml, ctx);
+            const { el, wrapBtn } = createSourceCodeView(rawHtml, data.name || data.path, 'html', ctx);
             ctx.modeActionsEl.append(wrapBtn, seg.group);
-            ctx.contentEl.append(pre);
+            ctx.contentEl.append(el);
+            ctx.onBodyRendered?.({ findSupported: true, fullscreenSupported: true });
         }
     };
 
@@ -820,15 +829,17 @@ export function renderJsonRichPreview(
             if (budget.limitReached) {
                 showLimitNotice();
             }
+            ctx.onBodyRendered?.({ findSupported: true, fullscreenSupported: true });
         } else {
-            const { pre, wrapBtn } = createSourceCodeView(rawText, ctx);
+            const { el, wrapBtn } = createSourceCodeView(rawText, data.name || data.path, 'json', ctx);
             if (hasFormattedView) {
                 ctx.modeActionsEl.append(wrapBtn, copyFormattedBtn);
                 if (seg) ctx.modeActionsEl.append(seg.group);
             } else {
                 ctx.modeActionsEl.append(wrapBtn);
             }
-            ctx.contentEl.append(pre);
+            ctx.contentEl.append(el);
+            ctx.onBodyRendered?.({ findSupported: true, fullscreenSupported: true });
         }
     };
 

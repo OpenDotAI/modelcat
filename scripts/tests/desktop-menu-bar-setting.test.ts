@@ -398,6 +398,15 @@ describe('desktop menu bar residency setting (Playwright)', () => {
                     isDefault: true,
                     defaultPath: '/Users/dev/Downloads',
                   };
+                case 'host_external_editor_get':
+                  return {
+                    editorId: 'system',
+                    editorLabel: '系统默认应用',
+                    customApp: null,
+                    availableEditors: [
+                      { id: 'system', label: '系统默认应用', installed: true, supportsRemoteSsh: false },
+                    ],
+                  };
                 default:
                   throw new Error(`Unexpected Tauri invoke in menu-bar test: ${cmd}`);
               }

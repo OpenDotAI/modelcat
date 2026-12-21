@@ -23,6 +23,26 @@ export interface HostDownloadFileResult {
     fileName: string;
     bytesWritten: number;
 }
+
+export interface HostExternalEditorOption {
+    id: string;
+    label: string;
+    installed: boolean;
+    supportsRemoteSsh: boolean;
+}
+
+export interface HostExternalEditorInfo {
+    editorId: string;
+    editorLabel: string;
+    customApp?: string | null;
+    availableEditors: HostExternalEditorOption[];
+}
+
+export interface HostOpenExternalFileResult {
+    mode: string;
+    editorLabel: string;
+    targetDisplay: string;
+}
 export type HostProxyMode = 'auto' | 'off' | 'custom';
 export type RefreshButtonState = 'idle' | 'spinning' | 'done' | 'error';
 export type BindingPanelMode = '' | 'file' | 'paste';

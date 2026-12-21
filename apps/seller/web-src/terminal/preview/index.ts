@@ -9,6 +9,8 @@ import {
     type TerminalPreviewHost,
 } from './paths';
 import { createImageLightboxController } from './lightbox';
+import { createPreviewFindController } from './find';
+import { createPreviewFullscreenController } from './fullscreen';
 import { createPreviewDetailController } from './detail';
 import { createPastePeekController } from './paste-peek';
 import { createPreviewResizerController } from './resizer';
@@ -52,6 +54,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
 
     const backBtn = byId<HTMLButtonElement>('term-preview-back');
     const filenameEl = byId<HTMLSpanElement>('term-preview-filename');
+    const openExternalBtn = byId<HTMLButtonElement>('term-preview-open-external');
     const downloadBtn = byId<HTMLButtonElement>('term-preview-download');
     const insertBtn = byId<HTMLButtonElement>('term-preview-insert');
     const copyBtn = byId<HTMLButtonElement>('term-preview-copy');
@@ -93,6 +96,51 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         getCurrentFilePath: () => pastePeek.getStandaloneLightboxPath() || detail.getCurrentFilePath(),
         isPageVisible: () => host.isPageVisible(),
         focusActiveTerminal: () => host.focusActiveTerminal(),
+    });
+
+    const fullscreenEl = byId<HTMLDivElement>('term-file-fullscreen');
+
+    const find = createPreviewFindController({
+        getSearchRoot: () => contentEl,
+        onOpenChange: open => {
+            const btn = modeActionsEl?.querySelector<HTMLButtonElement>('button[data-preview-action="find"]');
+            if (btn) btn.setAttribute('aria-pressed', String(open));
+        },
+        onCloseFocus: () => {
+            if (fullscreen.isOpen()) {
+                byId<HTMLButtonElement>('term-fs-close')?.focus({ preventScroll: true });
+            } else if (contentEl && drawerOpen && viewMode === 'detail') {
+                contentEl.focus({ preventScroll: true });
+            } else {
+                refocusTerminalIfAppropriate();
+            }
+        },
+    });
+
+    if (contentEl) {
+        contentEl.tabIndex = -1;
+    }
+    if (detailViewEl && downloadStatusEl && downloadStatusEl.parentNode === detailViewEl) {
+        detailViewEl.insertBefore(find.barEl, downloadStatusEl);
+    } else if (detailViewEl && contentEl && contentEl.parentNode === detailViewEl) {
+        detailViewEl.insertBefore(find.barEl, contentEl);
+    }
+
+    const fullscreen = createPreviewFullscreenController({
+        getModeActionsEl: () => modeActionsEl,
+        getFindBarEl: () => find.barEl,
+        getDownloadStatusEl: () => downloadStatusEl,
+        getContentEl: () => contentEl,
+        onOpenExternal: () => void detail.openCurrentFileExternal(),
+        onDownload: () => void detail.downloadCurrentFile(),
+        onCopyPath: () => void detail.copyCurrentPath(),
+        onCloseFocus: () => {
+            if (drawerOpen && viewMode === 'detail' && contentEl) {
+                contentEl.focus({ preventScroll: true });
+            } else {
+                refocusTerminalIfAppropriate();
+            }
+        },
     });
 
     function insertPathToFocusedTerminal(filePath: string): void {
@@ -300,6 +348,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         dom: {
             backBtn,
             filenameEl,
+            openExternalBtn,
             downloadBtn,
             insertBtn,
             copyBtn,
@@ -310,6 +359,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             contentEl,
         },
         lightbox,
+        find,
+        fullscreen,
         getDrawerOpen: () => drawerOpen,
         openDrawerForDetail: (pinBottom = false) => {
             pastePeek.dismissPastePeek();
@@ -344,6 +395,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     function closeDrawer(restoreFocus = false): void {
         pastePeek.dismissPastePeek();
         resizer.cancelActiveResize();
+        fullscreen.close(false);
+        find.reset();
         lightbox.close(false);
         pastePeek.revokeStandaloneLightboxUrl();
         if (!drawerOpen) return;
@@ -371,9 +424,38 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     closeBrowserBtn?.addEventListener('click', () => closeDrawer(true));
     closeDetailBtn?.addEventListener('click', () => closeDrawer(true));
     backBtn?.addEventListener('click', () => detail.returnToBrowser());
+    openExternalBtn?.addEventListener('click', () => void detail.openCurrentFileExternal());
     downloadBtn?.addEventListener('click', () => void detail.downloadCurrentFile());
     insertBtn?.addEventListener('click', () => detail.insertCurrentPath());
     copyBtn?.addEventListener('click', () => void detail.copyCurrentPath());
+
+    document.addEventListener('keydown', (ev: KeyboardEvent) => {
+        if (!host.isPageVisible() || ev.isComposing || ev.keyCode === 229) return;
+        const isFindShortcut = (ev.metaKey || ev.ctrlKey)
+            && !ev.altKey
+            && !ev.shiftKey
+            && (ev.code === 'KeyF' || ev.key.toLowerCase() === 'f');
+        if (!isFindShortcut) return;
+
+        const fsOpen = fullscreen.isOpen();
+        const active = document.activeElement;
+        const targetEl = ev.target instanceof Element ? ev.target : null;
+        const focusInPreview = Boolean(
+            (active instanceof Node && (drawerEl?.contains(active) || fullscreenEl?.contains(active)))
+            || (targetEl && (drawerEl?.contains(targetEl) || fullscreenEl?.contains(targetEl)))
+        );
+        if (!fsOpen && !(drawerOpen && viewMode === 'detail' && focusInPreview)) {
+            return;
+        }
+        if (find.isSupported()) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            find.open();
+        } else if (fsOpen) {
+            ev.preventDefault();
+            ev.stopPropagation();
+        }
+    }, true);
 
     window.addEventListener('resize', () => {
         if (drawerOpen) {
@@ -486,6 +568,11 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             return closed;
         },
         zoomLightbox: (mode: 'in' | 'out' | 'reset') => lightbox.zoom(mode),
+        isFullscreenOpen: () => fullscreen.isOpen(),
+        closeFullscreen: (restoreFocus?: boolean) => fullscreen.close(restoreFocus),
+        isFindOpen: () => find.isOpen(),
+        closeFind: (restoreFocus?: boolean) => find.close(restoreFocus),
+        openFind: () => find.open(),
         open: openDrawer,
         close: closeDrawer,
         toggle: toggleDrawer,
@@ -501,9 +588,13 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             lastFocusedHostId = nextHostId;
             syncPreviewHostBadge();
             if (hostChanged) {
+                fullscreen.close(false);
+                find.reset();
+                lightbox.close(false);
+                pastePeek.revokeStandaloneLightboxUrl();
                 artifacts.resetDirectoryForHostChange();
                 if (viewMode === 'detail') {
-                    detail.resetDetailState();
+                    detail.resetDetailState(nextHostId);
                 }
             }
             artifacts.onFocusedSessionChanged(cwd, hostChanged);
@@ -533,6 +624,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         syncRemoteMode(isRemote: boolean): void {
             if (isRemote) {
                 pastePeek.dismissPastePeek();
+                fullscreen.close(false);
+                find.reset();
                 lightbox.close(false);
                 pastePeek.revokeStandaloneLightboxUrl();
             }
@@ -546,6 +639,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         syncHasSessions(hasSessions: boolean): void {
             if (!hasSessions) {
                 pastePeek.dismissPastePeek();
+                fullscreen.close(false);
+                find.reset();
                 lightbox.close(false);
                 pastePeek.revokeStandaloneLightboxUrl();
                 artifacts.abortBrowserLoad();
@@ -560,6 +655,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             cancelPendingGeometrySync();
             pastePeek.dismissPastePeek();
             resizer.cancelActiveResize();
+            fullscreen.close(false);
+            find.reset();
             lightbox.close(false);
             pastePeek.revokeStandaloneLightboxUrl();
             clearStageDropHighlight();

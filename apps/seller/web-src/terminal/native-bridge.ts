@@ -161,6 +161,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             || state.layoutMenuOpen
             || state.proxyPopoverOpen
             || state.previewController?.isLightboxOpen()
+            || state.previewController?.isFullscreenOpen?.()
             || document.querySelector('dialog[open]')
             || dom.stageEl.dataset.imageDrop === 'true'
             || hasOpenPopoverElement()
@@ -626,6 +627,18 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                     scheduleNativeLayoutSync({ immediate: true });
                 }
             }).observe(lightboxEl, {
+                attributes: true,
+                attributeFilter: ['hidden'],
+            });
+        }
+
+        const fileFullscreenEl = document.getElementById('term-file-fullscreen');
+        if (fileFullscreenEl) {
+            new MutationObserver(() => {
+                if (isNativeRendererActive()) {
+                    scheduleNativeLayoutSync({ immediate: true });
+                }
+            }).observe(fileFullscreenEl, {
                 attributes: true,
                 attributeFilter: ['hidden'],
             });

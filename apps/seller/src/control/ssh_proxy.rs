@@ -448,24 +448,12 @@ mod tests {
     use std::process::{Command, Stdio};
     use tower::ServiceExt;
 
-    async fn test_app_with_tunnel() -> (Arc<App>, Arc<SshTunnelManager>, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "modelcat-ssh-proxy-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let prev = std::env::var_os("MODELCAT_DATA");
-        // SAFETY: tests serialize or use distinct temp dirs via App::open_with_options;
-        // set MODELCAT_DATA only briefly for App::open_with_options.
-        std::env::set_var("MODELCAT_DATA", &dir);
+    async fn test_app_with_tunnel() -> (Arc<App>, Arc<SshTunnelManager>) {
+        let dir = std::path::PathBuf::from(crate::state::data_dir());
         let app = App::open_with_options(false, true).await.unwrap();
-        match prev {
-            Some(v) => std::env::set_var("MODELCAT_DATA", v),
-            None => std::env::remove_var("MODELCAT_DATA"),
-        }
         let mgr = Arc::new(SshTunnelManager::new(dir.join(SSH_HOSTS_FILE)));
         app.set_ssh_tunnel(Some(Arc::clone(&mgr)));
-        (app, mgr, dir)
+        (app, mgr)
     }
 
     #[test]
@@ -501,9 +489,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn ssh_proxy_enforces_auth_503_403_forwards_headers_streams_and_bridges_ws() {
-        let (app, mgr, dir) = test_app_with_tunnel().await;
+    #[test]
+    fn ssh_proxy_enforces_auth_503_403_forwards_headers_streams_and_bridges_ws() {
+        crate::testenv::with_temp_data_dir("modelcat-ssh-proxy-test", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (app, mgr) = test_app_with_tunnel().await;
         let local_token = app.token.clone();
         let remote_token = "super-secret-remote-ssh-token";
 
@@ -793,6 +783,7 @@ mod tests {
         local_srv.abort();
         upstream_task.abort();
         mgr.disconnect_sync();
-        let _ = std::fs::remove_dir_all(&dir);
+            });
+        });
     }
 }

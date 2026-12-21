@@ -70,6 +70,7 @@ import {
     switchToLocalHost,
 } from './ssh-hosts';
 import { updateMenuBarTerminalCounts } from './menu-bar';
+import { handleGuestOpenExternalFile, sendExternalEditorInfoToGuest } from './external-editor';
 import {
     computeHostOverlayBlocked,
     detachAllNativeTerminals,
@@ -464,6 +465,7 @@ export function initGuestBridge(): void {
             sendTerminalEgressDefaultToGuest();
             sendNativeTerminalCapabilityToGuest();
             sendHostsUpdatedToGuest();
+            sendExternalEditorInfoToGuest();
             sendToGuest({
                 type: 'visibility',
                 hidden: !isHostVisible(),
@@ -663,6 +665,20 @@ export function initGuestBridge(): void {
                     });
                 }
             );
+        } else if (desktopState.guestReady && message?.type === 'modelcat:open-terminal-file-external') {
+            const originAtReq = desktopState.guestOrigin;
+            const loadSeqAtReq = guestLoadSeq;
+            const replyToSameGuest = (payload: Record<string, unknown>): void => {
+                if (
+                    !desktopState.guestReady
+                    || desktopState.guestOrigin !== originAtReq
+                    || guestLoadSeq !== loadSeqAtReq
+                ) {
+                    return;
+                }
+                sendToGuest(payload);
+            };
+            handleGuestOpenExternalFile(message, replyToSameGuest);
         } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'reveal-local-file') {
             const rawPath = typeof message.path === 'string' ? message.path.trim() : '';
             if (rawPath) {

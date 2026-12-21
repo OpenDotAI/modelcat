@@ -602,6 +602,12 @@ export function registerSessions(ctx: TerminalContext): void {
 
     function closeTransientOverlay(): boolean {
         const now = performance.now();
+        if (state.previewController?.isFullscreenOpen?.()) {
+            if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+            state.lastCloseShortcutAt = now;
+            state.previewController.closeFullscreen?.(true);
+            return true;
+        }
         if (state.previewController?.isLightboxOpen()) {
             if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
             state.lastCloseShortcutAt = now;

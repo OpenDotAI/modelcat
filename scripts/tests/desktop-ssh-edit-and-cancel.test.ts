@@ -248,6 +248,15 @@ describe('desktop SSH host edit, configurable timeout & non-blocking cancel (Pla
                 return { enabled: true, supported: true };
               case 'host_download_dir_get':
                 return { path: '/tmp', displayPath: '/tmp', isDefault: true, defaultPath: '/tmp' };
+              case 'host_external_editor_get':
+                return {
+                  editorId: 'system',
+                  editorLabel: '系统默认应用',
+                  customApp: null,
+                  availableEditors: [
+                    { id: 'system', label: '系统默认应用', installed: true, supportsRemoteSsh: false },
+                  ],
+                };
               case 'host_shortcuts_get':
                 return { bindings: {} };
               case 'host_update_check':

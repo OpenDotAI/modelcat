@@ -1,3 +1,5 @@
+import { renderHighlightedMarkdownCode } from './highlight';
+
 export function openExternalUrl(href: string): void {
     if (!/^https?:\/\//i.test(href)) return;
     if (window.parent && window.parent !== window) {
@@ -113,7 +115,7 @@ export function renderSafeMarkdown(
             const pre = document.createElement('pre');
             pre.className = 'term-md-pre';
             const code = document.createElement('code');
-            code.textContent = codeLines.join('\n');
+            renderHighlightedMarkdownCode(code, codeLines.join('\n'), lang);
             pre.append(code);
             wrap.append(pre);
             frag.append(wrap);
