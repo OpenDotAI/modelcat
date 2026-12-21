@@ -1315,16 +1315,16 @@ export async function connectSshHost(
 export async function switchToLocalHost(opts: { disconnectActive?: boolean } = {}): Promise<void> {
     if (sshSwitchToLocalInFlight) return;
     const preemptingConnect = sshConnectInFlight;
+    const pendingCancelId = preemptingConnect ? (pendingSwitchHost?.id ?? null) : null;
     if (preemptingConnect) {
-        const cancelId = pendingSwitchHost?.id ?? null;
         sshConnectSeq += 1;
         sshConnectInFlight = false;
         pendingSwitchHost = null;
-        if (cancelId) connectingHostIds.delete(cancelId);
+        if (pendingCancelId) connectingHostIds.delete(pendingCancelId);
         sshAutoReconnect.resetAttemptsAfterBusy = false;
-        void invoke<boolean>('ssh_host_cancel_connect', { id: cancelId }).catch(() => {});
+        void invoke<boolean>('ssh_host_cancel_connect', { id: pendingCancelId }).catch(() => {});
     }
-    const shouldDisconnect = Boolean(opts.disconnectActive) || preemptingConnect;
+    const shouldDisconnect = Boolean(opts.disconnectActive);
     cancelSshAutoReconnect();
     desktopState.sshSwitchError = null;
     closeSshHostMenu();
@@ -1350,18 +1350,17 @@ export async function switchToLocalHost(opts: { disconnectActive?: boolean } = {
     }
     renderSshHostUi();
     try {
-        if (preemptingConnect) {
-            void invoke<SshHostsListResponse>('ssh_host_disconnect').catch(() => {});
-        } else if (shouldDisconnect) {
+        if (shouldDisconnect) {
             try {
                 const list = await invoke<SshHostsListResponse>('ssh_host_disconnect', { id: activeId });
                 desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
                 desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
             } catch {
-                // Best-effort disconnect.
+                // Best-effort scoped disconnect for active host only.
             }
         } else {
-            // Non-destructive switch: keep all live SSH tunnels running in background!
+            // Non-destructive switch (including when preempting a pending connect):
+            // keep all already-connected background SSH tunnels alive!
             try {
                 const list = await invoke<SshHostsListResponse>('ssh_host_select_local');
                 desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
@@ -1673,12 +1672,44 @@ export function initSshHosts(): void {
                 sshDialogConnectingHostId = saved.id;
                 // Tear down the old tunnel first so changed ssh_target/port/token take effect cleanly.
                 try {
-                    await invoke<SshHostsListResponse>('ssh_host_disconnect', { id: saved.id });
+                    const disconnectedList = await invoke<SshHostsListResponse>('ssh_host_disconnect', { id: saved.id });
+                    applySshHostsList(disconnectedList);
+                    cancelSshAutoReconnect();
                 } catch {
                     // Proceed to fresh connect even if old tunnel already exited.
                 }
-                const ok = await connectSshHost(saved.id, { fromDialog: true, activateSidebar: wasActiveSidebar });
-                if (!ok || !dialog?.open) return;
+                let ok = false;
+                try {
+                    ok = await connectSshHost(saved.id, { fromDialog: true, activateSidebar: wasActiveSidebar });
+                } catch (reconnectErr) {
+                    const errMsg = reconnectErr instanceof Error ? reconnectErr.message : String(reconnectErr);
+                    await refreshSshHosts();
+                    if (wasActiveSidebar && desktopState.activeSshHost?.host_id === saved.id) {
+                        desktopState.activeSshHost = {
+                            ...desktopState.activeSshHost,
+                            disconnected: true,
+                            loadTimedOut: false,
+                            error: errMsg,
+                        };
+                    }
+                    renderSshHostUi();
+                    sendHostsUpdatedToGuest();
+                    throw reconnectErr;
+                }
+                if (!ok || !dialog?.open) {
+                    await refreshSshHosts();
+                    if (wasActiveSidebar && desktopState.activeSshHost?.host_id === saved.id) {
+                        desktopState.activeSshHost = {
+                            ...desktopState.activeSshHost,
+                            disconnected: true,
+                            loadTimedOut: false,
+                            error: '已取消重连',
+                        };
+                    }
+                    renderSshHostUi();
+                    sendHostsUpdatedToGuest();
+                    return;
+                }
             }
             sshDialogConnectingHostId = null;
             sshDialogEditingId = null;

@@ -553,6 +553,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                 return;
             }
             case 'paste_image': {
+                const targetTabKey = resolveEventTabKey(ev) || actions.getFocusedSessionIdForPreview() || null;
                 const rawBase64 = typeof ev.base64 === 'string'
                     ? ev.base64
                     : (typeof ev.pngBase64 === 'string'
@@ -573,7 +574,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                         : (typeof ev.file_name === 'string' ? ev.file_name.trim() : '');
                     const fileName = rawName || 'clipboard-image.png';
                     const file = new File([bytes], fileName, { type: mime });
-                    void state.previewController?.handleClipboardImageFile(file);
+                    void state.previewController?.handleClipboardImageFile(file, { sessionId: targetTabKey });
                     return;
                 }
                 const filePath = typeof ev.filePath === 'string'
@@ -581,7 +582,10 @@ export function registerNativeBridge(ctx: TerminalContext): void {
                     : (typeof ev.file_path === 'string' ? ev.file_path.trim() : '');
                 const alreadySent = Boolean(ev.alreadySent ?? ev.already_sent);
                 if (filePath) {
-                    if (alreadySent || !state.isSshHost) {
+                    const targetHostId = targetTabKey
+                        ? parseTabKey(targetTabKey).hostId
+                        : normalizeHostId(ev.hostId ?? ev.host_id);
+                    if (alreadySent || targetHostId === 'local') {
                         // Already written locally and dispatched to the local PTY by host.
                         return;
                     }

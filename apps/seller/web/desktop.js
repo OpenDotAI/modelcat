@@ -6894,17 +6894,17 @@
   async function switchToLocalHost(opts = {}) {
     if (sshSwitchToLocalInFlight) return;
     const preemptingConnect = sshConnectInFlight;
+    const pendingCancelId = preemptingConnect ? pendingSwitchHost?.id ?? null : null;
     if (preemptingConnect) {
-      const cancelId = pendingSwitchHost?.id ?? null;
       sshConnectSeq += 1;
       sshConnectInFlight = false;
       pendingSwitchHost = null;
-      if (cancelId) connectingHostIds.delete(cancelId);
+      if (pendingCancelId) connectingHostIds.delete(pendingCancelId);
       sshAutoReconnect.resetAttemptsAfterBusy = false;
-      void invoke("ssh_host_cancel_connect", { id: cancelId }).catch(() => {
+      void invoke("ssh_host_cancel_connect", { id: pendingCancelId }).catch(() => {
       });
     }
-    const shouldDisconnect = Boolean(opts.disconnectActive) || preemptingConnect;
+    const shouldDisconnect = Boolean(opts.disconnectActive);
     cancelSshAutoReconnect();
     desktopState.sshSwitchError = null;
     closeSshHostMenu();
@@ -6926,10 +6926,7 @@
     }
     renderSshHostUi();
     try {
-      if (preemptingConnect) {
-        void invoke("ssh_host_disconnect").catch(() => {
-        });
-      } else if (shouldDisconnect) {
+      if (shouldDisconnect) {
         try {
           const list = await invoke("ssh_host_disconnect", { id: activeId });
           desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
@@ -7208,11 +7205,43 @@
         } else if (connectionParamsChanged && wasConnected) {
           sshDialogConnectingHostId = saved.id;
           try {
-            await invoke("ssh_host_disconnect", { id: saved.id });
+            const disconnectedList = await invoke("ssh_host_disconnect", { id: saved.id });
+            applySshHostsList(disconnectedList);
+            cancelSshAutoReconnect();
           } catch {
           }
-          const ok = await connectSshHost(saved.id, { fromDialog: true, activateSidebar: wasActiveSidebar });
-          if (!ok || !dialog?.open) return;
+          let ok = false;
+          try {
+            ok = await connectSshHost(saved.id, { fromDialog: true, activateSidebar: wasActiveSidebar });
+          } catch (reconnectErr) {
+            const errMsg = reconnectErr instanceof Error ? reconnectErr.message : String(reconnectErr);
+            await refreshSshHosts();
+            if (wasActiveSidebar && desktopState.activeSshHost?.host_id === saved.id) {
+              desktopState.activeSshHost = {
+                ...desktopState.activeSshHost,
+                disconnected: true,
+                loadTimedOut: false,
+                error: errMsg
+              };
+            }
+            renderSshHostUi();
+            sendHostsUpdatedToGuest();
+            throw reconnectErr;
+          }
+          if (!ok || !dialog?.open) {
+            await refreshSshHosts();
+            if (wasActiveSidebar && desktopState.activeSshHost?.host_id === saved.id) {
+              desktopState.activeSshHost = {
+                ...desktopState.activeSshHost,
+                disconnected: true,
+                loadTimedOut: false,
+                error: "已取消重连"
+              };
+            }
+            renderSshHostUi();
+            sendHostsUpdatedToGuest();
+            return;
+          }
         }
         sshDialogConnectingHostId = null;
         sshDialogEditingId = null;
@@ -8703,8 +8732,19 @@
 
   // desktop/navigation.ts
   var page = "overview";
+  var openPageSeq = 0;
   var SUBVIEW_RETURN_PAGES = /* @__PURE__ */ new Set(["settings", "network"]);
   var returnPath = [];
+  function doesGuestOriginMatchLocal() {
+    if (desktopState.targetMode !== "local_host" || !desktopState.guestOrigin) return false;
+    const localUrl = desktopState.targetInfo?.active_url;
+    if (!localUrl) return false;
+    try {
+      return new URL(localUrl).origin === desktopState.guestOrigin;
+    } catch {
+      return false;
+    }
+  }
   function getActiveSettingsTab() {
     return activeSettingsTab;
   }
@@ -8938,10 +8978,11 @@
       returnPath.length = 0;
     }
     savePage();
+    const myOpenSeq = ++openPageSeq;
     const wantsLocalForTerminal = page === "terminal" && desktopState.targetMode === "local_host";
     const wantsActiveSshOrigin = !wantsLocalForTerminal && Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
-    const guestOriginMatchesPage = desktopState.guestReady && (wantsLocalForTerminal ? isGuestOnLocalOrigin() : wantsActiveSshOrigin ? desktopState.guestOrigin === desktopState.activeSshHost?.origin : !desktopState.activeSshHost || isGuestOnLocalOrigin());
-    if (usesGuest(page) && guestOriginMatchesPage) {
+    const originMatchesDesired = wantsLocalForTerminal ? doesGuestOriginMatchLocal() : wantsActiveSshOrigin ? desktopState.guestOrigin === desktopState.activeSshHost?.origin : !desktopState.activeSshHost || doesGuestOriginMatchLocal();
+    if (usesGuest(page) && desktopState.guestReady && originMatchesDesired) {
       if (!document.body.hasAttribute("data-guest-visible")) {
         render();
       } else {
@@ -8957,10 +8998,12 @@
       sendToGuest({ type: "page", page, focus: moveFocus, restore: serializableRestore });
       return;
     }
-    if (usesGuest(page) && desktopState.guestReady && !guestOriginMatchesPage) {
+    if (usesGuest(page) && desktopState.guestOrigin && !originMatchesDesired) {
+      clearGuestLoadTimer();
       detachAllNativeTerminals();
       desktopState.guestReady = false;
       desktopState.guestOrigin = "";
+      guest?.removeAttribute("src");
     }
     render();
     if (usesGuest(page)) {
@@ -8988,6 +9031,11 @@
         } else {
           url = await invoke("vm_open");
         }
+        const stillWantsLocalForTerminal = page === "terminal" && desktopState.targetMode === "local_host";
+        const stillWantsActiveSshOrigin = !stillWantsLocalForTerminal && Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
+        if (myOpenSeq !== openPageSeq || !usesGuest(page) || stillWantsActiveSshOrigin !== wantsActiveSshOrigin || desktopState.activeSshHost && !stillWantsLocalForTerminal) {
+          return;
+        }
         if (url) {
           loadGuest(url, usesGuest(page) ? page : destination);
           return;
@@ -8996,6 +9044,7 @@
         desktopState.bootFailed = true;
         render();
       } catch (error) {
+        if (myOpenSeq !== openPageSeq) return;
         desktopState.bootFailed = true;
         if (status) status.textContent = String(error);
         render();
@@ -9656,7 +9705,94 @@
   var LOCAL_GUEST_LOAD_TIMEOUT_MS = 1e4;
   var SSH_GUEST_LOAD_TIMEOUT_MS = 3e4;
   var MAX_TERMINAL_CLIPBOARD_BYTES = 1024 * 1024;
+  var CROSS_HOST_FORBIDDEN_ERROR = "当前页面无权跨主机访问";
   var clipboardUtf8Encoder = new TextEncoder();
+  function authorizeGuestHostId(rawHostId) {
+    if (isGuestOnLocalOrigin()) {
+      return { ok: true, hostId: rawHostId };
+    }
+    const pinnedSshId = desktopState.activeSshHost?.host_id?.trim() || "";
+    if (pinnedSshId) {
+      if (rawHostId !== null) {
+        if (rawHostId.toLowerCase() === "local" || rawHostId !== pinnedSshId) {
+          return { ok: false, error: CROSS_HOST_FORBIDDEN_ERROR };
+        }
+      }
+      return { ok: true, hostId: pinnedSshId };
+    }
+    if (desktopState.targetMode === "local_host") {
+      return { ok: false, error: CROSS_HOST_FORBIDDEN_ERROR };
+    }
+    if (rawHostId !== null && rawHostId.toLowerCase() !== "local") {
+      return { ok: false, error: CROSS_HOST_FORBIDDEN_ERROR };
+    }
+    return { ok: true, hostId: null };
+  }
+  function sanitizeUntrustedNativeTerminalSyncPayload(rawPayload) {
+    if (isGuestOnLocalOrigin()) return rawPayload;
+    if (!rawPayload || typeof rawPayload !== "object") return null;
+    const pinnedSshId = desktopState.activeSshHost?.host_id?.trim() || "";
+    if (!pinnedSshId && desktopState.targetMode === "local_host") {
+      return null;
+    }
+    const rec = rawPayload;
+    const isAllowedHost = (rawHost) => {
+      const trimmed = typeof rawHost === "string" ? rawHost.trim() : "";
+      if (pinnedSshId) {
+        if (!trimmed) return true;
+        return trimmed.toLowerCase() !== "local" && trimmed === pinnedSshId;
+      }
+      return !trimmed || trimmed.toLowerCase() === "local";
+    };
+    const nextSlots = [];
+    if (Array.isArray(rec.slots)) {
+      for (const item of rec.slots) {
+        if (!item || typeof item !== "object") continue;
+        const slot = item;
+        if (!isAllowedHost(slot.hostId)) continue;
+        nextSlots.push(pinnedSshId ? { ...slot, hostId: pinnedSshId } : { ...slot, hostId: void 0 });
+      }
+    }
+    let nextActiveSessions;
+    if (Array.isArray(rec.activeSessions)) {
+      nextActiveSessions = [];
+      for (const item of rec.activeSessions) {
+        if (!item || typeof item !== "object") continue;
+        const ref = item;
+        if (!isAllowedHost(ref.hostId)) continue;
+        nextActiveSessions.push(pinnedSshId ? { ...ref, hostId: pinnedSshId } : { ...ref, hostId: void 0 });
+      }
+    }
+    let nextActiveSessionIds;
+    if (Array.isArray(rec.activeSessionIds)) {
+      nextActiveSessionIds = [];
+      for (const item of rec.activeSessionIds) {
+        if (typeof item !== "string" || !item.trim()) continue;
+        const raw = item.trim();
+        if (pinnedSshId) {
+          if (raw.startsWith("ssh:")) {
+            const rest = raw.slice(4);
+            const sep = rest.indexOf(":");
+            if (sep <= 0) continue;
+            const hid = rest.slice(0, sep);
+            const sid = rest.slice(sep + 1);
+            if (hid !== pinnedSshId || !sid) continue;
+            nextActiveSessionIds.push(raw);
+          } else {
+            nextActiveSessionIds.push(`ssh:${pinnedSshId}:${raw}`);
+          }
+        } else if (!raw.startsWith("ssh:")) {
+          nextActiveSessionIds.push(raw);
+        }
+      }
+    }
+    return {
+      ...rec,
+      slots: nextSlots,
+      ...nextActiveSessions !== void 0 ? { activeSessions: nextActiveSessions } : {},
+      ...nextActiveSessionIds !== void 0 ? { activeSessionIds: nextActiveSessionIds } : {}
+    };
+  }
   var guestLoadSeq = 0;
   var visibilityState = {
     hostWindowVisible: !document.hidden,
@@ -10059,6 +10195,16 @@
           }
           sendToGuest(payload);
         };
+        if (!isGuestOnLocalOrigin()) {
+          reply({
+            type: "modelcat:connect-ssh-host:result",
+            requestId,
+            hostId,
+            ok: false,
+            error: CROSS_HOST_FORBIDDEN_ERROR
+          });
+          return;
+        }
         if (!hostId) {
           reply({
             type: "modelcat:connect-ssh-host:result",
@@ -10079,16 +10225,30 @@
           });
         });
       } else if (desktopState.guestReady && message?.type === "native-terminal-sync") {
-        handleGuestNativeTerminalSync(message.payload ?? message);
+        const safePayload = sanitizeUntrustedNativeTerminalSyncPayload(message.payload ?? message);
+        if (safePayload !== null) {
+          handleGuestNativeTerminalSync(safePayload);
+        }
       } else if (desktopState.guestReady && message?.type === "native-terminal-focus") {
         if (typeof message.slotId === "string") {
+          const rawHostId = typeof message.hostId === "string" && message.hostId.trim() ? message.hostId.trim() : null;
+          const auth = authorizeGuestHostId(rawHostId);
+          if (!auth.ok) return;
           handleGuestNativeTerminalFocus(message.slotId, {
-            hostId: typeof message.hostId === "string" && message.hostId.trim() ? message.hostId.trim() : void 0,
+            hostId: auth.hostId ?? void 0,
             sessionId: typeof message.sessionId === "string" && message.sessionId.trim() ? message.sessionId.trim() : void 0
           });
         }
       } else if (desktopState.guestReady && message?.type === "native-terminal-action") {
-        handleGuestNativeTerminalAction(message.payload ?? message);
+        const rawAction = message.payload ?? message;
+        if (!rawAction || typeof rawAction !== "object") return;
+        const rec = rawAction;
+        const rawHostId = typeof rec.hostId === "string" && rec.hostId.trim() ? rec.hostId.trim() : null;
+        const auth = authorizeGuestHostId(rawHostId);
+        if (!auth.ok) return;
+        handleGuestNativeTerminalAction(
+          isGuestOnLocalOrigin() ? rawAction : { ...rec, ...auth.hostId ? { hostId: auth.hostId } : { hostId: void 0 } }
+        );
       } else if (desktopState.guestReady && message?.type === "native-terminal-detach-all") {
         detachAllNativeTerminals();
       } else if (desktopState.guestReady && message?.type === "native-terminal-renderer-pref") {
@@ -10129,7 +10289,17 @@
         const rawPath = typeof message.path === "string" ? message.path.trim() : "";
         const rawCwd = typeof message.cwd === "string" && message.cwd.trim() ? message.cwd.trim() : null;
         const suggestedName = typeof message.suggestedName === "string" && message.suggestedName.trim() ? message.suggestedName.trim() : null;
-        const hostId = typeof message.hostId === "string" && message.hostId.trim() ? message.hostId.trim() : null;
+        const rawHostId = typeof message.hostId === "string" && message.hostId.trim() ? message.hostId.trim() : null;
+        const auth = authorizeGuestHostId(rawHostId);
+        if (!auth.ok) {
+          replyToSameGuest({
+            type: "download-terminal-file-result",
+            requestId,
+            ok: false,
+            error: auth.error
+          });
+          return;
+        }
         if (!rawPath) {
           replyToSameGuest({
             type: "download-terminal-file-result",
@@ -10143,7 +10313,7 @@
           path: rawPath,
           cwd: rawCwd,
           suggestedName,
-          hostId
+          hostId: auth.hostId
         }).then(
           (result) => {
             replyToSameGuest({
@@ -10173,7 +10343,21 @@
           }
           sendToGuest(payload);
         };
-        handleGuestOpenExternalFile(message, replyToSameGuest);
+        const rawHostId = typeof message.hostId === "string" && message.hostId.trim() ? message.hostId.trim() : null;
+        const auth = authorizeGuestHostId(rawHostId);
+        if (!auth.ok) {
+          replyToSameGuest({
+            type: "modelcat:open-terminal-file-external-result",
+            requestId: message.requestId ?? null,
+            ok: false,
+            error: auth.error
+          });
+          return;
+        }
+        handleGuestOpenExternalFile(
+          { ...message, hostId: auth.hostId ?? void 0 },
+          replyToSameGuest
+        );
       } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === "reveal-local-file") {
         const rawPath = typeof message.path === "string" ? message.path.trim() : "";
         if (rawPath) {

@@ -3673,6 +3673,62 @@
       container.append(document.createTextNode(text.slice(cursor)));
     }
   }
+  function splitGfmTableRow(rawLine) {
+    let s = rawLine.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+    const cells = [];
+    let current = "";
+    let inCode = false;
+    for (let idx = 0; idx < s.length; idx++) {
+      const ch = s[idx];
+      if (ch === "\\" && idx + 1 < s.length && s[idx + 1] === "|" && !inCode) {
+        current += "|";
+        idx += 1;
+        continue;
+      }
+      if (ch === "`") {
+        inCode = !inCode;
+        current += ch;
+        continue;
+      }
+      if (ch === "|" && !inCode) {
+        cells.push(current.trim());
+        current = "";
+        continue;
+      }
+      current += ch;
+    }
+    cells.push(current.trim());
+    return cells;
+  }
+  function parseGfmTableDelimiterRow(rawLine) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || !trimmed.includes("|")) return null;
+    const cells = splitGfmTableRow(trimmed);
+    if (cells.length === 0) return null;
+    const aligns = [];
+    for (const cell of cells) {
+      if (!/^:?-+:?$/.test(cell)) return null;
+      const left = cell.startsWith(":");
+      const right = cell.endsWith(":");
+      if (left && right) aligns.push("center");
+      else if (right) aligns.push("right");
+      else if (left) aligns.push("left");
+      else aligns.push(null);
+    }
+    return aligns;
+  }
+  function isGfmTableStart(lines, idx) {
+    if (idx + 1 >= lines.length) return null;
+    const headerLine = lines[idx];
+    if (!headerLine.includes("|")) return null;
+    const aligns = parseGfmTableDelimiterRow(lines[idx + 1]);
+    if (!aligns || aligns.length === 0) return null;
+    const headers = splitGfmTableRow(headerLine);
+    if (headers.length !== aligns.length) return null;
+    return aligns;
+  }
   function renderSafeMarkdown(source, onOpenRelativeFile) {
     const frag = document.createDocumentFragment();
     const normalized = source.replace(/\r\n?/g, "\n");
@@ -3766,8 +3822,51 @@
         frag.append(ol);
         continue;
       }
+      const tableAligns = isGfmTableStart(lines, i);
+      if (tableAligns) {
+        const headerCells = splitGfmTableRow(lines[i]);
+        const wrap = document.createElement("div");
+        wrap.className = "term-md-table-wrap";
+        const table = document.createElement("table");
+        table.className = "term-md-table";
+        const thead = document.createElement("thead");
+        const headTr = document.createElement("tr");
+        for (let col = 0; col < tableAligns.length; col++) {
+          const th = document.createElement("th");
+          const align = tableAligns[col];
+          if (align) th.style.textAlign = align;
+          appendInlineMarkdown(th, headerCells[col] ?? "", onOpenRelativeFile);
+          headTr.append(th);
+        }
+        thead.append(headTr);
+        table.append(thead);
+        const tbody = document.createElement("tbody");
+        i += 2;
+        while (i < lines.length) {
+          const rowLine = lines[i];
+          const rowTrimmed = rowLine.trim();
+          if (!rowTrimmed || !rowLine.includes("|") || /^\s*(?:#{1,4}\s+|```|>\s?|[-*+]\s+|\d+\.\s+|(?:---+|\*\*\*+|___+)$)/.test(rowLine)) {
+            break;
+          }
+          const cells = splitGfmTableRow(rowLine);
+          const tr = document.createElement("tr");
+          for (let col = 0; col < tableAligns.length; col++) {
+            const td = document.createElement("td");
+            const align = tableAligns[col];
+            if (align) td.style.textAlign = align;
+            appendInlineMarkdown(td, cells[col] ?? "", onOpenRelativeFile);
+            tr.append(td);
+          }
+          tbody.append(tr);
+          i += 1;
+        }
+        table.append(tbody);
+        wrap.append(table);
+        frag.append(wrap);
+        continue;
+      }
       const paraLines = [];
-      while (i < lines.length && lines[i].trim() !== "" && !/^\s*(?:#{1,4}\s+|```|>\s?|[-*+]\s+|\d+\.\s+|(?:---+|\*\*\*+|___+)$)/.test(lines[i])) {
+      while (i < lines.length && lines[i].trim() !== "" && !/^\s*(?:#{1,4}\s+|```|>\s?|[-*+]\s+|\d+\.\s+|(?:---+|\*\*\*+|___+)$)/.test(lines[i]) && !isGfmTableStart(lines, i)) {
         paraLines.push(lines[i].trim());
         i += 1;
       }
@@ -4523,8 +4622,9 @@
       if (openExternalBtn) {
         openExternalBtn.hidden = !showExternal;
         openExternalBtn.disabled = disabled;
-        openExternalBtn.textContent = isBusy ? "打开中…" : "外部打开";
+        openExternalBtn.textContent = isBusy ? "打开中…" : "打开";
         openExternalBtn.title = title;
+        openExternalBtn.setAttribute("aria-label", title);
         openExternalBtn.setAttribute("aria-busy", String(isBusy));
       }
       syncFullscreenHeaderIfOpen();
@@ -5043,6 +5143,7 @@
       currentFileCwd = cwd || null;
       setDetailHeader(cleanPath, basenameOf(cleanPath), false);
       if (modeActionsEl) modeActionsEl.replaceChildren();
+      setMetaItems([]);
       if (subbarEl) subbarEl.hidden = true;
       if (contentEl) {
         const loading = document.createElement("div");
@@ -5307,11 +5408,11 @@
         await copyTextFallback(currentFilePath);
         window.clearTimeout(copyResetTimer);
         copyBtnLabel = "已复制";
-        if (copyBtn) copyBtn.textContent = copyBtnLabel;
+        if (copyBtn) copyBtn.textContent = "已复制";
         syncFullscreenHeaderIfOpen();
         copyResetTimer = window.setTimeout(() => {
           copyBtnLabel = "复制路径";
-          if (copyBtn) copyBtn.textContent = copyBtnLabel;
+          if (copyBtn) copyBtn.textContent = "复制";
           syncFullscreenHeaderIfOpen();
         }, 1600);
         host.notify("已复制文件路径");
@@ -5403,7 +5504,7 @@
         host.notify(`保存截图失败：${errorMessageOf(err)}`, "error");
       }
     }
-    async function handleClipboardImageFile(file) {
+    async function handleClipboardImageFile(file, opts) {
       const api = host.getApi();
       if (!api || host.isRemoteMode() || !host.hasSessions()) return;
       if (file.size <= 0) {
@@ -5416,7 +5517,7 @@
         deps.refocusTerminalIfAppropriate();
         return;
       }
-      const originSessionId = host.getFocusedSessionId();
+      const originSessionId = opts?.sessionId ?? host.getFocusedSessionId();
       const originSessionCwd = host.getFocusedSessionCwd();
       if (uploadingImage) {
         if (clipboardUploadQueue.length >= MAX_CLIPBOARD_UPLOAD_QUEUE) {
@@ -6360,6 +6461,36 @@
   }
 
   // terminal/preview/artifacts.ts
+  function formatDirectoryPathTail(fullPath, maxChars = 40) {
+    const display = shortenHomeForDisplay(fullPath.trim());
+    if (!display || display.length <= maxChars) return display;
+    const parts = display.split("/").filter(Boolean);
+    if (parts.length <= 1) {
+      return `…${display.slice(-(maxChars - 1))}`;
+    }
+    const kept = [];
+    let length = 2;
+    for (let idx = parts.length - 1; idx >= 0; idx--) {
+      const seg = parts[idx];
+      const nextLen = length + seg.length + (kept.length > 0 ? 1 : 0);
+      if (kept.length >= 2 && nextLen > maxChars) {
+        break;
+      }
+      kept.unshift(seg);
+      length = nextLen;
+      if (kept.length >= 2 && length >= maxChars - 6) {
+        break;
+      }
+    }
+    if (kept.length === parts.length) return display;
+    const tail = `…/${kept.join("/")}`;
+    if (tail.length > maxChars && kept.length > 1) {
+      const last = kept[kept.length - 1];
+      const oneSeg = `…/${last}`;
+      return oneSeg.length <= maxChars ? oneSeg : `…/${last.slice(-(maxChars - 3))}`;
+    }
+    return tail;
+  }
   function createPreviewArtifactsController(deps) {
     const {
       host,
@@ -6792,7 +6923,7 @@
       syncBrowserModeUi();
       if (browserTab !== "workspace") return;
       if (dirEl) {
-        dirEl.textContent = currentDir || "—";
+        dirEl.textContent = currentDir ? formatDirectoryPathTail(currentDir) : "—";
         dirEl.title = currentDir || "";
       }
       if (upBtn) {
@@ -7696,7 +7827,7 @@
         artifacts.abortBrowserLoad();
         detail.abortDetailLoad();
       },
-      handleClipboardImageFile: (file) => detail.handleClipboardImageFile(file),
+      handleClipboardImageFile: (file, opts) => detail.handleClipboardImageFile(file, opts),
       handleNativePastePeekAction: (action, sessionId, peekId) => pastePeek.handleNativePastePeekAction(action, sessionId, peekId)
     };
   }
@@ -9687,17 +9818,14 @@
     }
     return `/api/ssh-proxy/${encodeURIComponent(normalized)}${cleanPath}`;
   }
-  function wsUrlForHostSession(hostId, remoteSessionId, ticket, localAuthToken) {
+  function wsUrlForHostSession(hostId, remoteSessionId, ticket) {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const basePath = window.MODELCAT_BASE_PATH || "";
     const normalized = normalizeHostId(hostId);
     if (normalized === LOCAL_HOST_ID) {
       return `${proto}//${location.host}${basePath}/api/terminal/sessions/${encodeURIComponent(remoteSessionId)}/ws?ticket=${encodeURIComponent(ticket)}`;
     }
-    const qs = new URLSearchParams();
-    if (ticket) qs.set("ticket", ticket);
-    if (localAuthToken) qs.set("token", localAuthToken);
-    return `${proto}//${location.host}${basePath}/api/ssh-proxy/${encodeURIComponent(normalized)}/api/terminal/sessions/${encodeURIComponent(remoteSessionId)}/ws?${qs.toString()}`;
+    return `${proto}//${location.host}${basePath}/api/ssh-proxy/${encodeURIComponent(normalized)}/api/terminal/sessions/${encodeURIComponent(remoteSessionId)}/ws?ticket=${encodeURIComponent(ticket)}`;
   }
   var ALLOWED_HOST_MESSAGE_ORIGINS = /* @__PURE__ */ new Set([
     "tauri://localhost",
@@ -10676,6 +10804,7 @@
           return;
         }
         case "paste_image": {
+          const targetTabKey = resolveEventTabKey(ev) || actions.getFocusedSessionIdForPreview() || null;
           const rawBase64 = typeof ev.base64 === "string" ? ev.base64 : typeof ev.pngBase64 === "string" ? ev.pngBase64 : typeof ev.dataBase64 === "string" ? ev.dataBase64 : typeof ev.data_base64 === "string" ? ev.data_base64 : "";
           if (rawBase64) {
             const bytes = decodeBase64ToBytes(rawBase64);
@@ -10688,13 +10817,14 @@
             const rawName = typeof ev.fileName === "string" ? ev.fileName.trim() : typeof ev.file_name === "string" ? ev.file_name.trim() : "";
             const fileName = rawName || "clipboard-image.png";
             const file = new File([bytes], fileName, { type: mime });
-            void state.previewController?.handleClipboardImageFile(file);
+            void state.previewController?.handleClipboardImageFile(file, { sessionId: targetTabKey });
             return;
           }
           const filePath = typeof ev.filePath === "string" ? ev.filePath.trim() : typeof ev.file_path === "string" ? ev.file_path.trim() : "";
           const alreadySent = Boolean(ev.alreadySent ?? ev.already_sent);
           if (filePath) {
-            if (alreadySent || !state.isSshHost) {
+            const targetHostId = targetTabKey ? parseTabKey(targetTabKey).hostId : normalizeHostId(ev.hostId ?? ev.host_id);
+            if (alreadySent || targetHostId === "local") {
               return;
             }
             state.notify("远端主机无法直接读取本机临时图片路径，请拖入图片上传");
@@ -11749,19 +11879,16 @@
       tab.suspended = false;
       tab.connecting = true;
       try {
-        const ticketResp = await state.api(
-          apiPathForHost(tab.hostId, `/api/terminal/sessions/${encodeURIComponent(tab.remoteSessionId)}/ticket`),
-          {}
-        );
+        const ticketEndpoint = tab.hostId === LOCAL_HOST_ID ? `/api/terminal/sessions/${encodeURIComponent(tab.remoteSessionId)}/ticket` : apiPathForHost(tab.hostId, `/api/terminal/sessions/${encodeURIComponent(tab.remoteSessionId)}/ws-ticket`);
+        const ticketResp = await state.api(ticketEndpoint, {});
         if (tab.disposed || !shouldStreamTab(tab)) {
           cancelPendingReplay(tab);
           return;
         }
         const ticket = ticketResp?.ticket;
         if (!ticket) throw new Error("未能获取终端连接凭据");
-        const localAuthToken = state.callbacks.getAuthToken?.() || "";
         const ws = new WebSocket(
-          wsUrlForHostSession(tab.hostId, tab.remoteSessionId, ticket, localAuthToken)
+          wsUrlForHostSession(tab.hostId, tab.remoteSessionId, ticket)
         );
         ws.binaryType = "arraybuffer";
         tab.ws = ws;

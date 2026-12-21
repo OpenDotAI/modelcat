@@ -6,6 +6,7 @@ use super::downloads::sanitize_download_file_name;
 use super::host_commands::resolve_local_workspace_endpoint;
 use crate::vm;
 use anyhow::{Context, Result};
+use channel_node::control::is_forbidden_preview_path_with_home;
 use channel_node::local_host::{LocalHostState, TargetMode};
 use channel_node::native_terminal::validate_loopback_control_url;
 use channel_node::ssh_tunnel::{SshHostProfile, SshTunnelManager};
@@ -14,6 +15,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
 use tauri::Manager;
 use tokio::io::AsyncWriteExt;
 
@@ -23,6 +25,161 @@ const MAX_CUSTOM_APP_LEN: usize = 256;
 const MAX_EXTERNAL_PATH_LEN: usize = 4096;
 const MAX_REMOTE_COPY_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const EXTERNAL_OPEN_CACHE_MAX_FILES: usize = 32;
+const EXTERNAL_OPEN_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const EXTERNAL_OPEN_TMP_STALE_AGE: Duration = Duration::from_secs(60 * 60);
+
+const UNSAFE_REMOTE_SYSTEM_OPEN_ERROR: &str =
+    "出于安全考虑，不允许使用系统默认应用直接打开远端可执行或安装包文件，请在设置中指定代码编辑器（如 Cursor / VS Code）或下载后手动检查";
+
+/// Extensions that OS default launchers execute/install rather than opening as passive documents.
+/// Normal developer source/shell scripts (e.g. `.sh`, `.py`, `.rb`, `.js`) are intentionally allowed.
+const BLOCKED_REMOTE_SYSTEM_OPEN_EXTS: &[&str] = &[
+    "app",
+    "command",
+    "tool",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "terminal",
+    "webloc",
+    "inetloc",
+    "scpt",
+    "scptd",
+    "applescript",
+    "workflow",
+    "action",
+    "exe",
+    "bat",
+    "cmd",
+    "msi",
+    "vbs",
+    "ps1",
+    "jar",
+];
+
+pub(super) fn check_remote_system_open_safety(
+    file_name_or_path: &str,
+    using_system_default: bool,
+) -> Result<(), String> {
+    if !using_system_default {
+        return Ok(());
+    }
+    let ext = Path::new(file_name_or_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if let Some(ext) = ext {
+        if BLOCKED_REMOTE_SYSTEM_OPEN_EXTS.contains(&ext.as_str()) {
+            return Err(UNSAFE_REMOTE_SYSTEM_OPEN_ERROR.to_owned());
+        }
+    }
+    Ok(())
+}
+
+struct TempPartGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempPartGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempPartGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_private_dir_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_private_dir_mode(_path: &Path) {}
+
+#[cfg(unix)]
+fn set_private_file_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_private_file_mode(_path: &Path) {}
+
+pub(super) fn prune_external_open_cache_dir(
+    root: &Path,
+    max_files: usize,
+    max_age: Duration,
+    now: SystemTime,
+) {
+    let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
+    let mut dirs_to_walk: Vec<PathBuf> = vec![root.to_path_buf()];
+    let mut all_subdirs: Vec<PathBuf> = Vec::new();
+
+    while let Some(dir) = dirs_to_walk.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                all_subdirs.push(path.clone());
+                dirs_to_walk.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+            let is_tmp = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".tmp-"));
+            if is_tmp {
+                if age >= EXTERNAL_OPEN_TMP_STALE_AGE {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            if age >= max_age {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                files.push((path, modified));
+            }
+        }
+    }
+
+    if files.len() > max_files {
+        // Keep the newest `max_files` entries, removing oldest ones first.
+        files.sort_by(|a, b| b.1.cmp(&a.1));
+        for (old_path, _) in files.into_iter().skip(max_files) {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+
+    // Best-effort cleanup of empty subdirectories (deepest first).
+    all_subdirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for subdir in all_subdirs {
+        if subdir != root {
+            let _ = std::fs::remove_dir(&subdir);
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalEditorSettings {
@@ -367,6 +524,10 @@ pub(super) fn resolve_local_file_path(
 
     let canonical =
         std::fs::canonicalize(&candidate).map_err(|_| "文件不存在或无法访问".to_owned())?;
+    let data_dir = PathBuf::from(channel_node::state::data_dir());
+    if is_forbidden_preview_path_with_home(&canonical, &data_dir, home) {
+        return Err("出于安全策略，不允许通过外部编辑器打开敏感凭据或系统配置文件".into());
+    }
     let meta = std::fs::metadata(&canonical).map_err(|_| "无法读取文件信息".to_owned())?;
     if !meta.is_file() {
         return Err("仅支持在外部编辑器中打开普通文件".into());
@@ -394,6 +555,9 @@ fn normalize_and_encode_remote_path(raw_path: &str, cwd: Option<&str>) -> Result
         || trimmed.chars().any(|c| c.is_control() || c == '\0')
     {
         return Err("无效的远程文件路径".into());
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        return Err("远程文件不支持波浪号（~）路径，请使用绝对路径".into());
     }
 
     let combined = if trimmed.starts_with('/') {
@@ -444,16 +608,43 @@ fn format_ssh_authority(ssh_target: &str, ssh_port: Option<u16>) -> Result<Strin
         || target.chars().any(|c| c.is_control() || c.is_whitespace())
         || target.contains('/')
         || target.contains('\\')
+        || target.contains('?')
+        || target.contains('#')
+        || target.contains('%')
     {
         return Err("无效的 SSH 主机目标".into());
     }
+    let (user_prefix, host_part) = match target.split_once('@') {
+        Some((user, host)) => {
+            if user.is_empty() || host.is_empty() || host.contains('@') {
+                return Err("无效的 SSH 主机目标".into());
+            }
+            (Some(user), host)
+        }
+        None => (None, target),
+    };
+    let formatted_host = if host_part.starts_with('[') || host_part.ends_with(']') {
+        if !(host_part.starts_with('[') && host_part.ends_with(']')) || host_part.len() <= 2 {
+            return Err("无效的 SSH 主机目标".into());
+        }
+        host_part.to_owned()
+    } else if host_part.contains(':') {
+        // Bare IPv6 literal must be bracketed in SSH URI authority.
+        format!("[{host_part}]")
+    } else {
+        host_part.to_owned()
+    };
+    let base = match user_prefix {
+        Some(user) => format!("{user}@{formatted_host}"),
+        None => formatted_host,
+    };
     if let Some(port) = ssh_port {
         if port == 0 {
             return Err("无效的 SSH 端口号".into());
         }
-        Ok(format!("{target}:{port}"))
+        Ok(format!("{base}:{port}"))
     } else {
-        Ok(target.to_owned())
+        Ok(base)
     }
 }
 
@@ -528,8 +719,8 @@ fn launch_local_path_with_editor(path: &Path, _app_name: Option<&str>) -> Result
 
 #[cfg(target_os = "windows")]
 fn launch_local_path_with_editor(path: &Path, _app_name: Option<&str>) -> Result<(), String> {
-    std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
+    std::process::Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -572,8 +763,9 @@ fn launch_external_uri(uri: &str, editor_label: &str) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn launch_external_uri(uri: &str, editor_label: &str) -> Result<(), String> {
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", uri])
+    std::process::Command::new("rundll32.exe")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(uri)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -624,7 +816,12 @@ async fn download_remote_temp_copy(
     host_scope: &str,
     trimmed_path: &str,
     cleaned_cwd: Option<&str>,
+    using_system_default: bool,
 ) -> Result<PathBuf, String> {
+    let clean_name = sanitize_download_file_name(None, trimmed_path);
+    check_remote_system_open_safety(trimmed_path, using_system_default)?;
+    check_remote_system_open_safety(&clean_name, using_system_default)?;
+
     let validated_origin = validate_loopback_control_url(base_url)?;
     let mut download_url = reqwest::Url::parse(&format!(
         "{}/api/terminal/files/download",
@@ -675,36 +872,42 @@ async fn download_remote_temp_copy(
         return Err(format!("获取远程文件失败（HTTP {}）", status.as_u16()));
     }
 
-    if let Some(len) = resp.content_length() {
+    let expected_content_length = resp.content_length();
+    if let Some(len) = expected_content_length {
         if len > MAX_REMOTE_COPY_BYTES {
             return Err("远程文件超过 64 MiB 临时打开上限，请先下载到本地或使用支持 Remote-SSH 的编辑器".into());
         }
     }
 
-    let clean_name = sanitize_download_file_name(None, trimmed_path);
     let mut hasher = DefaultHasher::new();
     host_scope.hash(&mut hasher);
     trimmed_path.hash(&mut hasher);
     cleaned_cwd.hash(&mut hasher);
     let path_hash = format!("{:016x}", hasher.finish());
 
-    let dest_dir = std::env::temp_dir()
-        .join("modelcat-external-open")
-        .join(sanitize_host_dir_segment(host_scope))
-        .join(&path_hash[..8]);
+    let cache_root = std::env::temp_dir().join("modelcat-external-open");
+    let host_dir = cache_root.join(sanitize_host_dir_segment(host_scope));
+    let dest_dir = host_dir.join(&path_hash[..8]);
     tokio::fs::create_dir_all(&dest_dir)
         .await
         .map_err(|e| format!("无法创建临时打开目录：{e}"))?;
+    set_private_dir_mode(&cache_root);
+    set_private_dir_mode(&host_dir);
+    set_private_dir_mode(&dest_dir);
 
     let part_path = dest_dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
     let dest_path = dest_dir.join(&clean_name);
+    let mut part_guard = TempPartGuard::new(part_path.clone());
 
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = open_opts
         .open(&part_path)
         .await
         .map_err(|e| format!("无法创建临时文件：{e}"))?;
+    set_private_file_mode(&part_path);
 
     let mut total: u64 = 0;
     let write_res: Result<(), String> = async {
@@ -724,6 +927,11 @@ async fn download_remote_temp_copy(
                 .await
                 .map_err(|e| format!("写入临时文件失败：{e}"))?;
         }
+        if let Some(expected) = expected_content_length {
+            if total != expected {
+                return Err("远程文件传输不完整，请重试".into());
+            }
+        }
         file.flush()
             .await
             .map_err(|e| format!("刷新临时文件失败：{e}"))?;
@@ -732,15 +940,24 @@ async fn download_remote_temp_copy(
     .await;
     drop(file);
 
-    if let Err(err) = write_res {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(err);
-    }
+    write_res?;
 
-    if let Err(err) = tokio::fs::rename(&part_path, &dest_path).await {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(format!("保存临时副本失败：{err}"));
-    }
+    tokio::fs::rename(&part_path, &dest_path)
+        .await
+        .map_err(|err| format!("保存临时副本失败：{err}"))?;
+    part_guard.disarm();
+    set_private_file_mode(&dest_path);
+
+    let prune_root = cache_root.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        prune_external_open_cache_dir(
+            &prune_root,
+            EXTERNAL_OPEN_CACHE_MAX_FILES,
+            EXTERNAL_OPEN_CACHE_MAX_AGE,
+            SystemTime::now(),
+        );
+    })
+    .await;
 
     Ok(dest_path)
 }
@@ -956,12 +1173,14 @@ pub(super) async fn host_open_terminal_file_external(
                 .endpoint_for_host(&host_id)
                 .ok_or_else(|| "SSH 主机未连接或隧道已断开，请重新连接后重试".to_owned())?;
 
+            let using_system_default = open_app_name.is_none();
             let local_copy = download_remote_temp_copy(
                 &base_url,
                 &token,
                 &host_id,
                 trimmed_path,
                 cleaned_cwd.as_deref(),
+                using_system_default,
             )
             .await?;
             let path_for_launch = local_copy.clone();
@@ -981,12 +1200,14 @@ pub(super) async fn host_open_terminal_file_external(
         ExternalOpenTarget::RemoteStreamOnly { scope } => {
             let (base_url, token, _is_loopback) =
                 resolve_local_workspace_endpoint(local_host.inner(), vm_state.inner()).await?;
+            let using_system_default = open_app_name.is_none();
             let local_copy = download_remote_temp_copy(
                 &base_url,
                 &token,
                 &scope,
                 trimmed_path,
                 cleaned_cwd.as_deref(),
+                using_system_default,
             )
             .await?;
             let path_for_launch = local_copy.clone();
@@ -1137,9 +1358,15 @@ mod tests {
                 .is_err()
         );
 
-        // Path traversal & control chars rejected.
+        // Path traversal, tilde, & control chars rejected.
         assert!(
             build_remote_ssh_uri("cursor", "dev@host", None, "/etc/../passwd", None).is_err()
+        );
+        assert!(
+            build_remote_ssh_uri("cursor", "dev@host", None, "~/notes.md", Some("/home/dev")).is_err()
+        );
+        assert!(
+            build_remote_ssh_uri("cursor", "dev@host", None, "~", Some("/home/dev")).is_err()
         );
         assert!(
             build_remote_ssh_uri("cursor", "dev@host", None, "/tmp/bad\nfile", None).is_err()
@@ -1147,6 +1374,124 @@ mod tests {
         assert!(
             build_remote_ssh_uri("cursor", "dev@host bad", None, "/tmp/a.rs", None).is_err()
         );
+
+        // IPv6 host bracketing and authority query/fragment/percent smuggling rejection.
+        let (ipv6_uri, _) = build_remote_ssh_uri(
+            "cursor",
+            "dev@2001:db8::1",
+            Some(2222),
+            "/srv/app.rs",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ipv6_uri,
+            "cursor://vscode-remote/ssh-remote+dev@[2001:db8::1]:2222/srv/app.rs"
+        );
+        let (ipv6_bare_uri, _) =
+            build_remote_ssh_uri("zed", "2001:db8::2", None, "/srv/app.rs", None).unwrap();
+        assert_eq!(ipv6_bare_uri, "zed://ssh/[2001:db8::2]/srv/app.rs");
+
+        for bad_target in ["dev@host?x=1", "dev@host#frag", "dev@host%2f", "a@b@c"] {
+            assert!(
+                build_remote_ssh_uri("cursor", bad_target, None, "/tmp/a.rs", None).is_err(),
+                "expected bad SSH target {bad_target:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn forbidden_paths_remote_system_open_safety_temp_guard_and_pruning() {
+        let dir = unique_temp_dir("security-hardening");
+
+        // 1) Local sensitive credential files must be rejected by resolve_local_file_path.
+        let ssh_dir = dir.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let id_rsa = ssh_dir.join("id_rsa");
+        std::fs::write(&id_rsa, "PRIVATE KEY").unwrap();
+        assert!(
+            resolve_local_file_path(id_rsa.to_str().unwrap(), None, Some(&dir)).is_err(),
+            "~/.ssh/id_rsa must be forbidden"
+        );
+
+        let aws_dir = dir.join(".aws");
+        std::fs::create_dir_all(&aws_dir).unwrap();
+        let aws_creds = aws_dir.join("credentials");
+        std::fs::write(&aws_creds, "secret").unwrap();
+        assert!(
+            resolve_local_file_path(aws_creds.to_str().unwrap(), None, Some(&dir)).is_err(),
+            "~/.aws/credentials must be forbidden"
+        );
+
+        let env_secret = dir.join(".env");
+        std::fs::write(&env_secret, "API_KEY=123").unwrap();
+        assert!(
+            resolve_local_file_path(env_secret.to_str().unwrap(), None, Some(&dir)).is_err(),
+            ".env must be forbidden"
+        );
+
+        let env_example = dir.join(".env.example");
+        std::fs::write(&env_example, "API_KEY=placeholder").unwrap();
+        assert!(
+            resolve_local_file_path(env_example.to_str().unwrap(), None, Some(&dir)).is_ok(),
+            ".env.example template must remain allowed"
+        );
+
+        // 2) Remote system-default open blocks executable/launcher/installer extensions, allows .sh & code.
+        for dangerous in [
+            "payload.command",
+            "Install.PKG",
+            "App.dmg",
+            "evil.webloc",
+            "run.applescript",
+            "setup.exe",
+            "script.ps1",
+            "bundle.jar",
+        ] {
+            let err = check_remote_system_open_safety(dangerous, true).unwrap_err();
+            assert!(err.contains("出于安全考虑"));
+            // Explicit code editor (using_system_default = false) is permitted to open text/script files.
+            assert!(check_remote_system_open_safety(dangerous, false).is_ok());
+        }
+        for safe in ["deploy.sh", "main.rs", "README.md", "config.json", "notes.txt"] {
+            assert!(
+                check_remote_system_open_safety(safe, true).is_ok(),
+                "{safe} must remain allowed"
+            );
+        }
+
+        // 3) TempPartGuard cleans up `.tmp-*` on drop unless disarmed.
+        let part_a = dir.join(".tmp-drop-me");
+        std::fs::write(&part_a, b"partial").unwrap();
+        {
+            let _guard = TempPartGuard::new(part_a.clone());
+        }
+        assert!(!part_a.exists(), "TempPartGuard must remove partial file on drop");
+
+        let part_b = dir.join(".tmp-keep-me");
+        std::fs::write(&part_b, b"complete").unwrap();
+        {
+            let mut guard = TempPartGuard::new(part_b.clone());
+            guard.disarm();
+        }
+        assert!(part_b.exists(), "disarmed TempPartGuard must keep file");
+
+        // 4) Cache pruning enforces max file count and removes empty subdirs.
+        let cache = dir.join("cache");
+        for i in 0..5 {
+            let sub = cache.join(format!("h{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let f = sub.join(format!("file-{i}.txt"));
+            std::fs::write(&f, format!("body-{i}")).unwrap();
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        prune_external_open_cache_dir(&cache, 2, Duration::from_secs(3600), SystemTime::now());
+        let remaining: usize = (0..5)
+            .filter(|i| cache.join(format!("h{i}")).join(format!("file-{i}.txt")).exists())
+            .count();
+        assert_eq!(remaining, 2, "pruner must keep only newest 2 files");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

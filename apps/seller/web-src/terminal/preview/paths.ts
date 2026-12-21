@@ -163,7 +163,7 @@ export interface TerminalPreviewController {
     syncRemoteMode: (isRemote: boolean) => void;
     syncHasSessions: (hasSessions: boolean) => void;
     onWorkspaceHide: () => void;
-    handleClipboardImageFile: (file: File) => Promise<void>;
+    handleClipboardImageFile: (file: File, opts?: { sessionId?: string | null }) => Promise<void>;
     handleNativePastePeekAction?: (action: string, sessionId?: string | null, peekId?: number) => void;
 }
 

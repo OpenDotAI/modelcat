@@ -226,11 +226,15 @@ impl SlotInner {
                                 } else {
                                     self.resize_hold_saw_blank = false;
                                     self.resize_hold_until = None;
+                                    self.last_pty_resize_at = None;
+                                    self.pre_resize_non_blank_rows = 0;
                                     self.abort_resize_flush_locked();
                                     fx.schedule_render = true;
                                 }
                             } else {
                                 self.resize_hold_saw_blank = false;
+                                self.last_pty_resize_at = None;
+                                self.pre_resize_non_blank_rows = 0;
                                 self.abort_resize_flush_locked();
                                 fx.schedule_render = true;
                             }
@@ -435,6 +439,8 @@ impl NativeSlot {
                 let was_holding = guard.resize_hold_saw_blank || guard.resize_hold_until.is_some();
                 guard.resize_hold_saw_blank = false;
                 guard.resize_hold_until = None;
+                guard.last_pty_resize_at = None;
+                guard.pre_resize_non_blank_rows = 0;
                 guard.resize_flush_task = None;
                 was_holding
             };

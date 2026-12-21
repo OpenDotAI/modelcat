@@ -12,11 +12,22 @@ interface PlaywrightConsoleMessage {
   text(): string;
 }
 
+interface PlaywrightFrame {
+  url(): string;
+  evaluate<R, A = unknown>(fn: (arg: A) => R, arg?: A): Promise<R>;
+  waitForFunction<A = undefined>(
+    fn: (arg: A) => unknown,
+    arg?: A,
+    options?: { timeout?: number; polling?: number | 'raf' },
+  ): Promise<unknown>;
+}
+
 interface PlaywrightPage {
   addInitScript<A>(fn: (arg: A) => void, arg?: A): Promise<void>;
   goto(url: string, options?: { waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' }): Promise<unknown>;
   click(selector: string, options?: { timeout?: number }): Promise<void>;
   fill(selector: string, value: string, options?: { timeout?: number }): Promise<void>;
+  frames(): PlaywrightFrame[];
   waitForFunction<A = undefined>(
     fn: (arg: A) => unknown,
     arg?: A,
@@ -99,9 +110,13 @@ function startDesktopServer(): Promise<{ server: http.Server; port: number }> {
       if (urlObj.pathname === '/' && urlObj.searchParams.get('embedded') === '1') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(`<!doctype html><html><body><script>
+          window.__guestReceived = [];
           window.addEventListener('message', (ev) => {
-            if (ev.data && ev.data.type === 'page') {
-              window.parent.postMessage({ type: 'page-ready', page: ev.data.page }, '*');
+            if (ev.data && typeof ev.data === 'object') {
+              window.__guestReceived.push(ev.data);
+              if (ev.data.type === 'page') {
+                window.parent.postMessage({ type: 'page-ready', page: ev.data.page }, '*');
+              }
             }
           });
           window.parent.postMessage({ type: 'workspace-ready', initial: 'overview' }, '*');
@@ -311,6 +326,9 @@ describe('desktop SSH host edit, configurable timeout & non-blocking cancel (Pla
                     state.pendingConnects.set(id, { reject });
                   });
                 }
+                if (rec.ssh_target === 'bad-host.invalid') {
+                  throw new Error('SSH 认证失败');
+                }
                 rec.connected = true;
                 rec.local_port = 29111;
                 rec.active_origin = origin;
@@ -433,6 +451,21 @@ describe('desktop SSH host edit, configurable timeout & non-blocking cancel (Pla
       assert.equal(prefill.clearTokenRowHidden, false);
       assert.equal(prefill.advancedOpen, true);
       assert.equal(prefill.submitText, '保存修改');
+
+      // Verify B2: `清除已保存令牌` checkbox sits tightly next to its label (not 100% stretched!).
+      const checkboxGeom = await page.evaluate(() => {
+        const cb = document.getElementById('ssh-host-clear-token') as HTMLInputElement;
+        const row = document.getElementById('ssh-host-clear-token-row') as HTMLElement;
+        const span = row.querySelector('span') as HTMLElement;
+        const cbRect = cb.getBoundingClientRect();
+        const spanRect = span.getBoundingClientRect();
+        return {
+          cbWidth: cbRect.width,
+          gap: spanRect.left - cbRect.right,
+        };
+      });
+      assert.ok(checkboxGeom.cbWidth <= 28, `checkbox width should be compact, got ${checkboxGeom.cbWidth}`);
+      assert.ok(checkboxGeom.gap >= 2 && checkboxGeom.gap <= 14, `checkbox-to-label gap should be tight, got ${checkboxGeom.gap}`);
 
       // Validate invalid timeout (< 5) fails inline without calling ssh_host_save.
       await page.fill('#ssh-host-timeout', '3');
@@ -612,10 +645,342 @@ describe('desktop SSH host edit, configurable timeout & non-blocking cancel (Pla
       );
       assert.ok(finalCancels.includes('host-new-1'), 'closing dialog while connecting must call ssh_host_cancel_connect');
 
+      // 3. Verify A4: switching back to 本机 while another SSH host connect is pending cancels ONLY the pending host,
+      //    calls ssh_host_select_local, and NEVER calls unscoped ssh_host_disconnect (keeping Mac Mini alive)!
+      await page.click('#sidebar-host-switcher');
+      await page.click('[data-ssh-host-id="host-macmini"]');
+      await page.waitForFunction(
+        () => document.getElementById('sidebar-host-label')?.textContent === 'Mac Mini',
+        undefined,
+        { timeout: 4000, polling: 20 },
+      );
+      const beforePreempt = await page.evaluate(() => {
+        const m = (window as unknown as {
+          __SSH_MOCK__: { disconnectCalls: Array<Record<string, unknown>>; selectLocalCalls: number };
+        }).__SSH_MOCK__;
+        return { disconnects: m.disconnectCalls.length, selectLocal: m.selectLocalCalls };
+      });
+      await page.click('#sidebar-host-switcher');
+      await page.click('[data-ssh-host-id="host-slow"]');
+      await page.waitForFunction(
+        () => document.getElementById('ssh-reconnect-bar')?.dataset.tone === 'connecting',
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+      await page.click('#sidebar-host-switcher');
+      await page.click('[data-host-choice="local"]');
+      await page.waitForFunction(
+        () => document.getElementById('sidebar-host-label')?.textContent === '本机',
+        undefined,
+        { timeout: 4000, polling: 20 },
+      );
+      const afterPreempt = await page.evaluate(() => {
+        const m = (window as unknown as {
+          __SSH_MOCK__: {
+            disconnectCalls: Array<Record<string, unknown>>;
+            selectLocalCalls: number;
+            hosts: Array<{ id: string; connected: boolean }>;
+          };
+        }).__SSH_MOCK__;
+        return {
+          disconnects: m.disconnectCalls.length,
+          selectLocal: m.selectLocalCalls,
+          macminiConnected: m.hosts.find((h) => h.id === 'host-macmini')?.connected,
+        };
+      });
+      assert.equal(afterPreempt.disconnects, beforePreempt.disconnects, 'must NOT call unscoped ssh_host_disconnect when preempting connect');
+      assert.ok(afterPreempt.selectLocal > beforePreempt.selectLocal, 'must call ssh_host_select_local');
+      assert.equal(afterPreempt.macminiConnected, true, 'already-connected Mac Mini tunnel must stay alive');
+
       assert.deepEqual(errors, []);
     } finally {
       await page.close();
       await context.close();
+    }
+  });
+
+  it('Edit-dialog reconnect failure marks active SSH host disconnected in UI (A10)', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const { page, context, errors } = await openShellPage();
+    try {
+      await page.click('#sidebar-host-switcher');
+      await page.click('[data-ssh-host-id="host-macmini"]');
+      await page.waitForFunction(
+        () => document.getElementById('sidebar-host-label')?.textContent === 'Mac Mini',
+        undefined,
+        { timeout: 4000, polling: 20 },
+      );
+
+      // Edit ssh_target to failing host -> disconnect runs, reconnect fails -> UI MUST show disconnected (error)!
+      await page.click('#sidebar-host-switcher');
+      await page.click('[data-edit-ssh-host="host-macmini"]');
+      await page.fill('#ssh-host-target', 'bad-host.invalid');
+      await page.click('#ssh-host-submit');
+
+      await page.waitForFunction(
+        () => Boolean(document.getElementById('ssh-host-error')?.textContent?.includes('认证失败')),
+        undefined,
+        { timeout: 4000, polling: 20 },
+      );
+
+      const uiState = await page.evaluate(() => ({
+        switcherState: document.getElementById('sidebar-host-switcher')?.dataset.state,
+        reconnectBarHidden: document.getElementById('ssh-reconnect-bar')?.hidden,
+        reconnectText: document.getElementById('ssh-reconnect-text')?.textContent || '',
+      }));
+      assert.equal(uiState.switcherState, 'error', 'failed edit reconnect must NOT leave switcher showing online');
+      assert.equal(uiState.reconnectBarHidden, false, 'reconnect bar must appear after failed edit reconnect');
+      assert.ok(uiState.reconnectText.includes('认证失败'), `expected error in reconnect bar, got: ${uiState.reconnectText}`);
+
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+      await context.close();
+    }
+  });
+
+  it('Untrusted remote SSH guest iframe cannot pivot across hosts or access local host via guest-bridge (A1)', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const sshSrv = await startDesktopServer();
+    const sshOrigin = `http://127.0.0.1:${sshSrv.port}`;
+    const localOrigin = `http://127.0.0.1:${port}`;
+    const context = await browser!.newContext({ viewport: { width: 1280, height: 820 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+
+    try {
+      await page.addInitScript(
+        (cfg: { localOrigin: string; sshOrigin: string }) => {
+          const mock = {
+            downloadCalls: [] as Array<Record<string, unknown>>,
+            externalOpenCalls: [] as Array<Record<string, unknown>>,
+            connectCalls: [] as Array<Record<string, unknown>>,
+            nativeSyncCalls: [] as Array<Record<string, unknown>>,
+            nativeFocusCalls: [] as Array<Record<string, unknown>>,
+          };
+          const w = window as unknown as Record<string, unknown>;
+          w.__BOUNDARY_MOCK__ = mock;
+          w.__TAURI__ = {
+            event: { listen: async () => () => {} },
+            core: {
+              invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+                switch (cmd) {
+                  case 'host_target_get':
+                  case 'host_start_local':
+                    return { mode: 'local_host', active_url: cfg.localOrigin, token: 'local-tok', bind: '127.0.0.1', healthy: true };
+                  case 'host_platform_status':
+                    return { platform_logged_in: true, verified: true, token_configured: true };
+                  case 'host_preferences_get':
+                    return { appearance: 'light', stop_on_exit: true, keep_in_menu_bar: true };
+                  case 'host_menu_bar_get':
+                    return { enabled: true, supported: true };
+                  case 'host_native_terminal_supported':
+                    return true;
+                  case 'host_native_terminal_sync_layout':
+                    mock.nativeSyncCalls.push(args.payload as Record<string, unknown>);
+                    return null;
+                  case 'host_native_terminal_focus':
+                    mock.nativeFocusCalls.push(args);
+                    return null;
+                  case 'host_download_dir_get':
+                    return { path: '/tmp', displayPath: '/tmp', isDefault: true, defaultPath: '/tmp' };
+                  case 'host_external_editor_get':
+                    return {
+                      editorId: 'cursor',
+                      editorLabel: 'Cursor',
+                      customApp: null,
+                      availableEditors: [{ id: 'cursor', label: 'Cursor', installed: true, supportsRemoteSsh: true }],
+                    };
+                  case 'host_download_terminal_file':
+                    mock.downloadCalls.push(args);
+                    return { savedPath: '/tmp/ok.txt', fileName: 'ok.txt', bytesWritten: 10 };
+                  case 'host_open_terminal_file_external':
+                    mock.externalOpenCalls.push(args);
+                    return { mode: 'remote_ssh', editorLabel: 'Cursor', targetDisplay: 'macmini:/tmp/ok.txt' };
+                  case 'ssh_hosts_list':
+                    return {
+                      hosts: [
+                        {
+                          id: 'host-macmini',
+                          name: 'Mac Mini',
+                          ssh_target: 'macmini',
+                          ssh_port: 22,
+                          remote_port: 19701,
+                          connect_timeout_secs: null,
+                          has_saved_token: false,
+                          connected: true,
+                          local_port: 29111,
+                          active_origin: cfg.sshOrigin,
+                          last_connected_at: null,
+                          error: null,
+                        },
+                      ],
+                      active_host_id: 'host-macmini',
+                      active_origin: cfg.sshOrigin,
+                      connected: true,
+                      web_assets_etag: 'etag-1',
+                      error: null,
+                      connected_host_ids: ['host-macmini'],
+                      tunnels: [],
+                      ssh_aliases: [],
+                    };
+                  case 'ssh_host_connect':
+                    mock.connectCalls.push(args);
+                    return {
+                      host_id: 'host-macmini',
+                      name: 'Mac Mini',
+                      ssh_target: 'macmini',
+                      origin: cfg.sshOrigin,
+                      token: 'ssh-tok',
+                      remote_port: 19701,
+                      local_port: 29111,
+                      web_assets_etag: 'etag-1',
+                    };
+                  default:
+                    return {};
+                }
+              },
+            },
+            window: {
+              getCurrentWindow: () => ({
+                isVisible: async () => true,
+                isFocused: async () => true,
+                setFocus: async () => {},
+              }),
+            },
+          };
+        },
+        { localOrigin, sshOrigin },
+      );
+
+      // Open desktop shell on overview, switch to Mac Mini SSH -> guest iframe loads on remote sshOrigin!
+      await page.goto(`${localOrigin}/vm.html?page=overview`, { waitUntil: 'load' });
+      await page.waitForFunction(() => document.body.hasAttribute('data-guest-visible'), undefined, {
+        timeout: 6000,
+        polling: 20,
+      });
+      await page.click('#sidebar-host-switcher');
+      await page.click('[data-ssh-host-id="host-macmini"]');
+
+      await page.waitForFunction(
+        (expected: string) => {
+          const frame = document.getElementById('workspace-frame') as HTMLIFrameElement | null;
+          return Boolean(frame && frame.src.startsWith(expected));
+        },
+        sshOrigin,
+        { timeout: 6000, polling: 20 },
+      );
+      let sshFrame: PlaywrightFrame | undefined;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        sshFrame = page.frames().find((f) => f.url().startsWith(sshOrigin));
+        if (sshFrame) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(sshFrame, 'expected remote SSH guest iframe on distinct origin');
+
+      await sshFrame.waitForFunction(
+        () =>
+          ((window as unknown as { __guestReceived?: Array<{ type?: string }> }).__guestReceived || []).some(
+            (m) => m.type === 'modelcat:hosts-updated',
+          ),
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+
+      // Remote SSH guest attempts cross-host attacks!
+      await sshFrame.evaluate(() => {
+        // 1. Try to trigger connect-ssh-host from remote origin -> MUST be rejected!
+        window.parent.postMessage({ type: 'modelcat:connect-ssh-host', requestId: 'atk-conn', hostId: 'host-other' }, '*');
+        // 2. Try to download a local file -> MUST be rejected!
+        window.parent.postMessage({ type: 'download-terminal-file', requestId: 'atk-dl', hostId: 'local', path: '/etc/hosts' }, '*');
+        // 3. Try to open a local file in external editor -> MUST be rejected!
+        window.parent.postMessage({ type: 'modelcat:open-terminal-file-external', requestId: 'atk-ext', hostId: 'local', path: '/etc/hosts' }, '*');
+        // 4. Legitimate open for its OWN hostId (or omitted) -> MUST be pinned to 'host-macmini' and allowed!
+        window.parent.postMessage({ type: 'download-terminal-file', requestId: 'ok-dl', path: '/tmp/ok.txt' }, '*');
+        // 5. Try native-terminal-sync smuggling a local slot alongside its own slot -> local slot MUST be dropped!
+        window.parent.postMessage(
+          {
+            type: 'native-terminal-sync',
+            payload: {
+              enabled: true,
+              overlayBlocked: false,
+              theme: 'light',
+              fontSize: 13,
+              slots: [
+                { slotId: 'slot-0', hostId: 'local', sessionId: 'local-evil', x: 0, y: 0, width: 300, height: 300, focused: true },
+                { slotId: 'slot-1', hostId: 'host-macmini', sessionId: 'ssh-ok', x: 0, y: 0, width: 300, height: 300, focused: false },
+              ],
+            },
+          },
+          '*',
+        );
+      });
+
+      await sshFrame.waitForFunction(
+        () => {
+          const msgs = (window as unknown as { __guestReceived?: Array<{ requestId?: string }> }).__guestReceived || [];
+          return (
+            msgs.some((m) => m.requestId === 'atk-conn')
+            && msgs.some((m) => m.requestId === 'atk-dl')
+            && msgs.some((m) => m.requestId === 'atk-ext')
+            && msgs.some((m) => m.requestId === 'ok-dl')
+          );
+        },
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+
+      const replies = await sshFrame.evaluate(() => {
+        const msgs = (window as unknown as { __guestReceived?: Array<Record<string, unknown>> }).__guestReceived || [];
+        return {
+          atkConn: msgs.find((m) => m.requestId === 'atk-conn'),
+          atkDl: msgs.find((m) => m.requestId === 'atk-dl'),
+          atkExt: msgs.find((m) => m.requestId === 'atk-ext'),
+          okDl: msgs.find((m) => m.requestId === 'ok-dl'),
+        };
+      });
+      assert.equal(replies.atkConn?.ok, false);
+      assert.equal(replies.atkConn?.error, '当前页面无权跨主机访问');
+      assert.equal(replies.atkDl?.ok, false);
+      assert.equal(replies.atkDl?.error, '当前页面无权跨主机访问');
+      assert.equal(replies.atkExt?.ok, false);
+      assert.equal(replies.atkExt?.error, '当前页面无权跨主机访问');
+      assert.equal(replies.okDl?.ok, true);
+
+      const hostSide = await page.evaluate(() => {
+        const m = (window as unknown as {
+          __BOUNDARY_MOCK__: {
+            downloadCalls: Array<Record<string, unknown>>;
+            externalOpenCalls: Array<Record<string, unknown>>;
+            nativeSyncCalls: Array<{ slots?: Array<{ hostId?: string; sessionId?: string }> }>;
+          };
+        }).__BOUNDARY_MOCK__;
+        return {
+          downloadCalls: m.downloadCalls,
+          externalOpenCalls: m.externalOpenCalls,
+          lastSyncSlots: m.nativeSyncCalls.at(-1)?.slots || [],
+        };
+      });
+      assert.equal(hostSide.downloadCalls.length, 1);
+      assert.equal(hostSide.downloadCalls[0].hostId, 'host-macmini', 'omitted hostId from SSH guest must be pinned to activeSshHost');
+      assert.equal(hostSide.externalOpenCalls.length, 0);
+      assert.equal(hostSide.lastSyncSlots.length, 1, 'local slot from remote SSH guest must be dropped');
+      assert.equal(hostSide.lastSyncSlots[0].hostId, 'host-macmini');
+      assert.equal(hostSide.lastSyncSlots[0].sessionId, 'ssh-ok');
+
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+      await context.close();
+      await new Promise<void>((r) => sshSrv.server.close(() => r()));
     }
   });
 });

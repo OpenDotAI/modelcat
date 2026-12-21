@@ -169,8 +169,9 @@ window.Terminal = class FakeTerminal {
   dispose() {}
 };
 window.FitAddon = { FitAddon: class { fit() {} proposeDimensions() { return { cols: 100, rows: 30 }; } } };
+window.__wsUrls = [];
 window.WebSocket = class FakeWs {
-  constructor() { this.readyState = 1; setTimeout(() => this.onopen && this.onopen(), 5); }
+  constructor(url) { window.__wsUrls.push(String(url)); this.readyState = 1; setTimeout(() => this.onopen && this.onopen(), 5); }
   send() {}
   close() { this.readyState = 3; }
 };
@@ -243,8 +244,11 @@ const mockApi = async (url, body) => {
     window.__sshSessions.push(created);
     return created;
   }
-  if (url.endsWith('/ticket')) {
+  if (url.endsWith('/ticket') || url.endsWith('/ws-ticket')) {
     return { ticket: 'mock-ticket' };
+  }
+  if (url.endsWith('/api/terminal/clipboard-image')) {
+    return { path: '/tmp/pasted.png', name: 'pasted.png', size: 8, mime: 'image/png' };
   }
   if (url.startsWith('/api/terminal/files?')) {
     return {
@@ -523,6 +527,49 @@ describe('unified multi-host terminal: mixed tabs, cross-host split panes & host
         () => ((window as unknown as { __createdSessions: Record<string, unknown[]> }).__createdSessions['host-macmini'] || []).length === 1,
         undefined,
         { timeout: 5000, polling: 20 },
+      );
+
+      // Verify SSH proxy WebSocket URLs use single-use ?ticket= via /ws-ticket and NEVER expose ?token=!
+      const wsCheck = await guestFrame.evaluate(() => {
+        const w = window as unknown as {
+          __wsUrls: string[];
+          __apiCalls: Array<{ method: string; url: string }>;
+        };
+        return {
+          wsUrls: [...w.__wsUrls],
+          wsTicketCalls: w.__apiCalls.filter((c) => c.url.includes('/ws-ticket')),
+        };
+      });
+      assert.ok(wsCheck.wsTicketCalls.length >= 1, 'SSH tabs must mint scoped proxy WS tickets via /ws-ticket');
+      const sshWsUrls = wsCheck.wsUrls.filter((u) => u.includes('/api/ssh-proxy/host-macmini/'));
+      assert.ok(sshWsUrls.length >= 1, 'expected SSH proxy WebSocket connections');
+      for (const u of sshWsUrls) {
+        assert.ok(u.includes('ticket=mock-ticket'), `SSH WS URL must carry ?ticket=: ${u}`);
+        assert.ok(!u.includes('token='), `SSH WS URL must NEVER expose ?token=: ${u}`);
+      }
+
+      // Verify native paste_image with explicit hostId='host-macmini' routes upload to SSH host even when a local tab is active!
+      await guestFrame.click('.term-tab:first-child');
+      await page.evaluate(() => {
+        (window as unknown as { __sendToGuest: (m: Record<string, unknown>) => void }).__sendToGuest({
+          type: 'native-terminal-event',
+          event: {
+            kind: 'paste_image',
+            hostId: 'host-macmini',
+            sessionId: 'ssh-s1',
+            base64: 'iVBORw0KGgo=',
+            mime: 'image/png',
+            fileName: 'remote-shot.png',
+          },
+        });
+      });
+      await guestFrame.waitForFunction(
+        () =>
+          ((window as unknown as { __apiCalls: Array<{ url: string }> }).__apiCalls || []).some(
+            (c) => c.url === '/api/ssh-proxy/host-macmini/api/terminal/clipboard-image',
+          ),
+        undefined,
+        { timeout: 4000, polling: 20 },
       );
 
       // Verify Light & Dark theme toggle causes zero console/runtime errors.

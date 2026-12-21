@@ -664,17 +664,25 @@ impl SshTunnelManager {
 
     /// Kill & reap ONLY `host_id`'s tunnel (and cancel any in-flight connect for `host_id`)
     /// without touching or blocking on other hosts' live tunnels.
+    /// Strict lock order: `in_flight_connects` -> `state`.
     pub fn disconnect_host_sync(&self, host_id: &str) {
-        self.cancel_connect(Some(host_id));
-        let removed = {
+        let (cancel_tx, removed) = {
+            let mut inflight = self
+                .in_flight_connects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let tx = inflight.remove(host_id).map(|(_, tx)| tx);
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.active_host_id.as_deref() == Some(host_id) {
                 st.active_host_id = None;
             }
             let taken = st.tunnels.remove(host_id);
             self.rebuild_allowed_origins(&st);
-            taken
+            (tx, taken)
         };
+        if let Some(tx) = cancel_tx {
+            let _ = tx.send(true);
+        }
         if let Some(mut tunnel) = removed {
             tunnel.kill_and_reap();
         }
@@ -692,15 +700,23 @@ impl SshTunnelManager {
     }
 
     /// Kill & reap ALL live tunnels and cancel ALL in-flight connects (used on app exit / Drop / explicit disconnect-all).
+    /// Strict lock order: `in_flight_connects` -> `state`.
     pub fn disconnect_sync(&self) {
-        self.cancel_connect(None);
-        let drained: Vec<ActiveTunnel> = {
+        let (senders, drained): (Vec<tokio::sync::watch::Sender<bool>>, Vec<ActiveTunnel>) = {
+            let mut inflight = self
+                .in_flight_connects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let senders = inflight.drain().map(|(_, (_, tx))| tx).collect();
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.active_host_id = None;
             let all = st.tunnels.drain().map(|(_, v)| v).collect();
             self.rebuild_allowed_origins(&st);
-            all
+            (senders, all)
         };
+        for tx in senders {
+            let _ = tx.send(true);
+        }
         for mut tunnel in drained {
             tunnel.kill_and_reap();
         }
@@ -715,6 +731,7 @@ impl SshTunnelManager {
         self.list_response()
     }
 
+    #[cfg(test)]
     fn commit_tunnel(&self, new_tunnel: ActiveTunnel, activate_sidebar: bool) {
         let host_id = new_tunnel.host_id.clone();
         let old_same_host = {
@@ -733,6 +750,43 @@ impl SshTunnelManager {
         }
     }
 
+    /// Atomically verifies `attempt_gen` is still current and not cancelled while holding
+    /// `in_flight_connects` -> `state` (eliminating the cancel/disconnect vs commit TOCTOU race).
+    /// On failure, returns `(tunnel, err)` so the caller immediately kills & reaps the child.
+    fn commit_tunnel_if_attempt_active(
+        &self,
+        host_id: &str,
+        attempt_gen: u64,
+        cancel_rx: &tokio::sync::watch::Receiver<bool>,
+        new_tunnel: ActiveTunnel,
+        activate_sidebar: bool,
+    ) -> std::result::Result<(), (ActiveTunnel, anyhow::Error)> {
+        let old_same_host = {
+            let inflight = self
+                .in_flight_connects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let active = !*cancel_rx.borrow()
+                && inflight
+                    .get(host_id)
+                    .is_some_and(|(gen, _)| *gen == attempt_gen);
+            if !active {
+                return Err((new_tunnel, anyhow!("{CANCELLED_ERR_MSG}")));
+            }
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = st.tunnels.insert(host_id.to_owned(), new_tunnel);
+            if activate_sidebar {
+                st.active_host_id = Some(host_id.to_owned());
+            }
+            self.rebuild_allowed_origins(&st);
+            previous
+        };
+        if let Some(mut previous) = old_same_host {
+            previous.kill_and_reap();
+        }
+        Ok(())
+    }
+
     /// Reconcile an existing live tunnel for the same host before allocating a fresh local port:
     /// - If the existing tunnel still forwards to `remote_port` and passes `/healthz` + `/api/status`
     ///   with `token`, reuse it in place (refreshing the token and re-asserting `allowed_origins`
@@ -748,8 +802,17 @@ impl SshTunnelManager {
         token: &str,
         http: &reqwest::Client,
     ) -> Option<SshConnectResult> {
-        self.try_reuse_or_reap_same_host_tunnel_with_mode(profile, remote_port, token, http, true)
-            .await
+        self.try_reuse_or_reap_same_host_tunnel_with_mode(
+            profile,
+            remote_port,
+            token,
+            http,
+            true,
+            None,
+        )
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn try_reuse_or_reap_same_host_tunnel_with_mode(
@@ -759,7 +822,8 @@ impl SshTunnelManager {
         token: &str,
         http: &reqwest::Client,
         activate_sidebar: bool,
-    ) -> Option<SshConnectResult> {
+        attempt: Option<(u64, &tokio::sync::watch::Receiver<bool>)>,
+    ) -> Result<Option<SshConnectResult>> {
         let existing_live = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let is_live = st
@@ -792,8 +856,11 @@ impl SshTunnelManager {
             }
         };
 
-        let (existing_origin, existing_local_port, existing_remote_port, existing_ssh_target) =
-            existing_live?;
+        let Some((existing_origin, existing_local_port, existing_remote_port, existing_ssh_target)) =
+            existing_live
+        else {
+            return Ok(None);
+        };
 
         let healthz = if existing_remote_port == remote_port
             && existing_ssh_target == profile.ssh_target
@@ -807,6 +874,20 @@ impl SshTunnelManager {
                 .await
                 .is_ok()
             {
+                // Strict lock order: `in_flight_connects` -> `state` before mutating active_host_id or token.
+                let inflight_guard = self
+                    .in_flight_connects
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((attempt_gen, cancel_rx)) = attempt {
+                    let active = !*cancel_rx.borrow()
+                        && inflight_guard
+                            .get(&profile.id)
+                            .is_some_and(|(gen, _)| *gen == attempt_gen);
+                    if !active {
+                        bail!("{CANCELLED_ERR_MSG}");
+                    }
+                }
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let reused_origin = if let Some(existing) = st.tunnels.get_mut(&profile.id) {
                     if existing.local_port == existing_local_port
@@ -830,7 +911,9 @@ impl SshTunnelManager {
                         st.active_host_id = Some(profile.id.clone());
                     }
                     self.rebuild_allowed_origins(&st);
-                    return Some(SshConnectResult {
+                    drop(st);
+                    drop(inflight_guard);
+                    return Ok(Some(SshConnectResult {
                         host_id: profile.id.clone(),
                         name: profile.name.clone(),
                         ssh_target: profile.ssh_target.clone(),
@@ -839,14 +922,29 @@ impl SshTunnelManager {
                         remote_port,
                         local_port: existing_local_port,
                         web_assets_etag: healthz.web_assets_etag,
-                    });
+                    }));
                 }
+                drop(st);
+                drop(inflight_guard);
             }
         }
 
         // Same-host tunnel is stale/unhealthy or targets an old remote port; reap it now
-        // so the fresh tunnel reclaims the deterministic local port cleanly.
+        // (only if this attempt is still active) so the fresh tunnel reclaims the deterministic port cleanly.
         let stale = {
+            let inflight_guard = self
+                .in_flight_connects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((attempt_gen, cancel_rx)) = attempt {
+                let active = !*cancel_rx.borrow()
+                    && inflight_guard
+                        .get(&profile.id)
+                        .is_some_and(|(gen, _)| *gen == attempt_gen);
+                if !active {
+                    bail!("{CANCELLED_ERR_MSG}");
+                }
+            }
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st
                 .tunnels
@@ -863,7 +961,51 @@ impl SshTunnelManager {
         if let Some(mut stale) = stale {
             stale.kill_and_reap();
         }
-        None
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn commit_test_tunnel_if_attempt_active(
+        &self,
+        host_id: &str,
+        attempt_gen: u64,
+        cancel_rx: &tokio::sync::watch::Receiver<bool>,
+        ssh_target: &str,
+        local_port: u16,
+        remote_port: u16,
+        token: &str,
+        child: Child,
+        activate_sidebar: bool,
+    ) -> Result<()> {
+        let origin = format!("http://127.0.0.1:{local_port}");
+        let tunnel_gen = self.next_tunnel_gen.fetch_add(1, Ordering::SeqCst);
+        let tunnel = ActiveTunnel {
+            tunnel_gen,
+            host_id: host_id.to_owned(),
+            ssh_target: ssh_target.to_owned(),
+            local_port,
+            remote_port,
+            origin,
+            token: token.to_owned(),
+            web_assets_etag: None,
+            child,
+            stderr_buf: Arc::new(Mutex::new(String::new())),
+            disconnected: false,
+            last_error: None,
+        };
+        match self.commit_tunnel_if_attempt_active(
+            host_id,
+            attempt_gen,
+            cancel_rx,
+            tunnel,
+            activate_sidebar,
+        ) {
+            Ok(()) => Ok(()),
+            Err((mut rejected, err)) => {
+                rejected.kill_and_reap();
+                Err(err)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1002,21 +1144,20 @@ impl SshTunnelManager {
         // If reconnecting to the same host while its SSH child is still alive (e.g. background
         // tunnel already up or remote ModelCat restarted without dropping sshd), reuse the live
         // tunnel when healthy or reap it if stale so we reclaim the deterministic local port cleanly.
+        let mut cancel_rx_reuse = cancel_rx.clone();
         let reused = tokio::select! {
             biased;
-            _ = wait_cancelled(&mut cancel_rx) => bail!("{CANCELLED_ERR_MSG}"),
+            _ = wait_cancelled(&mut cancel_rx_reuse) => bail!("{CANCELLED_ERR_MSG}"),
             res = self.try_reuse_or_reap_same_host_tunnel_with_mode(
                 profile,
                 probe.port,
                 &probe.token,
                 &http,
                 activate_sidebar,
-            ) => res,
+                Some((attempt_gen, &cancel_rx)),
+            ) => res?,
         };
         if let Some(reused) = reused {
-            if !self.is_connect_attempt_active(&profile.id, attempt_gen, &cancel_rx) {
-                bail!("{CANCELLED_ERR_MSG}");
-            }
             return Ok(reused);
         }
 
@@ -1102,14 +1243,8 @@ impl SshTunnelManager {
             res = verify_forwarded_auth(&http, &origin, &probe.token) => res?,
         }
 
-        // Final cancellation check right before committing so a late race can never publish a
-        // cancelled/deleted host tunnel.
-        if !self.is_connect_attempt_active(&profile.id, attempt_gen, &cancel_rx) {
-            bail!("{CANCELLED_ERR_MSG}");
-        }
-
-        // Host tunnel is healthy and authenticated — insert into concurrent tunnel map
-        // without disturbing any other host's live tunnel!
+        // Atomically verify attempt generation + commit under `in_flight_connects` -> `state`
+        // so a concurrent cancel/disconnect can never race with publishing a tunnel.
         let child = child_guard
             .take()
             .ok_or_else(|| anyhow!("SSH 隧道进程状态异常"))?;
@@ -1129,7 +1264,16 @@ impl SshTunnelManager {
             disconnected: false,
             last_error: None,
         };
-        self.commit_tunnel(new_tunnel, activate_sidebar);
+        if let Err((mut rejected, err)) = self.commit_tunnel_if_attempt_active(
+            &profile.id,
+            attempt_gen,
+            &cancel_rx,
+            new_tunnel,
+            activate_sidebar,
+        ) {
+            rejected.kill_and_reap();
+            return Err(err);
+        }
 
         Ok(SshConnectResult {
             host_id: profile.id.clone(),

@@ -2,13 +2,30 @@ use super::{
     normalize_optional_token, validate_host_name, validate_optional_connect_timeout,
     validate_optional_port, validate_ssh_target, SshHostProfile, SshHostSaveInput,
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct SshHostStore {
     path: PathBuf,
+}
+
+pub fn validate_host_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        bail!("主机标识长度必须为 1 到 64 个字符");
+    }
+    if trimmed.eq_ignore_ascii_case("local") {
+        bail!("主机标识不能为保留名称 local");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        bail!("主机标识仅支持字母、数字、下划线和连字符");
+    }
+    Ok(trimmed.to_owned())
 }
 
 impl SshHostStore {
@@ -92,12 +109,15 @@ impl SshHostStore {
         let incoming_token = normalize_optional_token(input.remote_token.as_deref())?;
 
         let mut hosts = self.load();
-        let target_id = input
+        let target_id = match input
             .id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+        {
+            Some(raw_id) => Some(validate_host_id(raw_id)?),
+            None => None,
+        };
 
         let saved_id = if let Some(id) = target_id {
             if let Some(existing) = hosts.iter_mut().find(|h| h.id == id) {

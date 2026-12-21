@@ -620,16 +620,20 @@
 }
 
 .term-preview-detail-head {
-    gap: 6px;
+    gap: 4px;
 }
 
 .workspace-main .terminal-workspace .term-preview-back-btn {
+    display: inline-grid;
+    place-items: center;
+    min-width: 24px;
     height: 24px;
     min-height: 24px;
-    padding: 0 7px;
+    padding: 0 5px;
     border: 0;
     border-radius: 5px;
-    font-size: 12px;
+    font-size: 13px;
+    line-height: 1;
     color: var(--muted);
     white-space: nowrap;
     flex: none;
@@ -662,7 +666,7 @@
 .workspace-main .terminal-workspace .term-preview-mode-btn {
     height: 23px;
     min-height: 23px;
-    padding: 0 7px;
+    padding: 0 6px;
     border-radius: 5px;
     border: 1px solid var(--divider);
     background: var(--surface);
@@ -717,7 +721,9 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 4px;
-    flex: none;
+    flex: 0 1 auto;
+    max-width: 100%;
+    min-width: 0;
 }
 
 .term-preview-mode-group {

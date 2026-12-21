@@ -564,7 +564,7 @@
     white-space: nowrap;
     color: var(--ink);
 }
-.ssh-host-form .form-field input {
+.ssh-host-form .form-field input:not([type="checkbox"]) {
     width: 100%;
     margin: 0;
 }
@@ -1162,6 +1162,7 @@
 .ssh-host-clear-token-row {
     display: inline-flex;
     align-items: center;
+    align-self: flex-start;
     gap: 6px;
     margin-top: 6px;
     font-size: 12px;
@@ -1173,6 +1174,8 @@
     display: none;
 }
 .ssh-host-clear-token-row input[type="checkbox"] {
+    width: auto;
+    flex: none;
     margin: 0;
 }
 .ssh-reconnect-bar[data-tone="connecting"] {

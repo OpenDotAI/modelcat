@@ -92,7 +92,7 @@ export interface PreviewDetailController {
         blob: Blob,
         opts?: { sessionId?: string | null; pinBottom?: boolean }
     ) => void;
-    handleClipboardImageFile: (file: File) => Promise<void>;
+    handleClipboardImageFile: (file: File, opts?: { sessionId?: string | null }) => Promise<void>;
     returnToBrowser: () => void;
     openCurrentFileExternal: () => Promise<void>;
     downloadCurrentFile: () => Promise<void>;
@@ -243,8 +243,9 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         if (openExternalBtn) {
             openExternalBtn.hidden = !showExternal;
             openExternalBtn.disabled = disabled;
-            openExternalBtn.textContent = isBusy ? '打开中…' : '外部打开';
+            openExternalBtn.textContent = isBusy ? '打开中…' : '打开';
             openExternalBtn.title = title;
+            openExternalBtn.setAttribute('aria-label', title);
             openExternalBtn.setAttribute('aria-busy', String(isBusy));
         }
         syncFullscreenHeaderIfOpen();
@@ -845,6 +846,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         currentFileCwd = cwd || null;
         setDetailHeader(cleanPath, basenameOf(cleanPath), false);
         if (modeActionsEl) modeActionsEl.replaceChildren();
+        setMetaItems([]);
         if (subbarEl) subbarEl.hidden = true;
         if (contentEl) {
             const loading = document.createElement('div');
@@ -1132,11 +1134,11 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             await copyTextFallback(currentFilePath);
             window.clearTimeout(copyResetTimer);
             copyBtnLabel = '已复制';
-            if (copyBtn) copyBtn.textContent = copyBtnLabel;
+            if (copyBtn) copyBtn.textContent = '已复制';
             syncFullscreenHeaderIfOpen();
             copyResetTimer = window.setTimeout(() => {
                 copyBtnLabel = '复制路径';
-                if (copyBtn) copyBtn.textContent = copyBtnLabel;
+                if (copyBtn) copyBtn.textContent = '复制';
                 syncFullscreenHeaderIfOpen();
             }, 1600);
             host.notify('已复制文件路径');
@@ -1251,7 +1253,10 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         }
     }
 
-    async function handleClipboardImageFile(file: File): Promise<void> {
+    async function handleClipboardImageFile(
+        file: File,
+        opts?: { sessionId?: string | null }
+    ): Promise<void> {
         const api = host.getApi();
         if (!api || host.isRemoteMode() || !host.hasSessions()) return;
         if (file.size <= 0) {
@@ -1264,7 +1269,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             deps.refocusTerminalIfAppropriate();
             return;
         }
-        const originSessionId = host.getFocusedSessionId();
+        const originSessionId = opts?.sessionId ?? host.getFocusedSessionId();
         const originSessionCwd = host.getFocusedSessionCwd();
         if (uploadingImage) {
             if (clipboardUploadQueue.length >= MAX_CLIPBOARD_UPLOAD_QUEUE) {

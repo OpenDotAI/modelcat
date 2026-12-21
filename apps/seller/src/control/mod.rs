@@ -29,8 +29,10 @@ mod tests_terminal_policy;
 
 pub use local_router::local_router;
 pub(crate) use local_router::{buffered_response, prepare_codex_body, trial_saved_model};
+pub(crate) use ssh_proxy::SshProxyWsTicketStore;
 pub(crate) use status::claude_view;
 pub use terminal_api::{spawn_egress_proxy_warmup, warm_up_default_egress_proxy};
+pub use terminal_files::{is_forbidden_preview_path, is_forbidden_preview_path_with_home};
 
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -61,7 +63,7 @@ use {
     terminal_api::{classify_egress_proxy_error, TerminalProxyFailureReason},
     terminal_clipboard::{prune_clipboard_images_dir_with_limits, CLIPBOARD_IMAGE_MAX_AGE},
     terminal_files::{
-        build_download_content_disposition, is_forbidden_preview_path,
+        build_download_content_disposition,
         open_regular_preview_file_nofollow, percent_encode_header_value, preview_home_dir,
         sanitize_download_filename, TERMINAL_TEXT_MAX_BYTES,
     },
@@ -160,6 +162,10 @@ pub fn router(app: Arc<AppState>) -> Router {
             "/api/terminal/clipboard-image",
             post(terminal_clipboard::terminal_clipboard_image)
                 .layer(axum::extract::DefaultBodyLimit::max(24 << 20)),
+        )
+        .route(
+            "/api/ssh-proxy/:host_id/api/terminal/sessions/:id/ws-ticket",
+            post(ssh_proxy::ssh_proxy_terminal_ws_ticket),
         )
         .route(
             "/api/ssh-proxy/:host_id/api/terminal/clipboard-image",

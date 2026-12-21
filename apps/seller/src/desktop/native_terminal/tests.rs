@@ -920,3 +920,54 @@ fn compute_render_delay_paces_bursts_at_120fps_and_renders_immediately_when_idle
         Duration::ZERO
     );
 }
+
+#[test]
+fn sparse_resize_hold_expiry_clears_detect_window_and_never_double_holds() {
+    let mut inner = make_slot_inner(100, 24);
+    inner.replaying = false;
+
+    // Seed 10 visible non-blank rows so pre_resize_non_blank_rows >= 6.
+    let mut seed = String::new();
+    for idx in 1..=10 {
+        seed.push_str(&format!("line {idx} content\r\n"));
+    }
+    let _ = inner.apply_ws_inbound(WsInbound::Output(seed.into_bytes()));
+    assert!(inner.grid.visible_non_blank_row_count() >= 10);
+
+    let t0 = Instant::now();
+    inner.note_pty_resize_sent(t0);
+
+    // 1) At t0 + 10ms, TUI clears screen and draws 1 sparse footer line -> enters hold until t0 + 460ms.
+    let fx1 = inner.apply_ws_inbound_at(
+        WsInbound::Output(b"\x1b[2J\x1b[Hfooter".to_vec()),
+        t0 + Duration::from_millis(10),
+    );
+    assert!(!fx1.schedule_render);
+    assert!(fx1.arm_resize_flush.is_some());
+    assert!(inner.resize_hold_saw_blank);
+
+    // 2) At t0 + 465ms (past the 450ms hold cap, STILL inside the 800ms RESIZE_BLANK_DETECT_WINDOW),
+    //    sparse output arrives -> hold expires, renders immediately, AND clears last_pty_resize_at + pre_resize_non_blank_rows!
+    let fx2 = inner.apply_ws_inbound_at(
+        WsInbound::Output(b"\x1b[2J\x1b[Hfooter2".to_vec()),
+        t0 + RESIZE_HOLD_MAX_DURATION + Duration::from_millis(15),
+    );
+    assert!(fx2.schedule_render, "expired hold must render immediately");
+    assert!(fx2.arm_resize_flush.is_none());
+    assert!(!inner.resize_hold_saw_blank);
+    assert_eq!(inner.last_pty_resize_at, None);
+    assert_eq!(inner.pre_resize_non_blank_rows, 0);
+
+    // 3) At t0 + 500ms (still inside 800ms of t0!), another sparse chunk arrives ->
+    //    MUST render immediately without re-entering a second 450ms hold!
+    let fx3 = inner.apply_ws_inbound_at(
+        WsInbound::Output(b"\x1b[2J\x1b[Hfooter3".to_vec()),
+        t0 + RESIZE_HOLD_MAX_DURATION + Duration::from_millis(50),
+    );
+    assert!(
+        fx3.schedule_render,
+        "subsequent sparse chunk after cap expiry must NOT re-enter a second hold"
+    );
+    assert!(fx3.arm_resize_flush.is_none());
+    assert!(!inner.resize_hold_saw_blank);
+}

@@ -93,6 +93,37 @@ interface PendingArtifactBatch {
     timer: number;
 }
 
+function formatDirectoryPathTail(fullPath: string, maxChars = 40): string {
+    const display = shortenHomeForDisplay(fullPath.trim());
+    if (!display || display.length <= maxChars) return display;
+    const parts = display.split('/').filter(Boolean);
+    if (parts.length <= 1) {
+        return `…${display.slice(-(maxChars - 1))}`;
+    }
+    const kept: string[] = [];
+    let length = 2; // leading "…/"
+    for (let idx = parts.length - 1; idx >= 0; idx--) {
+        const seg = parts[idx];
+        const nextLen = length + seg.length + (kept.length > 0 ? 1 : 0);
+        if (kept.length >= 2 && nextLen > maxChars) {
+            break;
+        }
+        kept.unshift(seg);
+        length = nextLen;
+        if (kept.length >= 2 && length >= maxChars - 6) {
+            break;
+        }
+    }
+    if (kept.length === parts.length) return display;
+    const tail = `…/${kept.join('/')}`;
+    if (tail.length > maxChars && kept.length > 1) {
+        const last = kept[kept.length - 1];
+        const oneSeg = `…/${last}`;
+        return oneSeg.length <= maxChars ? oneSeg : `…/${last.slice(-(maxChars - 3))}`;
+    }
+    return tail;
+}
+
 export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): PreviewArtifactsController {
     const {
         host,
@@ -610,7 +641,7 @@ export function createPreviewArtifactsController(deps: PreviewArtifactsDeps): Pr
         syncBrowserModeUi();
         if (browserTab !== 'workspace') return;
         if (dirEl) {
-            dirEl.textContent = currentDir || '—';
+            dirEl.textContent = currentDir ? formatDirectoryPathTail(currentDir) : '—';
             dirEl.title = currentDir || '';
         }
         if (upBtn) {

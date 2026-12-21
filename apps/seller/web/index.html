@@ -1272,13 +1272,13 @@ window.modelcatApiUrl = (path) => {
             </div>
             <div id="term-preview-detail" class="term-preview-view" hidden>
                 <header class="term-preview-head term-preview-detail-head">
-                    <button type="button" id="term-preview-back" class="quiet-button term-preview-back-btn" title="返回文件列表">← 列表</button>
+                    <button type="button" id="term-preview-back" class="quiet-button term-preview-back-btn" title="返回文件列表" aria-label="返回文件列表">←</button>
                     <span id="term-preview-filename" class="term-preview-filename" title=""></span>
                     <div class="term-preview-detail-actions">
-                        <button type="button" id="term-preview-open-external" class="quiet-button term-preview-action-btn" title="在外部编辑器中打开" hidden disabled>外部打开</button>
-                        <button type="button" id="term-preview-download" class="quiet-button term-preview-action-btn" title="下载文件到本地" disabled>下载</button>
-                        <button type="button" id="term-preview-insert" class="quiet-button term-preview-action-btn" title="将路径插入当前终端">插入路径</button>
-                        <button type="button" id="term-preview-copy" class="quiet-button term-preview-action-btn" title="复制完整路径">复制路径</button>
+                        <button type="button" id="term-preview-open-external" class="quiet-button term-preview-action-btn" title="在外部编辑器中打开" aria-label="在外部编辑器中打开" hidden disabled>打开</button>
+                        <button type="button" id="term-preview-download" class="quiet-button term-preview-action-btn" title="下载文件到本地" aria-label="下载文件到本地" disabled>下载</button>
+                        <button type="button" id="term-preview-insert" class="quiet-button term-preview-action-btn" title="将路径插入当前终端" aria-label="插入路径到终端">插入</button>
+                        <button type="button" id="term-preview-copy" class="quiet-button term-preview-action-btn" title="复制完整路径" aria-label="复制文件路径">复制</button>
                         <button type="button" id="term-preview-detail-close" class="quiet-button icon-button term-preview-close-btn" title="关闭预览面板" aria-label="关闭预览面板">×</button>
                     </div>
                 </header>

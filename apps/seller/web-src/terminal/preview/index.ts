@@ -663,7 +663,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             artifacts.abortBrowserLoad();
             detail.abortDetailLoad();
         },
-        handleClipboardImageFile: (file: File) => detail.handleClipboardImageFile(file),
+        handleClipboardImageFile: (file: File, opts?: { sessionId?: string | null }) =>
+            detail.handleClipboardImageFile(file, opts),
         handleNativePastePeekAction: (action: string, sessionId?: string | null, peekId?: number) =>
             pastePeek.handleNativePastePeekAction(action, sessionId, peekId),
     };

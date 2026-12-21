@@ -5,7 +5,7 @@ import {
     matchTabNumberShortcut,
 } from '../shortcuts';
 import { registerOsc52ClipboardHandler, writeTerminalClipboard } from './clipboard';
-import { apiPathForHost, normalizeHostId, parseTabKey, wsUrlForHostSession } from './hosts';
+import { apiPathForHost, LOCAL_HOST_ID, normalizeHostId, parseTabKey, wsUrlForHostSession } from './hosts';
 import { isToggleFpsHudShortcut } from './fps-hud';
 import { attachTerminalImeController } from './ime';
 import { attachMouseTrackingLinkHandler, openTerminalExternalUrl } from './links';
@@ -583,10 +583,10 @@ export function registerWsController(ctx: TerminalContext): void {
         tab.suspended = false;
         tab.connecting = true;
         try {
-            const ticketResp = await state.api<TerminalTicketResponse>(
-                apiPathForHost(tab.hostId, `/api/terminal/sessions/${encodeURIComponent(tab.remoteSessionId)}/ticket`),
-                {}
-            );
+            const ticketEndpoint = tab.hostId === LOCAL_HOST_ID
+                ? `/api/terminal/sessions/${encodeURIComponent(tab.remoteSessionId)}/ticket`
+                : apiPathForHost(tab.hostId, `/api/terminal/sessions/${encodeURIComponent(tab.remoteSessionId)}/ws-ticket`);
+            const ticketResp = await state.api<TerminalTicketResponse>(ticketEndpoint, {});
             if (tab.disposed || !shouldStreamTab(tab)) {
                 cancelPendingReplay(tab);
                 return;
@@ -594,9 +594,8 @@ export function registerWsController(ctx: TerminalContext): void {
             const ticket = ticketResp?.ticket;
             if (!ticket) throw new Error('未能获取终端连接凭据');
 
-            const localAuthToken = state.callbacks.getAuthToken?.() || '';
             const ws = new WebSocket(
-                wsUrlForHostSession(tab.hostId, tab.remoteSessionId, ticket, localAuthToken)
+                wsUrlForHostSession(tab.hostId, tab.remoteSessionId, ticket)
             );
             ws.binaryType = 'arraybuffer';
             tab.ws = ws;

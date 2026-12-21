@@ -48,8 +48,7 @@ export function apiPathForHost(hostId: string, path: string): string {
 export function wsUrlForHostSession(
     hostId: string,
     remoteSessionId: string,
-    ticket: string,
-    localAuthToken?: string
+    ticket: string
 ): string {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const basePath = window.MODELCAT_BASE_PATH || '';
@@ -57,10 +56,7 @@ export function wsUrlForHostSession(
     if (normalized === LOCAL_HOST_ID) {
         return `${proto}//${location.host}${basePath}/api/terminal/sessions/${encodeURIComponent(remoteSessionId)}/ws?ticket=${encodeURIComponent(ticket)}`;
     }
-    const qs = new URLSearchParams();
-    if (ticket) qs.set('ticket', ticket);
-    if (localAuthToken) qs.set('token', localAuthToken);
-    return `${proto}//${location.host}${basePath}/api/ssh-proxy/${encodeURIComponent(normalized)}/api/terminal/sessions/${encodeURIComponent(remoteSessionId)}/ws?${qs.toString()}`;
+    return `${proto}//${location.host}${basePath}/api/ssh-proxy/${encodeURIComponent(normalized)}/api/terminal/sessions/${encodeURIComponent(remoteSessionId)}/ws?ticket=${encodeURIComponent(ticket)}`;
 }
 
 const ALLOWED_HOST_MESSAGE_ORIGINS = new Set([

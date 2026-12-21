@@ -271,14 +271,38 @@ const SAMPLE_FILES: Record<
       ' unchanged()',
     ].join('\n'),
   },
+  '/Users/dev/project/data.json': {
+    path: '/Users/dev/project/data.json',
+    name: 'data.json',
+    kind: 'text',
+    size: 320,
+    truncated: false,
+    content: JSON.stringify(
+      {
+        service: 'modelcat',
+        port: 19701,
+        hosts: [
+          { id: 'local', connected: true },
+          { id: 'macmini', connected: true },
+        ],
+      },
+      null,
+      2,
+    ),
+  },
   '/Users/dev/project/README.md': {
     path: '/Users/dev/project/README.md',
     name: 'README.md',
     kind: 'markdown',
-    size: 190,
+    size: 360,
     truncated: false,
     content: [
       '# ModelCat Preview',
+      '',
+      '| 字段 | 类型 | 说明 |',
+      '| :--- | :---: | ---: |',
+      '| `hostId` | **string** | 128 |',
+      '| `port` | number | 19701 |',
       '',
       '```rust',
       'fn main() {',
@@ -1359,6 +1383,85 @@ describe('Terminal Preview Enhancements E2E (Syntax Highlighting, Find, Fullscre
       assert.equal(guestReply.editorLabel, 'Cursor');
 
       assert.deepEqual(consoleErrors, []);
+      assert.deepEqual(pageErrors, []);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('renders GFM pipe tables cleanly and wraps JSON subbar actions without clipping 全屏 at 360px drawer width', async (t) => {
+    if (!browser) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message || String(err)));
+
+    try {
+      await page.goto(`${origin}/harness-parent.html?theme=dark`, { waitUntil: 'load' });
+      const guestFrame = page.frames().find((f) => f.url().includes('/harness-guest.html'));
+      assert.ok(guestFrame, 'expected guest iframe');
+      await guestFrame.waitForFunction(() => Boolean(document.querySelector('.term-tab')), undefined, {
+        timeout: 6000,
+        polling: 20,
+      });
+
+      // Open README.md -> verify GFM pipe table rendered as real <table> with alignments & inline markup!
+      await openWorkspaceFileInGuest(guestFrame, 'README.md');
+      const tableCheck = await guestFrame.evaluate(() => {
+        const table = document.querySelector('.term-preview-markdown table.term-md-table');
+        const headers = Array.from(table?.querySelectorAll('thead th') || []).map((el) => ({
+          text: el.textContent?.trim(),
+          align: (el as HTMLElement).style.textAlign,
+        }));
+        const rows = Array.from(table?.querySelectorAll('tbody tr') || []).map((tr) =>
+          Array.from(tr.querySelectorAll('td')).map((td) => td.textContent?.trim()),
+        );
+        const hasInlineCode = Boolean(table?.querySelector('tbody code.term-md-inline-code'));
+        const hasBold = Boolean(table?.querySelector('tbody strong'));
+        return { found: Boolean(table), headers, rows, hasInlineCode, hasBold };
+      });
+      assert.equal(tableCheck.found, true, 'GFM pipe table must render as <table>');
+      assert.equal(tableCheck.headers.length, 3);
+      assert.equal(tableCheck.headers[0].align, 'left');
+      assert.equal(tableCheck.headers[1].align, 'center');
+      assert.equal(tableCheck.headers[2].align, 'right');
+      assert.equal(tableCheck.rows.length, 2);
+      assert.equal(tableCheck.hasInlineCode, true);
+      assert.equal(tableCheck.hasBold, true);
+
+      // Narrow drawer to 360px and open data.json -> verify 全屏 button is NOT clipped!
+      await guestFrame.evaluate(() => {
+        const drawer = document.getElementById('term-preview-drawer');
+        if (drawer) drawer.style.setProperty('--term-preview-width', '360px');
+      });
+      await guestFrame.click('#term-preview-back');
+      await openWorkspaceFileInGuest(guestFrame, 'data.json');
+      const jsonLayout = await guestFrame.evaluate(() => {
+        const drawer = document.getElementById('term-preview-drawer')!;
+        const drawerRect = drawer.getBoundingClientRect();
+        const fsBtn = document.querySelector<HTMLButtonElement>('button[data-preview-action="file-fullscreen"]')!;
+        const fsRect = fsBtn.getBoundingClientRect();
+        const filenameRect = document.getElementById('term-preview-filename')!.getBoundingClientRect();
+        return {
+          drawerRight: drawerRect.right,
+          fsRight: fsRect.right,
+          fsWidth: fsRect.width,
+          filenameWidth: filenameRect.width,
+        };
+      });
+      assert.ok(jsonLayout.fsWidth > 20, '全屏 button must be visible');
+      assert.ok(
+        jsonLayout.fsRight <= jsonLayout.drawerRight + 1,
+        `全屏 button must not clip past drawer edge (${jsonLayout.fsRight} > ${jsonLayout.drawerRight})`,
+      );
+      assert.ok(
+        jsonLayout.filenameWidth >= 100,
+        `filename should have generous breathing room at 360px, got ${jsonLayout.filenameWidth}px`,
+      );
+
       assert.deepEqual(pageErrors, []);
     } finally {
       await context.close();

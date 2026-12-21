@@ -23,14 +23,90 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest,
     http::{header::AUTHORIZATION, HeaderValue as TungHeaderValue},
     protocol::{frame::coding::CloseCode as TungCloseCode, CloseFrame as TungCloseFrame},
     Message as TungWsMessage,
 };
+
+const SSH_PROXY_WS_TICKET_TTL: Duration = Duration::from_secs(30);
+const SSH_PROXY_MAX_PENDING_TICKETS: usize = 64;
+const SSH_PROXY_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct SshProxyWsTicketEntry {
+    host_id: String,
+    session_id: String,
+    token_sha256: [u8; 32],
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct SshProxyWsTicketStore {
+    tickets: Mutex<Vec<SshProxyWsTicketEntry>>,
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+impl SshProxyWsTicketStore {
+    pub(crate) fn issue(&self, host_id: &str, session_id: &str) -> String {
+        let raw = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let hash: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
+        let now = Instant::now();
+        let mut guard = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|entry| entry.expires_at > now);
+        if guard.len() >= SSH_PROXY_MAX_PENDING_TICKETS {
+            let drain = guard.len() + 1 - SSH_PROXY_MAX_PENDING_TICKETS;
+            guard.drain(..drain);
+        }
+        guard.push(SshProxyWsTicketEntry {
+            host_id: host_id.to_owned(),
+            session_id: session_id.to_owned(),
+            token_sha256: hash,
+            expires_at: now + SSH_PROXY_WS_TICKET_TTL,
+        });
+        raw
+    }
+
+    pub(crate) fn consume(&self, host_id: &str, session_id: &str, ticket: &str) -> bool {
+        let trimmed = ticket.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let presented: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+        let now = Instant::now();
+        let mut guard = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|entry| entry.expires_at > now);
+        let mut matched_idx = None;
+        for (idx, entry) in guard.iter().enumerate() {
+            if entry.host_id == host_id
+                && entry.session_id == session_id
+                && constant_time_eq_32(&entry.token_sha256, &presented)
+            {
+                matched_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = matched_idx {
+            guard.swap_remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 static SSH_PROXY_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
@@ -60,17 +136,27 @@ pub(super) fn is_valid_host_or_session_id(raw: &str) -> bool {
 }
 
 /// Strictly validates the proxied relative path against an explicit allowlist and
-/// rejects path traversal (`..`, backslashes, control chars, percent-encoded dot/slash).
+/// rejects path traversal, query/fragment smuggling (`?`, `#`, `%3f`, `%23`), whitespace,
+/// backslashes, control chars, and percent-encoded dot/slash/backslash.
 pub(super) fn normalize_allowed_proxy_path(raw: &str) -> Option<&str> {
     let rel = raw.trim_start_matches('/');
     if rel.is_empty() || rel.len() > 512 {
         return None;
     }
-    if rel.contains('\\') || rel.chars().any(char::is_control) {
+    if rel.contains('\\')
+        || rel.contains('?')
+        || rel.contains('#')
+        || rel.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
     let lower = rel.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%3f")
+        || lower.contains("%23")
+    {
         return None;
     }
     for segment in rel.split('/') {
@@ -84,6 +170,30 @@ pub(super) fn normalize_allowed_proxy_path(raw: &str) -> Option<&str> {
         || rel.starts_with("api/terminal/")
         || rel.starts_with("api/launcher/");
     allowed.then_some(rel)
+}
+
+fn has_forbidden_raw_proxy_tail(uri_path: &str) -> bool {
+    let Some(after_prefix) = uri_path.strip_prefix("/api/ssh-proxy/") else {
+        return false;
+    };
+    let Some((_, raw_tail)) = after_prefix.split_once('/') else {
+        return true;
+    };
+    if raw_tail.contains('?')
+        || raw_tail.contains('#')
+        || raw_tail.contains('\\')
+        || raw_tail
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return true;
+    }
+    let lower = raw_tail.to_ascii_lowercase();
+    lower.contains("%3f")
+        || lower.contains("%23")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
 }
 
 fn verify_constant_time_token(presented: &str, expected: &str) -> bool {
@@ -201,13 +311,16 @@ async fn proxy_http_inner(
         builder = builder.body(body);
     }
 
-    let upstream_resp = match builder.send().await {
-        Ok(r) => r,
-        Err(err) => {
+    let upstream_resp = match tokio::time::timeout(SSH_PROXY_RESPONSE_HEADER_TIMEOUT, builder.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
             if err.is_timeout() {
                 return json_error(StatusCode::GATEWAY_TIMEOUT, "SSH 远端主机响应超时");
             }
             return json_error(StatusCode::BAD_GATEWAY, "无法通过 SSH 隧道连接远端主机");
+        }
+        Err(_) => {
+            return json_error(StatusCode::GATEWAY_TIMEOUT, "SSH 远端主机响应超时");
         }
     };
 
@@ -232,7 +345,33 @@ pub(super) async fn ssh_proxy_http(
     connect_info: MaybeConnectInfo,
     body: Bytes,
 ) -> Response {
+    if has_forbidden_raw_proxy_tail(uri.path()) {
+        return json_error(StatusCode::FORBIDDEN, "不允许通过 SSH 代理访问该路径");
+    }
     proxy_http_inner(app, host_id, &rest, method, uri, headers, connect_info, body).await
+}
+
+pub(super) async fn ssh_proxy_terminal_ws_ticket(
+    State(app): State<Arc<App>>,
+    Path((host_id, session_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
+        return resp;
+    }
+    if !is_valid_host_or_session_id(&session_id) {
+        return json_error(StatusCode::BAD_REQUEST, "无效的终端会话标识");
+    }
+    if let Err(resp) = resolve_ssh_host_upstream(&app, &host_id) {
+        return resp;
+    }
+    let ticket = app.ssh_proxy_ws_tickets.issue(&host_id, &session_id);
+    (
+        [("cache-control", "no-store")],
+        Json(json!({ "ticket": ticket })),
+    )
+        .into_response()
 }
 
 pub(super) async fn ssh_proxy_clipboard_image(
@@ -260,7 +399,6 @@ pub(super) async fn ssh_proxy_clipboard_image(
 #[derive(serde::Deserialize, Default)]
 pub(super) struct SshProxyWsQuery {
     token: Option<String>,
-    #[allow(dead_code)]
     ticket: Option<String>,
 }
 
@@ -289,18 +427,34 @@ pub(super) async fn ssh_proxy_terminal_ws(
         }
     }
 
+    if !is_valid_host_or_session_id(&host_id) {
+        return json_error(StatusCode::BAD_REQUEST, "无效的 SSH 主机标识");
+    }
+    if !is_valid_host_or_session_id(&session_id) {
+        return json_error(StatusCode::BAD_REQUEST, "无效的终端会话标识");
+    }
+
+    // Validate WebSocket upgrade headers BEFORE consuming a single-use ticket or
+    // opening an upstream tunnel connection.
+    let ws = match ws {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => return rejection.into_response(),
+    };
+
     let bearer_ok = verify_control_bearer_header(&headers, &app.token);
+    let ticket_ok = !bearer_ok
+        && query
+            .ticket
+            .as_deref()
+            .is_some_and(|t| app.ssh_proxy_ws_tickets.consume(&host_id, &session_id, t));
     let query_token_ok = !bearer_ok
+        && !ticket_ok
         && query
             .token
             .as_deref()
             .is_some_and(|t| verify_constant_time_token(t, &app.token));
-    if !bearer_ok && !query_token_ok {
+    if !bearer_ok && !ticket_ok && !query_token_ok {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
-
-    if !is_valid_host_or_session_id(&session_id) {
-        return json_error(StatusCode::BAD_REQUEST, "无效的终端会话标识");
     }
 
     let (upstream_origin, remote_token) = match resolve_ssh_host_upstream(&app, &host_id) {
@@ -341,11 +495,6 @@ pub(super) async fn ssh_proxy_terminal_ws(
         Err(_) => {
             return json_error(StatusCode::GATEWAY_TIMEOUT, "SSH 远端终端连接超时");
         }
-    };
-
-    let ws = match ws {
-        Ok(upgrade) => upgrade,
-        Err(rejection) => return rejection.into_response(),
     };
 
     ws.max_message_size(1 << 20)
@@ -477,11 +626,16 @@ mod tests {
         );
         assert_eq!(normalize_allowed_proxy_path("healthz"), Some("healthz"));
 
-        // Reject traversal, percent-encoded traversal, and disallowed admin endpoints.
+        // Reject traversal, query/fragment smuggling, whitespace, and disallowed admin endpoints.
         assert_eq!(normalize_allowed_proxy_path("api/terminal/../config"), None);
         assert_eq!(normalize_allowed_proxy_path("api/terminal/%2e%2e/config"), None);
         assert_eq!(normalize_allowed_proxy_path("api/terminal/foo%2fbar"), None);
         assert_eq!(normalize_allowed_proxy_path("api/terminal/foo\\bar"), None);
+        assert_eq!(normalize_allowed_proxy_path("api/terminal/files?path=/etc/passwd"), None);
+        assert_eq!(normalize_allowed_proxy_path("api/terminal/files%3Fpath=/etc/passwd"), None);
+        assert_eq!(normalize_allowed_proxy_path("api/terminal/sessions#frag"), None);
+        assert_eq!(normalize_allowed_proxy_path("api/terminal/sessions%23frag"), None);
+        assert_eq!(normalize_allowed_proxy_path("api/terminal/sessions bad"), None);
         assert_eq!(normalize_allowed_proxy_path("api/config"), None);
         assert_eq!(normalize_allowed_proxy_path("api/shutdown"), None);
         assert_eq!(normalize_allowed_proxy_path("api/local-key"), None);
@@ -651,11 +805,14 @@ mod tests {
             child,
         );
 
-        // 3. Disallowed prefix & path traversal -> 403 Forbidden.
+        // 3. Disallowed prefix, path traversal & query/fragment smuggling -> 403 Forbidden.
         for bad_uri in [
             "/api/ssh-proxy/host-mini/api/config",
             "/api/ssh-proxy/host-mini/api/shutdown",
             "/api/ssh-proxy/host-mini/api/terminal/%2e%2e/config",
+            "/api/ssh-proxy/host-mini/api/terminal/files/download%3Fpath=/etc/passwd",
+            "/api/ssh-proxy/host-mini/api/terminal/sessions%23frag",
+            "/api/ssh-proxy/host-mini/api/terminal/sessions%20extra",
         ] {
             let forbidden = router
                 .clone()
@@ -726,7 +883,47 @@ mod tests {
         assert_eq!(img_json["bytes"], 7);
         assert_eq!(img_json["content_type"], "image/png");
 
-        // 6. Real TCP server test for WebSocket bidirectional bridge!
+        // 6. Non-WS GET to the WS endpoint rejects BEFORE connecting upstream (400 Bad Request, not 503).
+        let non_ws_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ssh-proxy/host-missing/api/terminal/sessions/s1/ws")
+                    .header("host", "127.0.0.1:19701")
+                    .header("authorization", format!("Bearer {local_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_ws_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 7. Mint a single-use scoped proxy WS ticket via POST .../ws-ticket!
+        let ticket_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ssh-proxy/host-mini/api/terminal/sessions/sess-42/ws-ticket")
+                    .header("host", "127.0.0.1:19701")
+                    .header("authorization", format!("Bearer {local_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ticket_resp.status(), StatusCode::OK);
+        let ticket_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ticket_resp.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        let ws_ticket = ticket_json["ticket"]
+            .as_str()
+            .expect("ws-ticket must return ticket")
+            .to_owned();
+        assert!(!ws_ticket.is_empty());
+
+        // 8. Real TCP server test for WebSocket bidirectional bridge!
         let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_port = local_listener.local_addr().unwrap().port();
         let local_srv = tokio::spawn(async move {
@@ -751,13 +948,27 @@ mod tests {
             other => panic!("expected 401 HTTP error, got {other:?}"),
         }
 
-        // Authenticated WS via `?token=<local_token>` relays Text & Binary bidirectionally!
+        // Wrong session with valid ticket -> 401 (ticket must stay bound to host_id + session_id).
+        let wrong_sid_url = format!(
+            "ws://127.0.0.1:{local_port}/api/ssh-proxy/host-mini/api/terminal/sessions/other-sess/ws?ticket={ws_ticket}"
+        );
+        let wrong_sid_err = tokio_tungstenite::connect_async(&wrong_sid_url)
+            .await
+            .expect_err("ticket bound to sess-42 must not work for other-sess");
+        match wrong_sid_err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            }
+            other => panic!("expected 401 HTTP error, got {other:?}"),
+        }
+
+        // Authenticated WS via single-use `?ticket=<ws_ticket>` relays Text & Binary bidirectionally!
         let ok_ws_url = format!(
-            "ws://127.0.0.1:{local_port}/api/ssh-proxy/host-mini/api/terminal/sessions/sess-42/ws?token={local_token}"
+            "ws://127.0.0.1:{local_port}/api/ssh-proxy/host-mini/api/terminal/sessions/sess-42/ws?ticket={ws_ticket}"
         );
         let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ok_ws_url)
             .await
-            .expect("authenticated SSH proxy WS must connect");
+            .expect("authenticated SSH proxy WS must connect via single-use ticket");
 
         let first = ws_stream.next().await.unwrap().unwrap();
         assert_eq!(first, TungWsMessage::Text("hello:sess-42".into()));
@@ -780,6 +991,18 @@ mod tests {
         );
 
         let _ = ws_stream.close(None).await;
+
+        // Replaying the same single-use ticket must be rejected (401)!
+        let replay_err = tokio_tungstenite::connect_async(&ok_ws_url)
+            .await
+            .expect_err("replayed single-use WS ticket must be rejected");
+        match replay_err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            }
+            other => panic!("expected 401 HTTP error on ticket replay, got {other:?}"),
+        }
+
         local_srv.abort();
         upstream_task.abort();
         mgr.disconnect_sync();

@@ -989,3 +989,156 @@ fn cancel_connect_aborts_in_flight_attempt_without_blocking_other_hosts() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ssh_host_store_upsert_validates_host_id() {
+    let dir = std::env::temp_dir().join(format!(
+        "modelcat-ssh-host-id-val-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let store = SshHostStore::new(dir.join(SSH_HOSTS_FILE));
+
+    let too_long = "a".repeat(65);
+    for bad_id in [
+        "local",
+        "LOCAL",
+        "Local",
+        "host:1",
+        "host/sub",
+        "host\\sub",
+        "..",
+        "a..b",
+        "host name",
+        "host\nid",
+        too_long.as_str(),
+    ] {
+        let res = store.upsert(SshHostSaveInput {
+            id: Some(bad_id.to_owned()),
+            name: "Bad Host".into(),
+            ssh_target: "macmini".into(),
+            ssh_port: None,
+            remote_port: None,
+            connect_timeout_secs: None,
+            remote_token: None,
+            clear_token: false,
+        });
+        assert!(res.is_err(), "expected host id {bad_id:?} to be rejected");
+    }
+
+    let (ok_id, hosts) = store
+        .upsert(SshHostSaveInput {
+            id: Some("host-mini_01".into()),
+            name: "Mac Mini".into(),
+            ssh_target: "macmini".into(),
+            ssh_port: None,
+            remote_port: None,
+            connect_timeout_secs: None,
+            remote_token: None,
+            clear_token: false,
+        })
+        .expect("valid host id must succeed");
+    assert_eq!(ok_id, "host-mini_01");
+    assert_eq!(hosts.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_commit_rejects_cancelled_or_superseded_attempt_and_reaps_child() {
+    let dir = std::env::temp_dir().join(format!(
+        "modelcat-ssh-toctou-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let mgr = SshTunnelManager::new(dir.join(SSH_HOSTS_FILE));
+
+    let (gen1, rx1) = mgr.begin_connect_attempt("host-race");
+    // Cancel before commit -> atomic commit must reject and kill/reap the child process.
+    assert!(mgr.cancel_connect(Some("host-race")));
+    let child1 = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let pid1 = child1.id() as libc::pid_t;
+    let err1 = mgr
+        .commit_test_tunnel_if_attempt_active(
+            "host-race",
+            gen1,
+            &rx1,
+            "macmini",
+            29441,
+            19701,
+            "tok-1",
+            child1,
+            true,
+        )
+        .unwrap_err();
+    assert!(err1.to_string().contains("已取消连接"));
+    assert_ne!(
+        unsafe { libc::kill(pid1, 0) },
+        0,
+        "rejected cancelled tunnel child must be killed & reaped"
+    );
+    assert!(mgr.endpoint_for_host("host-race").is_none());
+
+    // Superseded attempt: gen2 replaced by gen3 -> gen2 must fail, gen3 must commit cleanly!
+    let (gen2, rx2) = mgr.begin_connect_attempt("host-race");
+    let (gen3, rx3) = mgr.begin_connect_attempt("host-race");
+
+    let child2 = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let pid2 = child2.id() as libc::pid_t;
+    assert!(mgr
+        .commit_test_tunnel_if_attempt_active(
+            "host-race",
+            gen2,
+            &rx2,
+            "macmini",
+            29442,
+            19701,
+            "tok-2",
+            child2,
+            true,
+        )
+        .is_err());
+    assert_ne!(
+        unsafe { libc::kill(pid2, 0) },
+        0,
+        "superseded tunnel child must be killed & reaped"
+    );
+
+    let child3 = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    mgr.commit_test_tunnel_if_attempt_active(
+        "host-race",
+        gen3,
+        &rx3,
+        "macmini",
+        29443,
+        19701,
+        "tok-3",
+        child3,
+        true,
+    )
+    .expect("active attempt must commit cleanly");
+    assert_eq!(
+        mgr.endpoint_for_host("host-race"),
+        Some(("http://127.0.0.1:29443".into(), "tok-3".into(), true))
+    );
+
+    mgr.disconnect_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}
