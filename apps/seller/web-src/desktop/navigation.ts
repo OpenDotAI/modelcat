@@ -5,6 +5,7 @@ import { buildSshGuestUrl, buildTargetGuestUrl, setTargetModeEditorOpen, setTarg
 import { focusGuestFrame, loadGuest, sendToGuest, skipWorkspaceArrival } from './guest-bridge';
 import { loadVmLimits, render } from './lifecycle';
 import { loadHostDownloadDir } from './downloads';
+import { loadHostExternalEditor } from './external-editor';
 import { cancelShortcutRecording, renderShortcutsSettings } from './shortcuts';
 import {
     disarmHostCatClearKey,
@@ -146,6 +147,7 @@ export function openSettingsTab(tab: string, options: OpenSettingsTabOptions | H
     renderSidebarCatPill();
     if (nextTab === 'general') {
         void loadHostDownloadDir();
+        void loadHostExternalEditor();
     }
     if (nextTab === 'shortcuts') {
         renderShortcutsSettings();

@@ -1556,6 +1556,2060 @@
     };
   }
 
+  // terminal/preview/find.ts
+  var MAX_FIND_MATCHES = 2e3;
+  var EXCLUDED_SELECTOR = '.term-code-ln, .term-preview-truncated, script, style, iframe, [aria-hidden="true"]';
+  var BLOCK_BOUNDARY_SELECTOR = ".term-code-src, p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, .term-json-row, .term-json-string-block";
+  function findBlockGroupKey(node, root) {
+    const parent = node.parentElement;
+    if (!parent) return root;
+    const block = parent.closest(BLOCK_BOUNDARY_SELECTOR);
+    if (block && root.contains(block)) {
+      return block;
+    }
+    return root;
+  }
+  function clearFindHighlights(root) {
+    if (!root) return;
+    const marks = root.querySelectorAll("mark.term-find-hit");
+    if (marks.length === 0) return;
+    const touchedParents = /* @__PURE__ */ new Set();
+    for (let i = 0; i < marks.length; i++) {
+      const mark = marks[i];
+      const parent = mark.parentNode;
+      if (!parent) continue;
+      touchedParents.add(parent);
+      const text = document.createTextNode(mark.textContent ?? "");
+      parent.replaceChild(text, mark);
+    }
+    for (const parent of touchedParents) {
+      parent.normalize();
+    }
+  }
+  function createPreviewFindController(opts) {
+    const barEl = document.createElement("div");
+    barEl.className = "term-preview-find-bar";
+    barEl.setAttribute("role", "search");
+    barEl.setAttribute("aria-label", "在文件中查找");
+    barEl.hidden = true;
+    const inputEl = document.createElement("input");
+    inputEl.type = "search";
+    inputEl.className = "term-preview-find-input";
+    inputEl.placeholder = "在文件中查找…";
+    inputEl.setAttribute("aria-label", "在文件中查找");
+    inputEl.autocomplete = "off";
+    inputEl.spellcheck = false;
+    const caseBtn = document.createElement("button");
+    caseBtn.type = "button";
+    caseBtn.className = "quiet-button term-preview-find-btn term-preview-find-case";
+    caseBtn.textContent = "Aa";
+    caseBtn.title = "区分大小写";
+    caseBtn.setAttribute("aria-label", "区分大小写");
+    caseBtn.setAttribute("aria-pressed", "false");
+    const countEl = document.createElement("span");
+    countEl.className = "term-preview-find-count";
+    countEl.setAttribute("aria-live", "polite");
+    const prevBtn = document.createElement("button");
+    prevBtn.type = "button";
+    prevBtn.className = "quiet-button term-preview-find-btn";
+    prevBtn.dataset.findNav = "prev";
+    prevBtn.textContent = "↑";
+    prevBtn.title = "上一个匹配 (Shift+Enter)";
+    prevBtn.setAttribute("aria-label", "上一个匹配");
+    prevBtn.disabled = true;
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "quiet-button term-preview-find-btn";
+    nextBtn.dataset.findNav = "next";
+    nextBtn.textContent = "↓";
+    nextBtn.title = "下一个匹配 (Enter)";
+    nextBtn.setAttribute("aria-label", "下一个匹配");
+    nextBtn.disabled = true;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "quiet-button term-preview-find-btn term-preview-find-close";
+    closeBtn.textContent = "×";
+    closeBtn.title = "关闭查找 (Esc)";
+    closeBtn.setAttribute("aria-label", "关闭查找");
+    barEl.append(inputEl, caseBtn, countEl, prevBtn, nextBtn, closeBtn);
+    let openState = false;
+    let supported = false;
+    let caseSensitive = false;
+    let debounceTimer = 0;
+    let matchGroups = [];
+    let currentIndex = -1;
+    let capped = false;
+    function cancelDebounce() {
+      if (debounceTimer) {
+        window.clearTimeout(debounceTimer);
+        debounceTimer = 0;
+      }
+    }
+    function updateCounterUi() {
+      const query = inputEl.value;
+      const total = matchGroups.length;
+      const hasMatches = total > 0;
+      prevBtn.disabled = !hasMatches;
+      nextBtn.disabled = !hasMatches;
+      if (!query) {
+        countEl.textContent = "";
+        delete countEl.dataset.empty;
+        return;
+      }
+      if (!hasMatches) {
+        countEl.textContent = "无匹配";
+        countEl.dataset.empty = "true";
+        return;
+      }
+      delete countEl.dataset.empty;
+      const displayIdx = currentIndex >= 0 ? currentIndex + 1 : 1;
+      countEl.textContent = `${displayIdx} / ${total}${capped ? "+" : ""}`;
+    }
+    function setCurrentMatch(nextIdx, scroll = true) {
+      if (currentIndex >= 0 && currentIndex < matchGroups.length) {
+        for (const el of matchGroups[currentIndex]) {
+          el.classList.remove("is-current");
+        }
+      }
+      if (matchGroups.length === 0) {
+        currentIndex = -1;
+        updateCounterUi();
+        return;
+      }
+      const normalized = (nextIdx % matchGroups.length + matchGroups.length) % matchGroups.length;
+      currentIndex = normalized;
+      const activeGroup = matchGroups[currentIndex];
+      for (const el of activeGroup) {
+        el.classList.add("is-current");
+      }
+      if (scroll && activeGroup[0]) {
+        try {
+          activeGroup[0].scrollIntoView({ block: "center", inline: "nearest" });
+        } catch {
+        }
+      }
+      updateCounterUi();
+    }
+    function runSearch(scrollToFirst = true) {
+      cancelDebounce();
+      const root = opts.getSearchRoot();
+      clearFindHighlights(root);
+      matchGroups = [];
+      currentIndex = -1;
+      capped = false;
+      const query = inputEl.value;
+      if (!openState || !supported || !root || !query) {
+        updateCounterUi();
+        return;
+      }
+      const needle = caseSensitive ? query : query.toLowerCase();
+      if (!needle) {
+        updateCounterUi();
+        return;
+      }
+      const groups = /* @__PURE__ */ new Map();
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
+          const parent = node.parentElement;
+          if (!parent || parent.closest(EXCLUDED_SELECTOR)) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      });
+      let walked;
+      while ((walked = walker.nextNode()) !== null) {
+        const textNode = walked;
+        const key = findBlockGroupKey(textNode, root);
+        let list = groups.get(key);
+        if (!list) {
+          list = [];
+          groups.set(key, list);
+        }
+        list.push(textNode);
+      }
+      let totalMatches = 0;
+      for (const textNodes of groups.values()) {
+        if (capped) break;
+        const segments = [];
+        let combined = "";
+        for (let i = 0; i < textNodes.length; i++) {
+          const node = textNodes[i];
+          const val = node.nodeValue ?? "";
+          if (!val) continue;
+          const start = combined.length;
+          combined += val;
+          segments.push({ node, start, end: combined.length });
+        }
+        if (!combined) continue;
+        const haystack = caseSensitive ? combined : combined.toLowerCase();
+        const blockMatches = [];
+        let searchFrom = 0;
+        while (searchFrom <= haystack.length - needle.length) {
+          const found = haystack.indexOf(needle, searchFrom);
+          if (found < 0) break;
+          if (totalMatches >= MAX_FIND_MATCHES) {
+            capped = true;
+            break;
+          }
+          const matchId = totalMatches;
+          totalMatches += 1;
+          blockMatches.push({ start: found, end: found + needle.length, matchId });
+          matchGroups.push([]);
+          searchFrom = found + needle.length;
+        }
+        if (blockMatches.length === 0) continue;
+        for (let s = 0; s < segments.length; s++) {
+          const seg = segments[s];
+          const slices = [];
+          for (let m = 0; m < blockMatches.length; m++) {
+            const bm = blockMatches[m];
+            if (bm.end <= seg.start) continue;
+            if (bm.start >= seg.end) break;
+            slices.push({
+              start: Math.max(bm.start, seg.start) - seg.start,
+              end: Math.min(bm.end, seg.end) - seg.start,
+              matchId: bm.matchId
+            });
+          }
+          if (slices.length === 0) continue;
+          const parent = seg.node.parentNode;
+          if (!parent) continue;
+          const raw = seg.node.nodeValue ?? "";
+          const frag = document.createDocumentFragment();
+          let cursor = 0;
+          for (let k = 0; k < slices.length; k++) {
+            const sl = slices[k];
+            if (sl.start > cursor) {
+              frag.append(document.createTextNode(raw.slice(cursor, sl.start)));
+            }
+            const mark = document.createElement("mark");
+            mark.className = "term-find-hit";
+            mark.dataset.findIdx = String(sl.matchId);
+            mark.textContent = raw.slice(sl.start, sl.end);
+            matchGroups[sl.matchId].push(mark);
+            frag.append(mark);
+            cursor = sl.end;
+          }
+          if (cursor < raw.length) {
+            frag.append(document.createTextNode(raw.slice(cursor)));
+          }
+          parent.replaceChild(frag, seg.node);
+        }
+      }
+      if (matchGroups.length > 0) {
+        setCurrentMatch(0, scrollToFirst);
+      } else {
+        updateCounterUi();
+      }
+    }
+    function scheduleSearch() {
+      cancelDebounce();
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = 0;
+        runSearch(true);
+      }, 50);
+    }
+    function open() {
+      if (!supported) return;
+      const wasOpen = openState;
+      openState = true;
+      barEl.hidden = false;
+      if (!wasOpen) {
+        opts.onOpenChange?.(true);
+      }
+      if (inputEl.value) {
+        runSearch(true);
+      } else {
+        updateCounterUi();
+      }
+      inputEl.focus({ preventScroll: true });
+      inputEl.select();
+    }
+    function close(restoreFocus = false) {
+      cancelDebounce();
+      const wasOpen = openState;
+      openState = false;
+      barEl.hidden = true;
+      clearFindHighlights(opts.getSearchRoot());
+      matchGroups = [];
+      currentIndex = -1;
+      capped = false;
+      updateCounterUi();
+      if (wasOpen) {
+        opts.onOpenChange?.(false);
+        if (restoreFocus) {
+          opts.onCloseFocus?.();
+        }
+      }
+      return wasOpen;
+    }
+    function reset() {
+      inputEl.value = "";
+      close(false);
+    }
+    function next() {
+      if (!openState || !supported) return;
+      if (debounceTimer) {
+        runSearch(true);
+        return;
+      }
+      if (matchGroups.length === 0) return;
+      setCurrentMatch(currentIndex + 1, true);
+    }
+    function prev() {
+      if (!openState || !supported) return;
+      if (debounceTimer) {
+        runSearch(true);
+        return;
+      }
+      if (matchGroups.length === 0) return;
+      setCurrentMatch(currentIndex - 1, true);
+    }
+    function setSupported(nextSupported) {
+      supported = nextSupported;
+      if (!supported && openState) {
+        close(false);
+      }
+    }
+    function refresh() {
+      if (openState && supported && inputEl.value) {
+        runSearch(false);
+      }
+    }
+    inputEl.addEventListener("input", () => scheduleSearch());
+    inputEl.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (ev.shiftKey) {
+          prev();
+        } else {
+          next();
+        }
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        close(true);
+      }
+    });
+    caseBtn.addEventListener("click", () => {
+      caseSensitive = !caseSensitive;
+      caseBtn.setAttribute("aria-pressed", String(caseSensitive));
+      runSearch(true);
+      inputEl.focus({ preventScroll: true });
+    });
+    prevBtn.addEventListener("click", () => prev());
+    nextBtn.addEventListener("click", () => next());
+    closeBtn.addEventListener("click", () => close(true));
+    return {
+      barEl,
+      isOpen: () => openState,
+      isSupported: () => supported,
+      setSupported,
+      open,
+      close,
+      reset,
+      refresh,
+      next,
+      prev
+    };
+  }
+
+  // terminal/preview/fullscreen.ts
+  function captureScrollPositions(root) {
+    if (!root) return [];
+    const saved = [];
+    saved.push({ el: root, top: root.scrollTop, left: root.scrollLeft });
+    const inner = root.querySelector(".term-code-viewer, .term-json-tree, .term-preview-code");
+    if (inner) {
+      saved.push({ el: inner, top: inner.scrollTop, left: inner.scrollLeft });
+    }
+    return saved;
+  }
+  function restoreScrollPositions(saved) {
+    for (const item of saved) {
+      if (!item.el.isConnected) continue;
+      item.el.scrollTop = item.top;
+      item.el.scrollLeft = item.left;
+    }
+  }
+  function createPreviewFullscreenController(opts) {
+    const byId = (id) => document.getElementById(id);
+    const overlayEl = byId("term-file-fullscreen");
+    const sheetEl = byId("term-fs-sheet");
+    const filenameEl = byId("term-fs-filename");
+    const metaEl = byId("term-fs-meta");
+    const modeActionsHostEl = byId("term-fs-mode-actions");
+    const openExternalBtn = byId("term-fs-open-external");
+    const downloadBtn = byId("term-fs-download");
+    const copyBtn = byId("term-fs-copy");
+    const closeBtn = byId("term-fs-close");
+    const findHostEl = byId("term-fs-find-host");
+    const statusHostEl = byId("term-fs-status-host");
+    const bodyHostEl = byId("term-fs-body-host");
+    let isOpenState = false;
+    let reparentedSlots = [];
+    function syncHeader(header) {
+      if (filenameEl) {
+        filenameEl.textContent = header.fileName;
+        filenameEl.title = header.filePath || header.fileName;
+      }
+      if (metaEl) {
+        metaEl.replaceChildren();
+        for (const text of header.metaItems) {
+          if (!text) continue;
+          const item = document.createElement("span");
+          item.className = "term-fs-meta-item";
+          item.textContent = text;
+          metaEl.append(item);
+        }
+        metaEl.hidden = header.metaItems.length === 0;
+      }
+      if (openExternalBtn) {
+        openExternalBtn.hidden = !header.showExternalOpen;
+        openExternalBtn.disabled = header.externalOpenDisabled;
+        openExternalBtn.textContent = header.externalOpenBusy ? "打开中…" : "外部打开";
+        openExternalBtn.title = header.externalOpenTitle;
+        openExternalBtn.setAttribute("aria-busy", String(header.externalOpenBusy));
+      }
+      if (downloadBtn) {
+        downloadBtn.disabled = !header.canDownload;
+        downloadBtn.textContent = header.downloading ? "下载中…" : "下载";
+        downloadBtn.title = header.downloadTitle;
+        downloadBtn.setAttribute("aria-busy", String(header.downloading));
+      }
+      if (copyBtn) {
+        copyBtn.disabled = !header.filePath;
+        copyBtn.textContent = header.copyLabel;
+      }
+    }
+    function moveIntoHost(el, host) {
+      if (!el || !host || !el.parentNode) return;
+      const anchor = document.createComment("term-fs-anchor");
+      el.parentNode.insertBefore(anchor, el);
+      host.append(el);
+      reparentedSlots.push({ el, anchor });
+    }
+    function restoreReparentedNodes() {
+      for (let i = reparentedSlots.length - 1; i >= 0; i--) {
+        const { el, anchor } = reparentedSlots[i];
+        if (anchor.parentNode) {
+          anchor.parentNode.insertBefore(el, anchor);
+          anchor.remove();
+        }
+      }
+      reparentedSlots = [];
+    }
+    function open(header) {
+      if (!overlayEl || !bodyHostEl) return false;
+      if (isOpenState) {
+        syncHeader(header);
+        return true;
+      }
+      const contentEl = opts.getContentEl();
+      const savedScroll = captureScrollPositions(contentEl);
+      syncHeader(header);
+      moveIntoHost(opts.getModeActionsEl(), modeActionsHostEl);
+      moveIntoHost(opts.getFindBarEl(), findHostEl);
+      moveIntoHost(opts.getDownloadStatusEl(), statusHostEl);
+      moveIntoHost(contentEl, bodyHostEl);
+      isOpenState = true;
+      overlayEl.hidden = false;
+      restoreScrollPositions(savedScroll);
+      requestAnimationFrame(() => {
+        if (isOpenState) {
+          restoreScrollPositions(savedScroll);
+        }
+      });
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement && overlayEl.contains(active))) {
+        closeBtn?.focus({ preventScroll: true });
+      }
+      return true;
+    }
+    function close(restoreFocus = false) {
+      if (!isOpenState) return false;
+      const contentEl = opts.getContentEl();
+      const savedScroll = captureScrollPositions(contentEl);
+      isOpenState = false;
+      restoreReparentedNodes();
+      if (overlayEl) {
+        overlayEl.hidden = true;
+      }
+      restoreScrollPositions(savedScroll);
+      requestAnimationFrame(() => {
+        restoreScrollPositions(savedScroll);
+      });
+      if (restoreFocus) {
+        opts.onCloseFocus?.();
+      }
+      return true;
+    }
+    openExternalBtn?.addEventListener("click", () => opts.onOpenExternal());
+    downloadBtn?.addEventListener("click", () => opts.onDownload());
+    copyBtn?.addEventListener("click", () => opts.onCopyPath());
+    closeBtn?.addEventListener("click", () => close(true));
+    overlayEl?.addEventListener("click", (ev) => {
+      if (!isOpenState) return;
+      if (ev.target === overlayEl || sheetEl && !sheetEl.contains(ev.target)) {
+        close(true);
+      }
+    });
+    return {
+      isOpen: () => isOpenState,
+      open,
+      close,
+      syncHeader
+    };
+  }
+
+  // terminal/preview/highlight.ts
+  var MAX_HIGHLIGHT_BYTES = 300 * 1024;
+  var MAX_HIGHLIGHT_LINES = 6e3;
+  var LANG_SPECS = {
+    go: { id: "go", label: "Go", grammar: "go" },
+    rust: { id: "rust", label: "Rust", grammar: "rust" },
+    ts: { id: "typescript", label: "TypeScript", grammar: "ts" },
+    python: { id: "python", label: "Python", grammar: "python" },
+    java: { id: "java", label: "Java", grammar: "java" },
+    kotlin: { id: "kotlin", label: "Kotlin", grammar: "kotlin" },
+    swift: { id: "swift", label: "Swift", grammar: "swift" },
+    objc: { id: "objc", label: "Objective-C", grammar: "objc" },
+    cpp: { id: "cpp", label: "C/C++", grammar: "cpp" },
+    csharp: { id: "csharp", label: "C#", grammar: "csharp" },
+    ruby: { id: "ruby", label: "Ruby", grammar: "ruby" },
+    php: { id: "php", label: "PHP", grammar: "php" },
+    shell: { id: "shell", label: "Shell", grammar: "shell" },
+    dockerfile: { id: "dockerfile", label: "Dockerfile", grammar: "dockerfile" },
+    sql: { id: "sql", label: "SQL", grammar: "sql" },
+    json: { id: "json", label: "JSON", grammar: "json" },
+    yaml: { id: "yaml", label: "YAML", grammar: "yaml" },
+    toml: { id: "toml", label: "TOML", grammar: "toml" },
+    ini: { id: "ini", label: "INI", grammar: "ini" },
+    markup: { id: "html", label: "HTML/XML", grammar: "markup" },
+    css: { id: "css", label: "CSS", grammar: "css" },
+    markdown: { id: "markdown", label: "Markdown", grammar: "markdown" },
+    diff: { id: "diff", label: "Diff", grammar: "diff" },
+    makefile: { id: "makefile", label: "Makefile", grammar: "makefile" },
+    proto: { id: "proto", label: "Protobuf", grammar: "proto" },
+    graphql: { id: "graphql", label: "GraphQL", grammar: "graphql" },
+    hcl: { id: "hcl", label: "HCL", grammar: "hcl" }
+  };
+  var EXT_TO_SPEC = {
+    go: LANG_SPECS.go,
+    rs: LANG_SPECS.rust,
+    ts: { id: "typescript", label: "TypeScript", grammar: "ts" },
+    tsx: { id: "tsx", label: "TSX", grammar: "ts" },
+    mts: { id: "typescript", label: "TypeScript", grammar: "ts" },
+    cts: { id: "typescript", label: "TypeScript", grammar: "ts" },
+    js: { id: "javascript", label: "JavaScript", grammar: "ts" },
+    jsx: { id: "jsx", label: "JSX", grammar: "ts" },
+    mjs: { id: "javascript", label: "JavaScript", grammar: "ts" },
+    cjs: { id: "javascript", label: "JavaScript", grammar: "ts" },
+    py: LANG_SPECS.python,
+    pyi: LANG_SPECS.python,
+    java: LANG_SPECS.java,
+    kt: LANG_SPECS.kotlin,
+    kts: LANG_SPECS.kotlin,
+    swift: LANG_SPECS.swift,
+    m: LANG_SPECS.objc,
+    mm: { id: "objc++", label: "Objective-C++", grammar: "objc" },
+    c: { id: "c", label: "C", grammar: "cpp" },
+    h: { id: "c", label: "C/C++", grammar: "cpp" },
+    cc: { id: "cpp", label: "C++", grammar: "cpp" },
+    cpp: { id: "cpp", label: "C++", grammar: "cpp" },
+    cxx: { id: "cpp", label: "C++", grammar: "cpp" },
+    hpp: { id: "cpp", label: "C++", grammar: "cpp" },
+    hh: { id: "cpp", label: "C++", grammar: "cpp" },
+    cs: LANG_SPECS.csharp,
+    rb: LANG_SPECS.ruby,
+    php: LANG_SPECS.php,
+    sh: { id: "shell", label: "Shell", grammar: "shell" },
+    bash: { id: "bash", label: "Bash", grammar: "shell" },
+    zsh: { id: "zsh", label: "Zsh", grammar: "shell" },
+    fish: { id: "fish", label: "Fish", grammar: "shell" },
+    sql: LANG_SPECS.sql,
+    json: { id: "json", label: "JSON", grammar: "json" },
+    jsonc: { id: "jsonc", label: "JSONC", grammar: "json" },
+    jsonl: { id: "jsonl", label: "JSONL", grammar: "json" },
+    yml: LANG_SPECS.yaml,
+    yaml: LANG_SPECS.yaml,
+    toml: LANG_SPECS.toml,
+    ini: LANG_SPECS.ini,
+    env: { id: "env", label: "Env", grammar: "ini" },
+    conf: { id: "conf", label: "Conf", grammar: "ini" },
+    cfg: { id: "cfg", label: "Config", grammar: "ini" },
+    properties: { id: "properties", label: "Properties", grammar: "ini" },
+    html: { id: "html", label: "HTML", grammar: "markup" },
+    htm: { id: "html", label: "HTML", grammar: "markup" },
+    xml: { id: "xml", label: "XML", grammar: "markup" },
+    svg: { id: "svg", label: "SVG", grammar: "markup" },
+    vue: { id: "vue", label: "Vue", grammar: "markup" },
+    svelte: { id: "svelte", label: "Svelte", grammar: "markup" },
+    css: { id: "css", label: "CSS", grammar: "css" },
+    scss: { id: "scss", label: "SCSS", grammar: "css" },
+    less: { id: "less", label: "Less", grammar: "css" },
+    md: LANG_SPECS.markdown,
+    mdx: { id: "mdx", label: "MDX", grammar: "markdown" },
+    markdown: LANG_SPECS.markdown,
+    diff: LANG_SPECS.diff,
+    patch: { id: "patch", label: "Patch", grammar: "diff" },
+    mk: LANG_SPECS.makefile,
+    proto: LANG_SPECS.proto,
+    graphql: LANG_SPECS.graphql,
+    gql: LANG_SPECS.graphql,
+    tf: { id: "terraform", label: "Terraform", grammar: "hcl" },
+    hcl: LANG_SPECS.hcl
+  };
+  var HINT_ALIASES = {
+    ...EXT_TO_SPEC,
+    golang: LANG_SPECS.go,
+    rust: LANG_SPECS.rust,
+    typescript: LANG_SPECS.ts,
+    javascript: { id: "javascript", label: "JavaScript", grammar: "ts" },
+    python: LANG_SPECS.python,
+    py3: LANG_SPECS.python,
+    kotlin: LANG_SPECS.kotlin,
+    objc: LANG_SPECS.objc,
+    "objective-c": LANG_SPECS.objc,
+    "c++": { id: "cpp", label: "C++", grammar: "cpp" },
+    csharp: LANG_SPECS.csharp,
+    "c#": LANG_SPECS.csharp,
+    ruby: LANG_SPECS.ruby,
+    shell: LANG_SPECS.shell,
+    shellscript: LANG_SPECS.shell,
+    dockerfile: LANG_SPECS.dockerfile,
+    docker: LANG_SPECS.dockerfile,
+    makefile: LANG_SPECS.makefile,
+    make: LANG_SPECS.makefile,
+    protobuf: LANG_SPECS.proto,
+    terraform: { id: "terraform", label: "Terraform", grammar: "hcl" }
+  };
+  var BASENAME_TO_SPEC = {
+    dockerfile: LANG_SPECS.dockerfile,
+    makefile: LANG_SPECS.makefile,
+    gnumakefile: LANG_SPECS.makefile,
+    ".bashrc": { id: "bash", label: "Bash", grammar: "shell" },
+    ".bash_profile": { id: "bash", label: "Bash", grammar: "shell" },
+    ".zshrc": { id: "zsh", label: "Zsh", grammar: "shell" },
+    ".zprofile": { id: "zsh", label: "Zsh", grammar: "shell" },
+    ".zshenv": { id: "zsh", label: "Zsh", grammar: "shell" },
+    ".profile": LANG_SPECS.shell,
+    ".env": { id: "env", label: "Env", grammar: "ini" }
+  };
+  function detectCodeLanguage(filenameOrPath, langHint) {
+    if (langHint) {
+      const cleanHint = langHint.trim().toLowerCase();
+      if (cleanHint && HINT_ALIASES[cleanHint]) {
+        return HINT_ALIASES[cleanHint];
+      }
+    }
+    if (!filenameOrPath) return null;
+    const trimmed = filenameOrPath.trim().replace(/\/+$/, "");
+    const slash = trimmed.lastIndexOf("/");
+    const base = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+    const lowerBase = base.toLowerCase();
+    if (BASENAME_TO_SPEC[lowerBase]) {
+      return BASENAME_TO_SPEC[lowerBase];
+    }
+    if (lowerBase.startsWith("dockerfile.")) {
+      return LANG_SPECS.dockerfile;
+    }
+    if (lowerBase.startsWith(".env.")) {
+      return { id: "env", label: "Env", grammar: "ini" };
+    }
+    const dot = lowerBase.lastIndexOf(".");
+    if (dot > 0 && dot < lowerBase.length - 1) {
+      const ext = lowerBase.slice(dot + 1);
+      if (EXT_TO_SPEC[ext]) {
+        return EXT_TO_SPEC[ext];
+      }
+    }
+    return null;
+  }
+  function wordSet(words) {
+    return new Set(words.split(/\s+/).filter(Boolean));
+  }
+  var GRAMMAR_CONFIGS = {
+    go: {
+      keywords: wordSet(
+        "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var true false nil iota"
+      ),
+      types: wordSet(
+        "any bool byte comparable complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr"
+      ),
+      lineComment: "//",
+      blockComment: true,
+      backtickString: true,
+      charLiteral: true
+    },
+    rust: {
+      keywords: wordSet(
+        "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while yield"
+      ),
+      types: wordSet(
+        "bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize String Vec Option Result Box Arc Rc Mutex RwLock HashMap HashSet BTreeMap Path PathBuf"
+      ),
+      lineComment: "//",
+      blockComment: true,
+      nestedBlockComment: true,
+      rustRawString: true,
+      rustLifetime: true,
+      rustAttr: true,
+      charLiteral: true
+    },
+    ts: {
+      keywords: wordSet(
+        "abstract as async await break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in instanceof interface keyof let module namespace new null of override package private protected public readonly return satisfies set static super switch this throw true try type typeof undefined var void while with yield"
+      ),
+      types: wordSet(
+        "any bigint boolean never number object string symbol unknown void Array Date Error Function Map Promise Record Readonly Partial Pick Omit Required Set RegExp HTMLElement Document Window"
+      ),
+      lineComment: "//",
+      blockComment: true,
+      backtickString: true,
+      singleQuoteString: true,
+      atDecorator: true
+    },
+    python: {
+      keywords: wordSet(
+        "and as assert async await break case class continue def del elif else except False finally for from global if import in is lambda match None nonlocal not or pass raise return True try while with yield self cls"
+      ),
+      types: wordSet(
+        "bool bytes bytearray complex dict float frozenset int list memoryview object range set str tuple type Any Callable Dict Iterable List Mapping Optional Sequence Set Tuple Union"
+      ),
+      lineComment: "#",
+      blockComment: false,
+      tripleQuote: true,
+      singleQuoteString: true,
+      atDecorator: true
+    },
+    java: {
+      keywords: wordSet(
+        "abstract assert break case catch class const continue default do else enum extends false final finally for goto if implements import instanceof interface native new null package private protected public record return sealed static strictfp super switch synchronized this throw throws transient true try var void volatile while yield"
+      ),
+      types: wordSet(
+        "boolean byte char double float int long short String Object Integer Long Double Boolean List Map Set Optional Stream"
+      ),
+      lineComment: "//",
+      blockComment: true,
+      tripleQuote: true,
+      charLiteral: true,
+      atDecorator: true
+    },
+    kotlin: {
+      keywords: wordSet(
+        "abstract actual annotation as break by catch class companion const constructor continue crossinline data do else enum expect external false final finally for fun get if import in infix init inline inner interface internal is lateinit noinline null object open operator out override package private protected public reified return sealed set super suspend tailrec this throw true try typealias typeof val var vararg when where while"
+      ),
+      types: wordSet(
+        "Any Boolean Byte Char Double Float Int Long Nothing Short String Unit Array List MutableList Map MutableMap Set Pair Triple"
+      ),
+      lineComment: "//",
+      blockComment: true,
+      nestedBlockComment: true,
+      tripleQuote: true,
+      charLiteral: true,
+      atDecorator: true
+    },
+    swift: {
+      keywords: wordSet(
+        "actor any as associatedtype async await break case catch class continue default defer deinit do else enum extension fallthrough false fileprivate for func guard if import in indirect infix init inout internal is lazy let mutating nil nonisolated open operator optional override private protocol public repeat rethrows return self Self some static struct subscript super switch throw throws true try typealias var where while"
+      ),
+      types: wordSet(
+        "Any AnyObject Array Bool Character Data Date Dictionary Double Float Int Int8 Int16 Int32 Int64 Optional Result Set String UInt URL Void"
+      ),
+      lineComment: "//",
+      blockComment: true,
+      nestedBlockComment: true,
+      tripleQuote: true,
+      atDecorator: true
+    },
+    objc: {
+      keywords: wordSet(
+        "auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while YES NO nil Nil NULL self super id Class SEL IMP BOOL strong weak nonatomic atomic readonly readwrite copy assign retain nullable nonnull"
+      ),
+      types: wordSet(
+        "void char short int long float double signed unsigned bool size_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t NSInteger NSUInteger CGFloat NSString NSArray NSDictionary NSObject NSView NSWindow NSError"
+      ),
+      lineComment: "//",
+      blockComment: true,
+      cPreprocessor: true,
+      atDecorator: true,
+      charLiteral: true
+    },
+    cpp: {
+      keywords: wordSet(
+        "alignas alignof and auto break case catch class co_await co_return co_yield concept const consteval constexpr constinit const_cast continue decltype default delete do dynamic_cast else enum explicit export extern false final for friend goto if inline mutable namespace new noexcept nullptr operator override private protected public register reinterpret_cast requires return sizeof static static_assert static_cast struct switch template this thread_local throw true try typedef typeid typename union using virtual volatile while"
+      ),
+      types: wordSet(
+        "void bool char char8_t char16_t char32_t wchar_t short int long float double signed unsigned size_t ssize_t ptrdiff_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t string vector map unordered_map set optional variant unique_ptr shared_ptr span string_view"
+      ),
+      lineComment: "//",
+      blockComment: true,
+      cPreprocessor: true,
+      charLiteral: true
+    },
+    csharp: {
+      keywords: wordSet(
+        "abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern false finally fixed for foreach goto if implicit in interface internal is lock namespace new null operator out override params private protected public readonly record ref return sealed sizeof stackalloc static struct switch this throw true try typeof unchecked unsafe using var virtual void volatile while yield"
+      ),
+      types: wordSet(
+        "bool byte char decimal double float int long nint nuint object sbyte short string uint ulong ushort Task List Dictionary HashSet IEnumerable"
+      ),
+      lineComment: "//",
+      blockComment: true,
+      charLiteral: true
+    },
+    ruby: {
+      keywords: wordSet(
+        "alias and begin break case class def defined? do else elsif end ensure false for if in module next nil not or redo rescue retry return self super then true undef unless until when while yield require require_relative include extend attr_reader attr_writer attr_accessor"
+      ),
+      types: wordSet("Array Hash String Integer Float Symbol Regexp Time File Dir IO Proc Lambda Struct"),
+      lineComment: "#",
+      blockComment: false,
+      singleQuoteString: true,
+      backtickString: true,
+      dollarVar: true
+    },
+    php: {
+      keywords: wordSet(
+        "abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enddeclare endfor endforeach endif endswitch endwhile enum eval exit extends false final finally fn for foreach function global goto if implements include include_once instanceof insteadof interface isset list match namespace new null or print private protected public readonly require require_once return static switch throw trait true try unset use var while xor yield"
+      ),
+      types: wordSet("bool int float string array object iterable callable mixed void never self parent"),
+      lineComment: "both",
+      blockComment: true,
+      singleQuoteString: true,
+      dollarVar: true
+    },
+    proto: {
+      keywords: wordSet(
+        "syntax edition package import public weak option message enum service rpc returns stream oneof map reserved repeated optional required extensions to max group true false"
+      ),
+      types: wordSet(
+        "double float int32 int64 uint32 uint64 sint32 sint64 fixed32 fixed64 sfixed32 sfixed64 bool string bytes"
+      ),
+      lineComment: "//",
+      blockComment: true,
+      singleQuoteString: true
+    },
+    graphql: {
+      keywords: wordSet(
+        "query mutation subscription fragment on type interface union enum input scalar directive extend schema implements repeatable true false null"
+      ),
+      types: wordSet("Int Float String Boolean ID"),
+      lineComment: "#",
+      blockComment: false,
+      tripleQuote: true,
+      atDecorator: true,
+      dollarVar: true
+    },
+    hcl: {
+      keywords: wordSet(
+        "resource data variable output locals module provider terraform backend required_providers lifecycle dynamic for for_each in if else true false null"
+      ),
+      types: wordSet("string number bool list set map object tuple any"),
+      lineComment: "both",
+      blockComment: true,
+      dollarVar: true
+    }
+  };
+  var SQL_KEYWORDS = wordSet(
+    "select from where join left right inner outer full cross on as and or not in is null like ilike between exists case when then else end insert into values update set delete create alter drop table index view trigger function procedure schema database primary key foreign references unique check default constraint group by order asc desc having limit offset distinct union all with recursive returning begin commit rollback transaction explain analyze vacuum grant revoke true false"
+  );
+  var SQL_TYPES = wordSet(
+    "int integer smallint bigint serial bigserial numeric decimal real float double precision boolean bool char varchar text bytea date time timestamp timestamptz interval json jsonb uuid blob clob"
+  );
+  var SHELL_KEYWORDS = wordSet(
+    "if then else elif fi for in do done while until case esac function select time coproc export local declare readonly typeset unset return exit break continue shift trap eval exec source set shopt alias unalias true false"
+  );
+  var DOCKERFILE_INSTRUCTIONS = wordSet(
+    "from run cmd label maintainer expose env add copy entrypoint volume user workdir arg onbuild stopsignal healthcheck shell"
+  );
+  function isIdentStart(ch) {
+    const code = ch.charCodeAt(0);
+    return code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 95 || code === 36;
+  }
+  function isIdentPart(ch) {
+    const code = ch.charCodeAt(0);
+    return code >= 65 && code <= 90 || code >= 97 && code <= 122 || code >= 48 && code <= 57 || code === 95 || code === 36;
+  }
+  function isDigit(ch) {
+    const code = ch.charCodeAt(0);
+    return code >= 48 && code <= 57;
+  }
+  function pushToken(tokens, kind, text) {
+    if (!text) return;
+    const prev = tokens[tokens.length - 1];
+    if (prev && prev.kind === kind) {
+      prev.text += text;
+    } else {
+      tokens.push({ kind, text });
+    }
+  }
+  function scanQuotedString(line, start, quote) {
+    let i = start + 1;
+    while (i < line.length) {
+      const ch = line[i];
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        return i + 1;
+      }
+      i += 1;
+    }
+    return line.length;
+  }
+  function scanNumber(line, start) {
+    let i = start;
+    if (line[i] === "0" && i + 1 < line.length && /[xXbBoO]/.test(line[i + 1])) {
+      i += 2;
+      while (i < line.length && /[0-9a-fA-F_]/.test(line[i])) i += 1;
+    } else {
+      while (i < line.length && /[0-9_]/.test(line[i])) i += 1;
+      if (line[i] === "." && i + 1 < line.length && isDigit(line[i + 1])) {
+        i += 1;
+        while (i < line.length && /[0-9_]/.test(line[i])) i += 1;
+      }
+      if ((line[i] === "e" || line[i] === "E") && i + 1 < line.length) {
+        let expIdx = i + 1;
+        if (line[expIdx] === "+" || line[expIdx] === "-") expIdx += 1;
+        if (expIdx < line.length && isDigit(line[expIdx])) {
+          i = expIdx + 1;
+          while (i < line.length && /[0-9_]/.test(line[i])) i += 1;
+        }
+      }
+    }
+    const suffixStart = i;
+    if (i < line.length && /[a-zA-Z]/.test(line[i])) {
+      while (i < line.length && /[a-zA-Z0-9_]/.test(line[i])) i += 1;
+      const suffix = line.slice(suffixStart, i);
+      if (!/^(?:u|i|f)(?:8|16|32|64|128|size)$|^(?:n|l|ll|u|ul|ull|f|d|m)$/i.test(suffix)) {
+        i = suffixStart;
+      }
+    }
+    return i;
+  }
+  function continueMultiLineState(line, state, tokens, nestedBlock) {
+    if (state.mode === "none") return 0;
+    if (state.mode === "block_comment") {
+      let i = 0;
+      while (i < line.length) {
+        if (nestedBlock && line[i] === "/" && line[i + 1] === "*") {
+          state.depth += 1;
+          i += 2;
+          continue;
+        }
+        if (line[i] === "*" && line[i + 1] === "/") {
+          state.depth -= 1;
+          i += 2;
+          if (state.depth <= 0) {
+            pushToken(tokens, "tok-cmt", line.slice(0, i));
+            state.mode = "none";
+            state.depth = 0;
+            return i;
+          }
+          continue;
+        }
+        i += 1;
+      }
+      pushToken(tokens, "tok-cmt", line);
+      return line.length;
+    }
+    if (state.mode === "xml_comment") {
+      const end = line.indexOf("-->");
+      if (end >= 0) {
+        pushToken(tokens, "tok-cmt", line.slice(0, end + 3));
+        state.mode = "none";
+        return end + 3;
+      }
+      pushToken(tokens, "tok-cmt", line);
+      return line.length;
+    }
+    if (state.mode === "triple_dq" || state.mode === "triple_sq") {
+      const delim = state.mode === "triple_dq" ? '"""' : "'''";
+      let i = 0;
+      while (i < line.length) {
+        if (line[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (line.startsWith(delim, i)) {
+          pushToken(tokens, "tok-str", line.slice(0, i + 3));
+          state.mode = "none";
+          return i + 3;
+        }
+        i += 1;
+      }
+      pushToken(tokens, "tok-str", line);
+      return line.length;
+    }
+    if (state.mode === "backtick") {
+      let i = 0;
+      while (i < line.length) {
+        if (line[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (line[i] === "`") {
+          pushToken(tokens, "tok-str", line.slice(0, i + 1));
+          state.mode = "none";
+          return i + 1;
+        }
+        i += 1;
+      }
+      pushToken(tokens, "tok-str", line);
+      return line.length;
+    }
+    if (state.mode === "rust_raw") {
+      const closing = '"' + "#".repeat(state.hashes);
+      const end = line.indexOf(closing);
+      if (end >= 0) {
+        const stop = end + closing.length;
+        pushToken(tokens, "tok-str", line.slice(0, stop));
+        state.mode = "none";
+        state.hashes = 0;
+        return stop;
+      }
+      pushToken(tokens, "tok-str", line);
+      return line.length;
+    }
+    return 0;
+  }
+  function tokenizeCStyleLine(line, cfg, state) {
+    const tokens = [];
+    let i = continueMultiLineState(line, state, tokens, Boolean(cfg.nestedBlockComment));
+    let prevSigChar = "";
+    if (i === 0 && cfg.cPreprocessor && /^\s*#\s*[A-Za-z_]\w*/.test(line)) {
+      const m = /^(\s*#\s*[A-Za-z_]\w*)(.*)$/.exec(line);
+      if (m) {
+        pushToken(tokens, "tok-meta", m[1]);
+        const rest = m[2];
+        const incMatch = /^(\s*)(<[^>\n]+>|"[^"\n]+")(.*)$/.exec(rest);
+        if (incMatch) {
+          pushToken(tokens, null, incMatch[1]);
+          pushToken(tokens, "tok-str", incMatch[2]);
+          pushToken(tokens, null, incMatch[3]);
+        } else {
+          pushToken(tokens, null, rest);
+        }
+        return tokens;
+      }
+    }
+    while (i < line.length) {
+      const ch = line[i];
+      if (ch === " " || ch === "	") {
+        let j = i + 1;
+        while (j < line.length && (line[j] === " " || line[j] === "	")) j += 1;
+        pushToken(tokens, null, line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if ((cfg.lineComment === "//" || cfg.lineComment === "both") && ch === "/" && line[i + 1] === "/") {
+        pushToken(tokens, "tok-cmt", line.slice(i));
+        break;
+      }
+      if ((cfg.lineComment === "#" || cfg.lineComment === "both") && ch === "#") {
+        pushToken(tokens, "tok-cmt", line.slice(i));
+        break;
+      }
+      if (cfg.blockComment && ch === "/" && line[i + 1] === "*") {
+        let j = i + 2;
+        let depth = 1;
+        while (j < line.length) {
+          if (cfg.nestedBlockComment && line[j] === "/" && line[j + 1] === "*") {
+            depth += 1;
+            j += 2;
+            continue;
+          }
+          if (line[j] === "*" && line[j + 1] === "/") {
+            depth -= 1;
+            j += 2;
+            if (depth === 0) break;
+            continue;
+          }
+          j += 1;
+        }
+        pushToken(tokens, "tok-cmt", line.slice(i, j));
+        if (depth > 0) {
+          state.mode = "block_comment";
+          state.depth = depth;
+        }
+        i = j;
+        continue;
+      }
+      if (cfg.rustAttr && ch === "#" && (line[i + 1] === "[" || line[i + 1] === "!" && line[i + 2] === "[")) {
+        let j = i + (line[i + 1] === "!" ? 3 : 2);
+        let bracketDepth = 1;
+        while (j < line.length && bracketDepth > 0) {
+          if (line[j] === "[") bracketDepth += 1;
+          else if (line[j] === "]") bracketDepth -= 1;
+          j += 1;
+        }
+        pushToken(tokens, "tok-meta", line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (cfg.atDecorator && ch === "@" && i + 1 < line.length && /[A-Za-z_]/.test(line[i + 1])) {
+        let j = i + 2;
+        while (j < line.length && /[A-Za-z0-9_.]/.test(line[j])) j += 1;
+        pushToken(tokens, "tok-meta", line.slice(i, j));
+        prevSigChar = "@";
+        i = j;
+        continue;
+      }
+      if (cfg.rustRawString && (ch === "r" || ch === "b" && line[i + 1] === "r")) {
+        let probe = ch === "b" ? i + 2 : i + 1;
+        let hashes = 0;
+        while (probe < line.length && line[probe] === "#") {
+          hashes += 1;
+          probe += 1;
+        }
+        if (line[probe] === '"') {
+          const closing = '"' + "#".repeat(hashes);
+          const end = line.indexOf(closing, probe + 1);
+          if (end >= 0) {
+            const stop = end + closing.length;
+            pushToken(tokens, "tok-str", line.slice(i, stop));
+            i = stop;
+          } else {
+            pushToken(tokens, "tok-str", line.slice(i));
+            state.mode = "rust_raw";
+            state.hashes = hashes;
+            break;
+          }
+          prevSigChar = '"';
+          continue;
+        }
+      }
+      if (cfg.tripleQuote && (line.startsWith('"""', i) || cfg.singleQuoteString && line.startsWith("'''", i))) {
+        const delim = line.slice(i, i + 3);
+        let j = i + 3;
+        let closed = false;
+        while (j < line.length) {
+          if (line[j] === "\\") {
+            j += 2;
+            continue;
+          }
+          if (line.startsWith(delim, j)) {
+            j += 3;
+            closed = true;
+            break;
+          }
+          j += 1;
+        }
+        pushToken(tokens, "tok-str", line.slice(i, j));
+        if (!closed) {
+          state.mode = delim === '"""' ? "triple_dq" : "triple_sq";
+        }
+        prevSigChar = '"';
+        i = j;
+        continue;
+      }
+      if (cfg.backtickString && ch === "`") {
+        let j = i + 1;
+        let closed = false;
+        while (j < line.length) {
+          if (line[j] === "\\") {
+            j += 2;
+            continue;
+          }
+          if (line[j] === "`") {
+            j += 1;
+            closed = true;
+            break;
+          }
+          j += 1;
+        }
+        pushToken(tokens, "tok-str", line.slice(i, j));
+        if (!closed) {
+          state.mode = "backtick";
+        }
+        prevSigChar = "`";
+        i = j;
+        continue;
+      }
+      if (ch === '"') {
+        const end = scanQuotedString(line, i, '"');
+        pushToken(tokens, "tok-str", line.slice(i, end));
+        prevSigChar = '"';
+        i = end;
+        continue;
+      }
+      if (ch === "'") {
+        if (cfg.singleQuoteString) {
+          const end = scanQuotedString(line, i, "'");
+          pushToken(tokens, "tok-str", line.slice(i, end));
+          prevSigChar = "'";
+          i = end;
+          continue;
+        }
+        if (cfg.charLiteral) {
+          const charMatch = /^'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-fA-F]{2}|.)|[^'\\])'/.exec(line.slice(i));
+          if (charMatch) {
+            pushToken(tokens, "tok-str", charMatch[0]);
+            prevSigChar = "'";
+            i += charMatch[0].length;
+            continue;
+          }
+        }
+        if (cfg.rustLifetime && i + 1 < line.length && /[A-Za-z_]/.test(line[i + 1])) {
+          let j = i + 2;
+          while (j < line.length && /[A-Za-z0-9_]/.test(line[j])) j += 1;
+          pushToken(tokens, "tok-meta", line.slice(i, j));
+          prevSigChar = "'";
+          i = j;
+          continue;
+        }
+      }
+      if (cfg.dollarVar && ch === "$" && i + 1 < line.length && /[A-Za-z_]/.test(line[i + 1])) {
+        let j = i + 2;
+        while (j < line.length && /[A-Za-z0-9_]/.test(line[j])) j += 1;
+        pushToken(tokens, "tok-attr", line.slice(i, j));
+        prevSigChar = "$";
+        i = j;
+        continue;
+      }
+      if (isDigit(ch) || ch === "." && i + 1 < line.length && isDigit(line[i + 1])) {
+        const end = scanNumber(line, i);
+        pushToken(tokens, "tok-num", line.slice(i, end));
+        prevSigChar = "0";
+        i = end;
+        continue;
+      }
+      if (isIdentStart(ch)) {
+        let j = i + 1;
+        while (j < line.length && isIdentPart(line[j])) j += 1;
+        const word = line.slice(i, j);
+        let lookahead = j;
+        while (lookahead < line.length && (line[lookahead] === " " || line[lookahead] === "	")) {
+          lookahead += 1;
+        }
+        const nextCh = line[lookahead] || "";
+        let kind = null;
+        if (cfg.keywords.has(word)) {
+          kind = "tok-kw";
+        } else if (cfg.types.has(word)) {
+          kind = "tok-type";
+        } else if (nextCh === "(" || cfg.rustAttr && nextCh === "!" && line[lookahead + 1] === "(") {
+          kind = "tok-fn";
+        } else if (prevSigChar === ".") {
+          kind = "tok-prop";
+        } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word) && /[a-z]/.test(word)) {
+          kind = "tok-type";
+        } else if (/^[A-Z][A-Z0-9_]{2,}$/.test(word)) {
+          kind = "tok-attr";
+        }
+        pushToken(tokens, kind, word);
+        prevSigChar = "a";
+        i = j;
+        continue;
+      }
+      if (/[=<>!+\-*/%&|^~?:.]/.test(ch)) {
+        pushToken(tokens, "tok-op", ch);
+        prevSigChar = ch;
+        i += 1;
+        continue;
+      }
+      pushToken(tokens, null, ch);
+      prevSigChar = ch;
+      i += 1;
+    }
+    return tokens;
+  }
+  function tokenizeJsonLine(line, state) {
+    const tokens = [];
+    let i = continueMultiLineState(line, state, tokens, false);
+    while (i < line.length) {
+      const ch = line[i];
+      if (ch === " " || ch === "	") {
+        let j = i + 1;
+        while (j < line.length && (line[j] === " " || line[j] === "	")) j += 1;
+        pushToken(tokens, null, line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (ch === "/" && line[i + 1] === "/") {
+        pushToken(tokens, "tok-cmt", line.slice(i));
+        break;
+      }
+      if (ch === "/" && line[i + 1] === "*") {
+        const end = line.indexOf("*/", i + 2);
+        if (end >= 0) {
+          pushToken(tokens, "tok-cmt", line.slice(i, end + 2));
+          i = end + 2;
+        } else {
+          pushToken(tokens, "tok-cmt", line.slice(i));
+          state.mode = "block_comment";
+          state.depth = 1;
+          break;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        const end = scanQuotedString(line, i, '"');
+        let look = end;
+        while (look < line.length && (line[look] === " " || line[look] === "	")) look += 1;
+        const kind = line[look] === ":" ? "tok-prop" : "tok-str";
+        pushToken(tokens, kind, line.slice(i, end));
+        i = end;
+        continue;
+      }
+      if (ch === "-" || isDigit(ch)) {
+        if (ch === "-" && (i + 1 >= line.length || !isDigit(line[i + 1]))) {
+          pushToken(tokens, "tok-op", ch);
+          i += 1;
+          continue;
+        }
+        const end = scanNumber(line, ch === "-" ? i + 1 : i);
+        pushToken(tokens, "tok-num", line.slice(i, end));
+        i = end;
+        continue;
+      }
+      if (isIdentStart(ch)) {
+        let j = i + 1;
+        while (j < line.length && isIdentPart(line[j])) j += 1;
+        const word = line.slice(i, j);
+        pushToken(
+          tokens,
+          word === "true" || word === "false" || word === "null" ? "tok-kw" : null,
+          word
+        );
+        i = j;
+        continue;
+      }
+      if (ch === ":") {
+        pushToken(tokens, "tok-op", ch);
+        i += 1;
+        continue;
+      }
+      pushToken(tokens, null, ch);
+      i += 1;
+    }
+    return tokens;
+  }
+  function tokenizeYamlValue(text, tokens) {
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === " " || ch === "	") {
+        let j2 = i + 1;
+        while (j2 < text.length && (text[j2] === " " || text[j2] === "	")) j2 += 1;
+        pushToken(tokens, null, text.slice(i, j2));
+        i = j2;
+        continue;
+      }
+      if (ch === "#" && (i === 0 || text[i - 1] === " " || text[i - 1] === "	")) {
+        pushToken(tokens, "tok-cmt", text.slice(i));
+        return;
+      }
+      if (ch === '"' || ch === "'") {
+        const end = scanQuotedString(text, i, ch);
+        pushToken(tokens, "tok-str", text.slice(i, end));
+        i = end;
+        continue;
+      }
+      if ((ch === "&" || ch === "*") && i + 1 < text.length && /[A-Za-z0-9_-]/.test(text[i + 1])) {
+        let j2 = i + 2;
+        while (j2 < text.length && /[A-Za-z0-9_-]/.test(text[j2])) j2 += 1;
+        pushToken(tokens, "tok-meta", text.slice(i, j2));
+        i = j2;
+        continue;
+      }
+      if (ch === "!" && i + 1 < text.length && !/\s/.test(text[i + 1])) {
+        let j2 = i + 1;
+        while (j2 < text.length && !/\s/.test(text[j2])) j2 += 1;
+        pushToken(tokens, "tok-type", text.slice(i, j2));
+        i = j2;
+        continue;
+      }
+      if (ch === "|" || ch === ">" || ch === "[" || ch === "]" || ch === "{" || ch === "}" || ch === ",") {
+        pushToken(tokens, "tok-op", ch);
+        i += 1;
+        continue;
+      }
+      let j = i;
+      while (j < text.length && !/[\s,[\]{}]/.test(text[j])) {
+        if (text[j] === "#" && j > i && /\s/.test(text[j - 1])) break;
+        j += 1;
+      }
+      const word = text.slice(i, j);
+      if (/^(?:true|false|null|~|yes|no|on|off)$/i.test(word)) {
+        pushToken(tokens, "tok-kw", word);
+      } else if (/^-?(?:0x[0-9a-fA-F]+|0o[0-7]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(word)) {
+        pushToken(tokens, "tok-num", word);
+      } else {
+        pushToken(tokens, "tok-str", word);
+      }
+      i = j;
+    }
+  }
+  function tokenizeYamlLine(line) {
+    const tokens = [];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      pushToken(tokens, null, line);
+      return tokens;
+    }
+    if (trimmed.startsWith("#")) {
+      pushToken(tokens, "tok-cmt", line);
+      return tokens;
+    }
+    if (/^(?:---|\.\.\.)(?:\s|$)/.test(trimmed)) {
+      pushToken(tokens, "tok-meta", line);
+      return tokens;
+    }
+    const keyMatch = /^(\s*)(-\s+)?([^:#\n"'][^:\n]*?|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')(\s*:)(.*)$/.exec(line);
+    if (keyMatch) {
+      pushToken(tokens, null, keyMatch[1]);
+      if (keyMatch[2]) pushToken(tokens, "tok-op", keyMatch[2]);
+      pushToken(tokens, "tok-prop", keyMatch[3]);
+      pushToken(tokens, "tok-op", keyMatch[4]);
+      tokenizeYamlValue(keyMatch[5], tokens);
+      return tokens;
+    }
+    const listMatch = /^(\s*)(-\s+)(.*)$/.exec(line);
+    if (listMatch) {
+      pushToken(tokens, null, listMatch[1]);
+      pushToken(tokens, "tok-op", listMatch[2]);
+      tokenizeYamlValue(listMatch[3], tokens);
+      return tokens;
+    }
+    tokenizeYamlValue(line, tokens);
+    return tokens;
+  }
+  function tokenizeIniOrTomlLine(line, isToml) {
+    const tokens = [];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      pushToken(tokens, null, line);
+      return tokens;
+    }
+    if (trimmed.startsWith("#") || !isToml && trimmed.startsWith(";")) {
+      pushToken(tokens, "tok-cmt", line);
+      return tokens;
+    }
+    if (/^\s*\[{1,2}[^\]]+\]{1,2}\s*(?:#.*)?$/.test(line)) {
+      const m = /^(\s*)(\[{1,2}[^\]]+\]{1,2})(.*)$/.exec(line);
+      if (m) {
+        pushToken(tokens, null, m[1]);
+        pushToken(tokens, "tok-tag", m[2]);
+        if (m[3]) pushToken(tokens, "tok-cmt", m[3]);
+        return tokens;
+      }
+    }
+    const kv = /^(\s*)(export\s+)?([^=#;\n]+?)(\s*=\s*)(.*)$/.exec(line);
+    if (kv) {
+      pushToken(tokens, null, kv[1]);
+      if (kv[2]) pushToken(tokens, "tok-kw", kv[2]);
+      pushToken(tokens, "tok-prop", kv[3]);
+      pushToken(tokens, "tok-op", kv[4]);
+      tokenizeYamlValue(kv[5], tokens);
+      return tokens;
+    }
+    pushToken(tokens, null, line);
+    return tokens;
+  }
+  function tokenizeMarkupLine(line, state) {
+    const tokens = [];
+    let i = continueMultiLineState(line, state, tokens, false);
+    while (i < line.length) {
+      if (line.startsWith("<!--", i)) {
+        const end = line.indexOf("-->", i + 4);
+        if (end >= 0) {
+          pushToken(tokens, "tok-cmt", line.slice(i, end + 3));
+          i = end + 3;
+        } else {
+          pushToken(tokens, "tok-cmt", line.slice(i));
+          state.mode = "xml_comment";
+          break;
+        }
+        continue;
+      }
+      if (line.startsWith("<!", i) || line.startsWith("<?", i)) {
+        const end = line.indexOf(">", i + 2);
+        const stop2 = end >= 0 ? end + 1 : line.length;
+        pushToken(tokens, "tok-meta", line.slice(i, stop2));
+        i = stop2;
+        continue;
+      }
+      if (line[i] === "<" && i + 1 < line.length && /[A-Za-z/]/.test(line[i + 1])) {
+        const isClose = line[i + 1] === "/";
+        pushToken(tokens, "tok-op", isClose ? "</" : "<");
+        i += isClose ? 2 : 1;
+        let nameEnd = i;
+        while (nameEnd < line.length && /[A-Za-z0-9:_-]/.test(line[nameEnd])) nameEnd += 1;
+        if (nameEnd > i) {
+          pushToken(tokens, "tok-tag", line.slice(i, nameEnd));
+          i = nameEnd;
+        }
+        while (i < line.length) {
+          const ch = line[i];
+          if (ch === ">") {
+            pushToken(tokens, "tok-op", ">");
+            i += 1;
+            break;
+          }
+          if (ch === "/" && line[i + 1] === ">") {
+            pushToken(tokens, "tok-op", "/>");
+            i += 2;
+            break;
+          }
+          if (ch === " " || ch === "	") {
+            let j = i + 1;
+            while (j < line.length && (line[j] === " " || line[j] === "	")) j += 1;
+            pushToken(tokens, null, line.slice(i, j));
+            i = j;
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            const end = scanQuotedString(line, i, ch);
+            pushToken(tokens, "tok-str", line.slice(i, end));
+            i = end;
+            continue;
+          }
+          if (ch === "=") {
+            pushToken(tokens, "tok-op", "=");
+            i += 1;
+            continue;
+          }
+          let attrEnd = i;
+          while (attrEnd < line.length && !/[\s=/>"']/.test(line[attrEnd])) attrEnd += 1;
+          if (attrEnd > i) {
+            pushToken(tokens, "tok-attr", line.slice(i, attrEnd));
+            i = attrEnd;
+          } else {
+            pushToken(tokens, null, ch);
+            i += 1;
+          }
+        }
+        continue;
+      }
+      const nextTag = line.indexOf("<", i + 1);
+      const stop = nextTag >= 0 ? nextTag : line.length;
+      pushToken(tokens, null, line.slice(i, stop));
+      i = stop;
+    }
+    return tokens;
+  }
+  function tokenizeCssLine(line, state) {
+    const tokens = [];
+    let i = continueMultiLineState(line, state, tokens, false);
+    while (i < line.length) {
+      const ch = line[i];
+      if (ch === " " || ch === "	") {
+        let j = i + 1;
+        while (j < line.length && (line[j] === " " || line[j] === "	")) j += 1;
+        pushToken(tokens, null, line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (ch === "/" && line[i + 1] === "*") {
+        const end = line.indexOf("*/", i + 2);
+        if (end >= 0) {
+          pushToken(tokens, "tok-cmt", line.slice(i, end + 2));
+          i = end + 2;
+        } else {
+          pushToken(tokens, "tok-cmt", line.slice(i));
+          state.mode = "block_comment";
+          state.depth = 1;
+          break;
+        }
+        continue;
+      }
+      if (ch === "/" && line[i + 1] === "/") {
+        pushToken(tokens, "tok-cmt", line.slice(i));
+        break;
+      }
+      if (ch === '"' || ch === "'") {
+        const end = scanQuotedString(line, i, ch);
+        pushToken(tokens, "tok-str", line.slice(i, end));
+        i = end;
+        continue;
+      }
+      if (ch === "@" && i + 1 < line.length && /[A-Za-z-]/.test(line[i + 1])) {
+        let j = i + 2;
+        while (j < line.length && /[A-Za-z0-9_-]/.test(line[j])) j += 1;
+        pushToken(tokens, "tok-kw", line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (ch === "!" && line.slice(i).startsWith("!important")) {
+        pushToken(tokens, "tok-kw", "!important");
+        i += 10;
+        continue;
+      }
+      if (ch === "-" && line[i + 1] === "-") {
+        let j = i + 2;
+        while (j < line.length && /[A-Za-z0-9_-]/.test(line[j])) j += 1;
+        pushToken(tokens, "tok-attr", line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (ch === "#" && i + 1 < line.length && /[0-9a-fA-F]/.test(line[i + 1])) {
+        let j = i + 1;
+        while (j < line.length && /[0-9a-fA-F]/.test(line[j])) j += 1;
+        const hexLen = j - i - 1;
+        pushToken(tokens, hexLen === 3 || hexLen === 4 || hexLen === 6 || hexLen === 8 ? "tok-num" : "tok-tag", line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (isDigit(ch) || ch === "." && i + 1 < line.length && isDigit(line[i + 1])) {
+        let j = scanNumber(line, i);
+        while (j < line.length && /[a-zA-Z%]/.test(line[j])) j += 1;
+        pushToken(tokens, "tok-num", line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (/[A-Za-z_-]/.test(ch)) {
+        let j = i + 1;
+        while (j < line.length && /[A-Za-z0-9_-]/.test(line[j])) j += 1;
+        const word = line.slice(i, j);
+        let look = j;
+        while (look < line.length && (line[look] === " " || line[look] === "	")) look += 1;
+        if (line[look] === "(") {
+          pushToken(tokens, "tok-fn", word);
+        } else if (line[look] === ":" && line[look + 1] !== ":") {
+          pushToken(tokens, "tok-prop", word);
+        } else {
+          pushToken(tokens, null, word);
+        }
+        i = j;
+        continue;
+      }
+      if (ch === "." && i + 1 < line.length && /[A-Za-z_-]/.test(line[i + 1])) {
+        let j = i + 2;
+        while (j < line.length && /[A-Za-z0-9_-]/.test(line[j])) j += 1;
+        pushToken(tokens, "tok-tag", line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (ch === ":" || ch === ";" || ch === "{" || ch === "}") {
+        pushToken(tokens, "tok-op", ch);
+        i += 1;
+        continue;
+      }
+      pushToken(tokens, null, ch);
+      i += 1;
+    }
+    return tokens;
+  }
+  function tokenizeShellLine(line, isDockerfile) {
+    const tokens = [];
+    const trimmed = line.trim();
+    if (trimmed.startsWith("#!")) {
+      pushToken(tokens, "tok-meta", line);
+      return tokens;
+    }
+    if (trimmed.startsWith("#")) {
+      pushToken(tokens, "tok-cmt", line);
+      return tokens;
+    }
+    let i = 0;
+    let atCommandStart = true;
+    while (i < line.length) {
+      const ch = line[i];
+      if (ch === " " || ch === "	") {
+        let j = i + 1;
+        while (j < line.length && (line[j] === " " || line[j] === "	")) j += 1;
+        pushToken(tokens, null, line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+        pushToken(tokens, "tok-cmt", line.slice(i));
+        break;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        const end = scanQuotedString(line, i, ch);
+        pushToken(tokens, "tok-str", line.slice(i, end));
+        atCommandStart = false;
+        i = end;
+        continue;
+      }
+      if (ch === "$") {
+        let j = i + 1;
+        if (line[j] === "{") {
+          const close = line.indexOf("}", j + 1);
+          j = close >= 0 ? close + 1 : line.length;
+        } else if (line[j] === "(") {
+          j += 1;
+        } else if (j < line.length && /[A-Za-z0-9_?*@#!-]/.test(line[j])) {
+          j += 1;
+          while (j < line.length && /[A-Za-z0-9_]/.test(line[j])) j += 1;
+        }
+        pushToken(tokens, "tok-attr", line.slice(i, j));
+        atCommandStart = false;
+        i = j;
+        continue;
+      }
+      if (ch === "|" || ch === "&" || ch === ";" || ch === ">" || ch === "<") {
+        pushToken(tokens, "tok-op", ch);
+        atCommandStart = ch === "|" || ch === "&" || ch === ";";
+        i += 1;
+        continue;
+      }
+      if (ch === "-" && i + 1 < line.length && /[A-Za-z0-9-]/.test(line[i + 1]) && (i === 0 || /\s/.test(line[i - 1]))) {
+        let j = i + 1;
+        while (j < line.length && /[A-Za-z0-9_-]/.test(line[j])) j += 1;
+        pushToken(tokens, "tok-prop", line.slice(i, j));
+        atCommandStart = false;
+        i = j;
+        continue;
+      }
+      if (isDigit(ch) && (i === 0 || /[\s=]/.test(line[i - 1]))) {
+        const end = scanNumber(line, i);
+        if (end === line.length || /[\s;|&<>)]/.test(line[end])) {
+          pushToken(tokens, "tok-num", line.slice(i, end));
+          atCommandStart = false;
+          i = end;
+          continue;
+        }
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        let j = i + 1;
+        while (j < line.length && /[A-Za-z0-9_.-]/.test(line[j])) j += 1;
+        const word = line.slice(i, j);
+        if (line[j] === "=" && !word.includes(".") && !word.includes("-")) {
+          pushToken(tokens, "tok-prop", word);
+          pushToken(tokens, "tok-op", "=");
+          atCommandStart = false;
+          i = j + 1;
+          continue;
+        }
+        if (isDockerfile && atCommandStart && DOCKERFILE_INSTRUCTIONS.has(word.toLowerCase())) {
+          pushToken(tokens, "tok-kw", word);
+        } else if (SHELL_KEYWORDS.has(word)) {
+          pushToken(tokens, "tok-kw", word);
+        } else if (atCommandStart) {
+          pushToken(tokens, "tok-fn", word);
+        } else {
+          pushToken(tokens, null, word);
+        }
+        atCommandStart = false;
+        i = j;
+        continue;
+      }
+      pushToken(tokens, null, ch);
+      atCommandStart = false;
+      i += 1;
+    }
+    return tokens;
+  }
+  function tokenizeSqlLine(line, state) {
+    const tokens = [];
+    let i = continueMultiLineState(line, state, tokens, false);
+    while (i < line.length) {
+      const ch = line[i];
+      if (ch === " " || ch === "	") {
+        let j = i + 1;
+        while (j < line.length && (line[j] === " " || line[j] === "	")) j += 1;
+        pushToken(tokens, null, line.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (ch === "-" && line[i + 1] === "-") {
+        pushToken(tokens, "tok-cmt", line.slice(i));
+        break;
+      }
+      if (ch === "/" && line[i + 1] === "*") {
+        const end = line.indexOf("*/", i + 2);
+        if (end >= 0) {
+          pushToken(tokens, "tok-cmt", line.slice(i, end + 2));
+          i = end + 2;
+        } else {
+          pushToken(tokens, "tok-cmt", line.slice(i));
+          state.mode = "block_comment";
+          state.depth = 1;
+          break;
+        }
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        const end = scanQuotedString(line, i, ch);
+        pushToken(tokens, ch === "'" ? "tok-str" : "tok-prop", line.slice(i, end));
+        i = end;
+        continue;
+      }
+      if (isDigit(ch)) {
+        const end = scanNumber(line, i);
+        pushToken(tokens, "tok-num", line.slice(i, end));
+        i = end;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        let j = i + 1;
+        while (j < line.length && /[A-Za-z0-9_]/.test(line[j])) j += 1;
+        const word = line.slice(i, j);
+        const lower = word.toLowerCase();
+        if (SQL_KEYWORDS.has(lower)) {
+          pushToken(tokens, "tok-kw", word);
+        } else if (SQL_TYPES.has(lower)) {
+          pushToken(tokens, "tok-type", word);
+        } else if (line[j] === "(") {
+          pushToken(tokens, "tok-fn", word);
+        } else {
+          pushToken(tokens, null, word);
+        }
+        i = j;
+        continue;
+      }
+      if (/[=<>!+\-*/%]/.test(ch)) {
+        pushToken(tokens, "tok-op", ch);
+        i += 1;
+        continue;
+      }
+      pushToken(tokens, null, ch);
+      i += 1;
+    }
+    return tokens;
+  }
+  function tokenizeDiffLine(line) {
+    if (line.startsWith("+++ ") || line.startsWith("--- ") || line.startsWith("diff --git ") || line.startsWith("index ") || line.startsWith("@@ ")) {
+      return { tokens: [{ kind: "tok-diff-hdr", text: line }], diffKind: "hdr" };
+    }
+    if (line.startsWith("+")) {
+      return { tokens: [{ kind: "tok-diff-add", text: line }], diffKind: "add" };
+    }
+    if (line.startsWith("-")) {
+      return { tokens: [{ kind: "tok-diff-del", text: line }], diffKind: "del" };
+    }
+    return { tokens: [{ kind: null, text: line }], diffKind: null };
+  }
+  function tokenizeMakefileLine(line) {
+    const tokens = [];
+    if (line.trim().startsWith("#")) {
+      pushToken(tokens, "tok-cmt", line);
+      return tokens;
+    }
+    const targetMatch = /^([A-Za-z0-9_./%-]+)(\s*:(?!=))(.*)$/.exec(line);
+    if (targetMatch && !line.startsWith("	")) {
+      pushToken(tokens, targetMatch[1].startsWith(".") ? "tok-meta" : "tok-fn", targetMatch[1]);
+      pushToken(tokens, "tok-op", targetMatch[2]);
+      pushToken(tokens, null, targetMatch[3]);
+      return tokens;
+    }
+    let i = 0;
+    while (i < line.length) {
+      if (line[i] === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+        pushToken(tokens, "tok-cmt", line.slice(i));
+        break;
+      }
+      if (line[i] === "$" && (line[i + 1] === "(" || line[i + 1] === "{")) {
+        const closeChar = line[i + 1] === "(" ? ")" : "}";
+        const end = line.indexOf(closeChar, i + 2);
+        const stop = end >= 0 ? end + 1 : line.length;
+        pushToken(tokens, "tok-attr", line.slice(i, stop));
+        i = stop;
+        continue;
+      }
+      if (line[i] === "$" && i + 1 < line.length && /[@<^?*+]/.test(line[i + 1])) {
+        pushToken(tokens, "tok-attr", line.slice(i, i + 2));
+        i += 2;
+        continue;
+      }
+      if (line[i] === '"' || line[i] === "'") {
+        const end = scanQuotedString(line, i, line[i]);
+        pushToken(tokens, "tok-str", line.slice(i, end));
+        i = end;
+        continue;
+      }
+      pushToken(tokens, null, line[i]);
+      i += 1;
+    }
+    return tokens;
+  }
+  function tokenizeMarkdownLine(line) {
+    const tokens = [];
+    const trimmed = line.trim();
+    if (/^#{1,6}\s/.test(trimmed)) {
+      pushToken(tokens, "tok-tag", line);
+      return tokens;
+    }
+    if (/^```/.test(trimmed)) {
+      pushToken(tokens, "tok-meta", line);
+      return tokens;
+    }
+    if (/^>\s?/.test(trimmed)) {
+      pushToken(tokens, "tok-cmt", line);
+      return tokens;
+    }
+    const listPrefix = /^(\s*(?:[-*+]|\d+\.)\s+)(.*)$/.exec(line);
+    let body = line;
+    if (listPrefix) {
+      pushToken(tokens, "tok-op", listPrefix[1]);
+      body = listPrefix[2];
+    }
+    const inlineRe = /`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^)\n]+\)/g;
+    let cursor = 0;
+    let m;
+    while ((m = inlineRe.exec(body)) !== null) {
+      if (m.index > cursor) {
+        pushToken(tokens, null, body.slice(cursor, m.index));
+      }
+      const match = m[0];
+      if (match.startsWith("`")) {
+        pushToken(tokens, "tok-str", match);
+      } else if (match.startsWith("**")) {
+        pushToken(tokens, "tok-kw", match);
+      } else {
+        pushToken(tokens, "tok-fn", match);
+      }
+      cursor = m.index + match.length;
+    }
+    if (cursor < body.length) {
+      pushToken(tokens, null, body.slice(cursor));
+    }
+    return tokens;
+  }
+  function tokenizeLineByGrammar(line, grammar, state) {
+    switch (grammar) {
+      case "diff":
+        return tokenizeDiffLine(line);
+      case "json":
+        return { tokens: tokenizeJsonLine(line, state) };
+      case "yaml":
+        return { tokens: tokenizeYamlLine(line) };
+      case "toml":
+        return { tokens: tokenizeIniOrTomlLine(line, true) };
+      case "ini":
+        return { tokens: tokenizeIniOrTomlLine(line, false) };
+      case "markup":
+        return { tokens: tokenizeMarkupLine(line, state) };
+      case "css":
+        return { tokens: tokenizeCssLine(line, state) };
+      case "shell":
+        return { tokens: tokenizeShellLine(line, false) };
+      case "dockerfile":
+        return { tokens: tokenizeShellLine(line, true) };
+      case "sql":
+        return { tokens: tokenizeSqlLine(line, state) };
+      case "makefile":
+        return { tokens: tokenizeMakefileLine(line) };
+      case "markdown":
+        return { tokens: tokenizeMarkdownLine(line) };
+      default: {
+        const cfg = GRAMMAR_CONFIGS[grammar];
+        if (!cfg) return { tokens: [{ kind: null, text: line }] };
+        return { tokens: tokenizeCStyleLine(line, cfg, state) };
+      }
+    }
+  }
+  function appendTokensToElement(target, tokens) {
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok.text) continue;
+      if (!tok.kind) {
+        target.append(document.createTextNode(tok.text));
+      } else {
+        const span = document.createElement("span");
+        span.className = tok.kind;
+        span.textContent = tok.text;
+        target.append(span);
+      }
+    }
+  }
+  function renderHighlightedCodeView(source, opts = {}) {
+    const normalized = source.replace(/\r\n?/g, "\n");
+    const lines = normalized.length === 0 ? [""] : normalized.split("\n");
+    if (lines.length > 1 && lines[lines.length - 1] === "") {
+      lines.pop();
+    }
+    const language = detectCodeLanguage(opts.filename, opts.langHint);
+    const viewer = document.createElement("div");
+    viewer.className = "term-code-viewer";
+    viewer.dataset.wrap = String(opts.wrap !== false);
+    if (language) {
+      viewer.dataset.lang = language.id;
+    }
+    const gutterDigits = Math.max(2, String(lines.length).length);
+    viewer.style.setProperty("--term-code-gutter-ch", String(gutterDigits));
+    const state = { mode: "none", depth: 0, hashes: 0 };
+    const frag = document.createDocumentFragment();
+    let byteOffset = 0;
+    let highlightCapped = false;
+    for (let idx = 0; idx < lines.length; idx++) {
+      const lineText = lines[idx];
+      const lineNo = idx + 1;
+      const row = document.createElement("div");
+      row.className = "term-code-line";
+      row.dataset.line = String(lineNo);
+      const ln = document.createElement("span");
+      ln.className = "term-code-ln";
+      ln.setAttribute("aria-hidden", "true");
+      ln.textContent = String(lineNo);
+      const src = document.createElement("span");
+      src.className = "term-code-src";
+      const withinCap = idx < MAX_HIGHLIGHT_LINES && byteOffset < MAX_HIGHLIGHT_BYTES;
+      if (language && withinCap) {
+        const { tokens, diffKind } = tokenizeLineByGrammar(lineText, language.grammar, state);
+        if (diffKind) {
+          row.dataset.diff = diffKind;
+        }
+        if (tokens.length > 0 && (tokens.length > 1 || tokens[0].text.length > 0)) {
+          appendTokensToElement(src, tokens);
+        } else {
+          src.textContent = "\n";
+        }
+      } else {
+        if (language && !withinCap) {
+          highlightCapped = true;
+        }
+        src.textContent = lineText.length > 0 ? lineText : "\n";
+      }
+      byteOffset += lineText.length + 1;
+      row.append(ln, src);
+      frag.append(row);
+    }
+    viewer.append(frag);
+    return {
+      el: viewer,
+      language,
+      lineCount: lines.length,
+      highlightCapped
+    };
+  }
+  function renderHighlightedMarkdownCode(codeEl, source, langHint) {
+    const language = detectCodeLanguage(null, langHint);
+    if (!language || source.length > MAX_HIGHLIGHT_BYTES) {
+      codeEl.textContent = source;
+      return;
+    }
+    const normalized = source.replace(/\r\n?/g, "\n");
+    const lines = normalized.split("\n");
+    if (lines.length > MAX_HIGHLIGHT_LINES) {
+      codeEl.textContent = source;
+      return;
+    }
+    const state = { mode: "none", depth: 0, hashes: 0 };
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < lines.length; i++) {
+      const { tokens } = tokenizeLineByGrammar(lines[i], language.grammar, state);
+      for (let t = 0; t < tokens.length; t++) {
+        const tok = tokens[t];
+        if (!tok.text) continue;
+        if (!tok.kind) {
+          frag.append(document.createTextNode(tok.text));
+        } else {
+          const span = document.createElement("span");
+          span.className = tok.kind;
+          span.textContent = tok.text;
+          frag.append(span);
+        }
+      }
+      if (i < lines.length - 1) {
+        frag.append(document.createTextNode("\n"));
+      }
+    }
+    codeEl.replaceChildren(frag);
+  }
+
   // terminal/preview/markdown.ts
   function openExternalUrl(href) {
     if (!/^https?:\/\//i.test(href)) return;
@@ -1652,7 +3706,7 @@
         const pre = document.createElement("pre");
         pre.className = "term-md-pre";
         const code = document.createElement("code");
-        code.textContent = codeLines.join("\n");
+        renderHighlightedMarkdownCode(code, codeLines.join("\n"), lang);
         pre.append(code);
         wrap.append(pre);
         frag.append(wrap);
@@ -1791,14 +3845,17 @@
     group.append(leftBtn, rightBtn);
     return { group, leftBtn, rightBtn, setActive };
   }
-  function createSourceCodeView(rawText, ctx) {
-    const pre = document.createElement("pre");
-    pre.className = "term-preview-code";
-    pre.textContent = rawText;
+  function createSourceCodeView(rawText, filename, langHint, ctx) {
+    const highlighted = renderHighlightedCodeView(rawText, {
+      filename,
+      langHint,
+      wrap: ctx.getTextWrapMode()
+    });
+    const el = highlighted.el;
     const wrapBtn = createModeButton("");
     const syncWrap = () => {
       const wrap = ctx.getTextWrapMode();
-      pre.dataset.wrap = String(wrap);
+      el.dataset.wrap = String(wrap);
       wrapBtn.textContent = wrap ? "取消换行" : "自动换行";
       wrapBtn.setAttribute("aria-pressed", String(wrap));
     };
@@ -1807,7 +3864,7 @@
       syncWrap();
     });
     syncWrap();
-    return { pre, wrapBtn };
+    return { el, wrapBtn };
   }
   function renderHtmlRichPreview(data, ctx) {
     const rawHtml = data.content ?? "";
@@ -1847,11 +3904,13 @@
         iframe.srcdoc = rawHtml;
         wrap.append(iframe);
         ctx.contentEl.append(wrap);
+        ctx.onBodyRendered?.({ findSupported: false, fullscreenSupported: true });
       } else {
         ctx.setContentMode(null);
-        const { pre, wrapBtn } = createSourceCodeView(rawHtml, ctx);
+        const { el, wrapBtn } = createSourceCodeView(rawHtml, data.name || data.path, "html", ctx);
         ctx.modeActionsEl.append(wrapBtn, seg.group);
-        ctx.contentEl.append(pre);
+        ctx.contentEl.append(el);
+        ctx.onBodyRendered?.({ findSupported: true, fullscreenSupported: true });
       }
     };
     renderBody();
@@ -2347,15 +4406,17 @@
         if (budget.limitReached) {
           showLimitNotice();
         }
+        ctx.onBodyRendered?.({ findSupported: true, fullscreenSupported: true });
       } else {
-        const { pre, wrapBtn } = createSourceCodeView(rawText, ctx);
+        const { el, wrapBtn } = createSourceCodeView(rawText, data.name || data.path, "json", ctx);
         if (hasFormattedView) {
           ctx.modeActionsEl.append(wrapBtn, copyFormattedBtn);
           if (seg) ctx.modeActionsEl.append(seg.group);
         } else {
           ctx.modeActionsEl.append(wrapBtn);
         }
-        ctx.contentEl.append(pre);
+        ctx.contentEl.append(el);
+        ctx.onBodyRendered?.({ findSupported: true, fullscreenSupported: true });
       }
     };
     renderBody();
@@ -2369,6 +4430,7 @@
     "null"
   ]);
   var DESKTOP_DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1e3;
+  var DESKTOP_EXTERNAL_OPEN_TIMEOUT_MS = 60 * 1e3;
   function isDesktopGuestContext() {
     if (!window.parent || window.parent === window) return false;
     try {
@@ -2379,10 +4441,11 @@
     return document.body.classList.contains("embedded");
   }
   function createPreviewDetailController(deps) {
-    const { host, dom, lightbox } = deps;
+    const { host, dom, lightbox, find, fullscreen } = deps;
     const {
       backBtn,
       filenameEl,
+      openExternalBtn,
       downloadBtn,
       insertBtn,
       copyBtn,
@@ -2394,11 +4457,13 @@
     } = dom;
     const sessionObjectUrls = /* @__PURE__ */ new Map();
     const pendingDesktopDownloads = /* @__PURE__ */ new Map();
+    const pendingDesktopExternalOpens = /* @__PURE__ */ new Map();
     let detailReturnTab = "artifacts";
     let currentFilePath = "";
     let currentFileName = "";
     let currentFileCwd = null;
     let currentDetailSessionId = null;
+    let currentMetaItems = [];
     let activeImageObjectUrl = null;
     let activeImageSessionId = null;
     let markdownRawMode = false;
@@ -2406,13 +4471,58 @@
     let detailSeq = 0;
     let detailAbort = null;
     let copyResetTimer = 0;
+    let copyBtnLabel = "复制路径";
     let uploadingImage = false;
     let downloadingPath = null;
     let downloadAllowed = false;
     let downloadReqSeq = 0;
+    let openingExternalPath = null;
+    let externalOpenReqSeq = 0;
+    let externalEditorLabel = "系统默认应用";
     let binaryDownloadBtn = null;
+    function buildFullscreenHeaderState() {
+      const isAnyDownloading = downloadingPath !== null;
+      const isCurrentDownloading = isAnyDownloading && downloadingPath === currentFilePath;
+      const canDownload = Boolean(currentFilePath) && downloadAllowed && !isAnyDownloading;
+      const downloadTitle = isAnyDownloading && !isCurrentDownloading ? "已有文件正在下载，请稍候" : "下载文件到本地";
+      const showExternalOpen = isDesktopGuestContext() && !host.isRemoteMode();
+      const isExternalBusy = openingExternalPath !== null;
+      const externalOpenDisabled = !currentFilePath || !downloadAllowed || isExternalBusy;
+      const externalOpenTitle = isExternalBusy ? "正在外部编辑器中打开…" : `使用 ${externalEditorLabel} 打开`;
+      return {
+        fileName: currentFileName,
+        filePath: isClipboardImagePath(currentFilePath) ? currentFileName : currentFilePath,
+        metaItems: currentMetaItems,
+        canDownload,
+        downloading: isCurrentDownloading,
+        downloadTitle,
+        showExternalOpen,
+        externalOpenDisabled,
+        externalOpenBusy: isExternalBusy,
+        externalOpenTitle,
+        copyLabel: copyBtnLabel
+      };
+    }
+    function syncFullscreenHeaderIfOpen() {
+      if (fullscreen.isOpen()) {
+        fullscreen.syncHeader(buildFullscreenHeaderState());
+      }
+    }
+    function syncExternalOpenButtons() {
+      const showExternal = isDesktopGuestContext() && !host.isRemoteMode();
+      const isBusy = openingExternalPath !== null;
+      const disabled = !currentFilePath || !downloadAllowed || isBusy;
+      const title = isBusy ? "正在外部编辑器中打开…" : `使用 ${externalEditorLabel} 打开`;
+      if (openExternalBtn) {
+        openExternalBtn.hidden = !showExternal;
+        openExternalBtn.disabled = disabled;
+        openExternalBtn.textContent = isBusy ? "打开中…" : "外部打开";
+        openExternalBtn.title = title;
+        openExternalBtn.setAttribute("aria-busy", String(isBusy));
+      }
+      syncFullscreenHeaderIfOpen();
+    }
     window.addEventListener("message", (event) => {
-      if (pendingDesktopDownloads.size === 0) return;
       const isEmbeddedFrame = window.self !== window.top;
       if (isEmbeddedFrame) {
         if (event.source !== window.parent) return;
@@ -2422,7 +4532,34 @@
       const originAllowed = ALLOWED_DOWNLOAD_HOST_ORIGINS.has(event.origin) || event.origin === window.location.origin;
       if (!originAllowed) return;
       const msg = event.data;
-      if (!msg || typeof msg !== "object" || msg.type !== "download-terminal-file-result") return;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "modelcat:external-editor-info") {
+        if (typeof msg.editorLabel === "string" && msg.editorLabel.trim()) {
+          externalEditorLabel = msg.editorLabel.trim();
+          syncExternalOpenButtons();
+        }
+        return;
+      }
+      if (msg.type === "modelcat:open-terminal-file-external-result") {
+        const reqId2 = msg.requestId !== void 0 && msg.requestId !== null ? String(msg.requestId) : "";
+        if (!reqId2) return;
+        const pending2 = pendingDesktopExternalOpens.get(reqId2);
+        if (!pending2) return;
+        pendingDesktopExternalOpens.delete(reqId2);
+        window.clearTimeout(pending2.timer);
+        if (msg.ok) {
+          pending2.resolve({
+            ok: true,
+            mode: typeof msg.mode === "string" ? msg.mode : "local",
+            editorLabel: typeof msg.editorLabel === "string" ? msg.editorLabel : externalEditorLabel,
+            targetDisplay: typeof msg.targetDisplay === "string" ? msg.targetDisplay : ""
+          });
+        } else {
+          pending2.reject(new Error(typeof msg.error === "string" && msg.error ? msg.error : "外部打开失败"));
+        }
+        return;
+      }
+      if (msg.type !== "download-terminal-file-result" || pendingDesktopDownloads.size === 0) return;
       const reqId = msg.requestId !== void 0 && msg.requestId !== null ? String(msg.requestId) : "";
       if (!reqId) return;
       const pending = pendingDesktopDownloads.get(reqId);
@@ -2457,6 +4594,7 @@
         binaryDownloadBtn.title = busyOtherTitle;
         binaryDownloadBtn.setAttribute("aria-busy", String(isCurrentDownloading));
       }
+      syncExternalOpenButtons();
     }
     function clearDownloadStatus() {
       if (!downloadStatusEl) return;
@@ -2566,18 +4704,57 @@
       syncDownloadButtons();
     }
     function setMetaItems(items) {
+      currentMetaItems = items.filter(Boolean);
       if (!metaEl || !subbarEl) return;
       metaEl.replaceChildren();
-      for (const text of items) {
-        if (!text) continue;
+      for (const text of currentMetaItems) {
         const span = document.createElement("span");
         span.className = "term-preview-meta-item";
         span.textContent = text;
         metaEl.append(span);
       }
-      subbarEl.hidden = items.length === 0 && (!modeActionsEl || modeActionsEl.childElementCount === 0);
+      subbarEl.hidden = currentMetaItems.length === 0 && (!modeActionsEl || modeActionsEl.childElementCount === 0);
+      syncFullscreenHeaderIfOpen();
+    }
+    function appendStandardPreviewTools(opts) {
+      find.setSupported(opts.findSupported);
+      if (!modeActionsEl) return;
+      if (opts.findSupported) {
+        const findBtn = document.createElement("button");
+        findBtn.type = "button";
+        findBtn.className = "quiet-button term-preview-mode-btn";
+        findBtn.dataset.previewAction = "find";
+        findBtn.textContent = "查找";
+        findBtn.title = "在文件中查找 (⌘F)";
+        findBtn.setAttribute("aria-pressed", String(find.isOpen()));
+        findBtn.addEventListener("click", () => {
+          if (find.isOpen()) {
+            find.close(true);
+          } else {
+            find.open();
+          }
+          findBtn.setAttribute("aria-pressed", String(find.isOpen()));
+        });
+        modeActionsEl.append(findBtn);
+      }
+      if (opts.fullscreenSupported) {
+        const fsBtn = document.createElement("button");
+        fsBtn.type = "button";
+        fsBtn.className = "quiet-button term-preview-mode-btn";
+        fsBtn.dataset.previewAction = "file-fullscreen";
+        fsBtn.textContent = "全屏";
+        fsBtn.title = "全屏查看文件";
+        fsBtn.addEventListener("click", () => {
+          fullscreen.open(buildFullscreenHeaderState());
+        });
+        modeActionsEl.append(fsBtn);
+      }
+      find.refresh();
     }
     function resetDetailState() {
+      fullscreen.close(false);
+      find.reset();
+      find.setSupported(false);
       lightbox.close(false);
       detailAbort?.abort();
       detailSeq += 1;
@@ -2595,6 +4772,9 @@
     }
     function renderImagePreview(filePath, fileName, size, blob, sessionId = currentDetailSessionId) {
       if (!contentEl || !modeActionsEl || !subbarEl) return;
+      fullscreen.close(false);
+      find.reset();
+      find.setSupported(false);
       revokeActiveImageUrl();
       const objUrl = URL.createObjectURL(blob);
       activeImageObjectUrl = objUrl;
@@ -2663,18 +4843,13 @@
       markdownRawMode = false;
       setContentMode(null);
       setDetailHeader(data.path, data.name);
-      modeActionsEl.replaceChildren();
-      const toggleBtn = document.createElement("button");
-      toggleBtn.type = "button";
-      toggleBtn.className = "quiet-button term-preview-mode-btn";
-      toggleBtn.textContent = "原文";
-      modeActionsEl.append(toggleBtn);
       const metaItems = ["Markdown", formatFileSize(data.size)];
       if (data.truncated) metaItems.push("已截断");
       setMetaItems(metaItems);
       subbarEl.hidden = false;
       const baseDir = dirnameOf(data.path);
       const renderBody = () => {
+        modeActionsEl.replaceChildren();
         contentEl.replaceChildren();
         if (data.truncated) {
           const notice = document.createElement("div");
@@ -2682,13 +4857,38 @@
           notice.textContent = "文件超过 512 KiB，仅展示前 512 KiB 内容";
           contentEl.append(notice);
         }
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "quiet-button term-preview-mode-btn";
+        toggleBtn.textContent = markdownRawMode ? "预览" : "原文";
+        toggleBtn.setAttribute("aria-pressed", String(markdownRawMode));
+        toggleBtn.addEventListener("click", () => {
+          markdownRawMode = !markdownRawMode;
+          renderBody();
+        });
         if (markdownRawMode) {
-          const pre = document.createElement("pre");
-          pre.className = "term-preview-code";
-          pre.dataset.wrap = "true";
-          pre.textContent = data.content ?? "";
-          contentEl.append(pre);
+          const highlighted = renderHighlightedCodeView(data.content ?? "", {
+            filename: data.name || data.path,
+            langHint: "markdown",
+            wrap: textWrapMode
+          });
+          const wrapBtn = document.createElement("button");
+          wrapBtn.type = "button";
+          wrapBtn.className = "quiet-button term-preview-mode-btn";
+          const syncWrap = () => {
+            highlighted.el.dataset.wrap = String(textWrapMode);
+            wrapBtn.textContent = textWrapMode ? "取消换行" : "自动换行";
+            wrapBtn.setAttribute("aria-pressed", String(textWrapMode));
+          };
+          wrapBtn.addEventListener("click", () => {
+            textWrapMode = !textWrapMode;
+            syncWrap();
+          });
+          syncWrap();
+          modeActionsEl.append(wrapBtn, toggleBtn);
+          contentEl.append(highlighted.el);
         } else {
+          modeActionsEl.append(toggleBtn);
           const article = document.createElement("article");
           article.className = "term-preview-markdown";
           article.append(
@@ -2702,13 +4902,8 @@
           );
           contentEl.append(article);
         }
-        toggleBtn.textContent = markdownRawMode ? "预览" : "原文";
-        toggleBtn.setAttribute("aria-pressed", String(markdownRawMode));
+        appendStandardPreviewTools({ findSupported: true, fullscreenSupported: true });
       };
-      toggleBtn.addEventListener("click", () => {
-        markdownRawMode = !markdownRawMode;
-        renderBody();
-      });
       renderBody();
     }
     function renderTextPreview(data) {
@@ -2716,13 +4911,23 @@
       setContentMode(null);
       setDetailHeader(data.path, data.name);
       modeActionsEl.replaceChildren();
+      const highlighted = renderHighlightedCodeView(data.content ?? "", {
+        filename: data.name || data.path,
+        langHint: data.lang ?? null,
+        wrap: textWrapMode
+      });
       const wrapBtn = document.createElement("button");
       wrapBtn.type = "button";
       wrapBtn.className = "quiet-button term-preview-mode-btn";
       modeActionsEl.append(wrapBtn);
       const ext = extensionOf(data.name).toUpperCase();
       const metaItems = [];
-      if (ext) metaItems.push(ext);
+      if (highlighted.language) {
+        metaItems.push(highlighted.language.label);
+      } else if (ext) {
+        metaItems.push(ext);
+      }
+      metaItems.push(`${highlighted.lineCount} 行`);
       metaItems.push(formatFileSize(data.size));
       if (data.truncated) metaItems.push("已截断");
       setMetaItems(metaItems);
@@ -2734,12 +4939,9 @@
         notice.textContent = "文件超过 512 KiB，仅展示前 512 KiB 内容";
         contentEl.append(notice);
       }
-      const pre = document.createElement("pre");
-      pre.className = "term-preview-code";
-      pre.textContent = data.content ?? "";
-      contentEl.append(pre);
+      contentEl.append(highlighted.el);
       const syncWrap = () => {
-        pre.dataset.wrap = String(textWrapMode);
+        highlighted.el.dataset.wrap = String(textWrapMode);
         wrapBtn.textContent = textWrapMode ? "取消换行" : "自动换行";
         wrapBtn.setAttribute("aria-pressed", String(textWrapMode));
       };
@@ -2748,9 +4950,13 @@
         syncWrap();
       });
       syncWrap();
+      appendStandardPreviewTools({ findSupported: true, fullscreenSupported: true });
     }
     function renderBinaryPreview(data) {
       if (!contentEl || !modeActionsEl || !subbarEl) return;
+      fullscreen.close(false);
+      find.reset();
+      find.setSupported(false);
       setContentMode(null);
       setDetailHeader(data.path, data.name, true);
       modeActionsEl.replaceChildren();
@@ -2813,6 +5019,8 @@
         deps.openDrawerForDetail(false);
       }
       deps.setViewMode("detail");
+      find.reset();
+      find.setSupported(false);
       revokeActiveImageUrl();
       detailAbort?.abort();
       const controller = new AbortController();
@@ -2892,6 +5100,9 @@
               getTextWrapMode: () => textWrapMode,
               setTextWrapMode: (next) => {
                 textWrapMode = next;
+              },
+              onBodyRendered: (renderOpts) => {
+                appendStandardPreviewTools(renderOpts);
               }
             };
             if (richKind === "html") {
@@ -2926,10 +5137,56 @@
       }
     }
     function returnToBrowser() {
+      fullscreen.close(false);
+      find.reset();
+      find.setSupported(false);
       detailAbort?.abort();
       clearDownloadStatus();
       deps.setViewMode("browser");
       deps.setBrowserTab(detailReturnTab);
+    }
+    async function openCurrentFileExternal() {
+      if (!isDesktopGuestContext() || !currentFilePath || !downloadAllowed || openingExternalPath !== null || host.isRemoteMode()) {
+        return;
+      }
+      const targetPath = currentFilePath;
+      const targetName = currentFileName || basenameOf(targetPath);
+      const targetCwd = currentFileCwd;
+      openingExternalPath = targetPath;
+      syncExternalOpenButtons();
+      try {
+        const requestId = `ext-${++externalOpenReqSeq}-${Date.now()}`;
+        const result = await new Promise((resolve, reject) => {
+          const timer = window.setTimeout(() => {
+            pendingDesktopExternalOpens.delete(requestId);
+            reject(new Error("打开外部编辑器超时，请稍后重试"));
+          }, DESKTOP_EXTERNAL_OPEN_TIMEOUT_MS);
+          pendingDesktopExternalOpens.set(requestId, { resolve, reject, timer });
+          window.parent.postMessage(
+            {
+              type: "modelcat:open-terminal-file-external",
+              requestId,
+              path: targetPath,
+              cwd: targetCwd,
+              hostId: null
+            },
+            "*"
+          );
+        });
+        const label = result.editorLabel || externalEditorLabel;
+        if (result.mode === "remote_ssh") {
+          host.notify(`已通过 ${label} (Remote-SSH) 打开 ${targetName}`);
+        } else if (result.mode === "local_copy") {
+          host.notify(`已下载临时副本并通过 ${label} 打开 ${targetName}`);
+        } else {
+          host.notify(`已通过 ${label} 打开 ${targetName}`);
+        }
+      } catch (err) {
+        host.notify(`外部打开失败：${errorMessageOf(err)}`, "error");
+      } finally {
+        openingExternalPath = null;
+        syncExternalOpenButtons();
+      }
     }
     async function downloadCurrentFile() {
       if (!currentFilePath || !downloadAllowed || downloadingPath !== null || host.isRemoteMode()) return;
@@ -3035,13 +5292,15 @@
       if (!currentFilePath) return;
       try {
         await copyTextFallback(currentFilePath);
-        if (copyBtn) {
-          window.clearTimeout(copyResetTimer);
-          copyBtn.textContent = "已复制";
-          copyResetTimer = window.setTimeout(() => {
-            if (copyBtn) copyBtn.textContent = "复制路径";
-          }, 1600);
-        }
+        window.clearTimeout(copyResetTimer);
+        copyBtnLabel = "已复制";
+        if (copyBtn) copyBtn.textContent = copyBtnLabel;
+        syncFullscreenHeaderIfOpen();
+        copyResetTimer = window.setTimeout(() => {
+          copyBtnLabel = "复制路径";
+          if (copyBtn) copyBtn.textContent = copyBtnLabel;
+          syncFullscreenHeaderIfOpen();
+        }, 1600);
         host.notify("已复制文件路径");
       } catch {
         host.notify("复制文件路径失败", "error");
@@ -3189,6 +5448,7 @@
       showLocalImagePreview,
       handleClipboardImageFile,
       returnToBrowser,
+      openCurrentFileExternal,
       downloadCurrentFile,
       insertCurrentPath,
       copyCurrentPath
@@ -4843,6 +7103,7 @@
     const listEl = byId("term-preview-list");
     const backBtn = byId("term-preview-back");
     const filenameEl = byId("term-preview-filename");
+    const openExternalBtn = byId("term-preview-open-external");
     const downloadBtn = byId("term-preview-download");
     const insertBtn = byId("term-preview-insert");
     const copyBtn = byId("term-preview-copy");
@@ -4862,6 +7123,47 @@
       getCurrentFilePath: () => pastePeek.getStandaloneLightboxPath() || detail.getCurrentFilePath(),
       isPageVisible: () => host.isPageVisible(),
       focusActiveTerminal: () => host.focusActiveTerminal()
+    });
+    const fullscreenEl = byId("term-file-fullscreen");
+    const find = createPreviewFindController({
+      getSearchRoot: () => contentEl,
+      onOpenChange: (open) => {
+        const btn = modeActionsEl?.querySelector('button[data-preview-action="find"]');
+        if (btn) btn.setAttribute("aria-pressed", String(open));
+      },
+      onCloseFocus: () => {
+        if (fullscreen.isOpen()) {
+          byId("term-fs-close")?.focus({ preventScroll: true });
+        } else if (contentEl && drawerOpen && viewMode === "detail") {
+          contentEl.focus({ preventScroll: true });
+        } else {
+          refocusTerminalIfAppropriate();
+        }
+      }
+    });
+    if (contentEl) {
+      contentEl.tabIndex = -1;
+    }
+    if (detailViewEl && downloadStatusEl && downloadStatusEl.parentNode === detailViewEl) {
+      detailViewEl.insertBefore(find.barEl, downloadStatusEl);
+    } else if (detailViewEl && contentEl && contentEl.parentNode === detailViewEl) {
+      detailViewEl.insertBefore(find.barEl, contentEl);
+    }
+    const fullscreen = createPreviewFullscreenController({
+      getModeActionsEl: () => modeActionsEl,
+      getFindBarEl: () => find.barEl,
+      getDownloadStatusEl: () => downloadStatusEl,
+      getContentEl: () => contentEl,
+      onOpenExternal: () => void detail.openCurrentFileExternal(),
+      onDownload: () => void detail.downloadCurrentFile(),
+      onCopyPath: () => void detail.copyCurrentPath(),
+      onCloseFocus: () => {
+        if (drawerOpen && viewMode === "detail" && contentEl) {
+          contentEl.focus({ preventScroll: true });
+        } else {
+          refocusTerminalIfAppropriate();
+        }
+      }
     });
     function insertPathToFocusedTerminal(filePath) {
       if (!filePath) return;
@@ -5047,6 +7349,7 @@
       dom: {
         backBtn,
         filenameEl,
+        openExternalBtn,
         downloadBtn,
         insertBtn,
         copyBtn,
@@ -5057,6 +7360,8 @@
         contentEl
       },
       lightbox,
+      find,
+      fullscreen,
       getDrawerOpen: () => drawerOpen,
       openDrawerForDetail: (pinBottom = false) => {
         pastePeek.dismissPastePeek();
@@ -5087,6 +7392,8 @@
     function closeDrawer(restoreFocus = false) {
       pastePeek.dismissPastePeek();
       resizer.cancelActiveResize();
+      fullscreen.close(false);
+      find.reset();
       lightbox.close(false);
       pastePeek.revokeStandaloneLightboxUrl();
       if (!drawerOpen) return;
@@ -5111,9 +7418,32 @@
     closeBrowserBtn?.addEventListener("click", () => closeDrawer(true));
     closeDetailBtn?.addEventListener("click", () => closeDrawer(true));
     backBtn?.addEventListener("click", () => detail.returnToBrowser());
+    openExternalBtn?.addEventListener("click", () => void detail.openCurrentFileExternal());
     downloadBtn?.addEventListener("click", () => void detail.downloadCurrentFile());
     insertBtn?.addEventListener("click", () => detail.insertCurrentPath());
     copyBtn?.addEventListener("click", () => void detail.copyCurrentPath());
+    document.addEventListener("keydown", (ev) => {
+      if (!host.isPageVisible() || ev.isComposing || ev.keyCode === 229) return;
+      const isFindShortcut = (ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && (ev.code === "KeyF" || ev.key.toLowerCase() === "f");
+      if (!isFindShortcut) return;
+      const fsOpen = fullscreen.isOpen();
+      const active = document.activeElement;
+      const targetEl = ev.target instanceof Element ? ev.target : null;
+      const focusInPreview = Boolean(
+        active instanceof Node && (drawerEl?.contains(active) || fullscreenEl?.contains(active)) || targetEl && (drawerEl?.contains(targetEl) || fullscreenEl?.contains(targetEl))
+      );
+      if (!fsOpen && !(drawerOpen && viewMode === "detail" && focusInPreview)) {
+        return;
+      }
+      if (find.isSupported()) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        find.open();
+      } else if (fsOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    }, true);
     window.addEventListener("resize", () => {
       if (drawerOpen) {
         resizer.applyDrawerWidth();
@@ -5205,6 +7535,11 @@
         return closed;
       },
       zoomLightbox: (mode) => lightbox.zoom(mode),
+      isFullscreenOpen: () => fullscreen.isOpen(),
+      closeFullscreen: (restoreFocus) => fullscreen.close(restoreFocus),
+      isFindOpen: () => find.isOpen(),
+      closeFind: (restoreFocus) => find.close(restoreFocus),
+      openFind: () => find.open(),
       open: openDrawer,
       close: closeDrawer,
       toggle: toggleDrawer,
@@ -5236,6 +7571,8 @@
       syncRemoteMode(isRemote) {
         if (isRemote) {
           pastePeek.dismissPastePeek();
+          fullscreen.close(false);
+          find.reset();
           lightbox.close(false);
           pastePeek.revokeStandaloneLightboxUrl();
         }
@@ -5249,6 +7586,8 @@
       syncHasSessions(hasSessions) {
         if (!hasSessions) {
           pastePeek.dismissPastePeek();
+          fullscreen.close(false);
+          find.reset();
           lightbox.close(false);
           pastePeek.revokeStandaloneLightboxUrl();
           artifacts.abortBrowserLoad();
@@ -5263,6 +7602,8 @@
         cancelPendingGeometrySync();
         pastePeek.dismissPastePeek();
         resizer.cancelActiveResize();
+        fullscreen.close(false);
+        find.reset();
         lightbox.close(false);
         pastePeek.revokeStandaloneLightboxUrl();
         clearStageDropHighlight();
@@ -7572,7 +9913,7 @@
     }
     function isNativeOverlayBlocked() {
       return Boolean(
-        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || state.quickLaunchOpen || state.jumpPaletteOpen || state.layoutMenuOpen || state.proxyPopoverOpen || state.previewController?.isLightboxOpen() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
+        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || state.quickLaunchOpen || state.jumpPaletteOpen || state.layoutMenuOpen || state.proxyPopoverOpen || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
       );
     }
     function collectVisibleNativeSlots() {
@@ -7935,6 +10276,17 @@
             scheduleNativeLayoutSync({ immediate: true });
           }
         }).observe(lightboxEl, {
+          attributes: true,
+          attributeFilter: ["hidden"]
+        });
+      }
+      const fileFullscreenEl = document.getElementById("term-file-fullscreen");
+      if (fileFullscreenEl) {
+        new MutationObserver(() => {
+          if (isNativeRendererActive()) {
+            scheduleNativeLayoutSync({ immediate: true });
+          }
+        }).observe(fileFullscreenEl, {
           attributes: true,
           attributeFilter: ["hidden"]
         });
@@ -13084,6 +15436,12 @@
     }
     function closeTransientOverlay() {
       const now = performance.now();
+      if (state.previewController?.isFullscreenOpen?.()) {
+        if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+        state.lastCloseShortcutAt = now;
+        state.previewController.closeFullscreen?.(true);
+        return true;
+      }
       if (state.previewController?.isLightboxOpen()) {
         if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
         state.lastCloseShortcutAt = now;
@@ -14198,7 +16556,7 @@
       const lowerKey = ev.key.toLowerCase();
       if (!ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && (ev.code === "KeyW" || lowerKey === "w")) {
         if (ev.repeat) {
-          if (document.querySelector("dialog[open]") || state.previewController?.isLightboxOpen() || state.jumpPaletteOpen || state.quickLaunchOpen || state.isPageVisible && state.sessionsOrder.length > 0) {
+          if (document.querySelector("dialog[open]") || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || state.jumpPaletteOpen || state.quickLaunchOpen || state.isPageVisible && state.sessionsOrder.length > 0) {
             ev.preventDefault();
             ev.stopPropagation();
           }
@@ -14237,6 +16595,18 @@
       }
       if (ev.key === "Escape") {
         if (document.querySelector("dialog[open]")) {
+          return;
+        }
+        if (state.previewController?.isFindOpen?.()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          state.previewController.closeFind?.(true);
+          return;
+        }
+        if (state.previewController?.isFullscreenOpen?.()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          state.previewController.closeFullscreen?.(true);
           return;
         }
         if (state.previewController?.isLightboxOpen()) {
@@ -14287,6 +16657,15 @@
         }
       }
       if (ev.defaultPrevented || state.remoteMode || document.querySelector("dialog[open]")) {
+        return;
+      }
+      if (state.previewController?.isFullscreenOpen?.()) {
+        const matchedAction2 = matchShortcutAction(ev, state.shortcutsConfig, state.isMac);
+        if (matchPaneDirectionShortcut(ev, state.isMac) !== null || matchTabNumberShortcut(ev, state.isMac) !== null || matchedAction2 !== null) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          return;
+        }
         return;
       }
       if (state.previewController?.isLightboxOpen()) {

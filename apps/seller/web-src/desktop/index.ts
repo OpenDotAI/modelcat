@@ -1,5 +1,6 @@
 import { initAppearance, updateAppearance } from './appearance';
 import { initHostDownloadDir, loadHostDownloadDir } from './downloads';
+import { initHostExternalEditor, loadHostExternalEditor } from './external-editor';
 import { initMenuBar, updateMenuBar } from './menu-bar';
 import {
     forwardNativeTerminalEventToGuest,
@@ -55,6 +56,7 @@ export function initDesktop(): void {
     initGuestBridge();
     initAppearance();
     initHostDownloadDir();
+    initHostExternalEditor();
     initMenuBar();
     initNativeTerminalHost();
     initLifecycle();
@@ -72,6 +74,7 @@ export function initDesktop(): void {
     if (tauriApi?.core?.invoke) {
         void updateAppearance();
         void loadHostDownloadDir();
+        void loadHostExternalEditor();
         void updateMenuBar();
         void probeNativeTerminalSupport();
         void refreshSshHosts();

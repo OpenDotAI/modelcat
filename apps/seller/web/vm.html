@@ -496,6 +496,22 @@
                 </div>
             </div>
             <p id="download-dir-error" class="cat-save-status settings-inline-status" data-tone="error" role="alert" hidden></p>
+            <div id="external-editor-row" class="settings-row">
+                <div class="settings-row-meta">
+                    <label class="settings-row-label" id="external-editor-label" for="external-editor-select">外部编辑器</label>
+                    <small id="external-editor-hint" class="field-hint">终端预览区点击外部打开时使用此应用；连接 SSH 主机时，支持 Remote-SSH 的编辑器将直接打开远端文件。</small>
+                </div>
+                <div class="settings-inline-control external-editor-control">
+                    <select id="external-editor-select" class="settings-select external-editor-select" aria-labelledby="external-editor-label" disabled>
+                        <option value="system">系统默认应用</option>
+                    </select>
+                </div>
+            </div>
+            <div id="external-editor-custom-row" class="external-editor-custom-row" hidden>
+                <input id="external-editor-custom-input" type="text" placeholder="输入应用名称，例如 Windsurf 或 Nova" aria-label="自定义外部应用名称" autocomplete="off" spellcheck="false" disabled>
+                <button type="button" id="external-editor-custom-save" class="quiet-button" disabled>保存</button>
+            </div>
+            <p id="external-editor-status" class="cat-save-status settings-inline-status" role="status" aria-live="polite" hidden></p>
         </section>
 
         <!-- Card 3: 运行位置 -->

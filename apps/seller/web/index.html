@@ -1271,6 +1271,7 @@ window.modelcatApiUrl = (path) => {
                     <button type="button" id="term-preview-back" class="quiet-button term-preview-back-btn" title="返回文件列表">← 列表</button>
                     <span id="term-preview-filename" class="term-preview-filename" title=""></span>
                     <div class="term-preview-detail-actions">
+                        <button type="button" id="term-preview-open-external" class="quiet-button term-preview-action-btn" title="在外部编辑器中打开" hidden disabled>外部打开</button>
                         <button type="button" id="term-preview-download" class="quiet-button term-preview-action-btn" title="下载文件到本地" disabled>下载</button>
                         <button type="button" id="term-preview-insert" class="quiet-button term-preview-action-btn" title="将路径插入当前终端">插入路径</button>
                         <button type="button" id="term-preview-copy" class="quiet-button term-preview-action-btn" title="复制完整路径">复制路径</button>
@@ -1304,6 +1305,27 @@ window.modelcatApiUrl = (path) => {
             <div class="term-lightbox-stage">
                 <img id="term-lightbox-img" class="term-lightbox-img" alt="" draggable="false">
             </div>
+        </div>
+    </div>
+    <div id="term-file-fullscreen" class="term-file-fullscreen" role="dialog" aria-modal="true" aria-labelledby="term-fs-filename" hidden>
+        <div id="term-fs-sheet" class="term-fs-sheet">
+            <div class="term-fs-bar">
+                <div class="term-fs-meta-group">
+                    <span id="term-fs-filename" class="term-fs-filename"></span>
+                    <span id="term-fs-meta" class="term-fs-meta" hidden></span>
+                </div>
+                <div class="term-fs-controls">
+                    <div id="term-fs-mode-actions" class="term-fs-mode-actions"></div>
+                    <span class="term-fs-divider" aria-hidden="true"></span>
+                    <button type="button" id="term-fs-open-external" class="quiet-button term-fs-btn" title="在外部编辑器中打开" hidden>外部打开</button>
+                    <button type="button" id="term-fs-download" class="quiet-button term-fs-btn" title="下载文件到本地">下载</button>
+                    <button type="button" id="term-fs-copy" class="quiet-button term-fs-btn" title="复制完整路径">复制路径</button>
+                    <button type="button" id="term-fs-close" class="quiet-button icon-button term-fs-close" title="关闭全屏 (Esc)" aria-label="关闭全屏预览">×</button>
+                </div>
+            </div>
+            <div id="term-fs-find-host" class="term-fs-find-host"></div>
+            <div id="term-fs-status-host" class="term-fs-status-host"></div>
+            <div id="term-fs-body-host" class="term-fs-body-host"></div>
         </div>
     </div>
     <div id="term-quick-launch" class="term-quick-launch" role="dialog" aria-modal="true" aria-labelledby="term-ql-title" hidden>

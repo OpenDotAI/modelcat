@@ -53,6 +53,7 @@ export interface TerminalFileJsonResponse {
     size: number;
     truncated: boolean;
     content: string | null;
+    lang?: string | null;
 }
 
 export interface TerminalClipboardImageResponse {
@@ -139,6 +140,11 @@ export interface TerminalPreviewController {
     isLightboxOpen: () => boolean;
     closeLightbox: (restoreFocus?: boolean) => boolean;
     zoomLightbox: (mode: 'in' | 'out' | 'reset') => boolean;
+    isFullscreenOpen?: () => boolean;
+    closeFullscreen?: (restoreFocus?: boolean) => boolean;
+    isFindOpen?: () => boolean;
+    closeFind?: (restoreFocus?: boolean) => boolean;
+    openFind?: () => void;
     open: (opts?: { forceRefresh?: boolean }) => void;
     close: (restoreFocus?: boolean) => void;
     toggle: () => void;

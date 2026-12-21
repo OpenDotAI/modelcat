@@ -802,6 +802,7 @@ export function initTerminal(): void {
                 if (
                     document.querySelector('dialog[open]')
                     || state.previewController?.isLightboxOpen()
+                    || state.previewController?.isFullscreenOpen?.()
                     || state.jumpPaletteOpen
                     || state.quickLaunchOpen
                     || (state.isPageVisible && state.sessionsOrder.length > 0)
@@ -850,6 +851,18 @@ export function initTerminal(): void {
 
         if (ev.key === 'Escape') {
             if (document.querySelector('dialog[open]')) {
+                return;
+            }
+            if (state.previewController?.isFindOpen?.()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                state.previewController.closeFind?.(true);
+                return;
+            }
+            if (state.previewController?.isFullscreenOpen?.()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                state.previewController.closeFullscreen?.(true);
                 return;
             }
             if (state.previewController?.isLightboxOpen()) {
@@ -906,6 +919,20 @@ export function initTerminal(): void {
         }
 
         if (ev.defaultPrevented || state.remoteMode || document.querySelector('dialog[open]')) {
+            return;
+        }
+
+        if (state.previewController?.isFullscreenOpen?.()) {
+            const matchedAction = matchShortcutAction(ev, state.shortcutsConfig, state.isMac);
+            if (
+                matchPaneDirectionShortcut(ev, state.isMac) !== null
+                || matchTabNumberShortcut(ev, state.isMac) !== null
+                || matchedAction !== null
+            ) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                return;
+            }
             return;
         }
 
