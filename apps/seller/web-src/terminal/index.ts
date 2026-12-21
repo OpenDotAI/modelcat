@@ -49,6 +49,7 @@ import {
 } from './utils';
 import { isToggleFpsHudShortcut, registerFpsHud } from './fps-hud';
 import { registerGeometry } from './geometry';
+import { apiPathForHost, LOCAL_HOST_ID, normalizeHostId, registerHostsController } from './hosts';
 import { registerNativeBridge } from './native-bridge';
 import { registerProxyPopover } from './proxy-popover';
 import { registerWsController } from './ws';
@@ -93,7 +94,9 @@ export function initTerminal(): void {
         layoutBtn: byId<HTMLButtonElement>('term-layout-btn'),
         layoutMenuEl: byId('term-layout-menu'),
         filesBtn: byId<HTMLButtonElement>('term-files-btn'),
+        hostPickerEl: byId('term-host-picker'),
         infoBarEl: byId('term-infobar'),
+        infoHostBadgeEl: byId<HTMLSpanElement>('term-info-host-badge'),
         infoStatePillEl: byId<HTMLSpanElement>('term-info-state-pill'),
         infoCwdEl: byId('term-info-cwd'),
         infoProxyBadgeEl: byId<HTMLButtonElement>('term-info-proxy-badge'),
@@ -103,6 +106,7 @@ export function initTerminal(): void {
         closeBtn: byId<HTMLButtonElement>('term-action-close'),
         workspaceBodyEl: byId('term-workspace-body'),
         emptyEl: byId('term-empty'),
+        emptyHostPickerEl: byId('term-empty-host-picker'),
         emptyNewShellBtn: byId<HTMLButtonElement>('term-empty-new-shell'),
         emptyLauncherBtn: byId<HTMLButtonElement>('term-empty-open-launcher'),
         statusBannerEl: byId('term-status-banner'),
@@ -116,6 +120,8 @@ export function initTerminal(): void {
         qlBackdropEl: qlOverlayEl?.querySelector<HTMLElement>('.term-ql-backdrop') ?? null,
         qlTitleEl: byId('term-ql-title'),
         qlCloseBtn: byId<HTMLButtonElement>('term-ql-close'),
+        qlHostRowEl: byId('term-ql-host-row'),
+        qlHostPickerEl: byId('term-ql-host-picker'),
         qlToolsEl: byId('term-ql-tools'),
         qlDirInput: byId<HTMLInputElement>('term-ql-dir'),
         qlChooseDirBtn: byId<HTMLButtonElement>('term-ql-choose-dir'),
@@ -143,6 +149,16 @@ export function initTerminal(): void {
     const state: TerminalState = {
         isMac,
         isSshHost: new URLSearchParams(location.search).get('ssh') === '1',
+        hosts: [
+            {
+                id: LOCAL_HOST_ID,
+                label: '本机',
+                kind: 'local',
+                connected: true,
+            },
+        ],
+        activeSidebarHostId: LOCAL_HOST_ID,
+        selectedTargetHostId: LOCAL_HOST_ID,
         shortcutsConfig: loadShortcutsConfig(isMac),
         currentTermFontSize: loadTerminalFontSize(),
         api: null,
@@ -737,6 +753,7 @@ export function initTerminal(): void {
     actions.cycleTerminalTab = cycleTerminalTab;
 
     // --- Register all domain controllers ---
+    registerHostsController(ctx);
     registerNativeBridge(ctx);
     registerFpsHud(ctx);
     registerGeometry(ctx);
@@ -802,6 +819,7 @@ export function initTerminal(): void {
                 if (
                     document.querySelector('dialog[open]')
                     || state.previewController?.isLightboxOpen()
+                    || state.previewController?.isFullscreenOpen?.()
                     || state.jumpPaletteOpen
                     || state.quickLaunchOpen
                     || (state.isPageVisible && state.sessionsOrder.length > 0)
@@ -850,6 +868,18 @@ export function initTerminal(): void {
 
         if (ev.key === 'Escape') {
             if (document.querySelector('dialog[open]')) {
+                return;
+            }
+            if (state.previewController?.isFindOpen?.()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                state.previewController.closeFind?.(true);
+                return;
+            }
+            if (state.previewController?.isFullscreenOpen?.()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                state.previewController.closeFullscreen?.(true);
                 return;
             }
             if (state.previewController?.isLightboxOpen()) {
@@ -906,6 +936,20 @@ export function initTerminal(): void {
         }
 
         if (ev.defaultPrevented || state.remoteMode || document.querySelector('dialog[open]')) {
+            return;
+        }
+
+        if (state.previewController?.isFullscreenOpen?.()) {
+            const matchedAction = matchShortcutAction(ev, state.shortcutsConfig, state.isMac);
+            if (
+                matchPaneDirectionShortcut(ev, state.isMac) !== null
+                || matchTabNumberShortcut(ev, state.isMac) !== null
+                || matchedAction !== null
+            ) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                return;
+            }
             return;
         }
 
@@ -1090,6 +1134,23 @@ export function initTerminal(): void {
                 const targetId = actions.getFocusedSessionIdForPreview();
                 return targetId ? (state.tabs.get(targetId)?.session.cwd ?? null) : null;
             },
+            getFocusedSessionHostId: () => {
+                const targetId = actions.getFocusedSessionIdForPreview();
+                return targetId ? (state.tabs.get(targetId)?.hostId ?? LOCAL_HOST_ID) : LOCAL_HOST_ID;
+            },
+            getSessionHostId: (sessionId: string | null) => {
+                if (!sessionId) return LOCAL_HOST_ID;
+                const tab = state.tabs.get(sessionId);
+                return tab ? tab.hostId : normalizeHostId(LOCAL_HOST_ID);
+            },
+            getRemoteSessionId: (sessionId: string | null) => {
+                if (!sessionId) return null;
+                const tab = state.tabs.get(sessionId);
+                return tab ? tab.remoteSessionId : sessionId;
+            },
+            getHostLabel: (hostId: string) => actions.getHostLabel(hostId),
+            isMultiHost: () => actions.isMultiHostAvailable(),
+            apiPathForHost: (hostId: string, path: string) => apiPathForHost(hostId, path),
             focusSlotElement: (target: EventTarget | null) => {
                 if (!(target instanceof Element)) return;
                 const slotEl = target.closest<HTMLElement>('.term-slot');
@@ -1225,6 +1286,9 @@ export function initTerminal(): void {
             actions.reconcileNativeRendererMode();
             actions.syncPolling();
             actions.syncTabStreams();
+        },
+        setHostsRoster(hosts: unknown, activeHostId?: unknown): void {
+            actions.setHostsRoster(hosts, activeHostId);
         },
         attachSession: actions.attachSession,
         closeTopOpenGuestDialog: actions.closeTopOpenGuestDialog,

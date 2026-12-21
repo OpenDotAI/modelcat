@@ -2,9 +2,10 @@ import { byId, guest, invoke, navigation, params, stage, status } from './dom';
 import { desktopState, isLegacyVm, resetDesktopViewportScroll, usesGuest } from './state';
 import { cancelDocking, prefersReducedMotion } from './docking';
 import { buildSshGuestUrl, buildTargetGuestUrl, setTargetModeEditorOpen, setTargetRemoteTokenVisible, syncTargetUi, updateConnectivity } from './host-target';
-import { focusGuestFrame, loadGuest, sendToGuest, skipWorkspaceArrival } from './guest-bridge';
+import { clearGuestLoadTimer, focusGuestFrame, loadGuest, sendToGuest, skipWorkspaceArrival } from './guest-bridge';
 import { loadVmLimits, render } from './lifecycle';
 import { loadHostDownloadDir } from './downloads';
+import { loadHostExternalEditor } from './external-editor';
 import { cancelShortcutRecording, renderShortcutsSettings } from './shortcuts';
 import {
     disarmHostCatClearKey,
@@ -30,13 +31,25 @@ import { catAccountState, renderSidebarCatPill } from './cat-account';
 import { clearHostRemoteConnectPoll, closeHostBindingPanel, disarmHostNodeUnbind } from './remote-access';
 import { syncHostWorkspaceConfigPanel } from './workspace-config';
 import { renderSshHostUi } from './ssh-hosts';
-import { syncHostNativeTerminalOverlayState } from './native-terminal';
+import { detachAllNativeTerminals, syncHostNativeTerminalOverlayState } from './native-terminal';
 import { loadHostUpdateStatus } from './updater';
 import type { HostTargetView, NavigationOrigin, OpenPageOptions, OpenSettingsTabOptions, SettingsTab } from './types';
 
 let page = 'overview';
+let openPageSeq = 0;
 export const SUBVIEW_RETURN_PAGES = new Set(['settings', 'network']);
 const returnPath: NavigationOrigin[] = [];
+
+function doesGuestOriginMatchLocal(): boolean {
+    if (desktopState.targetMode !== 'local_host' || !desktopState.guestOrigin) return false;
+    const localUrl = desktopState.targetInfo?.active_url;
+    if (!localUrl) return false;
+    try {
+        return new URL(localUrl).origin === desktopState.guestOrigin;
+    } catch {
+        return false;
+    }
+}
 
 export function getActiveSettingsTab(): SettingsTab {
     return activeSettingsTab;
@@ -146,6 +159,7 @@ export function openSettingsTab(tab: string, options: OpenSettingsTabOptions | H
     renderSidebarCatPill();
     if (nextTab === 'general') {
         void loadHostDownloadDir();
+        void loadHostExternalEditor();
     }
     if (nextTab === 'shortcuts') {
         renderShortcutsSettings();
@@ -295,7 +309,16 @@ export async function openPage(
         returnPath.length = 0;
     }
     savePage();
-    if (usesGuest(page) && desktopState.guestReady) {
+    const myOpenSeq = ++openPageSeq;
+    const wantsLocalForTerminal = page === 'terminal' && desktopState.targetMode === 'local_host';
+    const wantsActiveSshOrigin = !wantsLocalForTerminal
+        && Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
+    const originMatchesDesired = wantsLocalForTerminal
+        ? doesGuestOriginMatchLocal()
+        : wantsActiveSshOrigin
+            ? desktopState.guestOrigin === desktopState.activeSshHost?.origin
+            : (!desktopState.activeSshHost || doesGuestOriginMatchLocal());
+    if (usesGuest(page) && desktopState.guestReady && originMatchesDesired) {
         if (!document.body.hasAttribute('data-guest-visible')) {
             render();
         } else {
@@ -313,20 +336,30 @@ export async function openPage(
         sendToGuest({ type: 'page', page, focus: moveFocus, restore: serializableRestore });
         return;
     }
+    if (usesGuest(page) && desktopState.guestOrigin && !originMatchesDesired) {
+        clearGuestLoadTimer();
+        detachAllNativeTerminals();
+        desktopState.guestReady = false;
+        desktopState.guestOrigin = '';
+        guest?.removeAttribute('src');
+    }
     render();
     if (usesGuest(page)) {
         if (desktopState.opening || desktopState.guestOrigin) return;
-        if (desktopState.activeSshHost) {
-            if (!desktopState.activeSshHost.disconnected) {
-                loadGuest(buildSshGuestUrl(desktopState.activeSshHost), usesGuest(page) ? page : destination, false, true);
-            }
+        if (wantsActiveSshOrigin && desktopState.activeSshHost) {
+            loadGuest(buildSshGuestUrl(desktopState.activeSshHost), usesGuest(page) ? page : destination, false, true);
+            return;
+        }
+        if (desktopState.activeSshHost && !wantsLocalForTerminal) {
             return;
         }
         desktopState.opening = true;
         try {
             let url: string | null = '';
             if (desktopState.targetMode === 'local_host') {
-                const started = await invoke<HostTargetView>('host_start_local');
+                const started = desktopState.targetInfo?.active_url && desktopState.targetInfo?.healthy !== false
+                    ? desktopState.targetInfo
+                    : await invoke<HostTargetView>('host_start_local');
                 desktopState.targetInfo = started;
                 syncTargetUi(started);
                 url = buildTargetGuestUrl(started);
@@ -338,6 +371,17 @@ export async function openPage(
             } else {
                 url = await invoke<string | null>('vm_open');
             }
+            const stillWantsLocalForTerminal = page === 'terminal' && desktopState.targetMode === 'local_host';
+            const stillWantsActiveSshOrigin = !stillWantsLocalForTerminal
+                && Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
+            if (
+                myOpenSeq !== openPageSeq
+                || !usesGuest(page)
+                || stillWantsActiveSshOrigin !== wantsActiveSshOrigin
+                || (desktopState.activeSshHost && !stillWantsLocalForTerminal)
+            ) {
+                return;
+            }
             if (url) {
                 loadGuest(url, usesGuest(page) ? page : destination);
                 return;
@@ -346,6 +390,7 @@ export async function openPage(
             desktopState.bootFailed = true;
             render();
         } catch (error) {
+            if (myOpenSeq !== openPageSeq) return;
             desktopState.bootFailed = true;
             if (status) status.textContent = String(error);
             render();

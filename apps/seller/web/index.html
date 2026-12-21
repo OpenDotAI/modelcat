@@ -1209,6 +1209,7 @@ window.modelcatApiUrl = (path) => {
                 <div id="term-layout-menu" class="term-layout-menu" role="menu" aria-label="分屏布局" hidden></div>
             </div>
             <button type="button" id="term-files-btn" class="quiet-button icon-button term-files-btn" data-icon="folder" title="文件与图片预览" aria-label="文件与图片预览" aria-pressed="false" aria-controls="term-preview-drawer"></button>
+            <div id="term-host-picker" class="term-host-picker term-host-picker-toolbar" role="group" aria-label="新建终端目标主机" hidden></div>
             <button type="button" id="term-quick-launch-btn" class="quiet-button icon-button term-new-btn term-quick-launch-btn" data-icon="play" title="启动 AI 工具" aria-label="启动 AI 工具"></button>
             <button type="button" id="term-new-shell" class="quiet-button icon-button term-new-btn" data-icon="plus" title="新建 Shell 会话" aria-label="新建 Shell 会话"></button>
         </div>
@@ -1216,6 +1217,7 @@ window.modelcatApiUrl = (path) => {
     <p id="term-status-banner" class="term-status-banner" role="status" hidden></p>
     <div id="term-infobar" class="term-infobar" hidden>
         <div class="term-info-meta">
+            <span id="term-info-host-badge" class="term-host-badge term-info-host-badge" hidden></span>
             <span id="term-info-state-pill" class="term-state-pill" hidden></span>
             <code id="term-info-cwd" class="term-info-cwd">—</code>
             <button type="button" id="term-info-proxy-badge" class="term-info-pill term-info-proxy" data-mode="direct" aria-haspopup="dialog" aria-expanded="false" aria-controls="term-proxy-popover" title="点击切换当前会话代理模式">本机直连</button>
@@ -1230,6 +1232,7 @@ window.modelcatApiUrl = (path) => {
         <div class="term-empty-icon" data-icon="terminal" aria-hidden="true"></div>
         <h3>暂无终端会话</h3>
         <p class="muted">直接启动 AI 开发工具，或新建终端。</p>
+        <div id="term-empty-host-picker" class="term-host-picker term-host-picker-empty" role="group" aria-label="选择目标主机" hidden></div>
         <div class="controls">
             <button type="button" id="term-empty-open-launcher" class="primary" data-icon="play">启动工具</button>
             <button type="button" id="term-empty-new-shell" class="quiet-button" data-icon="plus">新建终端</button>
@@ -1245,6 +1248,7 @@ window.modelcatApiUrl = (path) => {
                         <button type="button" id="term-preview-tab-artifacts" class="term-preview-mode-tab" data-tab="artifacts" aria-pressed="true"><span>会话产物</span><span id="term-preview-artifacts-count" class="term-preview-tab-count" hidden></span></button>
                         <button type="button" id="term-preview-tab-workspace" class="term-preview-mode-tab" data-tab="workspace" aria-pressed="false"><span>工作目录</span></button>
                     </div>
+                    <span id="term-preview-host-badge" class="term-host-badge term-preview-host-badge" hidden></span>
                     <button type="button" id="term-preview-close" class="quiet-button icon-button term-preview-close-btn" title="关闭预览面板" aria-label="关闭预览面板">×</button>
                 </header>
                 <div id="term-preview-workspace-bar" class="term-preview-workspace-bar" hidden>
@@ -1268,12 +1272,13 @@ window.modelcatApiUrl = (path) => {
             </div>
             <div id="term-preview-detail" class="term-preview-view" hidden>
                 <header class="term-preview-head term-preview-detail-head">
-                    <button type="button" id="term-preview-back" class="quiet-button term-preview-back-btn" title="返回文件列表">← 列表</button>
+                    <button type="button" id="term-preview-back" class="quiet-button term-preview-back-btn" title="返回文件列表" aria-label="返回文件列表">←</button>
                     <span id="term-preview-filename" class="term-preview-filename" title=""></span>
                     <div class="term-preview-detail-actions">
-                        <button type="button" id="term-preview-download" class="quiet-button term-preview-action-btn" title="下载文件到本地" disabled>下载</button>
-                        <button type="button" id="term-preview-insert" class="quiet-button term-preview-action-btn" title="将路径插入当前终端">插入路径</button>
-                        <button type="button" id="term-preview-copy" class="quiet-button term-preview-action-btn" title="复制完整路径">复制路径</button>
+                        <button type="button" id="term-preview-open-external" class="quiet-button term-preview-action-btn" title="在外部编辑器中打开" aria-label="在外部编辑器中打开" hidden disabled>打开</button>
+                        <button type="button" id="term-preview-download" class="quiet-button term-preview-action-btn" title="下载文件到本地" aria-label="下载文件到本地" disabled>下载</button>
+                        <button type="button" id="term-preview-insert" class="quiet-button term-preview-action-btn" title="将路径插入当前终端" aria-label="插入路径到终端">插入</button>
+                        <button type="button" id="term-preview-copy" class="quiet-button term-preview-action-btn" title="复制完整路径" aria-label="复制文件路径">复制</button>
                         <button type="button" id="term-preview-detail-close" class="quiet-button icon-button term-preview-close-btn" title="关闭预览面板" aria-label="关闭预览面板">×</button>
                     </div>
                 </header>
@@ -1306,6 +1311,27 @@ window.modelcatApiUrl = (path) => {
             </div>
         </div>
     </div>
+    <div id="term-file-fullscreen" class="term-file-fullscreen" role="dialog" aria-modal="true" aria-labelledby="term-fs-filename" hidden>
+        <div id="term-fs-sheet" class="term-fs-sheet">
+            <div class="term-fs-bar">
+                <div class="term-fs-meta-group">
+                    <span id="term-fs-filename" class="term-fs-filename"></span>
+                    <span id="term-fs-meta" class="term-fs-meta" hidden></span>
+                </div>
+                <div class="term-fs-controls">
+                    <div id="term-fs-mode-actions" class="term-fs-mode-actions"></div>
+                    <span class="term-fs-divider" aria-hidden="true"></span>
+                    <button type="button" id="term-fs-open-external" class="quiet-button term-fs-btn" title="在外部编辑器中打开" hidden>外部打开</button>
+                    <button type="button" id="term-fs-download" class="quiet-button term-fs-btn" title="下载文件到本地">下载</button>
+                    <button type="button" id="term-fs-copy" class="quiet-button term-fs-btn" title="复制完整路径">复制路径</button>
+                    <button type="button" id="term-fs-close" class="quiet-button icon-button term-fs-close" title="关闭全屏 (Esc)" aria-label="关闭全屏预览">×</button>
+                </div>
+            </div>
+            <div id="term-fs-find-host" class="term-fs-find-host"></div>
+            <div id="term-fs-status-host" class="term-fs-status-host"></div>
+            <div id="term-fs-body-host" class="term-fs-body-host"></div>
+        </div>
+    </div>
     <div id="term-quick-launch" class="term-quick-launch" role="dialog" aria-modal="true" aria-labelledby="term-ql-title" hidden>
         <div class="term-ql-backdrop" data-ql-dismiss="true"></div>
         <div class="term-ql-card" role="document">
@@ -1314,6 +1340,10 @@ window.modelcatApiUrl = (path) => {
                 <button type="button" id="term-ql-close" class="quiet-button icon-button term-ql-close" aria-label="关闭" title="关闭 (Esc)">×</button>
             </header>
             <div class="term-ql-body">
+                <div class="term-ql-field" id="term-ql-host-row" hidden>
+                    <span class="term-ql-label">目标主机</span>
+                    <div id="term-ql-host-picker" class="term-host-picker term-host-picker-ql" role="group" aria-label="选择启动目标主机"></div>
+                </div>
                 <div class="term-ql-field">
                     <div class="segments term-ql-tools" id="term-ql-tools" role="group" aria-label="选择开发工具">
                         <button type="button" data-ql-tool="agy" aria-pressed="true">Antigravity</button>

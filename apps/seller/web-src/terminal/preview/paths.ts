@@ -53,6 +53,7 @@ export interface TerminalFileJsonResponse {
     size: number;
     truncated: boolean;
     content: string | null;
+    lang?: string | null;
 }
 
 export interface TerminalClipboardImageResponse {
@@ -116,6 +117,12 @@ export interface TerminalPreviewHost {
     hasSessions: () => boolean;
     getFocusedSessionId: () => string | null;
     getFocusedSessionCwd: () => string | null;
+    getFocusedSessionHostId?: () => string;
+    getSessionHostId?: (sessionId: string | null) => string;
+    getRemoteSessionId?: (sessionId: string | null) => string | null;
+    getHostLabel?: (hostId: string) => string;
+    isMultiHost?: () => boolean;
+    apiPathForHost?: (hostId: string, path: string) => string;
     focusSlotElement: (target: EventTarget | null) => void;
     insertInputToFocused: (data: string) => boolean;
     focusActiveTerminal: () => void;
@@ -139,18 +146,24 @@ export interface TerminalPreviewController {
     isLightboxOpen: () => boolean;
     closeLightbox: (restoreFocus?: boolean) => boolean;
     zoomLightbox: (mode: 'in' | 'out' | 'reset') => boolean;
+    isFullscreenOpen?: () => boolean;
+    closeFullscreen?: (restoreFocus?: boolean) => boolean;
+    isFindOpen?: () => boolean;
+    closeFind?: (restoreFocus?: boolean) => boolean;
+    openFind?: () => void;
     open: (opts?: { forceRefresh?: boolean }) => void;
     close: (restoreFocus?: boolean) => void;
     toggle: () => void;
     openFilePath: (rawPath: string, baseCwd?: string | null, opts?: OpenFilePreviewOptions) => Promise<void>;
     onFocusedSessionChanged: (sessionId: string | null, cwd: string | null) => void;
+    onHostsUpdated?: () => void;
     onSessionClosed: (sessionId: string) => void;
     recordTerminalOutputLine: (sessionId: string, strippedLine: string, cwd: string | null) => void;
     onNativeSessionActivity?: (sessionId?: string | null) => void;
     syncRemoteMode: (isRemote: boolean) => void;
     syncHasSessions: (hasSessions: boolean) => void;
     onWorkspaceHide: () => void;
-    handleClipboardImageFile: (file: File) => Promise<void>;
+    handleClipboardImageFile: (file: File, opts?: { sessionId?: string | null }) => Promise<void>;
     handleNativePastePeekAction?: (action: string, sessionId?: string | null, peekId?: number) => void;
 }
 

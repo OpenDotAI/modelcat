@@ -1,9 +1,9 @@
 use super::downloads::{
     candidate_filename_for_attempt, finalize_download_part_without_overwrite,
     format_display_path_with_home, load_download_settings, resolve_download_dir_info,
-    sanitize_download_file_name, save_download_settings, split_filename_stem_and_ext,
-    stream_response_to_download_dir, validate_revealable_path, verify_directory_writable,
-    DownloadSettings, RevealAllowlist, DOWNLOAD_SETTINGS_FILE,
+    resolve_download_endpoint_with_lookup, sanitize_download_file_name, save_download_settings,
+    split_filename_stem_and_ext, stream_response_to_download_dir, validate_revealable_path,
+    verify_directory_writable, DownloadSettings, RevealAllowlist, DOWNLOAD_SETTINGS_FILE,
 };
 use super::host_commands::{validate_clipboard_write_text, MAX_CLIPBOARD_WRITE_BYTES};
 use super::menu_bar::{
@@ -660,4 +660,96 @@ fn stream_response_to_download_dir_streams_dedups_and_cleans_up_part_on_error() 
             server.abort();
             let _ = std::fs::remove_dir_all(&target_dir);
         });
+}
+
+#[test]
+fn download_endpoint_resolution_routes_by_host_id_and_rejects_invalid_ids() {
+    use channel_node::local_host::LocalHostState;
+
+    let dir = unique_test_dir("download-host-routing");
+    let local_host = LocalHostState::from_config_path(dir.join("target-mode.json"));
+    let vm_state = crate::vm::VmState::default();
+
+    let lookup = |id: &str| -> Option<(String, String, bool)> {
+        if id == "host-mini" {
+            Some(("http://127.0.0.1:29444".into(), "tok-mini".into(), true))
+        } else {
+            None
+        }
+    };
+    let active_ssh = || -> (Option<(String, String, bool)>, bool) {
+        (
+            Some(("http://127.0.0.1:29444".into(), "tok-mini".into(), true)),
+            true,
+        )
+    };
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let ssh_ep = resolve_download_endpoint_with_lookup(
+                &local_host,
+                &vm_state,
+                Some("host-mini"),
+                lookup,
+                active_ssh,
+            )
+            .await
+            .expect("explicit ssh host must resolve");
+            assert_eq!(
+                ssh_ep,
+                ("http://127.0.0.1:29444".into(), "tok-mini".into(), true)
+            );
+
+            let missing_err = resolve_download_endpoint_with_lookup(
+                &local_host,
+                &vm_state,
+                Some("host-offline"),
+                lookup,
+                active_ssh,
+            )
+            .await
+            .expect_err("offline ssh host must fail");
+            assert!(missing_err.contains("SSH"));
+
+            let bad_id = resolve_download_endpoint_with_lookup(
+                &local_host,
+                &vm_state,
+                Some("../etc"),
+                lookup,
+                active_ssh,
+            )
+            .await
+            .expect_err("traversal host_id must be rejected");
+            assert!(bad_id.contains("无效"));
+
+            // Explicit "local" must NEVER resolve to the active SSH tunnel!
+            if let Ok((origin, _, _)) = resolve_download_endpoint_with_lookup(
+                &local_host,
+                &vm_state,
+                Some("local"),
+                lookup,
+                active_ssh,
+            )
+            .await
+            {
+                assert_ne!(origin, "http://127.0.0.1:29444");
+            }
+
+            // Legacy None falls back to active SSH tunnel.
+            let legacy = resolve_download_endpoint_with_lookup(
+                &local_host,
+                &vm_state,
+                None,
+                lookup,
+                active_ssh,
+            )
+            .await
+            .expect("legacy None must fall back to active ssh");
+            assert_eq!(legacy.0, "http://127.0.0.1:29444");
+        });
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

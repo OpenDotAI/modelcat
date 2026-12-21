@@ -524,6 +524,7 @@
     border-top: 1px solid var(--divider);
 }
 #host-general-panel > .settings-row,
+#host-downloads-panel > .settings-row,
 #host-shortcuts-behavior-panel > .shortcut-behavior-row,
 #host-runtime-panel > .runtime-summary-row,
 #host-upstream-proxy-panel > .settings-inline-form,
@@ -533,7 +534,9 @@
     border-top: 1px solid var(--divider);
 }
 #host-general-panel > .settings-row + .settings-row,
-#host-general-panel > #appearance-error + .settings-row {
+#host-general-panel > #appearance-error + .settings-row,
+#host-downloads-panel > .settings-row + .settings-row,
+#host-downloads-panel > #download-dir-error + .settings-row {
     margin-top: 14px;
 }
 .settings-row-label {

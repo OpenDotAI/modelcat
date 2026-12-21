@@ -1,7 +1,7 @@
 //! One-click streaming file downloads from the Terminal Preview Drawer and
 //! configurable desktop download directory (`download-settings.json`).
 
-use super::host_commands::resolve_workspace_endpoint;
+use super::host_commands::{resolve_local_workspace_endpoint, resolve_workspace_endpoint};
 use crate::vm;
 use anyhow::{Context, Result};
 use channel_node::local_host::LocalHostState;
@@ -671,6 +671,61 @@ pub(super) async fn stream_response_to_download_dir(
     })
 }
 
+pub(super) async fn resolve_download_endpoint_with_lookup<F, A>(
+    local_host: &LocalHostState,
+    vm_state: &vm::VmState,
+    host_id: Option<&str>,
+    lookup_ssh_host: F,
+    active_ssh: A,
+) -> std::result::Result<(String, String, bool), String>
+where
+    F: Fn(&str) -> Option<(String, String, bool)>,
+    A: Fn() -> (Option<(String, String, bool)>, bool),
+{
+    if let Some(raw) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.len() > 128
+            || raw.contains('/')
+            || raw.contains('\\')
+            || raw.contains("..")
+            || raw.chars().any(char::is_control)
+        {
+            return Err("无效的主机标识".into());
+        }
+        if raw.eq_ignore_ascii_case("local") {
+            return resolve_local_workspace_endpoint(local_host, vm_state).await;
+        }
+        return lookup_ssh_host(raw)
+            .ok_or_else(|| "SSH 主机未连接或隧道已断开".to_string());
+    }
+    let (active_ep, has_active_host) = active_ssh();
+    if let Some(ep) = active_ep {
+        return Ok(ep);
+    }
+    if has_active_host {
+        return Err("SSH 隧道已断开，请重新连接或切回本机".to_string());
+    }
+    resolve_local_workspace_endpoint(local_host, vm_state).await
+}
+
+pub(super) async fn resolve_download_endpoint_for_host(
+    local_host: &LocalHostState,
+    vm_state: &vm::VmState,
+    ssh_tunnel: &SshTunnelManager,
+    host_id: Option<&str>,
+) -> std::result::Result<(String, String, bool), String> {
+    if host_id.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        return resolve_workspace_endpoint(local_host, vm_state, ssh_tunnel).await;
+    }
+    resolve_download_endpoint_with_lookup(
+        local_host,
+        vm_state,
+        host_id,
+        |id| ssh_tunnel.endpoint_for_host(id),
+        || (ssh_tunnel.active_endpoint(), ssh_tunnel.status().active_host_id.is_some()),
+    )
+    .await
+}
+
 #[tauri::command]
 pub(super) async fn host_download_terminal_file(
     window: tauri::WebviewWindow,
@@ -680,6 +735,7 @@ pub(super) async fn host_download_terminal_file(
     path: String,
     cwd: Option<String>,
     suggested_name: Option<String>,
+    host_id: Option<String>,
 ) -> std::result::Result<DownloadFileResult, String> {
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口下载文件".into());
@@ -702,9 +758,13 @@ pub(super) async fn host_download_terminal_file(
     };
 
     let ssh_tunnel = app.state::<Arc<SshTunnelManager>>();
-    let (base_url, token, _is_loopback) =
-        resolve_workspace_endpoint(local_host.inner(), vm_state.inner(), ssh_tunnel.inner())
-            .await?;
+    let (base_url, token, _is_loopback) = resolve_download_endpoint_for_host(
+        local_host.inner(),
+        vm_state.inner(),
+        ssh_tunnel.inner(),
+        host_id.as_deref(),
+    )
+    .await?;
     let validated_origin = validate_loopback_http_origin(&base_url)?;
 
     let settings_file =

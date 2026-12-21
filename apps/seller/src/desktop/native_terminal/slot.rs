@@ -2,8 +2,8 @@
 //! WebSocket inbound dispatch, and post-resize clear-screen coalescing.
 
 use super::{
-    NativeTerminalSlotRect, ACTIVITY_EMIT_MIN_INTERVAL_MS, RESIZE_BLANK_DETECT_WINDOW,
-    RESIZE_HOLD_INITIAL_SETTLE_MS, RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
+    normalize_host_id, NativeTerminalSlotRect, SlotPoolKey, ACTIVITY_EMIT_MIN_INTERVAL_MS,
+    RESIZE_BLANK_DETECT_WINDOW, RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
 };
 use channel_node::native_terminal::grid::TerminalGrid;
 use channel_node::native_terminal::ws_client::{WsInbound, WsOutbound};
@@ -50,6 +50,7 @@ pub(super) struct SlotInner {
     pub(super) last_active_seq: u64,
     pub(super) show_fps_hud: bool,
     pub(super) last_pty_resize_at: Option<Instant>,
+    pub(super) pre_resize_non_blank_rows: usize,
     pub(super) resize_hold_until: Option<Instant>,
     pub(super) resize_hold_saw_blank: bool,
     pub(super) resize_flush_gen: u64,
@@ -70,6 +71,14 @@ pub(super) struct SlotInboundEffects {
     pub(super) arm_resize_flush: Option<(u64, u64)>,
     pub(super) emit_activity_throttled: bool,
     pub(super) emit_activity_immediate: bool,
+}
+
+/// Detects when a post-resize viewport frame is blank or severely sparse compared to the
+/// pre-resize content (e.g. an Ink/React TUI emitting `\x1b[2J` followed by a 1–2 line footer
+/// frame before repainting the full UI 80–300ms later).
+pub(super) fn is_post_resize_sparse(pre_rows: usize, cur_rows: usize) -> bool {
+    (pre_rows > 0 && cur_rows == 0)
+        || (pre_rows >= 6 && (cur_rows <= 2 || cur_rows.saturating_mul(5) < pre_rows))
 }
 
 impl SlotInner {
@@ -98,11 +107,45 @@ impl SlotInner {
         self.resize_flush_gen
     }
 
-    pub(super) fn note_pty_resize_sent(&mut self, now: Instant) {
+    pub(super) fn note_pty_resize_sent_with_pre_rows(&mut self, now: Instant, pre_rows: usize) {
+        // Preserve the larger pre-resize row count if a second resize arrives while already
+        // holding a blank/sparse transitional frame so we don't clobber it with 0 or 1.
+        let preserve_prev = self.resize_hold_saw_blank
+            || self
+                .last_pty_resize_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= RESIZE_BLANK_DETECT_WINDOW);
+        if preserve_prev {
+            self.pre_resize_non_blank_rows = self.pre_resize_non_blank_rows.max(pre_rows);
+        } else {
+            self.pre_resize_non_blank_rows = pre_rows;
+        }
         self.last_pty_resize_at = Some(now);
         self.resize_hold_until = None;
         self.resize_hold_saw_blank = false;
         self.abort_resize_flush_locked();
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_pty_resize_sent(&mut self, now: Instant) {
+        let pre_rows = self.grid.visible_non_blank_row_count();
+        self.note_pty_resize_sent_with_pre_rows(now, pre_rows);
+    }
+
+    /// If `alacritty_terminal::Term::resize` itself collapsed visible rows into a blank/sparse
+    /// state right after a resize, immediately arm the hold cap timer instead of flashing the
+    /// collapsed frame to Metal.
+    pub(super) fn begin_sparse_resize_hold_if_needed(&mut self, now: Instant) -> Option<(u64, u64)> {
+        if self.replaying {
+            return None;
+        }
+        let cur_rows = self.grid.visible_non_blank_row_count();
+        if is_post_resize_sparse(self.pre_resize_non_blank_rows, cur_rows) {
+            self.resize_hold_saw_blank = true;
+            self.resize_hold_until = Some(now + RESIZE_HOLD_MAX_DURATION);
+            let gen = self.mint_resize_flush_gen_locked();
+            return Some((gen, RESIZE_HOLD_MAX_DURATION.as_millis() as u64));
+        }
+        None
     }
 
     /// Cancels any active post-resize clear-screen hold (e.g. on immediate user input).
@@ -113,6 +156,7 @@ impl SlotInner {
         self.resize_hold_saw_blank = false;
         self.resize_hold_until = None;
         self.last_pty_resize_at = None;
+        self.pre_resize_non_blank_rows = 0;
         self.abort_resize_flush_locked();
         was_holding
     }
@@ -158,6 +202,9 @@ impl SlotInner {
                     // Suppress intermediate renders during bounded VtScreen snapshot replay
                     // so opening a session paints once cleanly on ReplayDone without scrolling top-to-bottom.
                     if !(is_replaying && self.expects_replay_done) {
+                        let cur_rows = self.grid.visible_non_blank_row_count();
+                        let sparse =
+                            is_post_resize_sparse(self.pre_resize_non_blank_rows, cur_rows);
                         if self.resize_hold_saw_blank {
                             if let Some(until) = self.resize_hold_until {
                                 if now < until {
@@ -165,21 +212,29 @@ impl SlotInner {
                                         .saturating_duration_since(now)
                                         .as_millis()
                                         .max(1) as u64;
-                                    let settle_ms = if self.grid.is_visible_screen_blank() {
-                                        RESIZE_HOLD_INITIAL_SETTLE_MS
+                                    // While the viewport is still blank or sparse (e.g. 1-line
+                                    // Ink transitional footer), wait up to the full remaining cap
+                                    // instead of prematurely flushing a blank screen at 45ms.
+                                    // Once non-sparse content arrives, coalesce for 35ms.
+                                    let delay_ms = if sparse {
+                                        cap_rem_ms
                                     } else {
-                                        RESIZE_HOLD_SUBSEQUENT_SETTLE_MS
+                                        RESIZE_HOLD_SUBSEQUENT_SETTLE_MS.min(cap_rem_ms)
                                     };
                                     let gen = self.mint_resize_flush_gen_locked();
-                                    fx.arm_resize_flush = Some((gen, settle_ms.min(cap_rem_ms)));
+                                    fx.arm_resize_flush = Some((gen, delay_ms));
                                 } else {
                                     self.resize_hold_saw_blank = false;
                                     self.resize_hold_until = None;
+                                    self.last_pty_resize_at = None;
+                                    self.pre_resize_non_blank_rows = 0;
                                     self.abort_resize_flush_locked();
                                     fx.schedule_render = true;
                                 }
                             } else {
                                 self.resize_hold_saw_blank = false;
+                                self.last_pty_resize_at = None;
+                                self.pre_resize_non_blank_rows = 0;
                                 self.abort_resize_flush_locked();
                                 fx.schedule_render = true;
                             }
@@ -187,16 +242,17 @@ impl SlotInner {
                             && self.last_pty_resize_at.is_some_and(|t| {
                                 now.saturating_duration_since(t) <= RESIZE_BLANK_DETECT_WINDOW
                             })
-                            && self.grid.is_visible_screen_blank()
+                            && sparse
                         {
-                            // TUI just emitted `\x1b[2J` clear-screen right after PTY resize.
-                            // Hold rendering until the repainted frame settles (35-45ms) or
-                            // the 220ms hard cap expires so the user never sees a blank flash
-                            // or top-to-bottom scroll paint.
+                            // TUI just emitted `\x1b[2J` clear-screen or a 1–2 line sparse
+                            // transitional frame right after PTY resize. Hold rendering until
+                            // full repainted content settles (35ms) or the 450ms hard cap expires
+                            // so the user never sees a blank/sparse flash.
                             self.resize_hold_saw_blank = true;
                             self.resize_hold_until = Some(now + RESIZE_HOLD_MAX_DURATION);
                             let gen = self.mint_resize_flush_gen_locked();
-                            fx.arm_resize_flush = Some((gen, RESIZE_HOLD_INITIAL_SETTLE_MS));
+                            fx.arm_resize_flush =
+                                Some((gen, RESIZE_HOLD_MAX_DURATION.as_millis() as u64));
                         } else {
                             fx.schedule_render = true;
                         }
@@ -249,9 +305,10 @@ impl SlotInner {
             }
             WsInbound::ReplayDone => {
                 self.replaying = false;
+                let pre_rows = self.grid.visible_non_blank_row_count();
                 let resized = self.grid.resize(self.viewport_cols, self.viewport_rows);
                 if resized {
-                    self.note_pty_resize_sent(now);
+                    self.note_pty_resize_sent_with_pre_rows(now, pre_rows);
                 }
                 fx.resize_to_send =
                     Some((self.viewport_cols as u16, self.viewport_rows as u16, true));
@@ -292,6 +349,7 @@ impl SlotInner {
 
 pub(super) struct NativeSlot {
     pub(super) self_weak: Weak<NativeSlot>,
+    pub(super) host_id: String,
     pub(super) session_id: String,
     pub(super) control_base_url: String,
     pub(super) control_token: String,
@@ -317,7 +375,18 @@ impl NativeSlot {
             .clone()
     }
 
-    pub(super) fn emit_event(&self, payload: serde_json::Value) {
+    pub(super) fn pool_key(&self) -> SlotPoolKey {
+        SlotPoolKey {
+            host_id: self.host_id.clone(),
+            session_id: self.session_id.clone(),
+        }
+    }
+
+    pub(super) fn emit_event(&self, mut payload: serde_json::Value) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.entry("hostId".to_string())
+                .or_insert_with(|| json!(self.host_id));
+        }
         let _ = self.app.emit("native-terminal-event", payload);
     }
 
@@ -335,6 +404,7 @@ impl NativeSlot {
         {
             self.emit_event(json!({
                 "kind": "session_activity",
+                "hostId": self.host_id,
                 "sessionId": self.session_id,
             }));
         }
@@ -369,6 +439,8 @@ impl NativeSlot {
                 let was_holding = guard.resize_hold_saw_blank || guard.resize_hold_until.is_some();
                 guard.resize_hold_saw_blank = false;
                 guard.resize_hold_until = None;
+                guard.last_pty_resize_at = None;
+                guard.pre_resize_non_blank_rows = 0;
                 guard.resize_flush_task = None;
                 was_holding
             };
@@ -570,6 +642,7 @@ impl NativeSlot {
         if fx.emit_activity_immediate {
             self.emit_event(json!({
                 "kind": "session_activity",
+                "hostId": self.host_id,
                 "sessionId": self.session_id,
             }));
         } else if fx.emit_activity_throttled {
@@ -673,60 +746,73 @@ pub(super) struct PoolEntryMeta {
 
 #[derive(Debug)]
 pub(super) struct PoolReconcilePlan {
-    pub(super) teardown_ids: Vec<String>,
-    pub(super) hide_ids: Vec<String>,
+    pub(super) teardown_keys: Vec<SlotPoolKey>,
+    pub(super) hide_keys: Vec<SlotPoolKey>,
     pub(super) reuse_slots: Vec<NativeTerminalSlotRect>,
     pub(super) create_slots: Vec<NativeTerminalSlotRect>,
 }
 
-/// Pure reconciliation planner for the warm session pool.
+/// Pure reconciliation planner for the multi-host warm session pool.
+/// Keys sessions by composite `(host_id, session_id)` so Local and SSH hosts never collide.
 /// Keeps inactive open sessions alive and hidden (zero WS reconnect / replay), tears down
-/// closed or host-mismatched sessions, and caps total pooled sessions at `max_pool_size`.
+/// closed, disconnected, or endpoint-changed sessions, and caps total pooled sessions at `max_pool_size`.
 pub(super) fn plan_pool_reconcile(
-    pooled: &HashMap<String, PoolEntryMeta>,
+    pooled: &HashMap<SlotPoolKey, PoolEntryMeta>,
     visible_slots: &[NativeTerminalSlotRect],
-    active_session_ids: Option<&[String]>,
-    control_base_url: &str,
-    control_token: &str,
+    active_keys: Option<&[SlotPoolKey]>,
+    resolved_endpoints: &HashMap<SlotPoolKey, (String, String)>,
     max_pool_size: usize,
 ) -> PoolReconcilePlan {
-    // Deduplicate visible slots by session_id (if a broken layout ever duplicates a session, keep first).
+    // Deduplicate visible slots by composite `(host_id, session_id)`.
     let mut dedup_slots: Vec<NativeTerminalSlotRect> = Vec::with_capacity(visible_slots.len());
-    let mut visible_session_ids: HashSet<&str> = HashSet::with_capacity(visible_slots.len());
+    let mut visible_keys: HashSet<SlotPoolKey> = HashSet::with_capacity(visible_slots.len());
     for rect in visible_slots {
         if rect.session_id.is_empty() {
             continue;
         }
-        if visible_session_ids.insert(rect.session_id.as_str()) {
+        let key = SlotPoolKey {
+            host_id: normalize_host_id(rect.host_id.as_deref()),
+            session_id: rect.session_id.clone(),
+        };
+        if visible_keys.insert(key) {
             dedup_slots.push(rect.clone());
         }
     }
 
-    let keep_set: HashSet<&str> = match active_session_ids {
-        Some(ids) => {
-            let mut set: HashSet<&str> = ids.iter().map(String::as_str).collect();
-            for &sid in &visible_session_ids {
-                set.insert(sid);
+    let keep_set: HashSet<SlotPoolKey> = match active_keys {
+        Some(keys) => {
+            let mut set: HashSet<SlotPoolKey> = keys.iter().cloned().collect();
+            for key in &visible_keys {
+                set.insert(key.clone());
             }
             set
         }
-        None => visible_session_ids.clone(),
+        None => visible_keys.clone(),
     };
 
-    let mut teardown_set: HashSet<String> = HashSet::new();
-    for (session_id, meta) in pooled {
-        let endpoint_changed =
-            meta.control_base_url != control_base_url || meta.control_token != control_token;
-        if endpoint_changed || !keep_set.contains(session_id.as_str()) {
-            teardown_set.insert(session_id.clone());
+    let mut teardown_set: HashSet<SlotPoolKey> = HashSet::new();
+    for (key, meta) in pooled {
+        let endpoint_mismatch_or_dead = match resolved_endpoints.get(key) {
+            Some((url, tok)) => meta.control_base_url != *url || meta.control_token != *tok,
+            None => true,
+        };
+        if endpoint_mismatch_or_dead || !keep_set.contains(key) {
+            teardown_set.insert(key.clone());
         }
     }
 
     let mut reuse_slots = Vec::new();
     let mut create_slots = Vec::new();
     for rect in dedup_slots {
-        let can_reuse = pooled.contains_key(&rect.session_id)
-            && !teardown_set.contains(&rect.session_id);
+        let key = SlotPoolKey {
+            host_id: normalize_host_id(rect.host_id.as_deref()),
+            session_id: rect.session_id.clone(),
+        };
+        // Skip slots whose SSH host is currently unreachable without failing other hosts' slots.
+        if !resolved_endpoints.contains_key(&key) {
+            continue;
+        }
+        let can_reuse = pooled.contains_key(&key) && !teardown_set.contains(&key);
         if can_reuse {
             reuse_slots.push(rect);
         } else {
@@ -735,39 +821,37 @@ pub(super) fn plan_pool_reconcile(
     }
 
     // Collect surviving hidden sessions (present in pool, not torn down, not currently visible).
-    let mut hidden_survivors: Vec<(String, u64)> = pooled
+    let mut hidden_survivors: Vec<(SlotPoolKey, u64)> = pooled
         .iter()
-        .filter(|(sid, _)| {
-            !teardown_set.contains(*sid) && !visible_session_ids.contains(sid.as_str())
-        })
-        .map(|(sid, meta)| (sid.clone(), meta.last_active_seq))
+        .filter(|(key, _)| !teardown_set.contains(*key) && !visible_keys.contains(*key))
+        .map(|(key, meta)| (key.clone(), meta.last_active_seq))
         .collect();
 
     // Enforce bounded warm pool cap by evicting oldest hidden sessions first.
     let total_after = reuse_slots.len() + create_slots.len() + hidden_survivors.len();
     if total_after > max_pool_size {
         let overflow = total_after - max_pool_size;
-        hidden_survivors.sort_by(|(id_a, seq_a), (id_b, seq_b)| {
-            seq_a.cmp(seq_b).then_with(|| id_a.cmp(id_b))
+        hidden_survivors.sort_by(|(key_a, seq_a), (key_b, seq_b)| {
+            seq_a.cmp(seq_b).then_with(|| key_a.cmp(key_b))
         });
-        for (evict_id, _) in hidden_survivors.iter().take(overflow) {
-            teardown_set.insert(evict_id.clone());
+        for (evict_key, _) in hidden_survivors.iter().take(overflow) {
+            teardown_set.insert(evict_key.clone());
         }
     }
 
-    let mut teardown_ids: Vec<String> = teardown_set.into_iter().collect();
-    teardown_ids.sort();
+    let mut teardown_keys: Vec<SlotPoolKey> = teardown_set.into_iter().collect();
+    teardown_keys.sort();
 
-    let mut hide_ids: Vec<String> = hidden_survivors
+    let mut hide_keys: Vec<SlotPoolKey> = hidden_survivors
         .into_iter()
-        .map(|(sid, _)| sid)
-        .filter(|sid| teardown_ids.binary_search(sid).is_err())
+        .map(|(key, _)| key)
+        .filter(|key| teardown_keys.binary_search(key).is_err())
         .collect();
-    hide_ids.sort();
+    hide_keys.sort();
 
     PoolReconcilePlan {
-        teardown_ids,
-        hide_ids,
+        teardown_keys,
+        hide_keys,
         reuse_slots,
         create_slots,
     }

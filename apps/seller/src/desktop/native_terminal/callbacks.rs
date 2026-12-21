@@ -216,17 +216,28 @@ pub extern "C" fn on_resize(ctx: *mut c_void, cols: u32, rows: u32) {
     };
     let c = (cols as usize).clamp(2, 500);
     let r = (rows as usize).clamp(1, 200);
-    let changed = {
+    let (changed, arm_hold) = {
         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pre_rows = guard.grid.visible_non_blank_row_count();
         let did_change = guard.apply_viewport_resize(c, r);
-        if did_change {
-            guard.note_pty_resize_sent(Instant::now());
-        }
-        did_change
+        let hold = if did_change {
+            let now = Instant::now();
+            guard.note_pty_resize_sent_with_pre_rows(now, pre_rows);
+            guard.begin_sparse_resize_hold_if_needed(now)
+        } else {
+            None
+        };
+        (did_change, hold)
     };
     if changed {
         slot.send_resize(c as u16, r as u16, true);
-        slot.render_now_on_main_thread();
+        if let Some((gen, delay_ms)) = arm_hold {
+            if let Some(arc_slot) = slot.self_weak.upgrade() {
+                arc_slot.arm_resize_flush_timer(gen, delay_ms);
+            }
+        } else {
+            slot.render_now_on_main_thread();
+        }
     }
 }
 
@@ -246,6 +257,7 @@ pub extern "C" fn on_focus(ctx: *mut c_void, focused: u8) {
     if is_focused {
         slot.emit_event(json!({
             "kind": "slot_focused",
+            "hostId": slot.host_id,
             "slotId": slot.current_slot_id(),
             "sessionId": slot.session_id,
         }));
@@ -275,6 +287,7 @@ pub extern "C" fn on_shortcut(ctx: *mut c_void, action_utf8: *const u8, len: usi
     slot.emit_event(json!({
         "kind": "shortcut",
         "action": action,
+        "hostId": slot.host_id,
         "slotId": slot.current_slot_id(),
         "sessionId": slot.session_id,
     }));
@@ -340,6 +353,7 @@ pub extern "C" fn on_paste_image(ctx: *mut c_void, png_bytes: *const u8, len: us
     // active control target (works identically for both Local Host and SSH Remote hosts!).
     slot.emit_event(json!({
         "kind": "paste_image",
+        "hostId": slot.host_id,
         "slotId": slot.current_slot_id(),
         "sessionId": slot.session_id,
         "base64": encoded,
@@ -408,6 +422,7 @@ pub extern "C" fn on_link_click(ctx: *mut c_void, col: u32, row: u32) {
                 slot.emit_event(json!({
                     "kind": "open_url",
                     "url": url,
+                    "hostId": slot.host_id,
                     "sessionId": slot.session_id,
                 }));
             }
@@ -415,6 +430,7 @@ pub extern "C" fn on_link_click(ctx: *mut c_void, col: u32, row: u32) {
                 slot.emit_event(json!({
                     "kind": "open_file",
                     "path": path,
+                    "hostId": slot.host_id,
                     "sessionId": slot.session_id,
                 }));
             }
@@ -458,6 +474,7 @@ pub extern "C" fn on_paste_peek_action(
         "kind": "paste_peek_action",
         "action": action,
         "peekId": peek_id,
+        "hostId": slot.host_id,
         "slotId": slot.current_slot_id(),
         "sessionId": slot.session_id,
     }));

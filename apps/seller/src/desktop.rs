@@ -1,4 +1,5 @@
 mod downloads;
+mod external_editor;
 mod host_commands;
 mod menu_bar;
 mod native_terminal;
@@ -492,6 +493,8 @@ pub fn run() -> Result<()> {
             host_commands::ssh_host_save,
             host_commands::ssh_host_delete,
             host_commands::ssh_host_connect,
+            host_commands::ssh_host_cancel_connect,
+            host_commands::ssh_host_select_local,
             host_commands::ssh_host_disconnect,
             workspace_commands::host_workspace_config_get,
             workspace_commands::host_workspace_config_put,
@@ -514,6 +517,9 @@ pub fn run() -> Result<()> {
             downloads::host_download_dir_reset,
             downloads::host_download_terminal_file,
             downloads::host_reveal_in_finder,
+            external_editor::host_external_editor_get,
+            external_editor::host_external_editor_set,
+            external_editor::host_open_terminal_file_external,
             host_commands::host_write_clipboard,
             host_commands::host_reset_ime_context,
             platform_ui::choose_project_directory,
@@ -682,6 +688,7 @@ pub fn run() -> Result<()> {
             let initial_mode = local_host.configure_path(target_config);
             let ssh_tunnel = app.state::<Arc<SshTunnelManager>>().inner().clone();
             ssh_tunnel.configure_path(ssh_hosts_config);
+            local_host.set_ssh_tunnel(Some(ssh_tunnel.clone()));
             sync_workspace_tools_menu_label(
                 app.handle(),
                 matches!(initial_mode, TargetMode::LegacyVm),

@@ -570,9 +570,11 @@ impl TerminalGrid {
         &self.term
     }
 
-    /// Returns `true` when every visible viewport cell is space/empty with default background.
-    /// Used to detect post-resize `\x1b[2J` clear-screen frames before a TUI finishes repainting.
-    pub fn is_visible_screen_blank(&self) -> bool {
+    /// Counts visible viewport rows that contain at least one non-space character,
+    /// zero-width combining glyph, non-default background, or inverse-video cell.
+    /// Used to detect post-resize blank or sparse transitional frames (e.g. Ink/React TUIs
+    /// emitting a 1-line footer before repainting the full viewport).
+    pub fn visible_non_blank_row_count(&self) -> usize {
         let content = self.term.renderable_content();
         let display_offset = content.display_offset as i32;
         let grid = self.term.grid();
@@ -580,6 +582,7 @@ impl TerminalGrid {
             alacritty_terminal::vte::ansi::NamedColor::Background,
         );
 
+        let mut non_blank_rows = 0usize;
         for row in 0..self.rows {
             let line = Line(row as i32 - display_offset);
             let grid_row = &grid[line];
@@ -589,11 +592,18 @@ impl TerminalGrid {
                 let has_zw = cell.zerowidth().is_some_and(|zw| !zw.is_empty());
                 let has_bg = cell.bg != default_bg || cell.flags.contains(Flags::INVERSE);
                 if has_char || has_zw || has_bg {
-                    return false;
+                    non_blank_rows += 1;
+                    break;
                 }
             }
         }
-        true
+        non_blank_rows
+    }
+
+    /// Returns `true` when every visible viewport cell is space/empty with default background.
+    /// Used to detect post-resize `\x1b[2J` clear-screen frames before a TUI finishes repainting.
+    pub fn is_visible_screen_blank(&self) -> bool {
+        self.visible_non_blank_row_count() == 0
     }
 
     /// Build a flat C-ABI render snapshot for the Metal GPU renderer.

@@ -19,16 +19,20 @@ import {
     type TerminalPreviewHost,
 } from './paths';
 import { renderSafeMarkdown } from './markdown';
+import { renderHighlightedCodeView } from './highlight';
 import {
     detectRichPreviewKind,
     renderHtmlRichPreview,
     renderJsonRichPreview,
 } from './rich';
 import type { ImageLightboxController } from './lightbox';
+import type { PreviewFindController } from './find';
+import type { PreviewFullscreenController, PreviewFullscreenHeaderState } from './fullscreen';
 
 export interface PreviewDetailDom {
     backBtn: HTMLButtonElement | null;
     filenameEl: HTMLSpanElement | null;
+    openExternalBtn: HTMLButtonElement | null;
     downloadBtn: HTMLButtonElement | null;
     insertBtn: HTMLButtonElement | null;
     copyBtn: HTMLButtonElement | null;
@@ -43,6 +47,8 @@ export interface PreviewDetailDeps {
     host: TerminalPreviewHost;
     dom: PreviewDetailDom;
     lightbox: ImageLightboxController;
+    find: PreviewFindController;
+    fullscreen: PreviewFullscreenController;
     getDrawerOpen: () => boolean;
     openDrawerForDetail: (pinBottom?: boolean) => void;
     setViewMode: (next: 'browser' | 'detail') => void;
@@ -78,7 +84,7 @@ export interface PreviewDetailController {
     setContentMode: (mode: string | null) => void;
     revokeActiveImageUrl: () => void;
     revokeSessionObjectUrls: (sessionId: string) => void;
-    resetDetailState: () => void;
+    resetDetailState: (nextHostId?: string) => void;
     abortDetailLoad: () => void;
     loadFilePreview: (rawPath: string, baseCwd?: string | null, opts?: OpenFilePreviewOptions) => Promise<void>;
     showLocalImagePreview: (
@@ -86,8 +92,9 @@ export interface PreviewDetailController {
         blob: Blob,
         opts?: { sessionId?: string | null; pinBottom?: boolean }
     ) => void;
-    handleClipboardImageFile: (file: File) => Promise<void>;
+    handleClipboardImageFile: (file: File, opts?: { sessionId?: string | null }) => Promise<void>;
     returnToBrowser: () => void;
+    openCurrentFileExternal: () => Promise<void>;
     downloadCurrentFile: () => Promise<void>;
     insertCurrentPath: () => void;
     copyCurrentPath: () => Promise<void>;
@@ -101,6 +108,14 @@ interface DesktopDownloadResultMessage {
     error?: string;
 }
 
+interface DesktopOpenExternalResultMessage {
+    ok: boolean;
+    mode?: string;
+    editorLabel?: string;
+    targetDisplay?: string;
+    error?: string;
+}
+
 const ALLOWED_DOWNLOAD_HOST_ORIGINS = new Set([
     'tauri://localhost',
     'http://tauri.localhost',
@@ -109,6 +124,7 @@ const ALLOWED_DOWNLOAD_HOST_ORIGINS = new Set([
 ]);
 
 const DESKTOP_DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000;
+const DESKTOP_EXTERNAL_OPEN_TIMEOUT_MS = 60 * 1000;
 
 function isDesktopGuestContext(): boolean {
     if (!window.parent || window.parent === window) return false;
@@ -122,10 +138,11 @@ function isDesktopGuestContext(): boolean {
 }
 
 export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewDetailController {
-    const { host, dom, lightbox } = deps;
+    const { host, dom, lightbox, find, fullscreen } = deps;
     const {
         backBtn,
         filenameEl,
+        openExternalBtn,
         downloadBtn,
         insertBtn,
         copyBtn,
@@ -145,27 +162,96 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             timer: number;
         }
     >();
+    const pendingDesktopExternalOpens = new Map<
+        string,
+        {
+            resolve: (result: DesktopOpenExternalResultMessage) => void;
+            reject: (error: Error) => void;
+            timer: number;
+        }
+    >();
 
     let detailReturnTab: PreviewBrowserTab = 'artifacts';
     let currentFilePath = '';
     let currentFileName = '';
     let currentFileCwd: string | null = null;
     let currentDetailSessionId: string | null = null;
+    let currentDetailHostId = 'local';
+    let currentMetaItems: string[] = [];
     let activeImageObjectUrl: string | null = null;
+
+    function resolveApiPath(hostId: string, path: string): string {
+        return host.apiPathForHost ? host.apiPathForHost(hostId, path) : path;
+    }
+
+    function resolveHostIdForSession(sessionId: string | null): string {
+        return host.getSessionHostId?.(sessionId) ?? host.getFocusedSessionHostId?.() ?? 'local';
+    }
     let activeImageSessionId: string | null = null;
     let markdownRawMode = false;
     let textWrapMode = true;
     let detailSeq = 0;
     let detailAbort: AbortController | null = null;
     let copyResetTimer = 0;
+    let copyBtnLabel = '复制路径';
     let uploadingImage = false;
     let downloadingPath: string | null = null;
     let downloadAllowed = false;
     let downloadReqSeq = 0;
+    let openingExternalPath: string | null = null;
+    let externalOpenReqSeq = 0;
+    let externalEditorLabel = '系统默认应用';
     let binaryDownloadBtn: HTMLButtonElement | null = null;
 
+    function buildFullscreenHeaderState(): PreviewFullscreenHeaderState {
+        const isAnyDownloading = downloadingPath !== null;
+        const isCurrentDownloading = isAnyDownloading && downloadingPath === currentFilePath;
+        const canDownload = Boolean(currentFilePath) && downloadAllowed && !isAnyDownloading;
+        const downloadTitle = isAnyDownloading && !isCurrentDownloading ? '已有文件正在下载，请稍候' : '下载文件到本地';
+        const showExternalOpen = isDesktopGuestContext() && !host.isRemoteMode();
+        const isExternalBusy = openingExternalPath !== null;
+        const externalOpenDisabled = !currentFilePath || !downloadAllowed || isExternalBusy;
+        const externalOpenTitle = isExternalBusy
+            ? '正在外部编辑器中打开…'
+            : `使用 ${externalEditorLabel} 打开`;
+        return {
+            fileName: currentFileName,
+            filePath: isClipboardImagePath(currentFilePath) ? currentFileName : currentFilePath,
+            metaItems: currentMetaItems,
+            canDownload,
+            downloading: isCurrentDownloading,
+            downloadTitle,
+            showExternalOpen,
+            externalOpenDisabled,
+            externalOpenBusy: isExternalBusy,
+            externalOpenTitle,
+            copyLabel: copyBtnLabel,
+        };
+    }
+
+    function syncFullscreenHeaderIfOpen(): void {
+        if (fullscreen.isOpen()) {
+            fullscreen.syncHeader(buildFullscreenHeaderState());
+        }
+    }
+
+    function syncExternalOpenButtons(): void {
+        const showExternal = isDesktopGuestContext() && !host.isRemoteMode();
+        const isBusy = openingExternalPath !== null;
+        const disabled = !currentFilePath || !downloadAllowed || isBusy;
+        const title = isBusy ? '正在外部编辑器中打开…' : `使用 ${externalEditorLabel} 打开`;
+        if (openExternalBtn) {
+            openExternalBtn.hidden = !showExternal;
+            openExternalBtn.disabled = disabled;
+            openExternalBtn.textContent = isBusy ? '打开中…' : '打开';
+            openExternalBtn.title = title;
+            openExternalBtn.setAttribute('aria-label', title);
+            openExternalBtn.setAttribute('aria-busy', String(isBusy));
+        }
+        syncFullscreenHeaderIfOpen();
+    }
+
     window.addEventListener('message', event => {
-        if (pendingDesktopDownloads.size === 0) return;
         const isEmbeddedFrame = window.self !== window.top;
         if (isEmbeddedFrame) {
             if (event.source !== window.parent) return;
@@ -176,7 +262,37 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             || event.origin === window.location.origin;
         if (!originAllowed) return;
         const msg = event.data as Record<string, unknown> | null | undefined;
-        if (!msg || typeof msg !== 'object' || msg.type !== 'download-terminal-file-result') return;
+        if (!msg || typeof msg !== 'object') return;
+
+        if (msg.type === 'modelcat:external-editor-info') {
+            if (typeof msg.editorLabel === 'string' && msg.editorLabel.trim()) {
+                externalEditorLabel = msg.editorLabel.trim();
+                syncExternalOpenButtons();
+            }
+            return;
+        }
+
+        if (msg.type === 'modelcat:open-terminal-file-external-result') {
+            const reqId = msg.requestId !== undefined && msg.requestId !== null ? String(msg.requestId) : '';
+            if (!reqId) return;
+            const pending = pendingDesktopExternalOpens.get(reqId);
+            if (!pending) return;
+            pendingDesktopExternalOpens.delete(reqId);
+            window.clearTimeout(pending.timer);
+            if (msg.ok) {
+                pending.resolve({
+                    ok: true,
+                    mode: typeof msg.mode === 'string' ? msg.mode : 'local',
+                    editorLabel: typeof msg.editorLabel === 'string' ? msg.editorLabel : externalEditorLabel,
+                    targetDisplay: typeof msg.targetDisplay === 'string' ? msg.targetDisplay : '',
+                });
+            } else {
+                pending.reject(new Error(typeof msg.error === 'string' && msg.error ? msg.error : '外部打开失败'));
+            }
+            return;
+        }
+
+        if (msg.type !== 'download-terminal-file-result' || pendingDesktopDownloads.size === 0) return;
         const reqId = msg.requestId !== undefined && msg.requestId !== null ? String(msg.requestId) : '';
         if (!reqId) return;
         const pending = pendingDesktopDownloads.get(reqId);
@@ -212,6 +328,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             binaryDownloadBtn.title = busyOtherTitle;
             binaryDownloadBtn.setAttribute('aria-busy', String(isCurrentDownloading));
         }
+        syncExternalOpenButtons();
     }
 
     function clearDownloadStatus(): void {
@@ -341,24 +458,71 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
     }
 
     function setMetaItems(items: string[]): void {
+        currentMetaItems = items.filter(Boolean);
         if (!metaEl || !subbarEl) return;
         metaEl.replaceChildren();
-        for (const text of items) {
-            if (!text) continue;
+        for (const text of currentMetaItems) {
             const span = document.createElement('span');
             span.className = 'term-preview-meta-item';
             span.textContent = text;
             metaEl.append(span);
         }
-        subbarEl.hidden = items.length === 0 && (!modeActionsEl || modeActionsEl.childElementCount === 0);
+        subbarEl.hidden = currentMetaItems.length === 0 && (!modeActionsEl || modeActionsEl.childElementCount === 0);
+        syncFullscreenHeaderIfOpen();
     }
 
-    function resetDetailState(): void {
+    function appendStandardPreviewTools(opts: {
+        findSupported: boolean;
+        fullscreenSupported: boolean;
+    }): void {
+        find.setSupported(opts.findSupported);
+        if (!modeActionsEl) return;
+
+        if (opts.findSupported) {
+            const findBtn = document.createElement('button');
+            findBtn.type = 'button';
+            findBtn.className = 'quiet-button term-preview-mode-btn';
+            findBtn.dataset.previewAction = 'find';
+            findBtn.textContent = '查找';
+            findBtn.title = '在文件中查找 (⌘F)';
+            findBtn.setAttribute('aria-pressed', String(find.isOpen()));
+            findBtn.addEventListener('click', () => {
+                if (find.isOpen()) {
+                    find.close(true);
+                } else {
+                    find.open();
+                }
+                findBtn.setAttribute('aria-pressed', String(find.isOpen()));
+            });
+            modeActionsEl.append(findBtn);
+        }
+
+        if (opts.fullscreenSupported) {
+            const fsBtn = document.createElement('button');
+            fsBtn.type = 'button';
+            fsBtn.className = 'quiet-button term-preview-mode-btn';
+            fsBtn.dataset.previewAction = 'file-fullscreen';
+            fsBtn.textContent = '全屏';
+            fsBtn.title = '全屏查看文件';
+            fsBtn.addEventListener('click', () => {
+                fullscreen.open(buildFullscreenHeaderState());
+            });
+            modeActionsEl.append(fsBtn);
+        }
+
+        find.refresh();
+    }
+
+    function resetDetailState(nextHostId?: string): void {
+        fullscreen.close(false);
+        find.reset();
+        find.setSupported(false);
         lightbox.close(false);
         detailAbort?.abort();
         detailSeq += 1;
         revokeActiveImageUrl();
         currentDetailSessionId = null;
+        currentDetailHostId = nextHostId || host.getFocusedSessionHostId?.() || 'local';
         currentFileCwd = null;
         binaryDownloadBtn = null;
         clearDownloadStatus();
@@ -378,6 +542,9 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         sessionId: string | null = currentDetailSessionId
     ): void {
         if (!contentEl || !modeActionsEl || !subbarEl) return;
+        fullscreen.close(false);
+        find.reset();
+        find.setSupported(false);
         revokeActiveImageUrl();
         const objUrl = URL.createObjectURL(blob);
         activeImageObjectUrl = objUrl;
@@ -455,13 +622,6 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         markdownRawMode = false;
         setContentMode(null);
         setDetailHeader(data.path, data.name);
-        modeActionsEl.replaceChildren();
-
-        const toggleBtn = document.createElement('button');
-        toggleBtn.type = 'button';
-        toggleBtn.className = 'quiet-button term-preview-mode-btn';
-        toggleBtn.textContent = '原文';
-        modeActionsEl.append(toggleBtn);
 
         const metaItems = ['Markdown', formatFileSize(data.size)];
         if (data.truncated) metaItems.push('已截断');
@@ -470,6 +630,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
 
         const baseDir = dirnameOf(data.path);
         const renderBody = (): void => {
+            modeActionsEl.replaceChildren();
             contentEl.replaceChildren();
             if (data.truncated) {
                 const notice = document.createElement('div');
@@ -477,13 +638,40 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
                 notice.textContent = '文件超过 512 KiB，仅展示前 512 KiB 内容';
                 contentEl.append(notice);
             }
+
+            const toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'quiet-button term-preview-mode-btn';
+            toggleBtn.textContent = markdownRawMode ? '预览' : '原文';
+            toggleBtn.setAttribute('aria-pressed', String(markdownRawMode));
+            toggleBtn.addEventListener('click', () => {
+                markdownRawMode = !markdownRawMode;
+                renderBody();
+            });
+
             if (markdownRawMode) {
-                const pre = document.createElement('pre');
-                pre.className = 'term-preview-code';
-                pre.dataset.wrap = 'true';
-                pre.textContent = data.content ?? '';
-                contentEl.append(pre);
+                const highlighted = renderHighlightedCodeView(data.content ?? '', {
+                    filename: data.name || data.path,
+                    langHint: 'markdown',
+                    wrap: textWrapMode,
+                });
+                const wrapBtn = document.createElement('button');
+                wrapBtn.type = 'button';
+                wrapBtn.className = 'quiet-button term-preview-mode-btn';
+                const syncWrap = (): void => {
+                    highlighted.el.dataset.wrap = String(textWrapMode);
+                    wrapBtn.textContent = textWrapMode ? '取消换行' : '自动换行';
+                    wrapBtn.setAttribute('aria-pressed', String(textWrapMode));
+                };
+                wrapBtn.addEventListener('click', () => {
+                    textWrapMode = !textWrapMode;
+                    syncWrap();
+                });
+                syncWrap();
+                modeActionsEl.append(wrapBtn, toggleBtn);
+                contentEl.append(highlighted.el);
             } else {
+                modeActionsEl.append(toggleBtn);
                 const article = document.createElement('article');
                 article.className = 'term-preview-markdown';
                 article.append(
@@ -497,14 +685,9 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
                 );
                 contentEl.append(article);
             }
-            toggleBtn.textContent = markdownRawMode ? '预览' : '原文';
-            toggleBtn.setAttribute('aria-pressed', String(markdownRawMode));
+            appendStandardPreviewTools({ findSupported: true, fullscreenSupported: true });
         };
 
-        toggleBtn.addEventListener('click', () => {
-            markdownRawMode = !markdownRawMode;
-            renderBody();
-        });
         renderBody();
     }
 
@@ -514,6 +697,12 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         setDetailHeader(data.path, data.name);
         modeActionsEl.replaceChildren();
 
+        const highlighted = renderHighlightedCodeView(data.content ?? '', {
+            filename: data.name || data.path,
+            langHint: data.lang ?? null,
+            wrap: textWrapMode,
+        });
+
         const wrapBtn = document.createElement('button');
         wrapBtn.type = 'button';
         wrapBtn.className = 'quiet-button term-preview-mode-btn';
@@ -521,7 +710,12 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
 
         const ext = extensionOf(data.name).toUpperCase();
         const metaItems: string[] = [];
-        if (ext) metaItems.push(ext);
+        if (highlighted.language) {
+            metaItems.push(highlighted.language.label);
+        } else if (ext) {
+            metaItems.push(ext);
+        }
+        metaItems.push(`${highlighted.lineCount} 行`);
         metaItems.push(formatFileSize(data.size));
         if (data.truncated) metaItems.push('已截断');
         setMetaItems(metaItems);
@@ -535,13 +729,10 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             contentEl.append(notice);
         }
 
-        const pre = document.createElement('pre');
-        pre.className = 'term-preview-code';
-        pre.textContent = data.content ?? '';
-        contentEl.append(pre);
+        contentEl.append(highlighted.el);
 
         const syncWrap = (): void => {
-            pre.dataset.wrap = String(textWrapMode);
+            highlighted.el.dataset.wrap = String(textWrapMode);
             wrapBtn.textContent = textWrapMode ? '取消换行' : '自动换行';
             wrapBtn.setAttribute('aria-pressed', String(textWrapMode));
         };
@@ -550,10 +741,14 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             syncWrap();
         });
         syncWrap();
+        appendStandardPreviewTools({ findSupported: true, fullscreenSupported: true });
     }
 
     function renderBinaryPreview(data: TerminalFileJsonResponse): void {
         if (!contentEl || !modeActionsEl || !subbarEl) return;
+        fullscreen.close(false);
+        find.reset();
+        find.setSupported(false);
         setContentMode(null);
         setDetailHeader(data.path, data.name, true);
         modeActionsEl.replaceChildren();
@@ -618,9 +813,11 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         if (!cleanPath) return;
 
         const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
+        const targetHostId = resolveHostIdForSession(sessionId);
         const isClip = isClipboardImagePath(cleanPath);
         detailReturnTab = isClip ? 'artifacts' : (opts?.returnTab ?? 'artifacts');
         currentDetailSessionId = sessionId;
+        currentDetailHostId = targetHostId;
 
         if (opts?.recordArtifact !== false && sessionId && detailReturnTab === 'artifacts') {
             deps.upsertSessionArtifact(sessionId, {
@@ -634,6 +831,8 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             deps.openDrawerForDetail(false);
         }
         deps.setViewMode('detail');
+        find.reset();
+        find.setSupported(false);
         revokeActiveImageUrl();
         detailAbort?.abort();
         const controller = new AbortController();
@@ -647,6 +846,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         currentFileCwd = cwd || null;
         setDetailHeader(cleanPath, basenameOf(cleanPath), false);
         if (modeActionsEl) modeActionsEl.replaceChildren();
+        setMetaItems([]);
         if (subbarEl) subbarEl.hidden = true;
         if (contentEl) {
             const loading = document.createElement('div');
@@ -661,7 +861,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
 
         try {
             const payload = await api<LoadedPreviewPayload>(
-                `/api/terminal/file-content?${qs.toString()}`,
+                resolveApiPath(targetHostId, `/api/terminal/file-content?${qs.toString()}`),
                 undefined,
                 controller.signal,
                 async (response: Response): Promise<LoadedPreviewPayload> => {
@@ -719,6 +919,9 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
                         setTextWrapMode: (next: boolean) => {
                             textWrapMode = next;
                         },
+                        onBodyRendered: (renderOpts: { findSupported: boolean; fullscreenSupported: boolean }) => {
+                            appendStandardPreviewTools(renderOpts);
+                        },
                     };
                     if (richKind === 'html') {
                         renderHtmlRichPreview(payload.data, richCtx);
@@ -757,10 +960,65 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
     }
 
     function returnToBrowser(): void {
+        fullscreen.close(false);
+        find.reset();
+        find.setSupported(false);
         detailAbort?.abort();
         clearDownloadStatus();
         deps.setViewMode('browser');
         deps.setBrowserTab(detailReturnTab);
+    }
+
+    async function openCurrentFileExternal(): Promise<void> {
+        if (
+            !isDesktopGuestContext()
+            || !currentFilePath
+            || !downloadAllowed
+            || openingExternalPath !== null
+            || host.isRemoteMode()
+        ) {
+            return;
+        }
+        const targetPath = currentFilePath;
+        const targetName = currentFileName || basenameOf(targetPath);
+        const targetCwd = currentFileCwd;
+        const targetHostId = currentDetailHostId || resolveHostIdForSession(currentDetailSessionId);
+        openingExternalPath = targetPath;
+        syncExternalOpenButtons();
+
+        try {
+            const requestId = `ext-${++externalOpenReqSeq}-${Date.now()}`;
+            const result = await new Promise<DesktopOpenExternalResultMessage>((resolve, reject) => {
+                const timer = window.setTimeout(() => {
+                    pendingDesktopExternalOpens.delete(requestId);
+                    reject(new Error('打开外部编辑器超时，请稍后重试'));
+                }, DESKTOP_EXTERNAL_OPEN_TIMEOUT_MS);
+                pendingDesktopExternalOpens.set(requestId, { resolve, reject, timer });
+                window.parent.postMessage(
+                    {
+                        type: 'modelcat:open-terminal-file-external',
+                        requestId,
+                        path: targetPath,
+                        cwd: targetCwd,
+                        hostId: targetHostId,
+                    },
+                    '*'
+                );
+            });
+            const label = result.editorLabel || externalEditorLabel;
+            if (result.mode === 'remote_ssh') {
+                host.notify(`已通过 ${label} (Remote-SSH) 打开 ${targetName}`);
+            } else if (result.mode === 'local_copy') {
+                host.notify(`已下载临时副本并通过 ${label} 打开 ${targetName}`);
+            } else {
+                host.notify(`已通过 ${label} 打开 ${targetName}`);
+            }
+        } catch (err: unknown) {
+            host.notify(`外部打开失败：${errorMessageOf(err)}`, 'error');
+        } finally {
+            openingExternalPath = null;
+            syncExternalOpenButtons();
+        }
     }
 
     async function downloadCurrentFile(): Promise<void> {
@@ -768,6 +1026,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         const targetPath = currentFilePath;
         const targetName = currentFileName || basenameOf(targetPath) || 'download';
         const targetCwd = currentFileCwd;
+        const targetHostId = currentDetailHostId || resolveHostIdForSession(currentDetailSessionId);
         downloadingPath = targetPath;
         clearDownloadStatus();
         syncDownloadButtons();
@@ -785,6 +1044,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
                         {
                             type: 'download-terminal-file',
                             requestId,
+                            hostId: targetHostId,
                             path: targetPath,
                             cwd: targetCwd,
                             suggestedName: targetName,
@@ -814,7 +1074,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             qs.set('path', targetPath);
             if (targetCwd) qs.set('cwd', targetCwd);
             const blob = await api<Blob>(
-                `/api/terminal/files/download?${qs.toString()}`,
+                resolveApiPath(targetHostId, `/api/terminal/files/download?${qs.toString()}`),
                 undefined,
                 undefined,
                 async (response: Response) => response.blob()
@@ -872,13 +1132,15 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         if (!currentFilePath) return;
         try {
             await copyTextFallback(currentFilePath);
-            if (copyBtn) {
-                window.clearTimeout(copyResetTimer);
-                copyBtn.textContent = '已复制';
-                copyResetTimer = window.setTimeout(() => {
-                    if (copyBtn) copyBtn.textContent = '复制路径';
-                }, 1600);
-            }
+            window.clearTimeout(copyResetTimer);
+            copyBtnLabel = '已复制';
+            if (copyBtn) copyBtn.textContent = '已复制';
+            syncFullscreenHeaderIfOpen();
+            copyResetTimer = window.setTimeout(() => {
+                copyBtnLabel = '复制路径';
+                if (copyBtn) copyBtn.textContent = '复制';
+                syncFullscreenHeaderIfOpen();
+            }, 1600);
             host.notify('已复制文件路径');
         } catch {
             host.notify('复制文件路径失败', 'error');
@@ -895,6 +1157,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         detailReturnTab = 'artifacts';
         const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
         currentDetailSessionId = sessionId;
+        currentDetailHostId = resolveHostIdForSession(sessionId);
         const pinBottom = Boolean(opts?.pinBottom);
 
         if (!deps.getDrawerOpen()) {
@@ -939,7 +1202,11 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             const uploadBody: Blob = (rawMime.startsWith('image/') || rawMime === 'application/octet-stream')
                 ? file
                 : file.slice(0, file.size, 'application/octet-stream');
-            const saved = await api<TerminalClipboardImageResponse>('/api/terminal/clipboard-image', uploadBody);
+            const targetHostId = resolveHostIdForSession(targetSessionId);
+            const saved = await api<TerminalClipboardImageResponse>(
+                resolveApiPath(targetHostId, '/api/terminal/clipboard-image'),
+                uploadBody
+            );
             if (saved.path) {
                 const escaped = shellEscapePath(saved.path);
                 const finalSize = Number.isFinite(saved.size) && saved.size > 0 ? saved.size : file.size;
@@ -986,7 +1253,10 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         }
     }
 
-    async function handleClipboardImageFile(file: File): Promise<void> {
+    async function handleClipboardImageFile(
+        file: File,
+        opts?: { sessionId?: string | null }
+    ): Promise<void> {
         const api = host.getApi();
         if (!api || host.isRemoteMode() || !host.hasSessions()) return;
         if (file.size <= 0) {
@@ -999,7 +1269,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             deps.refocusTerminalIfAppropriate();
             return;
         }
-        const originSessionId = host.getFocusedSessionId();
+        const originSessionId = opts?.sessionId ?? host.getFocusedSessionId();
         const originSessionCwd = host.getFocusedSessionCwd();
         if (uploadingImage) {
             if (clipboardUploadQueue.length >= MAX_CLIPBOARD_UPLOAD_QUEUE) {
@@ -1050,6 +1320,7 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         showLocalImagePreview,
         handleClipboardImageFile,
         returnToBrowser,
+        openCurrentFileExternal,
         downloadCurrentFile,
         insertCurrentPath,
         copyCurrentPath,

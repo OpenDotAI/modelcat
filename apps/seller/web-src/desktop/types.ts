@@ -23,6 +23,26 @@ export interface HostDownloadFileResult {
     fileName: string;
     bytesWritten: number;
 }
+
+export interface HostExternalEditorOption {
+    id: string;
+    label: string;
+    installed: boolean;
+    supportsRemoteSsh: boolean;
+}
+
+export interface HostExternalEditorInfo {
+    editorId: string;
+    editorLabel: string;
+    customApp?: string | null;
+    availableEditors: HostExternalEditorOption[];
+}
+
+export interface HostOpenExternalFileResult {
+    mode: string;
+    editorLabel: string;
+    targetDisplay: string;
+}
 export type HostProxyMode = 'auto' | 'off' | 'custom';
 export type RefreshButtonState = 'idle' | 'spinning' | 'done' | 'error';
 export type BindingPanelMode = '' | 'file' | 'paste';
@@ -119,6 +139,9 @@ export interface GuestMessage {
     text?: unknown;
     payload?: unknown;
     slotId?: unknown;
+    hostId?: unknown;
+    sessionId?: unknown;
+    activateSidebar?: unknown;
     renderer?: unknown;
     path?: unknown;
     cwd?: unknown;
@@ -351,17 +374,29 @@ export interface HostUpdateApplyResponse {
     [key: string]: unknown;
 }
 
+export interface SshTunnelStatus {
+    host_id?: string | null;
+    active_host_id: string | null;
+    connected: boolean;
+    origin?: string | null;
+    local_port?: number | null;
+    web_assets_etag?: string | null;
+    error?: string | null;
+}
+
 export interface SshHostView {
     id: string;
     name: string;
     ssh_target: string;
     ssh_port?: number | null;
     remote_port?: number | null;
+    connect_timeout_secs?: number | null;
     has_saved_token: boolean;
     last_connected_at?: string | null;
     connected: boolean;
     local_port?: number | null;
     active_origin?: string | null;
+    error?: string | null;
 }
 
 export interface SshHostsListResponse {
@@ -371,7 +406,19 @@ export interface SshHostsListResponse {
     connected: boolean;
     web_assets_etag?: string | null;
     error?: string | null;
+    connected_host_ids?: string[];
+    tunnels?: SshTunnelStatus[];
     ssh_aliases: string[];
+}
+
+export interface TerminalHostInfo {
+    id: string;
+    label: string;
+    kind: 'local' | 'ssh';
+    sshTarget?: string;
+    connected: boolean;
+    connecting?: boolean;
+    error?: string;
 }
 
 export interface SshHostSaveInput {
@@ -380,6 +427,7 @@ export interface SshHostSaveInput {
     ssh_target: string;
     ssh_port?: number | null;
     remote_port?: number | null;
+    connect_timeout_secs?: number | null;
     remote_token?: string | null;
     clear_token?: boolean;
 }

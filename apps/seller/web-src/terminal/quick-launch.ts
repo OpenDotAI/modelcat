@@ -1,9 +1,236 @@
-import type { QuickLaunchPickerItem, QuickLaunchState, QuickLaunchToolId } from '../types';
-import type { TerminalContext } from './types';
+import type { QuickLaunchPickerItem, QuickLaunchState, QuickLaunchToolId, TerminalSessionSummary } from '../types';
+import { apiPathForHost, LOCAL_HOST_ID } from './hosts';
+import type { TerminalContext, TerminalSession } from './types';
 import { pathBasename } from './utils';
+
+interface RemoteQlToolInfo {
+    label: string;
+    cliBin: string;
+    installCmd: string;
+    skipPermTitle: string;
+}
+
+const REMOTE_QL_TOOL_META: Record<QuickLaunchToolId, RemoteQlToolInfo> = {
+    agy: {
+        label: 'Antigravity',
+        cliBin: 'agy',
+        installCmd: 'npm i -g @google/antigravity',
+        skipPermTitle: '跳过命令执行和文件修改确认',
+    },
+    codex: {
+        label: 'Codex',
+        cliBin: 'codex',
+        installCmd: 'npm i -g @openai/codex',
+        skipPermTitle: '以完全自动模式启动 Codex',
+    },
+    claude: {
+        label: 'Claude Code',
+        cliBin: 'claude',
+        installCmd: 'npm i -g @anthropic-ai/claude-code',
+        skipPermTitle: '跳过 Claude Code 权限确认',
+    },
+};
+
+interface RemoteQlHostState {
+    hostId: string;
+    loading: boolean;
+    launching: boolean;
+    activeTool: QuickLaunchToolId;
+    projectDir: string;
+    selectedModel: string;
+    skipPermissions: boolean;
+    errorText: string;
+    models: Array<{ id: string; label: string; groupLabel: string; badge: string }>;
+    cliStatus: Partial<Record<QuickLaunchToolId, { installed: boolean; installCommand?: string }>>;
+    recentDirs: string[];
+}
 
 export function registerQuickLaunch(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
+
+    const remoteQlByHost = new Map<string, RemoteQlHostState>();
+    let remoteQlLoadSeq = 0;
+
+    function isRemoteTargetHost(): boolean {
+        return actions.getSelectedTargetHostId() !== LOCAL_HOST_ID;
+    }
+
+    function getOrCreateRemoteQl(hostId: string): RemoteQlHostState {
+        let entry = remoteQlByHost.get(hostId);
+        if (!entry) {
+            let defaultDir = '';
+            for (const sid of state.sessionsOrder) {
+                const t = state.tabs.get(sid);
+                if (t && t.hostId === hostId && t.session.cwd) {
+                    defaultDir = t.session.cwd;
+                    break;
+                }
+            }
+            entry = {
+                hostId,
+                loading: false,
+                launching: false,
+                activeTool: 'agy',
+                projectDir: defaultDir,
+                selectedModel: '',
+                skipPermissions: false,
+                errorText: '',
+                models: [],
+                cliStatus: {},
+                recentDirs: defaultDir ? [defaultDir] : [],
+            };
+            remoteQlByHost.set(hostId, entry);
+        }
+        return entry;
+    }
+
+    function buildRemoteQuickLaunchState(hostId: string): QuickLaunchState {
+        const remote = getOrCreateRemoteQl(hostId);
+        const toolMeta = REMOTE_QL_TOOL_META[remote.activeTool];
+        const cli = remote.cliStatus[remote.activeTool];
+        const cliMissing = Boolean(cli && !cli.installed);
+        const hostLabel = actions.getHostLabel(hostId);
+        const hostInfo = actions.getHostById(hostId);
+        const selectedModelObj = remote.selectedModel
+            ? remote.models.find(m => m.id === remote.selectedModel)
+            : null;
+        const grouped = new Map<string, QuickLaunchPickerItem[]>();
+        for (const m of remote.models) {
+            const list = grouped.get(m.groupLabel) || [];
+            list.push({
+                value: m.id,
+                displayName: m.label,
+                sourceBadge: m.badge,
+                groupLabel: m.groupLabel,
+                isAuto: false,
+            });
+            grouped.set(m.groupLabel, list);
+        }
+        const pickerGroups = Array.from(grouped.entries()).map(([label, items]) => ({
+            id: label,
+            label,
+            items,
+        }));
+        const autoItem: QuickLaunchPickerItem = {
+            value: '',
+            displayName: '自动选择（远端推荐）',
+            sourceBadge: hostLabel,
+            groupLabel: '',
+            isAuto: true,
+        };
+        const dirReady = Boolean(remote.projectDir.trim());
+        const canLaunch = !remote.loading && !remote.launching && !cliMissing && dirReady && Boolean(hostInfo?.connected);
+        let disabledReason = '';
+        if (remote.loading) disabledReason = `正在连接并读取 ${hostLabel} 配置…`;
+        else if (!hostInfo?.connected) disabledReason = `${hostLabel} 尚未连接`;
+        else if (cliMissing) disabledReason = `${hostLabel} 未检测到 ${toolMeta.cliBin}`;
+        else if (!dirReady) disabledReason = '请先输入远端主机目录';
+
+        return {
+            activeTool: remote.activeTool,
+            toolLabel: toolMeta.label,
+            projectDir: remote.projectDir,
+            recentDirs: remote.recentDirs,
+            canPickDir: false,
+            isRemote: false,
+            hasUsableAccount: true,
+            hasAnyToolAccount: true,
+            launching: remote.launching,
+            canLaunch,
+            disabledReason,
+            skipPermissions: remote.skipPermissions,
+            skipPermissionsTitle: toolMeta.skipPermTitle,
+            cliMissing,
+            cliMissingText: cliMissing ? `${hostLabel} 未检测到 ${toolMeta.cliBin} 命令` : '',
+            cliInstallCommand: cli?.installCommand || toolMeta.installCmd,
+            errorText: remote.errorText,
+            errorCode: '',
+            errorEgressReason: '',
+            selectedModel: remote.selectedModel,
+            selectedModelDisplay: selectedModelObj ? selectedModelObj.label : '自动选择（远端推荐）',
+            selectedModelBadge: selectedModelObj ? selectedModelObj.badge : hostLabel,
+            selectedModelIsAuto: !selectedModelObj,
+            selectedModelStale: false,
+            pickerAutoItem: autoItem,
+            pickerGroups,
+        };
+    }
+
+    async function loadRemoteQuickLaunchInfo(hostId: string): Promise<void> {
+        if (!state.api) return;
+        const remote = getOrCreateRemoteQl(hostId);
+        const seq = ++remoteQlLoadSeq;
+        remote.loading = true;
+        remote.errorText = '';
+        renderQuickLaunch();
+
+        const connected = await actions.ensureHostConnected(hostId);
+        if (seq !== remoteQlLoadSeq) return;
+        if (!connected.ok) {
+            remote.loading = false;
+            remote.errorText = connected.error || `无法连接 ${actions.getHostLabel(hostId)}`;
+            renderQuickLaunch();
+            return;
+        }
+
+        const [termRes, statusRes, filesRes] = await Promise.allSettled([
+            state.api<{
+                cli?: Record<string, { installed?: boolean; install_command?: string }>;
+                tools?: Record<string, { installed?: boolean; install_command?: string }>;
+            }>(apiPathForHost(hostId, '/api/launcher/terminals')),
+            state.api<{
+                models?: Array<{ id?: string; name?: string; display_name?: string; provider?: string; source?: string }>;
+                pool?: { models?: Array<{ id?: string; name?: string; display_name?: string; provider?: string; source?: string }> };
+            }>(apiPathForHost(hostId, '/api/status')),
+            state.api<{ dir?: string }>(apiPathForHost(hostId, '/api/terminal/files?limit=1')),
+        ]);
+        if (seq !== remoteQlLoadSeq) return;
+
+        if (termRes.status === 'fulfilled' && termRes.value) {
+            const rawMap = termRes.value.cli || termRes.value.tools || {};
+            for (const tid of ['agy', 'codex', 'claude'] as const) {
+                const info = rawMap[tid];
+                if (info && typeof info.installed === 'boolean') {
+                    remote.cliStatus[tid] = {
+                        installed: info.installed,
+                        installCommand: info.install_command,
+                    };
+                }
+            }
+        }
+
+        if (statusRes.status === 'fulfilled' && statusRes.value) {
+            const rawModels = Array.isArray(statusRes.value.models)
+                ? statusRes.value.models
+                : (Array.isArray(statusRes.value.pool?.models) ? statusRes.value.pool!.models! : []);
+            const seen = new Set<string>();
+            const parsed: RemoteQlHostState['models'] = [];
+            for (const m of rawModels) {
+                const id = String(m?.id || '').trim();
+                if (!id || seen.has(id)) continue;
+                seen.add(id);
+                const label = String(m?.display_name || m?.name || id).trim();
+                const groupLabel = String(m?.provider || m?.source || '远端可用模型').trim();
+                parsed.push({ id, label, groupLabel, badge: actions.getHostLabel(hostId) });
+            }
+            remote.models = parsed;
+        }
+
+        if (filesRes.status === 'fulfilled' && filesRes.value?.dir) {
+            const dir = String(filesRes.value.dir).trim();
+            if (dir) {
+                if (!remote.projectDir.trim()) {
+                    remote.projectDir = dir;
+                }
+                if (!remote.recentDirs.includes(dir)) {
+                    remote.recentDirs = [dir, ...remote.recentDirs].slice(0, 5);
+                }
+            }
+        }
+
+        remote.loading = false;
+        renderQuickLaunch();
+    }
 
     function isQlModelPickerOpen(): boolean {
         return Boolean(dom.qlModelPanel && !dom.qlModelPanel.hidden);
@@ -208,6 +435,13 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
     }
 
     function selectQlModelValue(value: string): void {
+        if (isRemoteTargetHost()) {
+            const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
+            remote.selectedModel = value;
+            closeQlModelPicker(true);
+            renderQuickLaunch();
+            return;
+        }
         window.modelcatLauncher?.setQuickLaunchModel?.(value);
         closeQlModelPicker(true);
         renderQuickLaunch();
@@ -242,6 +476,12 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
             const norm = normalizeDirForChipMatch(dir);
             chip.setAttribute('aria-pressed', String(Boolean(current) && norm === current));
             chip.addEventListener('click', () => {
+                if (isRemoteTargetHost()) {
+                    const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
+                    remote.projectDir = dir;
+                    renderQuickLaunch();
+                    return;
+                }
                 window.modelcatLauncher?.setQuickLaunchProjectDir?.(dir, { immediate: true });
             });
             dom.qlRecentDirsEl.append(chip);
@@ -286,15 +526,26 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
 
     function renderQuickLaunch(): void {
         if (!state.quickLaunchOpen || !dom.qlOverlayEl) return;
-        const launcher = window.modelcatLauncher;
-        if (!launcher?.getQuickLaunchState) return;
-        const qlState = launcher.getQuickLaunchState();
+        actions.renderHostPickers();
+        const targetHostId = actions.getSelectedTargetHostId();
+        const isRemoteTarget = targetHostId !== LOCAL_HOST_ID;
+        let qlState: QuickLaunchState;
+        if (isRemoteTarget) {
+            qlState = buildRemoteQuickLaunchState(targetHostId);
+        } else {
+            const launcher = window.modelcatLauncher;
+            if (!launcher?.getQuickLaunchState) return;
+            qlState = launcher.getQuickLaunchState();
+        }
         state.qlLastState = qlState;
 
         if (dom.qlTitleEl) {
+            const hostSuffix = actions.shouldShowHostBadge(targetHostId)
+                ? `（${actions.getHostLabel(targetHostId)}）`
+                : '';
             const titleText = !state.quickLaunchNewWorkspace && state.quickLaunchTargetSlotIndex !== null && actions.isMultiPane()
-                ? `在窗格 ${state.quickLaunchTargetSlotIndex + 1} 启动工具`
-                : '启动工具';
+                ? `在窗格 ${state.quickLaunchTargetSlotIndex + 1} 启动工具${hostSuffix}`
+                : `启动工具${hostSuffix}`;
             if (dom.qlTitleEl.textContent !== titleText) dom.qlTitleEl.textContent = titleText;
         }
 
@@ -310,7 +561,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
             if (dom.qlDirInput.value !== qlState.projectDir) {
                 dom.qlDirInput.value = qlState.projectDir;
             }
-            dom.qlDirInput.placeholder = state.isSshHost
+            dom.qlDirInput.placeholder = (isRemoteTarget || state.isSshHost)
                 ? '/Users/you/workspace/my-project（远端主机目录）'
                 : '/Users/you/workspace/my-project';
             dom.qlDirInput.disabled = qlState.launching;
@@ -446,9 +697,14 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
 
         state.qlUnsubscribe?.();
         state.qlUnsubscribe = window.modelcatLauncher.subscribeQuickLaunch(() => {
-            renderQuickLaunch();
+            if (!isRemoteTargetHost()) {
+                renderQuickLaunch();
+            }
         });
         window.modelcatLauncher.prepareQuickLaunch();
+        if (isRemoteTargetHost()) {
+            void loadRemoteQuickLaunchInfo(actions.getSelectedTargetHostId());
+        }
         renderQuickLaunch();
         dom.qlOverlayEl.hidden = false;
 
@@ -493,14 +749,86 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         }
     }
 
+    function onQuickLaunchHostChanged(): void {
+        if (!state.quickLaunchOpen) return;
+        closeQlModelPicker(false);
+        state.qlLastRecentSig = '';
+        if (isRemoteTargetHost()) {
+            void loadRemoteQuickLaunchInfo(actions.getSelectedTargetHostId());
+        } else {
+            renderQuickLaunch();
+        }
+    }
+
     async function submitQuickLaunch(): Promise<void> {
         if (!state.quickLaunchOpen) return;
-        const launcher = window.modelcatLauncher;
-        if (!launcher?.launchEmbeddedFromQuickLaunch) return;
+        const targetHostId = actions.getSelectedTargetHostId();
         const targetSlot = state.quickLaunchNewWorkspace ? null : state.quickLaunchTargetSlotIndex;
         if (targetSlot === null) {
             state.pendingTargetSlotIndex = null;
         }
+
+        if (targetHostId !== LOCAL_HOST_ID) {
+            if (!state.api) return;
+            const remote = getOrCreateRemoteQl(targetHostId);
+            if (remote.launching || remote.loading) return;
+            const dir = remote.projectDir.trim();
+            if (!dir) {
+                remote.errorText = '请先输入远端主机目录';
+                renderQuickLaunch();
+                return;
+            }
+            remote.launching = true;
+            remote.errorText = '';
+            renderQuickLaunch();
+            try {
+                const connected = await actions.ensureHostConnected(targetHostId);
+                if (!connected.ok) {
+                    remote.errorText = connected.error || `无法连接 ${actions.getHostLabel(targetHostId)}`;
+                    return;
+                }
+                const est = actions.estimateSize(targetSlot ?? undefined);
+                const created = await state.api<TerminalSessionSummary>(
+                    apiPathForHost(targetHostId, '/api/terminal/sessions'),
+                    {
+                        tool: remote.activeTool,
+                        cwd: dir,
+                        model_id: remote.selectedModel || null,
+                        cross_pool_auto: false,
+                        proxy_enabled: false,
+                        skip_permissions: remote.skipPermissions,
+                        cols: est.cols,
+                        rows: est.rows,
+                    }
+                );
+                if (!remote.recentDirs.includes(dir)) {
+                    remote.recentDirs = [dir, ...remote.recentDirs].slice(0, 5);
+                }
+                const sessionPayload: TerminalSession = {
+                    ...created,
+                    hostId: targetHostId,
+                    remoteSessionId: created.id,
+                };
+                actions.attachSession(sessionPayload, targetSlot ?? undefined, {
+                    hostId: targetHostId,
+                    newWorkspace: state.quickLaunchNewWorkspace,
+                });
+                closeQuickLaunch(false);
+                const attachedTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
+                if (attachedTab) {
+                    actions.focusTerminalEntry(attachedTab);
+                }
+            } catch (err: unknown) {
+                remote.errorText = '启动失败：' + (err instanceof Error ? err.message : String(err));
+            } finally {
+                remote.launching = false;
+                renderQuickLaunch();
+            }
+            return;
+        }
+
+        const launcher = window.modelcatLauncher;
+        if (!launcher?.launchEmbeddedFromQuickLaunch) return;
         const result = await launcher.launchEmbeddedFromQuickLaunch({ targetSlotIndex: targetSlot });
         if (result.ok) {
             closeQuickLaunch(false);
@@ -592,6 +920,13 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
                 const rawTool = btn.dataset.qlTool;
                 if (rawTool === 'agy' || rawTool === 'codex' || rawTool === 'claude') {
                     closeQlModelPicker(false);
+                    if (isRemoteTargetHost()) {
+                        const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
+                        remote.activeTool = rawTool;
+                        remote.errorText = '';
+                        renderQuickLaunch();
+                        return;
+                    }
                     window.modelcatLauncher?.setQuickLaunchTool?.(rawTool as QuickLaunchToolId);
                 }
             });
@@ -599,12 +934,25 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
     }
     dom.qlDirInput?.addEventListener('input', () => {
         if (dom.qlDirInput) {
+            if (isRemoteTargetHost()) {
+                const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
+                remote.projectDir = dom.qlDirInput.value;
+                renderQuickLaunch();
+                return;
+            }
             window.modelcatLauncher?.setQuickLaunchProjectDir?.(dom.qlDirInput.value);
         }
     });
     dom.qlDirInput?.addEventListener('keydown', (event: KeyboardEvent) => {
         if (event.key === 'Enter' && !event.isComposing && !isQlModelPickerOpen() && dom.qlDirInput) {
             event.preventDefault();
+            if (isRemoteTargetHost()) {
+                const currentRemote = buildRemoteQuickLaunchState(actions.getSelectedTargetHostId());
+                if (currentRemote.canLaunch) {
+                    void submitQuickLaunch();
+                }
+                return;
+            }
             const currentState = window.modelcatLauncher?.getQuickLaunchState?.();
             if (currentState?.canLaunch) {
                 void submitQuickLaunch();
@@ -628,6 +976,12 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
     });
     dom.qlSkipPermissionsToggle?.addEventListener('change', () => {
         if (dom.qlSkipPermissionsToggle) {
+            if (isRemoteTargetHost()) {
+                const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
+                remote.skipPermissions = Boolean(dom.qlSkipPermissionsToggle.checked);
+                renderQuickLaunch();
+                return;
+            }
             window.modelcatLauncher?.setQuickLaunchSkipPermissions?.(Boolean(dom.qlSkipPermissionsToggle.checked));
         }
     });
@@ -709,6 +1063,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
     actions.isQlModelPickerOpen = isQlModelPickerOpen;
     actions.closeQlModelPicker = closeQlModelPicker;
     actions.renderQuickLaunch = renderQuickLaunch;
+    actions.onQuickLaunchHostChanged = onQuickLaunchHostChanged;
     actions.resolveToolbarQuickLaunchSlot = resolveToolbarQuickLaunchSlot;
     actions.openQuickLaunch = openQuickLaunch;
     actions.closeQuickLaunch = closeQuickLaunch;

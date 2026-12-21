@@ -1,3 +1,5 @@
+import { renderHighlightedMarkdownCode } from './highlight';
+
 export function openExternalUrl(href: string): void {
     if (!/^https?:\/\//i.test(href)) return;
     if (window.parent && window.parent !== window) {
@@ -73,6 +75,68 @@ function appendInlineMarkdown(
     }
 }
 
+type TableAlign = 'left' | 'center' | 'right' | null;
+
+function splitGfmTableRow(rawLine: string): string[] {
+    let s = rawLine.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+
+    const cells: string[] = [];
+    let current = '';
+    let inCode = false;
+    for (let idx = 0; idx < s.length; idx++) {
+        const ch = s[idx];
+        if (ch === '\\' && idx + 1 < s.length && s[idx + 1] === '|' && !inCode) {
+            current += '|';
+            idx += 1;
+            continue;
+        }
+        if (ch === '`') {
+            inCode = !inCode;
+            current += ch;
+            continue;
+        }
+        if (ch === '|' && !inCode) {
+            cells.push(current.trim());
+            current = '';
+            continue;
+        }
+        current += ch;
+    }
+    cells.push(current.trim());
+    return cells;
+}
+
+function parseGfmTableDelimiterRow(rawLine: string): TableAlign[] | null {
+    const trimmed = rawLine.trim();
+    if (!trimmed || !trimmed.includes('|')) return null;
+    const cells = splitGfmTableRow(trimmed);
+    if (cells.length === 0) return null;
+    const aligns: TableAlign[] = [];
+    for (const cell of cells) {
+        if (!/^:?-+:?$/.test(cell)) return null;
+        const left = cell.startsWith(':');
+        const right = cell.endsWith(':');
+        if (left && right) aligns.push('center');
+        else if (right) aligns.push('right');
+        else if (left) aligns.push('left');
+        else aligns.push(null);
+    }
+    return aligns;
+}
+
+function isGfmTableStart(lines: readonly string[], idx: number): TableAlign[] | null {
+    if (idx + 1 >= lines.length) return null;
+    const headerLine = lines[idx];
+    if (!headerLine.includes('|')) return null;
+    const aligns = parseGfmTableDelimiterRow(lines[idx + 1]);
+    if (!aligns || aligns.length === 0) return null;
+    const headers = splitGfmTableRow(headerLine);
+    if (headers.length !== aligns.length) return null;
+    return aligns;
+}
+
 export function renderSafeMarkdown(
     source: string,
     onOpenRelativeFile?: (path: string) => void
@@ -113,7 +177,7 @@ export function renderSafeMarkdown(
             const pre = document.createElement('pre');
             pre.className = 'term-md-pre';
             const code = document.createElement('code');
-            code.textContent = codeLines.join('\n');
+            renderHighlightedMarkdownCode(code, codeLines.join('\n'), lang);
             pre.append(code);
             wrap.append(pre);
             frag.append(wrap);
@@ -184,12 +248,64 @@ export function renderSafeMarkdown(
             continue;
         }
 
+        // GFM pipe table
+        const tableAligns = isGfmTableStart(lines, i);
+        if (tableAligns) {
+            const headerCells = splitGfmTableRow(lines[i]);
+            const wrap = document.createElement('div');
+            wrap.className = 'term-md-table-wrap';
+            const table = document.createElement('table');
+            table.className = 'term-md-table';
+
+            const thead = document.createElement('thead');
+            const headTr = document.createElement('tr');
+            for (let col = 0; col < tableAligns.length; col++) {
+                const th = document.createElement('th');
+                const align = tableAligns[col];
+                if (align) th.style.textAlign = align;
+                appendInlineMarkdown(th, headerCells[col] ?? '', onOpenRelativeFile);
+                headTr.append(th);
+            }
+            thead.append(headTr);
+            table.append(thead);
+
+            const tbody = document.createElement('tbody');
+            i += 2;
+            while (i < lines.length) {
+                const rowLine = lines[i];
+                const rowTrimmed = rowLine.trim();
+                if (
+                    !rowTrimmed
+                    || !rowLine.includes('|')
+                    || /^\s*(?:#{1,4}\s+|```|>\s?|[-*+]\s+|\d+\.\s+|(?:---+|\*\*\*+|___+)$)/.test(rowLine)
+                ) {
+                    break;
+                }
+                const cells = splitGfmTableRow(rowLine);
+                const tr = document.createElement('tr');
+                for (let col = 0; col < tableAligns.length; col++) {
+                    const td = document.createElement('td');
+                    const align = tableAligns[col];
+                    if (align) td.style.textAlign = align;
+                    appendInlineMarkdown(td, cells[col] ?? '', onOpenRelativeFile);
+                    tr.append(td);
+                }
+                tbody.append(tr);
+                i += 1;
+            }
+            table.append(tbody);
+            wrap.append(table);
+            frag.append(wrap);
+            continue;
+        }
+
         // Paragraph
         const paraLines: string[] = [];
         while (
             i < lines.length
             && lines[i].trim() !== ''
             && !/^\s*(?:#{1,4}\s+|```|>\s?|[-*+]\s+|\d+\.\s+|(?:---+|\*\*\*+|___+)$)/.test(lines[i])
+            && !isGfmTableStart(lines, i)
         ) {
             paraLines.push(lines[i].trim());
             i += 1;

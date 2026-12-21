@@ -105,7 +105,15 @@ pub(super) fn canonicalize_or_parent_join(path: &std::path::Path) -> std::path::
     path.to_path_buf()
 }
 
-pub(super) fn is_forbidden_preview_path(canonical: &std::path::Path, data_dir: &std::path::Path) -> bool {
+pub fn is_forbidden_preview_path(canonical: &std::path::Path, data_dir: &std::path::Path) -> bool {
+    is_forbidden_preview_path_with_home(canonical, data_dir, preview_home_dir().as_deref())
+}
+
+pub fn is_forbidden_preview_path_with_home(
+    canonical: &std::path::Path,
+    data_dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> bool {
     // Dotfiles matching `.env` or `.env.*` are strictly blocked except explicit template examples.
     if let Some(fname) = canonical.file_name().and_then(|n| n.to_str()) {
         let lower = fname.to_ascii_lowercase();
@@ -131,7 +139,7 @@ pub(super) fn is_forbidden_preview_path(canonical: &std::path::Path, data_dir: &
             data_dir.to_path_buf(),
             canonicalize_or_parent_join(data_dir),
         ];
-        if let Some(home) = preview_home_dir() {
+        if let Some(home) = home {
             for rel in [
                 "Library/Application Support/ai.opendot.modelcat.experiment",
                 "Library/Application Support/ModelCat",
@@ -158,7 +166,7 @@ pub(super) fn is_forbidden_preview_path(canonical: &std::path::Path, data_dir: &
         std::path::PathBuf::from("/private/etc/shadow"),
         std::path::PathBuf::from("/private/etc/sudoers"),
     ];
-    if let Some(home) = preview_home_dir() {
+    if let Some(home) = home {
         for rel in [
             ".ssh",
             ".gnupg",

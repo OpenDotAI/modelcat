@@ -894,6 +894,15 @@ describe('terminal preview one-click download & desktop download-dir setting (Pl
                       return { proxy_mode: 'auto', concurrency: 2, connections: [] };
                     case 'host_cat_relay_regions':
                       return { ok: false, configured: false, regions: [] };
+                    case 'host_external_editor_get':
+                      return {
+                        editorId: 'system',
+                        editorLabel: '系统默认应用',
+                        customApp: null,
+                        availableEditors: [
+                          { id: 'system', label: '系统默认应用', installed: true, supportsRemoteSsh: false },
+                        ],
+                      };
                     default:
                       throw new Error(`Unexpected Tauri invoke in download-dir test: ${cmd}`);
                   }
@@ -1045,6 +1054,15 @@ describe('terminal preview one-click download & desktop download-dir setting (Pl
                       displayPath: '~/Downloads',
                       isDefault: true,
                       defaultPath: '/Users/dev/Downloads',
+                    };
+                  case 'host_external_editor_get':
+                    return {
+                      editorId: 'system',
+                      editorLabel: '系统默认应用',
+                      customApp: null,
+                      availableEditors: [
+                        { id: 'system', label: '系统默认应用', installed: true, supportsRemoteSsh: false },
+                      ],
                     };
                   case 'host_download_terminal_file':
                     state.downloadCalls.push(args || {});

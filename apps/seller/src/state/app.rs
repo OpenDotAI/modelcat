@@ -30,6 +30,8 @@ pub struct App {
     pub singbox: Arc<crate::singbox_engine::SingBoxManager>,
     pub cat_relays: Arc<crate::cat_relay::CatRelayManager>,
     pub embedded_terminals: Arc<crate::embedded_terminal::EmbeddedTerminalManager>,
+    pub ssh_tunnel: std::sync::RwLock<Option<Arc<crate::ssh_tunnel::SshTunnelManager>>>,
+    pub(crate) ssh_proxy_ws_tickets: crate::control::SshProxyWsTicketStore,
     pub ime_trace: Mutex<ImeTraceStore>,
     pub connection_pool: Arc<crate::connection_pool::ConnectionPool>,
     pub refresh_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -181,6 +183,8 @@ impl App {
             singbox,
             cat_relays,
             embedded_terminals: Arc::new(crate::embedded_terminal::EmbeddedTerminalManager::new()),
+            ssh_tunnel: std::sync::RwLock::new(None),
+            ssh_proxy_ws_tickets: Default::default(),
             ime_trace: Default::default(),
             connection_pool,
             refresh_locks: Default::default(),
@@ -233,6 +237,17 @@ impl App {
 
     pub fn oauth_market_allowed(&self) -> bool {
         oauth_market_env_allowed()
+    }
+
+    pub fn set_ssh_tunnel(&self, manager: Option<Arc<crate::ssh_tunnel::SshTunnelManager>>) {
+        *self.ssh_tunnel.write().unwrap_or_else(|e| e.into_inner()) = manager;
+    }
+
+    pub fn ssh_tunnel(&self) -> Option<Arc<crate::ssh_tunnel::SshTunnelManager>> {
+        self.ssh_tunnel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Disable any saved enabled market offers whose source is permanently ineligible for public

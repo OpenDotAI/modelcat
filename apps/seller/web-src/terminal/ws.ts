@@ -5,6 +5,7 @@ import {
     matchTabNumberShortcut,
 } from '../shortcuts';
 import { registerOsc52ClipboardHandler, writeTerminalClipboard } from './clipboard';
+import { apiPathForHost, LOCAL_HOST_ID, normalizeHostId, parseTabKey, wsUrlForHostSession } from './hosts';
 import { isToggleFpsHudShortcut } from './fps-hud';
 import { attachTerminalImeController } from './ime';
 import { attachMouseTrackingLinkHandler, openTerminalExternalUrl } from './links';
@@ -28,7 +29,6 @@ import {
     errorMessage,
     isTerminalProtocolReport,
     utf8ByteLength,
-    wsUrlForSession,
     xtermTheme,
 } from './utils';
 
@@ -583,10 +583,10 @@ export function registerWsController(ctx: TerminalContext): void {
         tab.suspended = false;
         tab.connecting = true;
         try {
-            const ticketResp = await state.api<TerminalTicketResponse>(
-                `/api/terminal/sessions/${encodeURIComponent(tab.id)}/ticket`,
-                {}
-            );
+            const ticketEndpoint = tab.hostId === LOCAL_HOST_ID
+                ? `/api/terminal/sessions/${encodeURIComponent(tab.remoteSessionId)}/ticket`
+                : apiPathForHost(tab.hostId, `/api/terminal/sessions/${encodeURIComponent(tab.remoteSessionId)}/ws-ticket`);
+            const ticketResp = await state.api<TerminalTicketResponse>(ticketEndpoint, {});
             if (tab.disposed || !shouldStreamTab(tab)) {
                 cancelPendingReplay(tab);
                 return;
@@ -594,7 +594,9 @@ export function registerWsController(ctx: TerminalContext): void {
             const ticket = ticketResp?.ticket;
             if (!ticket) throw new Error('未能获取终端连接凭据');
 
-            const ws = new WebSocket(wsUrlForSession(tab.id, ticket));
+            const ws = new WebSocket(
+                wsUrlForHostSession(tab.hostId, tab.remoteSessionId, ticket)
+            );
             ws.binaryType = 'arraybuffer';
             tab.ws = ws;
 
@@ -763,7 +765,13 @@ export function registerWsController(ctx: TerminalContext): void {
                         }
                     } else if (msg?.type === 'ready' && msg.session) {
                         const readySeq = ++tab.replaySeq;
-                        tab.session = { ...tab.session, ...msg.session };
+                        tab.session = {
+                            ...tab.session,
+                            ...msg.session,
+                            id: tab.id,
+                            host_id: tab.hostId,
+                            remote_session_id: tab.remoteSessionId,
+                        };
                         if (typeof msg.session.kitty_keyboard_active === 'boolean') {
                             tab.kittyKeyboardActive = msg.session.kitty_keyboard_active;
                         }
@@ -954,9 +962,19 @@ export function registerWsController(ctx: TerminalContext): void {
             term.open(paneInnerEl);
         }
 
+        const parsedKey = parseTabKey(session.id);
+        const hostId = normalizeHostId(session.host_id ?? parsedKey.hostId);
+        const remoteSessionId = session.remote_session_id || parsedKey.sessionId;
         const entry: TabEntry = {
             id: session.id,
-            session: { ...session },
+            hostId,
+            remoteSessionId,
+            session: {
+                ...session,
+                id: session.id,
+                host_id: hostId,
+                remote_session_id: remoteSessionId,
+            },
             paneEl,
             paneInnerEl,
             scrollToBottomBtn,

@@ -3,11 +3,13 @@
 //! post-resize clear-screen coalescing.
 
 use super::slot::{
-    compute_render_delay, plan_pool_reconcile, PoolEntryMeta, SlotInner, RENDER_MIN_INTERVAL,
+    compute_render_delay, is_post_resize_sparse, plan_pool_reconcile, PoolEntryMeta, SlotInner,
+    RENDER_MIN_INTERVAL,
 };
 use super::{
-    NativeTerminalLayoutSync, NativeTerminalSlotRect, MAX_WARM_NATIVE_SESSIONS,
-    RESIZE_HOLD_INITIAL_SETTLE_MS, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
+    normalize_host_id, parse_active_session_key, resolve_endpoint_for_host_with_lookup,
+    NativeTerminalLayoutSync, NativeTerminalSlotRect, SlotPoolKey, MAX_WARM_NATIVE_SESSIONS,
+    RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
 };
 use channel_node::native_terminal::grid::TerminalGrid;
 use channel_node::native_terminal::palette::ThemeKind;
@@ -32,6 +34,7 @@ fn make_slot_inner(viewport_cols: usize, viewport_rows: usize) -> SlotInner {
         last_active_seq: 1,
         show_fps_hud: false,
         last_pty_resize_at: None,
+        pre_resize_non_blank_rows: 0,
         resize_hold_until: None,
         resize_hold_saw_blank: false,
         resize_flush_gen: 0,
@@ -43,9 +46,15 @@ fn make_slot_inner(viewport_cols: usize, viewport_rows: usize) -> SlotInner {
     }
 }
 
-fn make_slot_rect(slot_id: &str, session_id: &str, focused: bool) -> NativeTerminalSlotRect {
+fn make_slot_rect_for_host(
+    slot_id: &str,
+    host_id: Option<&str>,
+    session_id: &str,
+    focused: bool,
+) -> NativeTerminalSlotRect {
     NativeTerminalSlotRect {
         slot_id: slot_id.to_string(),
+        host_id: host_id.map(str::to_string),
         session_id: session_id.to_string(),
         x: 0.0,
         y: 0.0,
@@ -53,6 +62,17 @@ fn make_slot_rect(slot_id: &str, session_id: &str, focused: bool) -> NativeTermi
         height: 600.0,
         focused,
         visible: true,
+    }
+}
+
+fn make_slot_rect(slot_id: &str, session_id: &str, focused: bool) -> NativeTerminalSlotRect {
+    make_slot_rect_for_host(slot_id, Some("local"), session_id, focused)
+}
+
+fn key_for(host_id: &str, session_id: &str) -> SlotPoolKey {
+    SlotPoolKey {
+        host_id: host_id.to_string(),
+        session_id: session_id.to_string(),
     }
 }
 
@@ -236,7 +256,7 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
     let mut inner = make_slot_inner(100, 24);
     inner.replaying = false;
 
-    // Populate screen with visible content first.
+    // Populate screen with visible content first (2 rows).
     let t0 = Instant::now();
     let fx_init = inner.apply_ws_inbound_at(
         WsInbound::Output(b"\x1b[1;1HWelcome to ModelCat TUI\r\n> prompt ".to_vec()),
@@ -244,13 +264,16 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
     );
     assert!(fx_init.schedule_render);
     assert!(!inner.grid.is_visible_screen_blank());
+    assert_eq!(inner.grid.visible_non_blank_row_count(), 2);
 
     // 1) Simulate drawer open resizing pane from 100x24 -> 72x24.
+    let pre_rows = inner.grid.visible_non_blank_row_count();
     assert!(inner.apply_viewport_resize(72, 24));
-    inner.note_pty_resize_sent(t0);
+    inner.note_pty_resize_sent_with_pre_rows(t0, pre_rows);
     assert!(!inner.grid.is_visible_screen_blank());
 
-    // 2) 15ms later, TUI emits `\x1b[2J\x1b[H` clear-screen prior to repainting -> MUST suppress render & arm 45ms timer!
+    // 2) 15ms later, TUI emits `\x1b[2J\x1b[H` clear-screen prior to repainting ->
+    //    MUST suppress render & arm full 450ms safety cap (NOT 45ms!).
     let t1 = t0 + Duration::from_millis(15);
     let fx_clear = inner.apply_ws_inbound_at(WsInbound::Output(b"\x1b[2J\x1b[H".to_vec()), t1);
     assert!(inner.grid.is_visible_screen_blank());
@@ -260,38 +283,44 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
     );
     let (gen1, delay1) = fx_clear
         .arm_resize_flush
-        .expect("must arm initial settle flush timer");
-    assert_eq!(delay1, RESIZE_HOLD_INITIAL_SETTLE_MS);
+        .expect("must arm safety-cap flush timer while blank");
+    assert_eq!(delay1, RESIZE_HOLD_MAX_DURATION.as_millis() as u64);
     assert_eq!(gen1, inner.resize_flush_gen);
     assert!(inner.is_holding_resize_repaint_at(t1));
 
-    // 3) 10ms later, TUI streams partial chunk 1 -> still held, debounced with 35ms settle timer!
-    let t2 = t1 + Duration::from_millis(10);
+    // 3) 120ms later (well past the old 45ms premature flush!), real repainted content arrives ->
+    //    still coalesced with short 35ms settle timer!
+    let t2 = t1 + Duration::from_millis(120);
+    assert!(
+        inner.is_holding_resize_repaint_at(t2),
+        "must remain held at 120ms while waiting for Ink/Node SIGWINCH repaint"
+    );
     let fx_part1 = inner.apply_ws_inbound_at(
-        WsInbound::Output(b"Header row 1\r\n".to_vec()),
+        WsInbound::Output(b"Header row 1\r\nRow 2\r\n".to_vec()),
         t2,
     );
     assert!(!inner.grid.is_visible_screen_blank());
     assert!(
         !fx_part1.schedule_render,
-        "partial repaint chunk during hold must stay coalesced"
+        "repainted chunk during hold must coalesce for 35ms settle"
     );
     let (gen2, delay2) = fx_part1
         .arm_resize_flush
-        .expect("partial chunk must reset settle debounce to 35ms");
+        .expect("non-sparse chunk must switch timer to 35ms settle");
     assert_eq!(delay2, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS);
     assert!(gen2 > gen1, "subsequent arm must bump flush generation");
 
-    // 4) 225ms after t1 (past 220ms hard cap), next chunk MUST flush immediately & clear hold!
-    let t_cap = t1 + Duration::from_millis(225);
+    // 4) 460ms after t1 (past 450ms hard cap), next chunk MUST flush immediately & clear hold!
+    let t_cap = t1 + Duration::from_millis(460);
     let fx_cap = inner.apply_ws_inbound_at(WsInbound::Output(b"Footer row\r\n".to_vec()), t_cap);
-    assert!(fx_cap.schedule_render, "hard cap expiry must flush immediately");
+    assert!(fx_cap.schedule_render, "450ms hard cap expiry must flush immediately");
     assert!(inner.resize_flush_gen > gen2, "hard cap flush must invalidate prior timer gen");
     assert!(!inner.is_holding_resize_repaint_at(t_cap));
 
     // 5) New resize + blank clear-screen followed by immediate user input -> cancel_resize_hold clears immediately!
     let t3 = t_cap + Duration::from_millis(10);
-    inner.note_pty_resize_sent(t3);
+    let pre_rows2 = inner.grid.visible_non_blank_row_count();
+    inner.note_pty_resize_sent_with_pre_rows(t3, pre_rows2);
     let fx_clear2 = inner.apply_ws_inbound_at(
         WsInbound::Output(b"\x1b[2J\x1b[H".to_vec()),
         t3 + Duration::from_millis(20),
@@ -309,37 +338,124 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
     );
     assert!(!inner.is_holding_resize_repaint_at(t3 + Duration::from_millis(25)));
 
-    // 6) Clear-screen > 600ms after resize (e.g. user ran `clear`) renders immediately with ZERO hold!
+    // 6) Clear-screen > 800ms after resize (e.g. user ran `clear`) renders immediately with ZERO hold!
     let t4 = t3 + Duration::from_millis(50);
+    let _ = inner.apply_ws_inbound_at(WsInbound::Output(b"prompt $ ".to_vec()), t4);
     inner.note_pty_resize_sent(t4);
-    let t_late = t4 + Duration::from_millis(700);
+    let t_late = t4 + Duration::from_millis(900);
     let fx_late = inner.apply_ws_inbound_at(WsInbound::Output(b"\x1b[2J\x1b[H".to_vec()), t_late);
     assert!(
         fx_late.schedule_render,
-        "clear-screen outside 600ms resize window must render immediately"
+        "clear-screen outside 800ms resize window must render immediately"
     );
     assert_eq!(fx_late.arm_resize_flush, None);
+}
+
+#[test]
+fn post_resize_sparse_ink_transitional_frame_holds_until_full_repaint() {
+    assert!(is_post_resize_sparse(10, 0));
+    assert!(is_post_resize_sparse(20, 1));
+    assert!(is_post_resize_sparse(20, 2));
+    assert!(is_post_resize_sparse(20, 3)); // 3 * 5 = 15 < 20
+    assert!(!is_post_resize_sparse(20, 4)); // 4 * 5 = 20
+    assert!(!is_post_resize_sparse(20, 18));
+    assert!(!is_post_resize_sparse(0, 0));
+
+    let mut inner = make_slot_inner(110, 30);
+    inner.replaying = false;
+
+    // Populate a realistic 20-row Ink/Antigravity TUI screen before opening Preview Drawer.
+    let t0 = Instant::now();
+    let full_tui: String = (1..=20)
+        .map(|i| format!("\x1b[{i};1HLine {i:02}: Antigravity TUI content"))
+        .collect();
+    let fx_init = inner.apply_ws_inbound_at(WsInbound::Output(full_tui.into_bytes()), t0);
+    assert!(fx_init.schedule_render);
+    assert_eq!(inner.grid.visible_non_blank_row_count(), 20);
+
+    // User clicks "文件" (Preview Drawer opens) -> narrows cols from 110 -> 78.
+    let pre_rows = inner.grid.visible_non_blank_row_count();
+    assert!(inner.apply_viewport_resize(78, 30));
+    inner.note_pty_resize_sent_with_pre_rows(t0, pre_rows);
+    assert_eq!(inner.pre_resize_non_blank_rows, 20);
+
+    // 20ms later, Ink clears the screen and emits ONLY the 1-line footer (`? for shortcuts ...`)!
+    let t1 = t0 + Duration::from_millis(20);
+    let sparse_footer = b"\x1b[2J\x1b[1;1H? for shortcuts                Gemini 4 Neon | high";
+    let fx_sparse = inner.apply_ws_inbound_at(WsInbound::Output(sparse_footer.to_vec()), t1);
+    assert_eq!(inner.grid.visible_non_blank_row_count(), 1);
+    assert!(
+        !fx_sparse.schedule_render,
+        "1-line sparse Ink footer after resize must NOT flash 98%-blank screen to GPU"
+    );
+    let (gen_sparse, delay_sparse) = fx_sparse
+        .arm_resize_flush
+        .expect("sparse transitional frame must arm full cap timer");
+    assert_eq!(delay_sparse, RESIZE_HOLD_MAX_DURATION.as_millis() as u64);
+    assert!(inner.is_holding_resize_repaint_at(t1));
+
+    // Second resize arrives mid-hold while still 1-line sparse -> pre_resize_non_blank_rows MUST stay 20!
+    let t_mid = t1 + Duration::from_millis(30);
+    let cur_mid = inner.grid.visible_non_blank_row_count();
+    assert_eq!(cur_mid, 1);
+    inner.note_pty_resize_sent_with_pre_rows(t_mid, cur_mid);
+    assert_eq!(
+        inner.pre_resize_non_blank_rows, 20,
+        "second resize during active hold must preserve the larger pre-resize row count"
+    );
+    let hold_after_mid = inner.begin_sparse_resize_hold_if_needed(t_mid);
+    assert!(
+        hold_after_mid.is_some(),
+        "begin_sparse_resize_hold_if_needed must keep hold active when still sparse"
+    );
+
+    // 150ms later, Ink finishes rendering all 20 rows at the new narrow width ->
+    // switches to crisp 35ms settle debounce for atomic Metal present!
+    let t2 = t_mid + Duration::from_millis(150);
+    let repainted_tui: String = (1..=20)
+        .map(|i| format!("\x1b[{i};1HRepainted {i:02}: narrow layout"))
+        .collect();
+    let fx_full = inner.apply_ws_inbound_at(WsInbound::Output(repainted_tui.into_bytes()), t2);
+    assert_eq!(inner.grid.visible_non_blank_row_count(), 20);
+    assert!(!fx_full.schedule_render);
+    let (gen_settle, delay_settle) = fx_full
+        .arm_resize_flush
+        .expect("full repaint must arm 35ms settle flush");
+    assert_eq!(delay_settle, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS);
+    assert!(gen_settle > gen_sparse);
+
+    // Verify 450ms safety cap still releases if a program genuinely stayed blank.
+    let t_cap = t_mid + Duration::from_millis(460);
+    assert!(!inner.is_holding_resize_repaint_at(t_cap));
 }
 
 #[test]
 fn warm_pool_keeps_sessions_alive_across_tab_switches_and_preserves_scroll() {
     let base_url = "http://127.0.0.1:19701";
     let token = "tok-local";
-    let mut pooled: HashMap<String, PoolEntryMeta> = HashMap::new();
+    let mut pooled: HashMap<SlotPoolKey, PoolEntryMeta> = HashMap::new();
     let mut inners: HashMap<String, SlotInner> = HashMap::new();
 
+    let key_a = key_for("local", "sess-a");
+    let key_b = key_for("local", "sess-b");
+    let endpoints_local: HashMap<SlotPoolKey, (String, String)> = [
+        (key_a.clone(), (base_url.to_string(), token.to_string())),
+        (key_b.clone(), (base_url.to_string(), token.to_string())),
+    ]
+    .into_iter()
+    .collect();
+
     // Step 1: Open Session A in slot-0 (active sessions: [A, B])
-    let active_ab = vec!["sess-a".to_string(), "sess-b".to_string()];
+    let active_ab = vec![key_a.clone(), key_b.clone()];
     let plan1 = plan_pool_reconcile(
         &pooled,
         &[make_slot_rect("slot-0", "sess-a", true)],
         Some(&active_ab),
-        base_url,
-        token,
+        &endpoints_local,
         MAX_WARM_NATIVE_SESSIONS,
     );
-    assert!(plan1.teardown_ids.is_empty());
-    assert!(plan1.hide_ids.is_empty());
+    assert!(plan1.teardown_keys.is_empty());
+    assert!(plan1.hide_keys.is_empty());
     assert!(plan1.reuse_slots.is_empty());
     assert_eq!(plan1.create_slots.len(), 1);
     assert_eq!(plan1.create_slots[0].session_id, "sess-a");
@@ -353,7 +469,7 @@ fn warm_pool_keeps_sessions_alive_across_tab_switches_and_preserves_scroll() {
     assert_eq!(inner_a.grid.build_render_frame().display_offset, 5);
     inners.insert("sess-a".to_string(), inner_a);
     pooled.insert(
-        "sess-a".to_string(),
+        key_a.clone(),
         PoolEntryMeta {
             control_base_url: base_url.to_string(),
             control_token: token.to_string(),
@@ -366,20 +482,19 @@ fn warm_pool_keeps_sessions_alive_across_tab_switches_and_preserves_scroll() {
         &pooled,
         &[make_slot_rect("slot-0", "sess-b", true)],
         Some(&active_ab),
-        base_url,
-        token,
+        &endpoints_local,
         MAX_WARM_NATIVE_SESSIONS,
     );
     assert!(
-        plan2.teardown_ids.is_empty(),
+        plan2.teardown_keys.is_empty(),
         "switching tab must NOT tear down Session A"
     );
-    assert_eq!(plan2.hide_ids, vec!["sess-a".to_string()]);
+    assert_eq!(plan2.hide_keys, vec![key_a.clone()]);
     assert_eq!(plan2.create_slots.len(), 1);
     assert_eq!(plan2.create_slots[0].session_id, "sess-b");
 
     pooled.insert(
-        "sess-b".to_string(),
+        key_b.clone(),
         PoolEntryMeta {
             control_base_url: base_url.to_string(),
             control_token: token.to_string(),
@@ -392,18 +507,17 @@ fn warm_pool_keeps_sessions_alive_across_tab_switches_and_preserves_scroll() {
         &pooled,
         &[make_slot_rect("slot-0", "sess-a", true)],
         Some(&active_ab),
-        base_url,
-        token,
+        &endpoints_local,
         MAX_WARM_NATIVE_SESSIONS,
     );
-    assert!(plan3.teardown_ids.is_empty());
+    assert!(plan3.teardown_keys.is_empty());
     assert!(
         plan3.create_slots.is_empty(),
         "returning to Session A must reuse warm view"
     );
     assert_eq!(plan3.reuse_slots.len(), 1);
     assert_eq!(plan3.reuse_slots[0].session_id, "sess-a");
-    assert_eq!(plan3.hide_ids, vec!["sess-b".to_string()]);
+    assert_eq!(plan3.hide_keys, vec![key_b.clone()]);
     // Session A's scroll offset and grid content remain intact!
     assert_eq!(
         inners["sess-a"].grid.build_render_frame().display_offset,
@@ -411,78 +525,269 @@ fn warm_pool_keeps_sessions_alive_across_tab_switches_and_preserves_scroll() {
         "warm pooled session must retain exact scroll offset across tab switches"
     );
 
-    // Step 4: Close Session B (removed from active_session_ids) -> Session B IS torn down!
-    let active_a_only = vec!["sess-a".to_string()];
+    // Step 4: Close Session B (removed from active_keys) -> Session B IS torn down!
+    let active_a_only = vec![key_a.clone()];
     let plan4 = plan_pool_reconcile(
         &pooled,
         &[make_slot_rect("slot-0", "sess-a", true)],
         Some(&active_a_only),
-        base_url,
-        token,
+        &endpoints_local,
         MAX_WARM_NATIVE_SESSIONS,
     );
-    assert_eq!(plan4.teardown_ids, vec!["sess-b".to_string()]);
-    assert!(plan4.hide_ids.is_empty());
+    assert_eq!(plan4.teardown_keys, vec![key_b.clone()]);
+    assert!(plan4.hide_keys.is_empty());
     assert_eq!(plan4.reuse_slots.len(), 1);
 
     // Step 5: Host/token change tears down everything and recreates cleanly.
+    let endpoints_rotated: HashMap<SlotPoolKey, (String, String)> = [
+        (
+            key_a.clone(),
+            ("http://127.0.0.1:29999".to_string(), "tok-ssh".to_string()),
+        ),
+        (
+            key_b.clone(),
+            ("http://127.0.0.1:29999".to_string(), "tok-ssh".to_string()),
+        ),
+    ]
+    .into_iter()
+    .collect();
     let plan5 = plan_pool_reconcile(
         &pooled,
         &[make_slot_rect("slot-0", "sess-a", true)],
         Some(&active_ab),
-        "http://127.0.0.1:29999",
-        "tok-ssh",
+        &endpoints_rotated,
         MAX_WARM_NATIVE_SESSIONS,
     );
-    assert_eq!(
-        plan5.teardown_ids,
-        vec!["sess-a".to_string(), "sess-b".to_string()]
-    );
+    assert_eq!(plan5.teardown_keys, vec![key_a.clone(), key_b.clone()]);
     assert_eq!(plan5.create_slots.len(), 1);
 
     // Step 6: Pool cap evicts oldest hidden session (lowest last_active_seq).
-    let mut full_pool: HashMap<String, PoolEntryMeta> = HashMap::new();
+    let mut full_pool: HashMap<SlotPoolKey, PoolEntryMeta> = HashMap::new();
+    let mut endpoints_four: HashMap<SlotPoolKey, (String, String)> = HashMap::new();
     for (idx, sid) in ["s1", "s2", "s3"].iter().enumerate() {
+        let k = key_for("local", sid);
         full_pool.insert(
-            (*sid).to_string(),
+            k.clone(),
             PoolEntryMeta {
                 control_base_url: base_url.to_string(),
                 control_token: token.to_string(),
                 last_active_seq: (idx as u64) + 10,
             },
         );
+        endpoints_four.insert(k, (base_url.to_string(), token.to_string()));
     }
-    let all_four: Vec<String> = ["s1", "s2", "s3", "s4"]
+    endpoints_four.insert(
+        key_for("local", "s4"),
+        (base_url.to_string(), token.to_string()),
+    );
+    let all_four: Vec<SlotPoolKey> = ["s1", "s2", "s3", "s4"]
         .iter()
-        .map(|s| s.to_string())
+        .map(|s| key_for("local", s))
         .collect();
     let plan_cap = plan_pool_reconcile(
         &full_pool,
         &[make_slot_rect("slot-0", "s4", true)],
         Some(&all_four),
-        base_url,
-        token,
+        &endpoints_four,
         3,
     );
     assert_eq!(
-        plan_cap.teardown_ids,
-        vec!["s1".to_string()],
+        plan_cap.teardown_keys,
+        vec![key_for("local", "s1")],
         "oldest hidden session evicted"
     );
-    assert_eq!(plan_cap.hide_ids, vec!["s2".to_string(), "s3".to_string()]);
+    assert_eq!(
+        plan_cap.hide_keys,
+        vec![key_for("local", "s2"), key_for("local", "s3")]
+    );
     assert_eq!(plan_cap.create_slots.len(), 1);
 
-    // Step 7: Backward compatibility when active_session_ids is None tears down hidden slots.
+    // Step 7: Backward compatibility when active_keys is None tears down hidden slots.
     let plan_legacy = plan_pool_reconcile(
         &pooled,
         &[make_slot_rect("slot-0", "sess-a", true)],
         None,
-        base_url,
-        token,
+        &endpoints_local,
         MAX_WARM_NATIVE_SESSIONS,
     );
-    assert_eq!(plan_legacy.teardown_ids, vec!["sess-b".to_string()]);
+    assert_eq!(plan_legacy.teardown_keys, vec![key_b.clone()]);
     assert_eq!(plan_legacy.reuse_slots.len(), 1);
+}
+
+#[test]
+fn composite_host_pool_isolates_identical_session_ids_and_handles_ssh_disconnect_gracefully() {
+    assert_eq!(normalize_host_id(None), "local");
+    assert_eq!(normalize_host_id(Some("")), "local");
+    assert_eq!(normalize_host_id(Some("LOCAL")), "local");
+    assert_eq!(normalize_host_id(Some("host-mini")), "host-mini");
+
+    assert_eq!(
+        parse_active_session_key("sess-1"),
+        Some(key_for("local", "sess-1"))
+    );
+    assert_eq!(
+        parse_active_session_key("ssh:host-mini:sess-1"),
+        Some(key_for("host-mini", "sess-1"))
+    );
+
+    let local_key = key_for("local", "sess-1");
+    let ssh_key = key_for("host-mini", "sess-1");
+
+    let mut pooled: HashMap<SlotPoolKey, PoolEntryMeta> = HashMap::new();
+    pooled.insert(
+        local_key.clone(),
+        PoolEntryMeta {
+            control_base_url: "http://127.0.0.1:19701".into(),
+            control_token: "tok-local".into(),
+            last_active_seq: 1,
+        },
+    );
+    pooled.insert(
+        ssh_key.clone(),
+        PoolEntryMeta {
+            control_base_url: "http://127.0.0.1:29123".into(),
+            control_token: "tok-mini".into(),
+            last_active_seq: 2,
+        },
+    );
+
+    let endpoints_both: HashMap<SlotPoolKey, (String, String)> = [
+        (
+            local_key.clone(),
+            ("http://127.0.0.1:19701".into(), "tok-local".into()),
+        ),
+        (
+            ssh_key.clone(),
+            ("http://127.0.0.1:29123".into(), "tok-mini".into()),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    // Cross-host split pane: left = local sess-1, right = host-mini sess-1 -> BOTH reused with zero collision!
+    let split_slots = vec![
+        make_slot_rect_for_host("slot-0", Some("local"), "sess-1", true),
+        make_slot_rect_for_host("slot-1", Some("host-mini"), "sess-1", false),
+    ];
+    let plan_split = plan_pool_reconcile(
+        &pooled,
+        &split_slots,
+        Some(&[local_key.clone(), ssh_key.clone()]),
+        &endpoints_both,
+        MAX_WARM_NATIVE_SESSIONS,
+    );
+    assert!(plan_split.teardown_keys.is_empty());
+    assert!(plan_split.hide_keys.is_empty());
+    assert!(plan_split.create_slots.is_empty());
+    assert_eq!(plan_split.reuse_slots.len(), 2);
+
+    // If SSH host disconnects, ONLY host-mini slot is torn down & skipped; local slot stays intact!
+    let endpoints_local_only: HashMap<SlotPoolKey, (String, String)> = [(
+        local_key.clone(),
+        ("http://127.0.0.1:19701".into(), "tok-local".into()),
+    )]
+    .into_iter()
+    .collect();
+    let plan_after_drop = plan_pool_reconcile(
+        &pooled,
+        &split_slots,
+        Some(&[local_key.clone(), ssh_key.clone()]),
+        &endpoints_local_only,
+        MAX_WARM_NATIVE_SESSIONS,
+    );
+    assert_eq!(plan_after_drop.teardown_keys, vec![ssh_key.clone()]);
+    assert_eq!(plan_after_drop.reuse_slots.len(), 1);
+    assert_eq!(
+        plan_after_drop.reuse_slots[0].host_id.as_deref(),
+        Some("local")
+    );
+    assert!(plan_after_drop.create_slots.is_empty());
+}
+
+#[test]
+fn per_host_endpoint_resolution_routes_local_and_ssh_independently() {
+    use channel_node::local_host::LocalHostState;
+
+    let dir = std::env::temp_dir().join(format!(
+        "modelcat-native-ep-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let local_host = LocalHostState::from_config_path(dir.join("target-mode.json"));
+    let vm_state = crate::vm::VmState::default();
+
+    let lookup = |id: &str| -> Option<(String, String, bool)> {
+        if id == "host-mini" {
+            Some(("http://127.0.0.1:29333".into(), "tok-mini".into(), true))
+        } else {
+            None
+        }
+    };
+    let active_ssh = || -> Option<(String, String, bool)> {
+        Some(("http://127.0.0.1:29333".into(), "tok-mini".into(), true))
+    };
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let ssh_ep = resolve_endpoint_for_host_with_lookup(
+            &local_host,
+            &vm_state,
+            Some("host-mini"),
+            None,
+            None,
+            lookup,
+            active_ssh,
+        )
+        .await
+        .expect("ssh host endpoint must resolve");
+        assert_eq!(ssh_ep, ("http://127.0.0.1:29333".into(), "tok-mini".into()));
+
+        let missing_err = resolve_endpoint_for_host_with_lookup(
+            &local_host,
+            &vm_state,
+            Some("host-missing"),
+            None,
+            None,
+            lookup,
+            active_ssh,
+        )
+        .await
+        .expect_err("disconnected ssh host must fail");
+        assert!(missing_err.contains("SSH"));
+
+        // Explicit "local" must NEVER resolve to the active SSH tunnel origin!
+        if let Ok((origin, _)) = resolve_endpoint_for_host_with_lookup(
+            &local_host,
+            &vm_state,
+            Some("local"),
+            None,
+            None,
+            lookup,
+            active_ssh,
+        )
+        .await
+        {
+            assert_ne!(origin, "http://127.0.0.1:29333");
+        }
+
+        // Legacy None host_id still falls back to active SSH tunnel!
+        let legacy_ep = resolve_endpoint_for_host_with_lookup(
+            &local_host,
+            &vm_state,
+            None,
+            None,
+            None,
+            lookup,
+            active_ssh,
+        )
+        .await
+        .expect("legacy fallback should use active ssh");
+        assert_eq!(
+            legacy_ep,
+            ("http://127.0.0.1:29333".into(), "tok-mini".into())
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -614,4 +919,55 @@ fn compute_render_delay_paces_bursts_at_120fps_and_renders_immediately_when_idle
         compute_render_delay(Some(t0), t0 + Duration::from_millis(25), min_interval),
         Duration::ZERO
     );
+}
+
+#[test]
+fn sparse_resize_hold_expiry_clears_detect_window_and_never_double_holds() {
+    let mut inner = make_slot_inner(100, 24);
+    inner.replaying = false;
+
+    // Seed 10 visible non-blank rows so pre_resize_non_blank_rows >= 6.
+    let mut seed = String::new();
+    for idx in 1..=10 {
+        seed.push_str(&format!("line {idx} content\r\n"));
+    }
+    let _ = inner.apply_ws_inbound(WsInbound::Output(seed.into_bytes()));
+    assert!(inner.grid.visible_non_blank_row_count() >= 10);
+
+    let t0 = Instant::now();
+    inner.note_pty_resize_sent(t0);
+
+    // 1) At t0 + 10ms, TUI clears screen and draws 1 sparse footer line -> enters hold until t0 + 460ms.
+    let fx1 = inner.apply_ws_inbound_at(
+        WsInbound::Output(b"\x1b[2J\x1b[Hfooter".to_vec()),
+        t0 + Duration::from_millis(10),
+    );
+    assert!(!fx1.schedule_render);
+    assert!(fx1.arm_resize_flush.is_some());
+    assert!(inner.resize_hold_saw_blank);
+
+    // 2) At t0 + 465ms (past the 450ms hold cap, STILL inside the 800ms RESIZE_BLANK_DETECT_WINDOW),
+    //    sparse output arrives -> hold expires, renders immediately, AND clears last_pty_resize_at + pre_resize_non_blank_rows!
+    let fx2 = inner.apply_ws_inbound_at(
+        WsInbound::Output(b"\x1b[2J\x1b[Hfooter2".to_vec()),
+        t0 + RESIZE_HOLD_MAX_DURATION + Duration::from_millis(15),
+    );
+    assert!(fx2.schedule_render, "expired hold must render immediately");
+    assert!(fx2.arm_resize_flush.is_none());
+    assert!(!inner.resize_hold_saw_blank);
+    assert_eq!(inner.last_pty_resize_at, None);
+    assert_eq!(inner.pre_resize_non_blank_rows, 0);
+
+    // 3) At t0 + 500ms (still inside 800ms of t0!), another sparse chunk arrives ->
+    //    MUST render immediately without re-entering a second 450ms hold!
+    let fx3 = inner.apply_ws_inbound_at(
+        WsInbound::Output(b"\x1b[2J\x1b[Hfooter3".to_vec()),
+        t0 + RESIZE_HOLD_MAX_DURATION + Duration::from_millis(50),
+    );
+    assert!(
+        fx3.schedule_render,
+        "subsequent sparse chunk after cap expiry must NOT re-enter a second hold"
+    );
+    assert!(fx3.arm_resize_flush.is_none());
+    assert!(!inner.resize_hold_saw_blank);
 }

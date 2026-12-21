@@ -10,6 +10,7 @@ mod slot;
 #[cfg(test)]
 mod tests;
 
+use super::host_commands::resolve_local_workspace_endpoint;
 use crate::vm;
 use base64::Engine as _;
 use channel_node::local_host::LocalHostState;
@@ -45,19 +46,65 @@ use slot::SlotCleanupGuard;
 
 pub(super) const ACTIVITY_EMIT_MIN_INTERVAL_MS: u64 = 250;
 pub(super) const MAX_WARM_NATIVE_SESSIONS: usize = 16;
-pub(super) const RESIZE_BLANK_DETECT_WINDOW: Duration = Duration::from_millis(600);
-pub(super) const RESIZE_HOLD_MAX_DURATION: Duration = Duration::from_millis(220);
-pub(super) const RESIZE_HOLD_INITIAL_SETTLE_MS: u64 = 45;
+pub(super) const RESIZE_BLANK_DETECT_WINDOW: Duration = Duration::from_millis(800);
+pub(super) const RESIZE_HOLD_MAX_DURATION: Duration = Duration::from_millis(450);
 pub(super) const RESIZE_HOLD_SUBSEQUENT_SETTLE_MS: u64 = 35;
 
 fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct SlotPoolKey {
+    pub(super) host_id: String,
+    pub(super) session_id: String,
+}
+
+pub(super) fn normalize_host_id(raw: Option<&str>) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "local".to_string(),
+        Some(s) if s.eq_ignore_ascii_case("local") => "local".to_string(),
+        Some(s) => s.to_owned(),
+    }
+}
+
+pub(super) fn parse_active_session_key(raw: &str) -> Option<SlotPoolKey> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("ssh:") {
+        if let Some((host_id, session_id)) = rest.split_once(':') {
+            let clean_host = host_id.trim();
+            let clean_session = session_id.trim();
+            if !clean_host.is_empty() && !clean_session.is_empty() {
+                return Some(SlotPoolKey {
+                    host_id: normalize_host_id(Some(clean_host)),
+                    session_id: clean_session.to_owned(),
+                });
+            }
+        }
+    }
+    Some(SlotPoolKey {
+        host_id: "local".to_string(),
+        session_id: trimmed.to_owned(),
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeActiveSessionRef {
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub session_id: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTerminalSlotRect {
     pub slot_id: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
     pub session_id: String,
     pub x: f64,
     pub y: f64,
@@ -66,6 +113,15 @@ pub struct NativeTerminalSlotRect {
     pub focused: bool,
     #[serde(default = "default_true")]
     pub visible: bool,
+}
+
+impl NativeTerminalSlotRect {
+    pub(super) fn pool_key(&self) -> SlotPoolKey {
+        SlotPoolKey {
+            host_id: normalize_host_id(self.host_id.as_deref()),
+            session_id: self.session_id.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -86,6 +142,8 @@ pub struct NativeTerminalLayoutSync {
     pub slots: Vec<NativeTerminalSlotRect>,
     #[serde(default)]
     pub active_session_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub active_sessions: Option<Vec<NativeActiveSessionRef>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -108,6 +166,8 @@ pub struct NativeTerminalActionPayload {
     #[serde(default)]
     pub slot_id: Option<String>,
     #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
     pub session_id: Option<String>,
     pub action: String,
     #[serde(default)]
@@ -120,9 +180,9 @@ pub struct NativeTerminalActionPayload {
 
 #[derive(Default)]
 pub struct NativeTerminalManager {
-    /// Warm session pool keyed by `session_id` so switching tabs hides/shows live Metal views
-    /// + `TerminalGrid` + WebSockets instantaneously without teardown or snapshot replay.
-    slots: Mutex<HashMap<String, Arc<NativeSlot>>>,
+    /// Warm session pool keyed by composite `(host_id, session_id)` so Local and SSH hosts
+    /// coexist cleanly and switching tabs hides/shows live Metal views instantaneously.
+    slots: Mutex<HashMap<SlotPoolKey, Arc<NativeSlot>>>,
     activity_seq: AtomicU64,
     sync_lock: tokio::sync::Mutex<()>,
 }
@@ -196,11 +256,32 @@ impl NativeTerminalManager {
     }
 }
 
-async fn resolve_control_endpoint(
-    app: &tauri::AppHandle,
+pub(super) async fn resolve_endpoint_for_host_with_lookup<F, A>(
+    local_host: &LocalHostState,
+    vm_state: &vm::VmState,
+    explicit_host_id: Option<&str>,
     override_url: Option<&str>,
     override_token: Option<&str>,
-) -> Result<(String, String), String> {
+    lookup_ssh_host: F,
+    active_ssh: A,
+) -> Result<(String, String), String>
+where
+    F: Fn(&str) -> Option<(String, String, bool)>,
+    A: Fn() -> Option<(String, String, bool)>,
+{
+    if let Some(raw_host) = explicit_host_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_host.eq_ignore_ascii_case("local") {
+            let (origin, token, _) = resolve_local_workspace_endpoint(local_host, vm_state).await?;
+            let validated = validate_loopback_control_url(&origin)?;
+            return Ok((validated, token));
+        }
+        let (origin, token, _) =
+            lookup_ssh_host(raw_host).ok_or_else(|| "SSH 主机未连接或隧道已断开".to_string())?;
+        let validated = validate_loopback_control_url(&origin)?;
+        return Ok((validated, token));
+    }
+
+    // Legacy single-host fallback when `hostId` is omitted.
     if let (Some(url), Some(token)) = (
         override_url.map(str::trim).filter(|s| !s.is_empty()),
         override_token.map(str::trim).filter(|s| !s.is_empty()),
@@ -209,34 +290,43 @@ async fn resolve_control_endpoint(
         return Ok((validated, token.to_owned()));
     }
 
-    let ssh_tunnel = app.state::<Arc<SshTunnelManager>>();
-    if let Some((origin, token, _)) = ssh_tunnel.active_endpoint() {
+    if let Some((origin, token, _)) = active_ssh() {
         let validated = validate_loopback_control_url(&origin)?;
         return Ok((validated, token));
     }
 
-    let local_host = app.state::<Arc<LocalHostState>>();
-    if local_host.is_legacy_vm() {
-        let vm_state = app.state::<Arc<vm::VmState>>();
-        let (origin, token) = vm_state
-            .active_management_endpoint()
-            .ok_or_else(|| "工作区未启动，无法连接原生终端".to_string())?;
-        let validated = validate_loopback_control_url(&origin)?;
-        return Ok((validated, token));
-    }
-
-    let (origin, token, _) = local_host
-        .active_workspace_api()
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let (origin, token, _) = resolve_local_workspace_endpoint(local_host, vm_state).await?;
     let validated = validate_loopback_control_url(&origin)?;
     Ok((validated, token))
+}
+
+#[cfg(target_os = "macos")]
+async fn resolve_control_endpoint_for_host(
+    app: &tauri::AppHandle,
+    explicit_host_id: Option<&str>,
+    override_url: Option<&str>,
+    override_token: Option<&str>,
+) -> Result<(String, String), String> {
+    let local_host = app.state::<Arc<LocalHostState>>();
+    let vm_state = app.state::<Arc<vm::VmState>>();
+    let ssh_tunnel = app.state::<Arc<SshTunnelManager>>();
+    resolve_endpoint_for_host_with_lookup(
+        local_host.inner(),
+        vm_state.inner(),
+        explicit_host_id,
+        override_url,
+        override_token,
+        |id| ssh_tunnel.endpoint_for_host(id),
+        || ssh_tunnel.active_endpoint(),
+    )
+    .await
 }
 
 #[cfg(target_os = "macos")]
 async fn create_slot_on_macos(
     app: tauri::AppHandle,
     rect: &NativeTerminalSlotRect,
+    host_id: String,
     base_url: String,
     token: String,
     theme: ThemeKind,
@@ -251,6 +341,7 @@ async fn create_slot_on_macos(
 
     let slot = Arc::new_cyclic(|weak| NativeSlot {
         self_weak: weak.clone(),
+        host_id: host_id.clone(),
         session_id: rect.session_id.clone(),
         control_base_url: base_url.clone(),
         control_token: token.clone(),
@@ -269,6 +360,7 @@ async fn create_slot_on_macos(
             last_active_seq: activity_seq,
             show_fps_hud,
             last_pty_resize_at: None,
+            pre_resize_non_blank_rows: 0,
             resize_hold_until: None,
             resize_hold_saw_blank: false,
             resize_flush_gen: 0,
@@ -467,21 +559,118 @@ pub(super) async fn host_native_terminal_sync_layout(
 
     #[cfg(target_os = "macos")]
     {
-        let has_active_sessions = payload
-            .active_session_ids
+        let parsed_active_keys: Option<Vec<SlotPoolKey>> =
+            if let Some(ref refs) = payload.active_sessions {
+                Some(
+                    refs.iter()
+                        .filter(|r| !r.session_id.trim().is_empty())
+                        .map(|r| SlotPoolKey {
+                            host_id: normalize_host_id(r.host_id.as_deref()),
+                            session_id: r.session_id.trim().to_owned(),
+                        })
+                        .collect(),
+                )
+            } else {
+                payload.active_session_ids.as_ref().map(|ids| {
+                    ids.iter()
+                        .filter_map(|raw| parse_active_session_key(raw))
+                        .collect()
+                })
+            };
+
+        let has_active_sessions = parsed_active_keys
             .as_ref()
-            .is_some_and(|ids| !ids.is_empty());
+            .is_some_and(|keys| !keys.is_empty());
         if payload.slots.is_empty() && !has_active_sessions {
             manager.detach_all();
             return Ok(());
         }
 
-        let (base_url, token) = resolve_control_endpoint(
-            &app,
-            payload.control_base_url.as_deref(),
-            payload.control_token.as_deref(),
-        )
-        .await?;
+        // Snapshot pooled metadata first so we know every host_id we need endpoints for.
+        let pooled_meta: HashMap<SlotPoolKey, PoolEntryMeta> = {
+            let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .map(|(key, slot)| {
+                    let seq = slot
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_active_seq;
+                    (
+                        key.clone(),
+                        PoolEntryMeta {
+                            control_base_url: slot.control_base_url.clone(),
+                            control_token: slot.control_token.clone(),
+                            last_active_seq: seq,
+                        },
+                    )
+                })
+                .collect()
+        };
+
+        // Resolve `(base_url, token)` PER HOST once (so Local & multiple SSH hosts coexist).
+        // Missing/disconnected SSH hosts simply resolve to None and are skipped gracefully
+        // without tearing down Local slots or other live SSH hosts!
+        let mut host_endpoint_cache: HashMap<Option<String>, Option<(String, String)>> =
+            HashMap::new();
+        let mut resolved_endpoints: HashMap<SlotPoolKey, (String, String)> = HashMap::new();
+
+        let mut keys_to_resolve: Vec<(SlotPoolKey, Option<String>)> = Vec::new();
+        for rect in &payload.slots {
+            if !rect.session_id.is_empty() {
+                keys_to_resolve.push((rect.pool_key(), rect.host_id.clone()));
+            }
+        }
+        if let Some(ref keys) = parsed_active_keys {
+            for k in keys {
+                keys_to_resolve.push((k.clone(), Some(k.host_id.clone())));
+            }
+        }
+        for k in pooled_meta.keys() {
+            // Preserve legacy None host_id fallback when no visible slot specified hostId.
+            let any_explicit_host = payload.slots.iter().any(|s| s.host_id.is_some())
+                || payload.active_sessions.is_some();
+            let lookup_host = if any_explicit_host || k.host_id != "local" {
+                Some(k.host_id.clone())
+            } else {
+                None
+            };
+            keys_to_resolve.push((k.clone(), lookup_host));
+        }
+
+        for (key, raw_host) in keys_to_resolve {
+            if resolved_endpoints.contains_key(&key) {
+                continue;
+            }
+            let cache_key = raw_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    if s.eq_ignore_ascii_case("local") {
+                        "local".to_string()
+                    } else {
+                        s.to_owned()
+                    }
+                });
+            let endpoint = if let Some(cached) = host_endpoint_cache.get(&cache_key) {
+                cached.clone()
+            } else {
+                let resolved = resolve_control_endpoint_for_host(
+                    &app,
+                    cache_key.as_deref(),
+                    payload.control_base_url.as_deref(),
+                    payload.control_token.as_deref(),
+                )
+                .await
+                .ok();
+                host_endpoint_cache.insert(cache_key, resolved.clone());
+                resolved
+            };
+            if let Some(ep) = endpoint {
+                resolved_endpoints.insert(key, ep);
+            }
+        }
 
         let theme = ThemeKind::from_str_lossy(&payload.theme);
         let font_size = if payload.font_size.is_finite() && payload.font_size >= 9.0 {
@@ -492,45 +681,23 @@ pub(super) async fn host_native_terminal_sync_layout(
         let palette = TerminalPalette::for_theme(theme);
         let bg_rgba = rgb_to_rgba(palette.background);
 
-        // 1. Plan warm pool reconciliation keyed by `session_id`:
-        //    - Teardown closed, host-mismatched, or cap-evicted sessions.
-        //    - Keep inactive open tabs warm & hidden (zero teardown, zero WS reconnect).
-        //    - Reuse already-pooled visible sessions instantly.
-        let plan = {
-            let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
-            let pooled_meta: HashMap<String, PoolEntryMeta> = map
-                .iter()
-                .map(|(sid, slot)| {
-                    let seq = slot
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_active_seq;
-                    (
-                        sid.clone(),
-                        PoolEntryMeta {
-                            control_base_url: slot.control_base_url.clone(),
-                            control_token: slot.control_token.clone(),
-                            last_active_seq: seq,
-                        },
-                    )
-                })
-                .collect();
-            plan_pool_reconcile(
-                &pooled_meta,
-                &payload.slots,
-                payload.active_session_ids.as_deref(),
-                &base_url,
-                &token,
-                MAX_WARM_NATIVE_SESSIONS,
-            )
-        };
+        // 1. Plan warm pool reconciliation keyed by composite `(host_id, session_id)`:
+        //    - Teardown closed, disconnected, endpoint-changed, or cap-evicted sessions.
+        //    - Keep inactive open tabs warm & hidden across ALL live hosts (0ms tab switch).
+        //    - Reuse already-pooled visible sessions instantaneously.
+        let plan = plan_pool_reconcile(
+            &pooled_meta,
+            &payload.slots,
+            parsed_active_keys.as_deref(),
+            &resolved_endpoints,
+            MAX_WARM_NATIVE_SESSIONS,
+        );
 
         let to_teardown: Vec<Arc<NativeSlot>> = {
             let mut map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
-            plan.teardown_ids
+            plan.teardown_keys
                 .iter()
-                .filter_map(|sid| map.remove(sid))
+                .filter_map(|key| map.remove(key))
                 .collect()
         };
         for old in to_teardown {
@@ -548,12 +715,13 @@ pub(super) async fn host_native_terminal_sync_layout(
         let mut updates: Vec<PendingUpdate> = Vec::with_capacity(plan.reuse_slots.len());
 
         for rect in plan.reuse_slots {
+            let key = rect.pool_key();
             let effective_visible =
                 rect.visible && !payload.overlay_blocked && rect.width > 1.0 && rect.height > 1.0;
             let seq = manager.next_activity_seq();
             let existing = {
                 let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&rect.session_id).cloned()
+                map.get(&key).cloned()
             };
             if let Some(slot) = existing {
                 {
@@ -570,14 +738,19 @@ pub(super) async fn host_native_terminal_sync_layout(
         }
 
         for rect in plan.create_slots {
+            let key = rect.pool_key();
+            let Some((slot_base_url, slot_token)) = resolved_endpoints.get(&key).cloned() else {
+                continue;
+            };
             let effective_visible =
                 rect.visible && !payload.overlay_blocked && rect.width > 1.0 && rect.height > 1.0;
             let seq = manager.next_activity_seq();
             let created = create_slot_on_macos(
                 app.clone(),
                 &rect,
-                base_url.clone(),
-                token.clone(),
+                key.host_id.clone(),
+                slot_base_url,
+                slot_token,
                 theme,
                 font_size,
                 effective_visible,
@@ -586,7 +759,7 @@ pub(super) async fn host_native_terminal_sync_layout(
             )
             .await?;
             let mut map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = map.insert(rect.session_id.clone(), created) {
+            if let Some(prev) = map.insert(key, created) {
                 prev.teardown();
             }
         }
@@ -594,9 +767,9 @@ pub(super) async fn host_native_terminal_sync_layout(
         // Collect warm background sessions to hide (keep their grid, scroll offset & WS live!).
         let to_hide: Vec<Arc<NativeSlot>> = {
             let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
-            plan.hide_ids
+            plan.hide_keys
                 .iter()
-                .filter_map(|sid| map.get(sid).cloned())
+                .filter_map(|key| map.get(key).cloned())
                 .map(|slot| {
                     {
                         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -754,20 +927,36 @@ pub(super) async fn host_native_terminal_sync_layout(
 pub(super) async fn host_native_terminal_focus(
     app: tauri::AppHandle,
     slot_id: String,
+    host_id: Option<String>,
+    session_id: Option<String>,
 ) -> std::result::Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let manager = app.state::<Arc<NativeTerminalManager>>();
         let slot = {
             let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&slot_id).cloned().or_else(|| {
-                map.values()
-                    .find(|s| {
-                        let guard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.visible && guard.slot_id == slot_id
-                    })
-                    .cloned()
-            })
+            session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|sid| {
+                    let key = SlotPoolKey {
+                        host_id: normalize_host_id(host_id.as_deref()),
+                        session_id: sid.to_owned(),
+                    };
+                    map.get(&key).cloned()
+                })
+                .or_else(|| {
+                    map.values()
+                        .find(|s| {
+                            let guard = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.visible && guard.slot_id == slot_id
+                        })
+                        .cloned()
+                })
+                .or_else(|| {
+                    parse_active_session_key(&slot_id).and_then(|k| map.get(&k).cloned())
+                })
         };
         let Some(slot) = slot else {
             return Ok(());
@@ -829,8 +1018,26 @@ pub(super) async fn host_native_terminal_action(
             let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
             let found = payload
                 .session_id
-                .as_ref()
-                .and_then(|sess_id| map.get(sess_id).cloned())
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|sess_id| {
+                    if payload.host_id.is_some() {
+                        let key = SlotPoolKey {
+                            host_id: normalize_host_id(payload.host_id.as_deref()),
+                            session_id: sess_id.to_owned(),
+                        };
+                        map.get(&key).cloned()
+                    } else {
+                        parse_active_session_key(sess_id)
+                            .and_then(|k| map.get(&k).cloned())
+                            .or_else(|| {
+                                map.values()
+                                    .find(|s| s.session_id == sess_id)
+                                    .cloned()
+                            })
+                    }
+                })
                 .or_else(|| {
                     payload.slot_id.as_ref().and_then(|sid| {
                         map.values()
@@ -855,9 +1062,9 @@ pub(super) async fn host_native_terminal_action(
                         .cloned()
                 });
             let others = if action == "show_paste_peek" {
-                let target_sid = found.as_ref().map(|s| s.session_id.as_str());
+                let target_key = found.as_ref().map(|s| s.pool_key());
                 map.values()
-                    .filter(|s| Some(s.session_id.as_str()) != target_sid)
+                    .filter(|s| Some(s.pool_key()) != target_key)
                     .cloned()
                     .collect()
             } else {

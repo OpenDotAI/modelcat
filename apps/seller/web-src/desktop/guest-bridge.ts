@@ -57,16 +57,21 @@ import {
 import {
     cancelSshAutoReconnect,
     closeSshHostMenu,
+    connectSshHostInBackground,
+    hasAnyConnectedSshTunnel,
+    isGuestOnLocalOrigin,
     onSshInvoluntaryDisconnect,
     pauseSshAutoReconnectForHidden,
     pollSshTunnelHealthOnce,
     renderSshHostUi,
     resumeSshAutoReconnectOnVisible,
+    sendHostsUpdatedToGuest,
     startSshHealthPoll,
     stopSshHealthPoll,
     switchToLocalHost,
 } from './ssh-hosts';
 import { updateMenuBarTerminalCounts } from './menu-bar';
+import { handleGuestOpenExternalFile, sendExternalEditorInfoToGuest } from './external-editor';
 import {
     computeHostOverlayBlocked,
     detachAllNativeTerminals,
@@ -90,7 +95,101 @@ import type {
 const LOCAL_GUEST_LOAD_TIMEOUT_MS = 10_000;
 const SSH_GUEST_LOAD_TIMEOUT_MS = 30_000;
 const MAX_TERMINAL_CLIPBOARD_BYTES = 1024 * 1024;
+const CROSS_HOST_FORBIDDEN_ERROR = '当前页面无权跨主机访问';
 const clipboardUtf8Encoder = new TextEncoder();
+
+function authorizeGuestHostId(rawHostId: string | null): { ok: true; hostId: string | null } | { ok: false; error: string } {
+    if (isGuestOnLocalOrigin()) {
+        return { ok: true, hostId: rawHostId };
+    }
+    const pinnedSshId = desktopState.activeSshHost?.host_id?.trim() || '';
+    if (pinnedSshId) {
+        if (rawHostId !== null) {
+            if (rawHostId.toLowerCase() === 'local' || rawHostId !== pinnedSshId) {
+                return { ok: false, error: CROSS_HOST_FORBIDDEN_ERROR };
+            }
+        }
+        return { ok: true, hostId: pinnedSshId };
+    }
+    if (desktopState.targetMode === 'local_host') {
+        return { ok: false, error: CROSS_HOST_FORBIDDEN_ERROR };
+    }
+    if (rawHostId !== null && rawHostId.toLowerCase() !== 'local') {
+        return { ok: false, error: CROSS_HOST_FORBIDDEN_ERROR };
+    }
+    return { ok: true, hostId: null };
+}
+
+function sanitizeUntrustedNativeTerminalSyncPayload(rawPayload: unknown): unknown | null {
+    if (isGuestOnLocalOrigin()) return rawPayload;
+    if (!rawPayload || typeof rawPayload !== 'object') return null;
+    const pinnedSshId = desktopState.activeSshHost?.host_id?.trim() || '';
+    if (!pinnedSshId && desktopState.targetMode === 'local_host') {
+        return null;
+    }
+    const rec = rawPayload as Record<string, unknown>;
+    const isAllowedHost = (rawHost: unknown): boolean => {
+        const trimmed = typeof rawHost === 'string' ? rawHost.trim() : '';
+        if (pinnedSshId) {
+            if (!trimmed) return true;
+            return trimmed.toLowerCase() !== 'local' && trimmed === pinnedSshId;
+        }
+        // remote_vps / legacy_vm without active SSH host: allow omitted or 'local' only
+        return !trimmed || trimmed.toLowerCase() === 'local';
+    };
+
+    const nextSlots: unknown[] = [];
+    if (Array.isArray(rec.slots)) {
+        for (const item of rec.slots) {
+            if (!item || typeof item !== 'object') continue;
+            const slot = item as Record<string, unknown>;
+            if (!isAllowedHost(slot.hostId)) continue;
+            nextSlots.push(pinnedSshId ? { ...slot, hostId: pinnedSshId } : { ...slot, hostId: undefined });
+        }
+    }
+
+    let nextActiveSessions: unknown[] | undefined;
+    if (Array.isArray(rec.activeSessions)) {
+        nextActiveSessions = [];
+        for (const item of rec.activeSessions) {
+            if (!item || typeof item !== 'object') continue;
+            const ref = item as Record<string, unknown>;
+            if (!isAllowedHost(ref.hostId)) continue;
+            nextActiveSessions.push(pinnedSshId ? { ...ref, hostId: pinnedSshId } : { ...ref, hostId: undefined });
+        }
+    }
+
+    let nextActiveSessionIds: string[] | undefined;
+    if (Array.isArray(rec.activeSessionIds)) {
+        nextActiveSessionIds = [];
+        for (const item of rec.activeSessionIds) {
+            if (typeof item !== 'string' || !item.trim()) continue;
+            const raw = item.trim();
+            if (pinnedSshId) {
+                if (raw.startsWith('ssh:')) {
+                    const rest = raw.slice(4);
+                    const sep = rest.indexOf(':');
+                    if (sep <= 0) continue;
+                    const hid = rest.slice(0, sep);
+                    const sid = rest.slice(sep + 1);
+                    if (hid !== pinnedSshId || !sid) continue;
+                    nextActiveSessionIds.push(raw);
+                } else {
+                    nextActiveSessionIds.push(`ssh:${pinnedSshId}:${raw}`);
+                }
+            } else if (!raw.startsWith('ssh:')) {
+                nextActiveSessionIds.push(raw);
+            }
+        }
+    }
+
+    return {
+        ...rec,
+        slots: nextSlots,
+        ...(nextActiveSessions !== undefined ? { activeSessions: nextActiveSessions } : {}),
+        ...(nextActiveSessionIds !== undefined ? { activeSessionIds: nextActiveSessionIds } : {}),
+    };
+}
 
 let guestLoadSeq = 0;
 
@@ -298,6 +397,9 @@ export function applyHostVisibilityChange(): void {
                 void pollSshTunnelHealthOnce();
                 startSshHealthPoll();
             }
+        } else if (hasAnyConnectedSshTunnel()) {
+            void pollSshTunnelHealthOnce();
+            startSshHealthPoll();
         }
         if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
         if (
@@ -457,6 +559,8 @@ export function initGuestBridge(): void {
             sendShortcutsToGuest();
             sendTerminalEgressDefaultToGuest();
             sendNativeTerminalCapabilityToGuest();
+            sendHostsUpdatedToGuest();
+            sendExternalEditorInfoToGuest();
             sendToGuest({
                 type: 'visibility',
                 hidden: !isHostVisible(),
@@ -525,14 +629,78 @@ export function initGuestBridge(): void {
             if (!handled) {
                 invokeHideMainWindow();
             }
+        } else if (desktopState.guestReady && message?.type === 'modelcat:connect-ssh-host') {
+            const hostId = typeof message.hostId === 'string' ? message.hostId.trim() : '';
+            const activateSidebar = message.activateSidebar === true;
+            const requestId = message.requestId ?? null;
+            const originAtReq = desktopState.guestOrigin;
+            const loadSeqAtReq = guestLoadSeq;
+            const reply = (payload: Record<string, unknown>): void => {
+                if (
+                    !desktopState.guestReady
+                    || desktopState.guestOrigin !== originAtReq
+                    || guestLoadSeq !== loadSeqAtReq
+                ) {
+                    return;
+                }
+                sendToGuest(payload);
+            };
+            if (!isGuestOnLocalOrigin()) {
+                reply({
+                    type: 'modelcat:connect-ssh-host:result',
+                    requestId,
+                    hostId,
+                    ok: false,
+                    error: CROSS_HOST_FORBIDDEN_ERROR,
+                });
+                return;
+            }
+            if (!hostId) {
+                reply({
+                    type: 'modelcat:connect-ssh-host:result',
+                    requestId,
+                    hostId,
+                    ok: false,
+                    error: '无效的主机标识',
+                });
+                return;
+            }
+            void connectSshHostInBackground(hostId, { activateSidebar }).then(result => {
+                reply({
+                    type: 'modelcat:connect-ssh-host:result',
+                    requestId,
+                    hostId,
+                    ok: result.ok,
+                    error: result.error,
+                });
+            });
         } else if (desktopState.guestReady && message?.type === 'native-terminal-sync') {
-            handleGuestNativeTerminalSync(message.payload ?? message);
+            const safePayload = sanitizeUntrustedNativeTerminalSyncPayload(message.payload ?? message);
+            if (safePayload !== null) {
+                handleGuestNativeTerminalSync(safePayload);
+            }
         } else if (desktopState.guestReady && message?.type === 'native-terminal-focus') {
             if (typeof message.slotId === 'string') {
-                handleGuestNativeTerminalFocus(message.slotId);
+                const rawHostId = typeof message.hostId === 'string' && message.hostId.trim() ? message.hostId.trim() : null;
+                const auth = authorizeGuestHostId(rawHostId);
+                if (!auth.ok) return;
+                handleGuestNativeTerminalFocus(message.slotId, {
+                    hostId: auth.hostId ?? undefined,
+                    sessionId: typeof message.sessionId === 'string' && message.sessionId.trim() ? message.sessionId.trim() : undefined,
+                });
             }
         } else if (desktopState.guestReady && message?.type === 'native-terminal-action') {
-            handleGuestNativeTerminalAction(message.payload ?? message);
+            const rawAction = message.payload ?? message;
+            if (!rawAction || typeof rawAction !== 'object') return;
+            const rec = rawAction as Record<string, unknown>;
+            const rawHostId = typeof rec.hostId === 'string' && rec.hostId.trim() ? rec.hostId.trim() : null;
+            const auth = authorizeGuestHostId(rawHostId);
+            if (!auth.ok) return;
+            handleGuestNativeTerminalAction(
+                isGuestOnLocalOrigin()
+                    ? rawAction
+                    : { ...rec, ...(auth.hostId ? { hostId: auth.hostId } : { hostId: undefined }) }
+            );
         } else if (desktopState.guestReady && message?.type === 'native-terminal-detach-all') {
             detachAllNativeTerminals();
         } else if (desktopState.guestReady && message?.type === 'native-terminal-renderer-pref') {
@@ -581,6 +749,19 @@ export function initGuestBridge(): void {
             const suggestedName = typeof message.suggestedName === 'string' && message.suggestedName.trim()
                 ? message.suggestedName.trim()
                 : null;
+            const rawHostId = typeof message.hostId === 'string' && message.hostId.trim()
+                ? message.hostId.trim()
+                : null;
+            const auth = authorizeGuestHostId(rawHostId);
+            if (!auth.ok) {
+                replyToSameGuest({
+                    type: 'download-terminal-file-result',
+                    requestId,
+                    ok: false,
+                    error: auth.error,
+                });
+                return;
+            }
             if (!rawPath) {
                 replyToSameGuest({
                     type: 'download-terminal-file-result',
@@ -594,6 +775,7 @@ export function initGuestBridge(): void {
                 path: rawPath,
                 cwd: rawCwd,
                 suggestedName,
+                hostId: auth.hostId,
             }).then(
                 result => {
                     replyToSameGuest({
@@ -613,6 +795,36 @@ export function initGuestBridge(): void {
                         error: String(error),
                     });
                 }
+            );
+        } else if (desktopState.guestReady && message?.type === 'modelcat:open-terminal-file-external') {
+            const originAtReq = desktopState.guestOrigin;
+            const loadSeqAtReq = guestLoadSeq;
+            const replyToSameGuest = (payload: Record<string, unknown>): void => {
+                if (
+                    !desktopState.guestReady
+                    || desktopState.guestOrigin !== originAtReq
+                    || guestLoadSeq !== loadSeqAtReq
+                ) {
+                    return;
+                }
+                sendToGuest(payload);
+            };
+            const rawHostId = typeof message.hostId === 'string' && message.hostId.trim()
+                ? message.hostId.trim()
+                : null;
+            const auth = authorizeGuestHostId(rawHostId);
+            if (!auth.ok) {
+                replyToSameGuest({
+                    type: 'modelcat:open-terminal-file-external-result',
+                    requestId: message.requestId ?? null,
+                    ok: false,
+                    error: auth.error,
+                });
+                return;
+            }
+            handleGuestOpenExternalFile(
+                { ...message, hostId: auth.hostId ?? undefined },
+                replyToSameGuest
             );
         } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'reveal-local-file') {
             const rawPath = typeof message.path === 'string' ? message.path.trim() : '';
@@ -703,12 +915,12 @@ export function initGuestBridge(): void {
             }
         } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'host') {
             if (message.action === 'ssh-disconnect') {
-                void switchToLocalHost();
+                void switchToLocalHost({ disconnectActive: true });
                 return;
             }
             if (message.action === 'stop') {
                 if (desktopState.activeSshHost) {
-                    void switchToLocalHost();
+                    void switchToLocalHost({ disconnectActive: true });
                 } else if (isLegacyVm() || isLocalHost()) void stopWorkspace();
                 else {
                     const feedback = byId('target-mode-status');

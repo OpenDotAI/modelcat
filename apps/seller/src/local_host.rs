@@ -30,6 +30,7 @@ use tokio::sync::Mutex;
 pub struct LocalHostState {
     config_path: RwLock<PathBuf>,
     resource_dir: RwLock<Option<PathBuf>>,
+    ssh_tunnel: RwLock<Option<Arc<crate::ssh_tunnel::SshTunnelManager>>>,
     mode: RwLock<TargetMode>,
     allowed_origin: RwLock<Option<String>>,
     exit_requested: AtomicBool,
@@ -55,6 +56,7 @@ impl LocalHostState {
         Self {
             config_path: RwLock::new(path),
             resource_dir: RwLock::new(None),
+            ssh_tunnel: RwLock::new(None),
             mode: RwLock::new(mode),
             allowed_origin: RwLock::new(origin),
             exit_requested: AtomicBool::new(false),
@@ -93,6 +95,20 @@ impl LocalHostState {
             .resource_dir
             .write()
             .unwrap_or_else(|e| e.into_inner()) = path;
+    }
+
+    pub fn set_ssh_tunnel(&self, manager: Option<Arc<crate::ssh_tunnel::SshTunnelManager>>) {
+        *self
+            .ssh_tunnel
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = manager;
+    }
+
+    fn current_ssh_tunnel(&self) -> Option<Arc<crate::ssh_tunnel::SshTunnelManager>> {
+        self.ssh_tunnel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn is_legacy_vm_available(&self) -> bool {
@@ -226,6 +242,9 @@ impl LocalHostState {
                 if !srv.handle.is_finished()
                     && (srv.configured_bind == bind || srv.actual_bind == bind)
                 {
+                    if let Some(ssh_mgr) = self.current_ssh_tunnel() {
+                        srv.app.set_ssh_tunnel(Some(ssh_mgr));
+                    }
                     self.set_allowed_origin(Some(srv.origin.clone()));
                     return Ok(TargetModeView {
                         mode: "local_host".into(),
@@ -281,6 +300,9 @@ impl LocalHostState {
         let origin = format!("http://{actual_addr}");
 
         let app = crate::state::App::open_with_options(false, true).await?;
+        if let Some(ssh_mgr) = self.current_ssh_tunnel() {
+            app.set_ssh_tunnel(Some(ssh_mgr));
+        }
         // Personal Desktop Client Constitution: always keep public market selling paused on
         // local desktop startup while leaving personal private_bridge_paused untouched (default false).
         // Fail closed (do not spawn gateway::supervise) if persisting paused=true fails.

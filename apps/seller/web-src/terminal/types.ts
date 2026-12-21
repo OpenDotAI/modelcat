@@ -26,14 +26,27 @@ export interface BannerMeta {
     egress_reason?: string;
 }
 
+export interface TerminalHostInfo {
+    id: string;
+    label: string;
+    kind: 'local' | 'ssh';
+    sshTarget?: string;
+    connected: boolean;
+    connecting?: boolean;
+    error?: string;
+}
+
 export interface TerminalRuntimeCallbacks extends TerminalCallbacks {
     openLauncher?: () => void;
     openTerminalPage?: () => void;
     openEgress?: () => void;
     getCatEgressUrl?: () => string;
+    getAuthToken?: () => string;
 }
 
 export interface TerminalSession extends TerminalSessionSummary {
+    host_id?: string;
+    remote_session_id?: string;
     tool_kind?: string;
     model_id?: string | null;
     cross_pool_auto?: boolean;
@@ -89,6 +102,7 @@ export type TerminalRendererPreference = 'native' | 'web';
 
 export interface NativeTerminalSlotRect {
     slotId: string;
+    hostId?: string;
     sessionId: string;
     x: number;
     y: number;
@@ -96,6 +110,11 @@ export interface NativeTerminalSlotRect {
     height: number;
     focused: boolean;
     visible?: boolean;
+}
+
+export interface NativeActiveSessionRef {
+    hostId?: string;
+    sessionId: string;
 }
 
 export interface NativeTerminalSyncPayload {
@@ -106,6 +125,7 @@ export interface NativeTerminalSyncPayload {
     liveResizing?: boolean;
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
+    activeSessions?: NativeActiveSessionRef[];
 }
 
 export interface NativePastePeekPayload {
@@ -129,6 +149,7 @@ export type NativeTerminalActionKind =
 
 export interface NativeTerminalActionPayload {
     slotId?: string;
+    hostId?: string;
     sessionId?: string;
     action: NativeTerminalActionKind;
     fontSize?: number;
@@ -181,6 +202,8 @@ export interface XtermTheme {
 
 export interface TabEntry {
     id: string;
+    hostId: string;
+    remoteSessionId: string;
     session: TerminalSession;
     paneEl: HTMLDivElement;
     paneInnerEl: HTMLDivElement;
@@ -272,6 +295,7 @@ export interface SlotNode {
     headEl: HTMLDivElement;
     metaEl: HTMLDivElement;
     dotEl: HTMLSpanElement;
+    hostBadgeEl: HTMLSpanElement;
     titleEl: HTMLSpanElement;
     statePillEl: HTMLSpanElement;
     proxyEl: HTMLButtonElement;
@@ -286,6 +310,7 @@ export interface SlotNode {
     railTitleEl: HTMLSpanElement;
     bodyEl: HTMLDivElement;
     emptyEl: HTMLDivElement;
+    emptyHostPickerEl: HTMLDivElement;
     emptyNewBtn: HTMLButtonElement;
     emptyLauncherBtn: HTMLButtonElement;
     emptyAttachWrapEl: HTMLDivElement;
@@ -408,7 +433,9 @@ export interface TerminalDom {
     layoutBtn: HTMLButtonElement | null;
     layoutMenuEl: HTMLElement | null;
     filesBtn: HTMLButtonElement | null;
+    hostPickerEl: HTMLElement | null;
     infoBarEl: HTMLElement | null;
+    infoHostBadgeEl: HTMLSpanElement | null;
     infoStatePillEl: HTMLSpanElement | null;
     infoCwdEl: HTMLElement | null;
     infoProxyBadgeEl: HTMLButtonElement | null;
@@ -418,6 +445,7 @@ export interface TerminalDom {
     closeBtn: HTMLButtonElement | null;
     workspaceBodyEl: HTMLElement | null;
     emptyEl: HTMLElement | null;
+    emptyHostPickerEl: HTMLElement | null;
     emptyNewShellBtn: HTMLButtonElement | null;
     emptyLauncherBtn: HTMLButtonElement | null;
     statusBannerEl: HTMLElement | null;
@@ -431,6 +459,8 @@ export interface TerminalDom {
     qlBackdropEl: HTMLElement | null;
     qlTitleEl: HTMLElement | null;
     qlCloseBtn: HTMLButtonElement | null;
+    qlHostRowEl: HTMLElement | null;
+    qlHostPickerEl: HTMLElement | null;
     qlToolsEl: HTMLElement | null;
     qlDirInput: HTMLInputElement | null;
     qlChooseDirBtn: HTMLButtonElement | null;
@@ -457,6 +487,9 @@ export interface TerminalDom {
 export interface TerminalState {
     isMac: boolean;
     isSshHost: boolean;
+    hosts: TerminalHostInfo[];
+    activeSidebarHostId: string;
+    selectedTargetHostId: string;
     shortcutsConfig: ShortcutsConfig;
     currentTermFontSize: number;
     api: SellerTerminalApiClient | null;
@@ -652,7 +685,20 @@ export interface TerminalActions {
     openProxyPopover: (sessionId: string, anchor: HTMLButtonElement) => void;
     closeProxyPopover: (restoreFocus?: boolean) => void;
 
+    // Multi-host roster & routing
+    getHosts: () => TerminalHostInfo[];
+    isMultiHostAvailable: () => boolean;
+    getHostById: (hostId: string) => TerminalHostInfo | undefined;
+    getHostLabel: (hostId: string) => string;
+    shouldShowHostBadge: (hostId?: string | null) => boolean;
+    getSelectedTargetHostId: () => string;
+    setSelectedTargetHostId: (hostId: string) => void;
+    renderHostPickers: () => void;
+    ensureHostConnected: (hostId: string) => Promise<{ ok: boolean; error?: string }>;
+    setHostsRoster: (hosts: unknown, activeHostId?: unknown) => void;
+
     // Quick launch
+    onQuickLaunchHostChanged?: () => void;
     isQlModelPickerOpen: () => boolean;
     closeQlModelPicker: (restoreFocus?: boolean) => void;
     renderQuickLaunch: () => void;
@@ -679,11 +725,14 @@ export interface TerminalActions {
 
     // Sessions CRUD & Polling
     syncSessionsFromServer: (fromPoll?: boolean) => Promise<void>;
-    createShellSession: (targetSlotIndex?: number, opts?: { newWorkspace?: boolean }) => Promise<void>;
+    createShellSession: (
+        targetSlotIndex?: number,
+        opts?: { newWorkspace?: boolean; hostId?: string }
+    ) => Promise<void>;
     attachSession: (
         session: TerminalSessionSummary,
         targetSlotIndex?: number | null,
-        opts?: { newWorkspace?: boolean }
+        opts?: { newWorkspace?: boolean; hostId?: string }
     ) => void;
     closeTopOpenGuestDialog: () => boolean;
     closeTransientOverlay: () => boolean;
