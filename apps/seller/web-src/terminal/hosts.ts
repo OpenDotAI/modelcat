@@ -184,12 +184,7 @@ export function registerHostsController(ctx: TerminalContext): void {
 
     function renderHostPickers(): void {
         const selected = getSelectedTargetHostId();
-        renderPickerInto(dom.hostPickerEl, {
-            selectedHostId: selected,
-            onSelect: hostId => setSelectedTargetHostId(hostId),
-            compact: true,
-            disabled: state.remoteMode,
-        });
+        actions.renderNewShellMenu?.();
         renderPickerInto(dom.emptyHostPickerEl, {
             selectedHostId: selected,
             onSelect: hostId => setSelectedTargetHostId(hostId),

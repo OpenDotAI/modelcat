@@ -38,6 +38,18 @@ pub fn build_ssh_probe_args_with_timeout(
         format!("ConnectTimeout={timeout}"),
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
+        "-o".into(),
+        "ControlPersist=no".into(),
+        "-o".into(),
+        "ForkAfterAuthentication=no".into(),
+        "-o".into(),
+        "RemoteCommand=none".into(),
+        "-o".into(),
+        "RequestTTY=no".into(),
         "-T".into(),
     ];
     if let Some(p) = port {
@@ -95,6 +107,20 @@ pub fn build_ssh_forward_args_with_timeout(
         "ServerAliveCountMax=3".into(),
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
+        "-o".into(),
+        "ControlPersist=no".into(),
+        "-o".into(),
+        "ClearAllForwardings=no".into(),
+        "-o".into(),
+        "ForkAfterAuthentication=no".into(),
+        "-o".into(),
+        "RemoteCommand=none".into(),
+        "-o".into(),
+        "RequestTTY=no".into(),
         "-L".into(),
         format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"),
     ];
@@ -267,6 +293,9 @@ pub(super) fn format_ssh_stderr_error(
         return format!("SSH 连接失败：{clipped}");
     }
     match exit_code {
+        Some(0) => {
+            "SSH 隧道进程意外提前退出（退出码 0），请检查远端 sshd 是否开启 AllowTcpForwarding 或本机 ~/.ssh/config 转发配置".into()
+        }
         Some(code) => format!("SSH 连接失败（退出码 {code}）"),
         None => "SSH 连接意外中断".into(),
     }

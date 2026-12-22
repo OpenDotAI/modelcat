@@ -4546,7 +4546,6 @@
       filenameEl,
       openExternalBtn,
       downloadBtn,
-      insertBtn,
       copyBtn,
       subbarEl,
       metaEl,
@@ -4806,7 +4805,6 @@
       if (backBtn) {
         backBtn.title = detailReturnTab === "artifacts" ? "返回会话产物" : "返回工作目录";
       }
-      if (insertBtn) insertBtn.disabled = !filePath;
       if (copyBtn) copyBtn.disabled = !filePath;
       syncDownloadButtons();
     }
@@ -7285,7 +7283,6 @@
     const filenameEl = byId("term-preview-filename");
     const openExternalBtn = byId("term-preview-open-external");
     const downloadBtn = byId("term-preview-download");
-    const insertBtn = byId("term-preview-insert");
     const copyBtn = byId("term-preview-copy");
     const closeDetailBtn = byId("term-preview-detail-close");
     const subbarEl = byId("term-preview-subbar");
@@ -7550,7 +7547,6 @@
         filenameEl,
         openExternalBtn,
         downloadBtn,
-        insertBtn,
         copyBtn,
         subbarEl,
         metaEl,
@@ -7620,7 +7616,6 @@
     backBtn?.addEventListener("click", () => detail.returnToBrowser());
     openExternalBtn?.addEventListener("click", () => void detail.openCurrentFileExternal());
     downloadBtn?.addEventListener("click", () => void detail.downloadCurrentFile());
-    insertBtn?.addEventListener("click", () => detail.insertCurrentPath());
     copyBtn?.addEventListener("click", () => void detail.copyCurrentPath());
     document.addEventListener("keydown", (ev) => {
       if (!host.isPageVisible() || ev.isComposing || ev.keyCode === 229) return;
@@ -9913,12 +9908,7 @@
     }
     function renderHostPickers() {
       const selected = getSelectedTargetHostId();
-      renderPickerInto(dom.hostPickerEl, {
-        selectedHostId: selected,
-        onSelect: (hostId) => setSelectedTargetHostId(hostId),
-        compact: true,
-        disabled: state.remoteMode
-      });
+      actions.renderNewShellMenu?.();
       renderPickerInto(dom.emptyHostPickerEl, {
         selectedHostId: selected,
         onSelect: (hostId) => setSelectedTargetHostId(hostId),
@@ -10449,7 +10439,7 @@
     }
     function isNativeOverlayBlocked() {
       return Boolean(
-        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || state.quickLaunchOpen || state.jumpPaletteOpen || state.layoutMenuOpen || state.proxyPopoverOpen || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
+        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || state.quickLaunchOpen || state.jumpPaletteOpen || state.layoutMenuOpen || state.newShellMenuOpen || state.proxyPopoverOpen || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
       );
     }
     function collectVisibleNativeSlots() {
@@ -14532,6 +14522,7 @@
     }
     function openLayoutMenu() {
       if (!dom.layoutMenuEl || !dom.layoutBtn) return;
+      closeNewShellMenu(false);
       state.layoutMenuOpen = true;
       actions.scheduleNativeLayoutSync({ immediate: true });
       renderLayoutMenuState();
@@ -14545,6 +14536,107 @@
       if (dom.layoutBtn) {
         dom.layoutBtn.setAttribute("aria-expanded", "false");
         if (restoreFocus) dom.layoutBtn.focus();
+      }
+      actions.scheduleNativeLayoutSync({ immediate: true });
+    }
+    function renderNewShellMenu() {
+      const multiHost = actions.isMultiHostAvailable();
+      if (dom.newShellBtn) {
+        if (multiHost) {
+          dom.newShellBtn.setAttribute("aria-haspopup", "menu");
+          dom.newShellBtn.setAttribute("aria-expanded", String(state.newShellMenuOpen));
+        } else {
+          dom.newShellBtn.removeAttribute("aria-haspopup");
+          dom.newShellBtn.setAttribute("aria-expanded", "false");
+        }
+      }
+      if (!multiHost && state.newShellMenuOpen) {
+        closeNewShellMenu(false);
+      }
+      if (!dom.newShellMenuEl) return;
+      if (!multiHost) {
+        dom.newShellMenuEl.replaceChildren();
+        dom.newShellMenuEl.hidden = true;
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      const heading = document.createElement("div");
+      heading.className = "term-layout-menu-heading";
+      heading.textContent = "新建终端";
+      frag.append(heading);
+      const hostsWrap = document.createElement("div");
+      hostsWrap.className = "term-new-shell-menu-hosts";
+      for (const host of state.hosts) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "term-layout-option term-new-shell-option";
+        btn.setAttribute("role", "menuitem");
+        btn.dataset.hostId = host.id;
+        btn.dataset.hostKind = host.kind;
+        btn.dataset.connected = String(host.connected);
+        btn.dataset.connecting = String(Boolean(host.connecting));
+        btn.disabled = state.remoteMode || Boolean(host.connecting);
+        const dot = document.createElement("span");
+        dot.className = "term-host-picker-dot term-new-shell-dot";
+        dot.dataset.tone = host.connecting ? "connecting" : host.connected ? "online" : "idle";
+        dot.setAttribute("aria-hidden", "true");
+        const label = document.createElement("span");
+        label.className = "term-layout-option-label term-new-shell-option-label";
+        label.textContent = host.label;
+        const status = document.createElement("span");
+        status.className = "term-layout-option-dim term-new-shell-option-status";
+        if (host.kind === "ssh") {
+          status.textContent = host.connecting ? "连接中" : host.connected ? "已连接" : "未连接";
+          status.dataset.tone = host.connecting ? "connecting" : host.connected ? "online" : "idle";
+        }
+        btn.title = host.kind === "local" ? "在本机新建终端" : host.connected ? `在 ${host.label}（${host.sshTarget || host.id}）新建终端` : `连接并在 ${host.label}（${host.sshTarget || host.id}）新建终端`;
+        btn.append(dot, label);
+        if (status.textContent) btn.append(status);
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          closeNewShellMenu(false);
+          actions.setSelectedTargetHostId(host.id);
+          void actions.createShellSession(void 0, { newWorkspace: true, hostId: host.id });
+        });
+        hostsWrap.append(btn);
+      }
+      frag.append(hostsWrap);
+      const sep = document.createElement("div");
+      sep.className = "term-layout-menu-sep";
+      sep.setAttribute("role", "separator");
+      frag.append(sep);
+      const qlBtn = document.createElement("button");
+      qlBtn.type = "button";
+      qlBtn.className = "term-layout-option term-new-shell-ql-action";
+      qlBtn.setAttribute("role", "menuitem");
+      qlBtn.dataset.action = "quick-launch";
+      qlBtn.disabled = state.remoteMode;
+      qlBtn.innerHTML = `<span class="term-layout-option-icon" aria-hidden="true">${SLOT_ICONS.play}</span><span class="term-layout-option-label">启动 AI 工具…</span>`;
+      qlBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closeNewShellMenu(false);
+        actions.openQuickLaunch(null, dom.newShellBtn, { newWorkspace: true });
+      });
+      frag.append(qlBtn);
+      dom.newShellMenuEl.replaceChildren(frag);
+    }
+    function openNewShellMenu() {
+      if (!dom.newShellMenuEl || !dom.newShellBtn || !actions.isMultiHostAvailable()) return;
+      closeLayoutMenu(false);
+      actions.closeProxyPopover?.(false);
+      state.newShellMenuOpen = true;
+      actions.scheduleNativeLayoutSync({ immediate: true });
+      renderNewShellMenu();
+      dom.newShellMenuEl.hidden = false;
+      dom.newShellBtn.setAttribute("aria-expanded", "true");
+    }
+    function closeNewShellMenu(restoreFocus = false) {
+      if (!state.newShellMenuOpen) return;
+      state.newShellMenuOpen = false;
+      if (dom.newShellMenuEl) dom.newShellMenuEl.hidden = true;
+      if (dom.newShellBtn) {
+        dom.newShellBtn.setAttribute("aria-expanded", "false");
+        if (restoreFocus) dom.newShellBtn.focus();
       }
       actions.scheduleNativeLayoutSync({ immediate: true });
     }
@@ -14565,6 +14657,841 @@
     actions.renderLayoutMenuState = renderLayoutMenuState;
     actions.openLayoutMenu = openLayoutMenu;
     actions.closeLayoutMenu = closeLayoutMenu;
+    actions.renderNewShellMenu = renderNewShellMenu;
+    actions.openNewShellMenu = openNewShellMenu;
+    actions.closeNewShellMenu = closeNewShellMenu;
+  }
+
+  // connections/model-utils.ts
+  function stripModelRoutePrefixes(raw) {
+    let clean = String(raw || "").trim();
+    if (clean.startsWith("connection/")) {
+      const rest = clean.slice("connection/".length);
+      const slash = rest.indexOf("/");
+      if (slash > 0) clean = rest.slice(slash + 1);
+    }
+    if (clean.startsWith("pin/")) {
+      const rest = clean.slice("pin/".length);
+      const slash = rest.indexOf("/");
+      if (slash > 0) clean = rest.slice(slash + 1);
+    }
+    if (clean.startsWith("cat/")) {
+      const rest = clean.slice("cat/".length);
+      const myMarker = rest.indexOf("/my/");
+      if (myMarker > 0) {
+        clean = rest.slice(myMarker + 4);
+      } else {
+        const slash = rest.indexOf("/");
+        clean = slash > 0 ? rest.slice(slash + 1) : rest;
+      }
+    }
+    clean = clean.replace(/^(?:my|pool|models)\//i, "");
+    return clean.trim();
+  }
+  var OFFLINE_FALLBACK_FILTERS = {
+    exact: ["imagen", "veo", "sora"],
+    prefixes: ["tab_", "imagen-", "veo-", "sora-", "lyria-", "tts-", "dall-e"],
+    substrings: ["nano-banana", "-image-", "-tts", "whisper", "embedding", "moderation"],
+    suffixes: ["-image"]
+  };
+  var MAX_NON_CHAT_PATTERNS_PER_KIND = 256;
+  var MAX_NON_CHAT_PATTERN_LEN = 128;
+  function sanitizeNonChatPatternList(values) {
+    if (!Array.isArray(values)) return [];
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const raw of values) {
+      if (typeof raw !== "string") continue;
+      const clean = raw.trim().toLowerCase();
+      if (!clean || clean.length > MAX_NON_CHAT_PATTERN_LEN || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= MAX_NON_CHAT_PATTERNS_PER_KIND) break;
+    }
+    return out;
+  }
+  function normalizeNonChatFilters(filters) {
+    if (!filters || typeof filters !== "object") return null;
+    const normalized = {
+      exact: sanitizeNonChatPatternList(filters.exact),
+      prefixes: sanitizeNonChatPatternList(filters.prefixes),
+      substrings: sanitizeNonChatPatternList(filters.substrings),
+      suffixes: sanitizeNonChatPatternList(filters.suffixes)
+    };
+    if (normalized.exact.length === 0 && normalized.prefixes.length === 0 && normalized.substrings.length === 0 && normalized.suffixes.length === 0) {
+      return null;
+    }
+    return normalized;
+  }
+  var activeNonChatFilters = null;
+  var cachedWindowRaw = void 0;
+  var cachedWindowNormalized = null;
+  function readSharedWindowNonChatFilters() {
+    if (typeof window === "undefined") return void 0;
+    const raw = window.modelcatNonChatFilters;
+    if (raw === void 0) return void 0;
+    if (raw !== cachedWindowRaw) {
+      cachedWindowRaw = raw;
+      cachedWindowNormalized = normalizeNonChatFilters(raw);
+    }
+    return cachedWindowNormalized;
+  }
+  function resolveEffectiveNonChatFilters(explicit) {
+    if (explicit !== void 0) {
+      return normalizeNonChatFilters(explicit) ?? OFFLINE_FALLBACK_FILTERS;
+    }
+    const shared = readSharedWindowNonChatFilters();
+    if (shared !== void 0) {
+      return shared ?? OFFLINE_FALLBACK_FILTERS;
+    }
+    return activeNonChatFilters ?? OFFLINE_FALLBACK_FILTERS;
+  }
+  function isNonChatUtilityModel(rawModelId, filters) {
+    const lower = stripModelRoutePrefixes(rawModelId).toLowerCase();
+    if (!lower) return false;
+    const rules = resolveEffectiveNonChatFilters(filters);
+    return rules.exact.some((pattern) => lower === pattern) || rules.prefixes.some((pattern) => lower.startsWith(pattern)) || rules.substrings.some((pattern) => lower.includes(pattern)) || rules.suffixes.some((pattern) => lower.endsWith(pattern));
+  }
+  function parseVersionNumber(majorStr, minorStr) {
+    const major = Number.parseInt(majorStr, 10);
+    if (!Number.isFinite(major)) return 0;
+    if (!minorStr) return major;
+    const minor = Number.parseInt(minorStr, 10);
+    if (!Number.isFinite(minor)) return major;
+    return minorStr.length >= 2 ? major + minor / 100 : major + minor / 10;
+  }
+  function computeModelRankInfo(rawName) {
+    const s = stripModelRoutePrefixes(rawName).toLowerCase();
+    let family = "other";
+    let version = 0;
+    let genRank = 0;
+    const geminiMatch = s.match(/(?:^|[-/])gemini-(\d+)(?:[.-](\d{1,2})(?![0-9]))?/);
+    const claudeMatch = s.match(
+      /(?:^|[-/])claude-(?:(?:opus|sonnet|haiku)-)?(\d+)(?:[.-](\d{1,2})(?![0-9]))?/
+    );
+    const gptMatch = s.match(/(?:^|[-/])gpt-(\d+)(?:[.-](\d{1,2})(?![0-9]))?/);
+    const oMatch = s.match(/(?:^|[-/])o(\d+)(?:[.-](\d{1,2})(?![0-9]))?(?:-|$)/);
+    if (claudeMatch) {
+      family = "claude";
+      version = parseVersionNumber(claudeMatch[1], claudeMatch[2]);
+      genRank = version >= 5 ? 4.5 + (version - 5) * 0.2 : version >= 4.5 ? 3.8 + (version - 4.5) * 0.4 : version >= 4 ? 3.2 : version >= 3.7 ? 2.4 : version >= 3.5 ? 2 : 1.2;
+    } else if (geminiMatch) {
+      family = "gemini";
+      version = parseVersionNumber(geminiMatch[1], geminiMatch[2]);
+      genRank = version >= 4 ? 4.5 + (version - 4) * 0.2 : version >= 3.5 ? 3.8 : version >= 3 ? 3.2 + (version - 3) * 0.5 : version >= 2.5 ? 2.2 : version >= 2 ? 1.5 : 0.8;
+    } else if (gptMatch) {
+      family = "gpt";
+      version = parseVersionNumber(gptMatch[1], gptMatch[2]);
+      genRank = version >= 6 ? 4.5 + (version - 6) * 0.2 : version >= 5.3 ? 3.8 + (version - 5.3) * 0.3 : version >= 5 ? 3.2 + (version - 5) * 0.4 : version >= 4.1 ? 2.4 : version >= 4 ? 1.8 : 1;
+    } else if (oMatch) {
+      family = "openai_o";
+      version = parseVersionNumber(oMatch[1], oMatch[2]);
+      genRank = version >= 4 ? 3.5 : version >= 3 ? 2.8 : 1.8;
+    }
+    let tierRank = 20;
+    if (/(?:^|[-_])(lite|nano)(?:$|[-_])/.test(s)) {
+      tierRank = 2;
+    } else if (/(?:^|[-_])(mini|haiku)(?:$|[-_])/.test(s)) {
+      tierRank = 8;
+    } else if (/(?:^|[-_])flash(?:$|[-_])/.test(s)) {
+      tierRank = 10;
+    } else if (/(?:^|[-_])(opus|ultra)(?:$|[-_])/.test(s)) {
+      tierRank = 40;
+    } else if (/(?:^|[-_])(neon|pro|sonnet|codex|astra|luna|max)(?:$|[-_])/.test(s)) {
+      tierRank = 30;
+    }
+    let effortRank = 0;
+    if (/(?:^|[-_])(xhigh|max)(?:$|[-_])/.test(s)) {
+      effortRank = 5;
+    } else if (/(?:^|[-_])(high|thinking)(?:$|[-_])/.test(s)) {
+      effortRank = 4;
+    } else if (/(?:^|[-_])medium(?:$|[-_])/.test(s)) {
+      effortRank = 3;
+    } else if (/(?:^|[-_])low(?:$|[-_])/.test(s)) {
+      effortRank = 2;
+    } else if (/(?:^|[-_])minimal(?:$|[-_])/.test(s)) {
+      effortRank = 1;
+    }
+    return { family, version, genRank, tierRank, effortRank };
+  }
+  function compareModelsByPriority(aName, aReleaseDate, bName, bReleaseDate) {
+    const ad = String(aReleaseDate || "").trim();
+    const bd = String(bReleaseDate || "").trim();
+    const ra = computeModelRankInfo(aName);
+    const rb = computeModelRankInfo(bName);
+    if (ad && bd && ad !== bd) {
+      return bd.localeCompare(ad);
+    }
+    if (Boolean(ad) !== Boolean(bd)) {
+      const datedRank = ad ? ra : rb;
+      const undatedRank = ad ? rb : ra;
+      const undatedIsNewerFamilyVersion = datedRank.family !== "other" && undatedRank.family === datedRank.family && undatedRank.version > datedRank.version;
+      const undatedIsNewerGen = undatedRank.genRank > datedRank.genRank + 0.4;
+      if (undatedIsNewerFamilyVersion || undatedIsNewerGen) {
+        return ad ? 1 : -1;
+      }
+      return ad ? -1 : 1;
+    }
+    if (Math.abs(rb.genRank - ra.genRank) > 1e-6) {
+      return rb.genRank - ra.genRank;
+    }
+    if (rb.tierRank !== ra.tierRank) {
+      return rb.tierRank - ra.tierRank;
+    }
+    if (rb.effortRank !== ra.effortRank) {
+      return rb.effortRank - ra.effortRank;
+    }
+    return aName.localeCompare(bName, void 0, { sensitivity: "base" });
+  }
+
+  // connections/helpers.ts
+  var OAUTH_POLL_MAX_MS = 10 * 60 * 1e3;
+  var LOCAL_SAVE_POLL_MAX_MS = 10 * 60 * 1e3;
+  var OFFICIAL_API_PRESETS = {
+    openai: {
+      provider: "openai",
+      auth: "key",
+      protocol: "responses",
+      base: "https://api.openai.com/v1",
+      defaultLabel: "OpenAI 官方 API",
+      keyPlaceholder: "sk-...",
+      hint: "OpenAI 官方 Responses 端点（https://api.openai.com/v1），可在本机调用或映射到 CAT。"
+    },
+    anthropic: {
+      provider: "anthropic",
+      auth: "key",
+      protocol: "messages",
+      base: "https://api.anthropic.com/v1",
+      defaultLabel: "Anthropic 官方 API",
+      keyPlaceholder: "sk-ant-...",
+      hint: "Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），可在本机调用或映射到 CAT。"
+    },
+    gemini: {
+      provider: "gemini",
+      auth: "gemini_api_key",
+      protocol: "gemini_api_key",
+      base: "https://generativelanguage.googleapis.com",
+      defaultLabel: "Gemini 官方 API",
+      keyPlaceholder: "AIza...",
+      hint: "Google Gemini 官方端点（https://generativelanguage.googleapis.com），可在本机调用或映射到 CAT。"
+    }
+  };
+  var OFFICIAL_API_DEFAULT_LABELS = new Set(
+    Object.values(OFFICIAL_API_PRESETS).map((p) => p.defaultLabel)
+  );
+
+  // launcher/utils.ts
+  function isValidScopeSegment(seg) {
+    return Boolean(seg) && seg.length <= 128 && seg !== "." && seg !== ".." && !seg.includes("..") && /^[A-Za-z0-9._-]+$/.test(seg);
+  }
+  function isValidCatScopeSlug(seg) {
+    return isValidScopeSegment(seg) && !["my", "cat", "pin", "pool", "connection", "models", "v1", "v1beta", "r"].includes(seg);
+  }
+  function isValidRouteScopePrefix(prefix) {
+    const clean = String(prefix || "").trim();
+    if (clean === "/r/my" || clean === "/r/cat") return true;
+    if (clean.startsWith("/r/pin/")) {
+      const slug = clean.slice("/r/pin/".length);
+      return !slug.includes("/") && isValidScopeSegment(slug);
+    }
+    if (clean.startsWith("/r/cat/")) {
+      const rest = clean.slice("/r/cat/".length);
+      if (rest.endsWith("/my")) {
+        const slug = rest.slice(0, -3);
+        return !slug.includes("/") && isValidCatScopeSlug(slug);
+      }
+      return !rest.includes("/") && isValidCatScopeSlug(rest);
+    }
+    return false;
+  }
+  function isValidBareModel(bare) {
+    const clean = String(bare || "").trim();
+    return Boolean(clean) && clean !== "." && clean !== ".." && !clean.startsWith("/") && !clean.split("/").some((seg) => !seg || seg === "." || seg === "..");
+  }
+  function isCatConn(conn) {
+    return conn?.protocol === "cat_platform";
+  }
+  function isOAuthConn(conn) {
+    return Boolean(
+      conn?.oauth || conn?.protocol === "antigravity" || conn?.source_kind === "oauth_codex" || conn?.source_kind === "oauth_antigravity" || conn?.source_kind === "oauth_claude"
+    );
+  }
+  function isOfficialApiConn(conn) {
+    return !isOAuthConn(conn) && (conn?.source_kind === "openai_api" || conn?.source_kind === "anthropic_api" || conn?.source_kind === "gemini_api");
+  }
+  function lookupReferenceReleaseDate(snapshot, ...candidates) {
+    const prices = snapshot?.reference_prices?.prices;
+    if (!prices) return "";
+    for (const raw of candidates) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) continue;
+      const bare = trimmed.replace(/^(?:my|models)\//i, "");
+      const direct = prices[trimmed]?.release_date || prices[bare]?.release_date;
+      if (direct) return String(direct).trim();
+    }
+    return "";
+  }
+  function compareByReleaseDateThenName(aName, aDate, bName, bDate) {
+    return compareModelsByPriority(aName, aDate, bName, bDate);
+  }
+
+  // launcher/models.ts
+  function isDirectToolConn(conn, tool) {
+    if (!conn || isCatConn(conn)) return false;
+    if (tool === "agy") {
+      return conn.protocol === "antigravity" || conn.protocol === "gemini_api_key";
+    }
+    if (tool === "codex") {
+      return conn.source_kind === "oauth_codex" || conn.protocol === "responses" || conn.protocol === "chat_completions" || conn.protocol === "ollama";
+    }
+    if (tool === "claude") {
+      return conn.source_kind === "oauth_claude" || conn.protocol === "messages";
+    }
+    return false;
+  }
+  function catModelMatchesTool(model, tool) {
+    const wires = Array.isArray(model?.wires) ? model.wires.map((w) => String(w || "").toLowerCase()).filter(Boolean) : model?.wire ? [String(model.wire).toLowerCase()] : [];
+    const expectedWire = tool === "agy" ? "gemini" : tool === "codex" ? "responses" : "messages";
+    if (wires.length > 0) {
+      if (wires.includes(expectedWire)) return true;
+      if (tool === "codex" && wires.includes("chat_completions")) return true;
+      return false;
+    }
+    const raw = String(model?.name || model?.invoke_model || "").toLowerCase();
+    if (!raw) return false;
+    if (tool === "agy") return raw.includes("gemini");
+    if (tool === "codex") return /(^|\/)(gpt-|codex|o[134](-|$))/.test(raw);
+    if (tool === "claude") return raw.includes("claude");
+    return false;
+  }
+  function modelWiresLower(model) {
+    return Array.isArray(model?.wires) ? model.wires.map((w) => String(w || "").toLowerCase()).filter(Boolean) : model?.wire ? [String(model.wire).toLowerCase()] : [];
+  }
+  function catCodexDedupKey(model) {
+    const lane = isCatSelfFree(model) ? "free" : "paid";
+    const ident = String(model.cli_model || model.invoke_model || model.name || "").trim();
+    return `${lane}:${ident}`;
+  }
+  function filterCatModelsForTool(models, tool) {
+    const list = Array.isArray(models) ? models : [];
+    const matching = list.filter(
+      (model) => catModelMatchesTool(model, tool) && !isNonChatUtilityModel(String(model.invoke_model || model.name || ""))
+    );
+    if (tool !== "codex") return matching;
+    const nativeResponsesKeys = /* @__PURE__ */ new Set();
+    for (const model of matching) {
+      if (isCatModelUsable(model) && modelWiresLower(model).includes("responses")) {
+        nativeResponsesKeys.add(catCodexDedupKey(model));
+      }
+    }
+    return matching.filter((model) => {
+      if (modelWiresLower(model).includes("responses")) return true;
+      return !nativeResponsesKeys.has(catCodexDedupKey(model));
+    });
+  }
+  function isCatModelUsable(model) {
+    return model?.available !== false && model?.online !== false;
+  }
+  function isCatSelfFree(model) {
+    if (model?.source != null && String(model.source).trim() !== "") {
+      return model.source === "self_free";
+    }
+    return String(model?.invoke_model || model?.name || "").startsWith("my/");
+  }
+  function getClaudeApiInfo(snapshot) {
+    const raw = snapshot?.claude_api;
+    const models = raw && !raw.error && Array.isArray(raw.models) ? raw.models.map((m) => String(m || "").trim()).filter(Boolean) : [];
+    return {
+      exists: models.length > 0,
+      active: models.length > 0 && !raw?.paused,
+      models
+    };
+  }
+  function resolveModelOptionRoute(kind, cliModel, modelObj = null) {
+    const value = String(cliModel || "").trim();
+    if (kind === "local") {
+      return { routeKind: "local", scopePrefix: "", bareModel: value, pinned: false };
+    }
+    const serverScope = String(modelObj?.route_scope || "").trim();
+    const serverBare = String(modelObj?.bare_model || "").trim();
+    const serverAuto = String(modelObj?.auto_model || "").trim();
+    if (serverScope && serverBare && isValidRouteScopePrefix(serverScope) && isValidBareModel(serverBare)) {
+      return {
+        routeKind: kind,
+        scopePrefix: serverScope,
+        bareModel: serverBare,
+        autoModel: serverAuto && isValidBareModel(serverAuto) ? serverAuto : void 0,
+        pinned: true
+      };
+    }
+    if (kind === "pin") {
+      if (value.startsWith("pin/")) {
+        const rest = value.slice(4);
+        const slash = rest.indexOf("/");
+        if (slash > 0) {
+          const slug = rest.slice(0, slash);
+          const bare = rest.slice(slash + 1);
+          if (isValidScopeSegment(slug) && isValidBareModel(bare)) {
+            return { routeKind: "pin", scopePrefix: "/r/pin/" + slug, bareModel: bare, pinned: true };
+          }
+        }
+      }
+      return { routeKind: "pin", scopePrefix: "", bareModel: value, pinned: true };
+    }
+    if (kind === "cat_my") {
+      if (value.startsWith("my/")) {
+        const bare = value.slice(3);
+        if (isValidBareModel(bare)) {
+          return { routeKind: "cat_my", scopePrefix: "/r/my", bareModel: bare, pinned: true };
+        }
+      } else if (value.startsWith("cat/")) {
+        const rest = value.slice(4);
+        const marker = rest.indexOf("/my/");
+        if (marker > 0) {
+          const slug = rest.slice(0, marker);
+          const bare = rest.slice(marker + 4);
+          if (isValidCatScopeSlug(slug) && isValidBareModel(bare)) {
+            return { routeKind: "cat_my", scopePrefix: "/r/cat/" + slug + "/my", bareModel: bare, pinned: true };
+          }
+        }
+      }
+      return { routeKind: "cat_my", scopePrefix: "", bareModel: value, pinned: true };
+    }
+    if (kind === "cat_paid") {
+      const expectedBare = String(modelObj?.invoke_model || modelObj?.name || "").trim().replace(/^models\//, "");
+      if (value.startsWith("cat/")) {
+        if (expectedBare && value === "cat/" + expectedBare && isValidBareModel(expectedBare)) {
+          return { routeKind: "cat_paid", scopePrefix: "/r/cat", bareModel: expectedBare, pinned: true };
+        }
+        if (expectedBare && value.endsWith("/" + expectedBare)) {
+          const slug = value.slice(4, value.length - expectedBare.length - 1);
+          if (!slug.includes("/") && isValidCatScopeSlug(slug) && isValidBareModel(expectedBare)) {
+            return { routeKind: "cat_paid", scopePrefix: "/r/cat/" + slug, bareModel: expectedBare, pinned: true };
+          }
+        }
+        const rest = value.slice(4);
+        const slash = rest.indexOf("/");
+        if (expectedBare && slash > 0) {
+          const slug = rest.slice(0, slash);
+          const afterSlug = rest.slice(slash + 1);
+          if (isValidCatScopeSlug(slug) && afterSlug.startsWith(expectedBare + "-") && isValidBareModel(afterSlug)) {
+            return {
+              routeKind: "cat_paid",
+              scopePrefix: "/r/cat/" + slug,
+              bareModel: afterSlug,
+              autoModel: isValidBareModel(expectedBare) ? expectedBare : void 0,
+              pinned: true
+            };
+          }
+        }
+        if (isValidBareModel(rest)) {
+          return { routeKind: "cat_paid", scopePrefix: "/r/cat", bareModel: rest, pinned: true };
+        }
+      }
+      return { routeKind: "cat_paid", scopePrefix: "", bareModel: value, pinned: true };
+    }
+    return { routeKind: "local", scopePrefix: "", bareModel: value, pinned: false };
+  }
+  function computeToolStats(snapshot, tool) {
+    const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
+    const directAll = connections.filter((conn) => isDirectToolConn(conn, tool));
+    const directEnabled = directAll.filter((conn) => conn.enabled !== false);
+    const claudeApi = tool === "claude" ? getClaudeApiInfo(snapshot) : { exists: false, active: false, models: [] };
+    const catConns = connections.filter(isCatConn);
+    const catAllForTool = [];
+    const catEnabledForTool = [];
+    let catSelfFreeCount = 0;
+    let catPaidCount = 0;
+    for (const conn of catConns) {
+      const matching = filterCatModelsForTool(conn.models, tool);
+      if (!matching.length) continue;
+      catAllForTool.push(conn);
+      if (conn.enabled === false) continue;
+      const usable = matching.filter(isCatModelUsable);
+      if (!usable.length) continue;
+      catEnabledForTool.push(conn);
+      for (const model of usable) {
+        if (isCatSelfFree(model)) catSelfFreeCount += 1;
+        else catPaidCount += 1;
+      }
+    }
+    let healthy = 0;
+    let cooling = 0;
+    let authFailed = 0;
+    let oauthCount = 0;
+    let officialApiCount = 0;
+    let customApiCount = 0;
+    let oauthTotalCount = 0;
+    let apiTotalCount = 0;
+    for (const conn of directAll) {
+      if (isOAuthConn(conn)) oauthTotalCount += 1;
+      else apiTotalCount += 1;
+    }
+    if (claudeApi.exists) {
+      apiTotalCount += 1;
+    }
+    for (const conn of directEnabled) {
+      if (isOAuthConn(conn)) oauthCount += 1;
+      else if (isOfficialApiConn(conn)) officialApiCount += 1;
+      else customApiCount += 1;
+      const st = conn.pool_health?.status || "healthy";
+      if (st === "cooldown") cooling += 1;
+      else if (st === "auth_failed") authFailed += 1;
+      else healthy += 1;
+    }
+    if (claudeApi.active) {
+      officialApiCount += 1;
+      healthy += 1;
+    }
+    const apiCount = officialApiCount + customApiCount;
+    for (const conn of catEnabledForTool) {
+      const st = conn.pool_health?.status || "healthy";
+      if (st === "cooldown") cooling += 1;
+      else if (st === "auth_failed") authFailed += 1;
+      else healthy += 1;
+    }
+    const total = directAll.length + (claudeApi.exists ? 1 : 0) + catAllForTool.length;
+    const enabled = directEnabled.length + (claudeApi.active ? 1 : 0) + catEnabledForTool.length;
+    return {
+      total,
+      enabled,
+      disabled: total - enabled,
+      healthy,
+      cooling,
+      authFailed,
+      issues: cooling + authFailed,
+      oauthCount,
+      apiCount,
+      officialApiCount,
+      customApiCount,
+      oauthTotalCount,
+      apiTotalCount,
+      catTotalCount: catAllForTool.length,
+      catCount: catEnabledForTool.length,
+      catSelfFreeCount,
+      catPaidCount,
+      hasDirect: directAll.length > 0 || claudeApi.exists
+    };
+  }
+  function isCodexNativeResponsesConn(conn) {
+    return conn.source_kind === "oauth_codex" || conn.protocol === "responses";
+  }
+  function buildModelGroups(snapshot, tool) {
+    const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
+    const matchingDirect = connections.filter((conn) => conn.enabled !== false && isDirectToolConn(conn, tool));
+    const codexNativeResponsesModels = /* @__PURE__ */ new Set();
+    if (tool === "codex") {
+      for (const conn of matchingDirect) {
+        if (!isCodexNativeResponsesConn(conn)) continue;
+        for (const model of conn.models || []) {
+          const rawName = String(model.name || "").trim();
+          if (!rawName || isNonChatUtilityModel(rawName)) continue;
+          const cliModel = String(model.cli_model || model.id || "").trim();
+          if (!cliModel) continue;
+          codexNativeResponsesModels.add(rawName);
+        }
+      }
+    }
+    const pooledMap = /* @__PURE__ */ new Map();
+    const localAccountCountByModel = /* @__PURE__ */ new Map();
+    const releaseDateByDirectName = /* @__PURE__ */ new Map();
+    const pinnedCandidates = [];
+    const legacyIdMap = /* @__PURE__ */ new Map();
+    for (const conn of matchingDirect) {
+      const oauth = isOAuthConn(conn);
+      const officialApi = isOfficialApiConn(conn);
+      const customApi = !oauth && !officialApi;
+      const healthStatus = conn.pool_health?.status || "healthy";
+      const healthyConn = healthStatus === "healthy";
+      const nonAuthFailedConn = healthStatus !== "auth_failed";
+      const codexNative = isCodexNativeResponsesConn(conn);
+      for (const model of conn.models || []) {
+        const rawName = (tool === "agy" ? String(model.name || "").replace(/^models\//, "") : String(model.name || "")).trim();
+        if (!rawName || isNonChatUtilityModel(rawName)) continue;
+        const releaseDate = String(model.release_date || "").trim() || lookupReferenceReleaseDate(snapshot, rawName, model.name);
+        if (releaseDate) {
+          const prevDate = releaseDateByDirectName.get(rawName) || "";
+          if (!prevDate || releaseDate > prevDate) {
+            releaseDateByDirectName.set(rawName, releaseDate);
+          }
+        }
+        const legacyId = String(model.id || "").trim();
+        const cliModel = String(model.cli_model || legacyId).trim();
+        if (!cliModel) continue;
+        if (legacyId && legacyId !== cliModel) {
+          legacyIdMap.set(legacyId, cliModel);
+        }
+        localAccountCountByModel.set(rawName, (localAccountCountByModel.get(rawName) || 0) + 1);
+        const pinRouteMeta = resolveModelOptionRoute("pin", cliModel, model);
+        const skipForCodexPool = tool === "codex" && codexNativeResponsesModels.has(rawName) && !codexNative;
+        if (!skipForCodexPool) {
+          const entry = pooledMap.get(rawName) || {
+            count: 0,
+            hasOAuth: false,
+            hasOfficialApi: false,
+            hasCustomApi: false,
+            hasHealthy: false,
+            hasNonAuthFailed: false,
+            singleLabel: conn.label || "",
+            singleModelId: cliModel,
+            singleRouteMeta: pinRouteMeta
+          };
+          entry.count += 1;
+          if (oauth) entry.hasOAuth = true;
+          if (officialApi) entry.hasOfficialApi = true;
+          if (customApi) entry.hasCustomApi = true;
+          if (healthyConn) entry.hasHealthy = true;
+          if (nonAuthFailedConn) entry.hasNonAuthFailed = true;
+          if (entry.count === 1) {
+            entry.singleLabel = conn.label || "";
+            entry.singleModelId = cliModel;
+            entry.singleRouteMeta = pinRouteMeta;
+          }
+          pooledMap.set(rawName, entry);
+        }
+        pinnedCandidates.push({
+          rawName,
+          value: cliModel,
+          legacyId,
+          connLabel: conn.label || "",
+          releaseDate,
+          routeMeta: pinRouteMeta
+        });
+      }
+    }
+    const claudeApiModels = /* @__PURE__ */ new Set();
+    if (tool === "claude") {
+      const claudeApi = getClaudeApiInfo(snapshot);
+      if (claudeApi.active) {
+        for (const rawName of claudeApi.models) {
+          if (isNonChatUtilityModel(rawName)) continue;
+          claudeApiModels.add(rawName);
+          const rd = lookupReferenceReleaseDate(snapshot, rawName);
+          if (rd && !(releaseDateByDirectName.get(rawName) || "")) {
+            releaseDateByDirectName.set(rawName, rd);
+          }
+        }
+      }
+    }
+    const allDirectNames = [.../* @__PURE__ */ new Set([...pooledMap.keys(), ...claudeApiModels])].sort((a, b) => compareByReleaseDateThenName(
+      a,
+      releaseDateByDirectName.get(a) || "",
+      b,
+      releaseDateByDirectName.get(b) || ""
+    ));
+    const pooledItems = [];
+    const emittedIds = /* @__PURE__ */ new Set();
+    for (const name of allDirectNames) {
+      const hasClaudeApi = claudeApiModels.has(name);
+      const info = pooledMap.get(name);
+      if (hasClaudeApi) {
+        pooledItems.push({
+          value: name,
+          label: name + "（官方 API）",
+          displayName: name,
+          sourceBadge: "官方 API",
+          count: 1,
+          hasHealthy: true,
+          hasNonAuthFailed: true,
+          routeMeta: resolveModelOptionRoute("local", name)
+        });
+      }
+      if (info) {
+        if (hasClaudeApi) {
+          if (info.count > 1) {
+            pooledItems.push({
+              value: "pool/" + name,
+              label: name + "（自动轮换 " + info.count + " 个账号）",
+              displayName: name,
+              sourceBadge: "多号轮换",
+              searchExtra: "自动轮换 " + info.count + " 个账号",
+              count: info.count,
+              hasHealthy: info.hasHealthy,
+              hasNonAuthFailed: info.hasNonAuthFailed,
+              routeMeta: resolveModelOptionRoute("local", "pool/" + name)
+            });
+          } else if (info.singleModelId) {
+            const connTag = info.singleLabel || (info.hasOfficialApi ? "官方 API" : "自定义 API");
+            pooledItems.push({
+              value: info.singleModelId,
+              label: name + "（" + connTag + "）",
+              displayName: name,
+              sourceBadge: connTag,
+              count: 1,
+              hasHealthy: info.hasHealthy,
+              hasNonAuthFailed: info.hasNonAuthFailed,
+              routeMeta: info.singleRouteMeta || resolveModelOptionRoute("pin", info.singleModelId)
+            });
+            emittedIds.add(info.singleModelId);
+          }
+        } else {
+          let sourceBadge = "";
+          let searchExtra = "";
+          let label = name;
+          if (info.count > 1) {
+            sourceBadge = "多号轮换";
+            searchExtra = "自动轮换 " + info.count + " 个账号";
+            label = name + "（自动轮换 " + info.count + " 个账号）";
+          } else if (info.hasOfficialApi && !info.hasOAuth) {
+            sourceBadge = "官方 API";
+            searchExtra = info.singleLabel && info.singleLabel !== "官方 API" ? info.singleLabel : "";
+            label = name + "（官方 API）";
+          } else if (info.singleLabel) {
+            sourceBadge = info.singleLabel;
+            label = name + "（" + info.singleLabel + "）";
+          } else if (info.hasCustomApi && !info.hasOAuth) {
+            sourceBadge = "自定义 API";
+            label = name + "（自定义 API）";
+          }
+          pooledItems.push({
+            value: name,
+            label,
+            displayName: name,
+            sourceBadge,
+            searchExtra: searchExtra || void 0,
+            count: info.count,
+            hasHealthy: info.hasHealthy,
+            hasNonAuthFailed: info.hasNonAuthFailed,
+            routeMeta: resolveModelOptionRoute("local", name)
+          });
+        }
+      }
+    }
+    const filteredPinnedItems = [];
+    for (const candidate of pinnedCandidates) {
+      if (emittedIds.has(candidate.value)) continue;
+      const localCount = localAccountCountByModel.get(candidate.rawName) || 0;
+      if (localCount < 2) {
+        legacyIdMap.set(candidate.value, candidate.rawName);
+        if (candidate.legacyId) {
+          legacyIdMap.set(candidate.legacyId, candidate.rawName);
+        }
+        continue;
+      }
+      const sourceBadge = candidate.connLabel || "指定账号";
+      filteredPinnedItems.push({
+        value: candidate.value,
+        label: candidate.rawName + "（" + sourceBadge + " 指定账号）",
+        displayName: candidate.rawName,
+        sourceBadge,
+        releaseDate: candidate.releaseDate,
+        routeMeta: candidate.routeMeta
+      });
+    }
+    filteredPinnedItems.sort((a, b) => {
+      const cmp = compareByReleaseDateThenName(
+        a.displayName,
+        a.releaseDate || "",
+        b.displayName,
+        b.releaseDate || ""
+      );
+      return cmp !== 0 ? cmp : a.sourceBadge.localeCompare(b.sourceBadge);
+    });
+    const localBareToValue = /* @__PURE__ */ new Map();
+    for (const item of pooledItems) {
+      const bareKey = stripModelRoutePrefixes(item.displayName).toLowerCase();
+      if (bareKey && !localBareToValue.has(bareKey)) {
+        localBareToValue.set(bareKey, item.value);
+      }
+    }
+    const catSelfFreeRaw = [];
+    const catPaidRaw = [];
+    const selfFreeNameCounts = /* @__PURE__ */ new Map();
+    const paidNameCounts = /* @__PURE__ */ new Map();
+    for (const conn of connections) {
+      if (!isCatConn(conn) || conn.enabled === false) continue;
+      const catHealthy = (conn.pool_health?.status || "healthy") === "healthy";
+      for (const model of filterCatModelsForTool(conn.models, tool)) {
+        if (!isCatModelUsable(model)) continue;
+        const legacyId = String(model.id || "").trim();
+        const cliModel = String(model.cli_model || legacyId).trim();
+        if (!cliModel) continue;
+        if (legacyId && legacyId !== cliModel) {
+          legacyIdMap.set(legacyId, cliModel);
+        }
+        const releaseDate = String(model.release_date || "").trim() || lookupReferenceReleaseDate(snapshot, model.name, model.invoke_model);
+        if (isCatSelfFree(model)) {
+          const displayName = String(model.invoke_model || model.name || "").trim();
+          if (!displayName) continue;
+          const bareKey = stripModelRoutePrefixes(
+            displayName || model.bare_model || cliModel
+          ).toLowerCase();
+          const localMatch = localBareToValue.get(bareKey);
+          if (localMatch) {
+            legacyIdMap.set(cliModel, localMatch);
+            if (legacyId) legacyIdMap.set(legacyId, localMatch);
+            continue;
+          }
+          selfFreeNameCounts.set(displayName, (selfFreeNameCounts.get(displayName) || 0) + 1);
+          catSelfFreeRaw.push({
+            value: cliModel,
+            displayName,
+            connLabel: conn.label || "CAT 平台",
+            hasHealthy: catHealthy,
+            releaseDate,
+            routeMeta: resolveModelOptionRoute("cat_my", cliModel, model)
+          });
+        } else {
+          const displayName = String(model.name || model.invoke_model || "").trim().replace(/^models\//, "");
+          if (!displayName) continue;
+          paidNameCounts.set(displayName, (paidNameCounts.get(displayName) || 0) + 1);
+          catPaidRaw.push({
+            value: cliModel,
+            displayName,
+            connLabel: conn.label || "CAT 平台",
+            hasHealthy: catHealthy,
+            releaseDate,
+            routeMeta: resolveModelOptionRoute("cat_paid", cliModel, model)
+          });
+        }
+      }
+    }
+    const catSelfFreeItems = catSelfFreeRaw.sort((a, b) => compareByReleaseDateThenName(
+      a.displayName,
+      a.releaseDate,
+      b.displayName,
+      b.releaseDate
+    )).map((item) => {
+      const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
+      const sourceBadge = dup ? item.connLabel : "自用";
+      return {
+        value: item.value,
+        hasHealthy: item.hasHealthy,
+        routeMeta: item.routeMeta,
+        displayName: item.displayName,
+        sourceBadge,
+        badgeTone: "free",
+        searchExtra: "云端自用 自用 不扣余额 my/ 远程访问 " + item.connLabel,
+        label: dup ? item.displayName + "（" + item.connLabel + " 云端自用）" : item.displayName + "（云端自用）"
+      };
+    });
+    const catPaidItems = catPaidRaw.sort((a, b) => compareByReleaseDateThenName(
+      a.displayName,
+      a.releaseDate,
+      b.displayName,
+      b.releaseDate
+    )).map((item) => {
+      const dup = (paidNameCounts.get(item.displayName) || 0) > 1;
+      const sourceBadge = dup ? item.connLabel : "按量";
+      return {
+        value: item.value,
+        hasHealthy: item.hasHealthy,
+        routeMeta: item.routeMeta,
+        displayName: item.displayName,
+        sourceBadge,
+        badgeTone: "paid",
+        searchExtra: "云端计费 按量 cat CAT 平台 按量计费 付费 " + item.connLabel,
+        label: dup ? item.displayName + "（" + item.connLabel + " 云端计费）" : item.displayName + "（云端计费）"
+      };
+    });
+    return {
+      stats: computeToolStats(snapshot, tool),
+      pooledItems,
+      catSelfFreeItems,
+      catPaidItems,
+      pinnedItems: filteredPinnedItems,
+      legacyIdMap
+    };
   }
 
   // terminal/quick-launch.ts
@@ -14588,39 +15515,296 @@
       skipPermTitle: "跳过 Claude Code 权限确认"
     }
   };
+  var STORAGE_REMOTE_QL_DIRS_KEY = "modelcat_remote_ql_dirs_v1";
+  var REMOTE_QL_MAX_RECENT_DIRS = 6;
+  var REMOTE_DIR_FILTER_MIN_ENTRIES = 6;
+  function normalizeRemoteDir(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    if (trimmed === "/") return "/";
+    const stripped = trimmed.replace(/\/+$/, "");
+    return stripped || "/";
+  }
+  function readPersistedRemoteDirsMap() {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_REMOTE_QL_DIRS_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const result = {};
+      for (const [hostId, list] of Object.entries(parsed)) {
+        if (!hostId || !Array.isArray(list)) continue;
+        const cleaned = [];
+        for (const item of list) {
+          const norm = normalizeRemoteDir(item);
+          if (norm && !cleaned.includes(norm)) {
+            cleaned.push(norm);
+            if (cleaned.length >= REMOTE_QL_MAX_RECENT_DIRS) break;
+          }
+        }
+        if (cleaned.length) {
+          result[hostId] = cleaned;
+        }
+      }
+      return result;
+    } catch {
+      return {};
+    }
+  }
+  function loadPersistedRemoteDirs(hostId) {
+    if (!hostId) return [];
+    const map = readPersistedRemoteDirsMap();
+    return map[hostId] ? [...map[hostId]] : [];
+  }
+  function savePersistedRemoteDir(hostId, rawDir) {
+    const clean = normalizeRemoteDir(rawDir);
+    if (!hostId || !clean) return loadPersistedRemoteDirs(hostId);
+    const map = readPersistedRemoteDirsMap();
+    const existing = map[hostId] || [];
+    const next = [clean, ...existing.filter((d) => d !== clean)].slice(0, REMOTE_QL_MAX_RECENT_DIRS);
+    map[hostId] = next;
+    try {
+      window.localStorage.setItem(STORAGE_REMOTE_QL_DIRS_KEY, JSON.stringify(map));
+    } catch {
+    }
+    return next;
+  }
+  function mergeRemoteRecentDirs(...lists) {
+    const merged = [];
+    for (const list of lists) {
+      for (const raw of list) {
+        const norm = normalizeRemoteDir(raw);
+        if (!norm || merged.includes(norm)) continue;
+        merged.push(norm);
+        if (merged.length >= REMOTE_QL_MAX_RECENT_DIRS) {
+          return merged;
+        }
+      }
+    }
+    return merged;
+  }
+  function createRemoteDirFolderIcon() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", "term-ql-rdir-item-icon");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute(
+      "d",
+      "M2.25 4.25A1.25 1.25 0 0 1 3.5 3h2.85c.35 0 .68.15.92.41l.76.84c.24.26.57.41.92.41h3.55a1.25 1.25 0 0 1 1.25 1.25v5.84A1.25 1.25 0 0 1 12.5 13h-9a1.25 1.25 0 0 1-1.25-1.25V4.25Z"
+    );
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.3");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.append(path);
+    return svg;
+  }
+  function classifyRemoteModelGroup(id, explicitGroup) {
+    const cleanExplicit = String(explicitGroup || "").trim();
+    if (cleanExplicit) return cleanExplicit;
+    const lower = id.toLowerCase();
+    if (lower.includes("gemini")) return "Gemini / Antigravity";
+    if (lower.includes("claude")) return "Claude";
+    if (/(^|\/)(gpt-|codex|o[134](-|$))/.test(lower)) return "OpenAI / Codex";
+    return "远端可用模型";
+  }
+  function remoteModelGroupPriority(groupLabel, tool) {
+    if (groupLabel === "远端直连模型") return 0;
+    if (groupLabel === "云端自用") return 1;
+    if (groupLabel === "云端计费") return 2;
+    if (groupLabel === "指定账号") return 3;
+    const lower = groupLabel.toLowerCase();
+    if (tool === "agy" && (lower.includes("gemini") || lower.includes("antigravity"))) return 4;
+    if (tool === "codex" && (lower.includes("codex") || lower.includes("openai"))) return 4;
+    if (tool === "claude" && lower.includes("claude")) return 4;
+    if (groupLabel === "本地模型 (Ollama)") return 6;
+    if (groupLabel === "远端可用模型") return 7;
+    return 5;
+  }
+  function buildRemotePickerGroups(remote, hostLabel) {
+    const snapshot = remote.statusSnapshot;
+    if (!snapshot) return { pickerGroups: [], allItems: [] };
+    const groupsMap = /* @__PURE__ */ new Map();
+    const seenValues = /* @__PURE__ */ new Set();
+    const seenNames = /* @__PURE__ */ new Set();
+    const pushItem = (groupLabel, item) => {
+      const valKey = item.value.trim();
+      const nameKey = item.displayName.trim().toLowerCase();
+      if (!valKey || seenValues.has(valKey)) return;
+      seenValues.add(valKey);
+      if (nameKey) seenNames.add(nameKey);
+      const list = groupsMap.get(groupLabel) || [];
+      list.push(item);
+      groupsMap.set(groupLabel, list);
+    };
+    const hasStructuredSources = Array.isArray(snapshot.connections) && snapshot.connections.length > 0 || Boolean(snapshot.claude_api && Array.isArray(snapshot.claude_api.models) && snapshot.claude_api.models.length > 0);
+    if (hasStructuredSources) {
+      const structured = buildModelGroups(snapshot, remote.activeTool);
+      for (const item of structured.pooledItems) {
+        pushItem("远端直连模型", {
+          value: item.value,
+          displayName: item.displayName,
+          sourceBadge: item.sourceBadge || hostLabel,
+          groupLabel: "远端直连模型",
+          searchExtra: item.searchExtra,
+          isAuto: false
+        });
+      }
+      for (const item of structured.catSelfFreeItems) {
+        pushItem("云端自用", {
+          value: item.value,
+          displayName: item.displayName,
+          sourceBadge: item.sourceBadge || "自用",
+          badgeTone: "free",
+          groupLabel: "云端自用",
+          isAuto: false
+        });
+      }
+      for (const item of structured.catPaidItems) {
+        pushItem("云端计费", {
+          value: item.value,
+          displayName: item.displayName,
+          sourceBadge: item.sourceBadge || "按量",
+          badgeTone: "paid",
+          groupLabel: "云端计费",
+          isAuto: false
+        });
+      }
+      for (const item of structured.pinnedItems) {
+        pushItem("指定账号", {
+          value: item.value,
+          displayName: item.displayName,
+          sourceBadge: item.sourceBadge || hostLabel,
+          groupLabel: "指定账号",
+          isAuto: false
+        });
+      }
+    }
+    const ingestFlatList = (list, fallbackGroup) => {
+      if (!Array.isArray(list)) return;
+      for (const raw of list) {
+        if (typeof raw === "string") {
+          const rawId = raw.trim();
+          if (!rawId || isNonChatUtilityModel(rawId)) continue;
+          const displayName = rawId.replace(/^models\//, "").trim() || rawId;
+          if (seenValues.has(rawId) || seenNames.has(displayName.toLowerCase())) continue;
+          const groupLabel = classifyRemoteModelGroup(displayName, fallbackGroup);
+          pushItem(groupLabel, {
+            value: displayName,
+            displayName,
+            sourceBadge: hostLabel,
+            groupLabel,
+            isAuto: false
+          });
+          continue;
+        }
+        if (raw && typeof raw === "object") {
+          const rawId = String(raw.id || raw.name || "").trim();
+          if (!rawId || isNonChatUtilityModel(rawId)) continue;
+          const displayName = String(raw.display_name || raw.name || rawId).replace(/^models\//, "").trim() || rawId;
+          if (seenValues.has(rawId) || seenNames.has(displayName.toLowerCase())) continue;
+          const explicitGroup = String(raw.provider || raw.source || fallbackGroup || "").trim();
+          const groupLabel = classifyRemoteModelGroup(displayName, explicitGroup);
+          pushItem(groupLabel, {
+            value: rawId,
+            displayName,
+            sourceBadge: String(raw.source || hostLabel).trim() || hostLabel,
+            groupLabel,
+            isAuto: false
+          });
+        }
+      }
+    };
+    ingestFlatList(snapshot.available_models);
+    ingestFlatList(snapshot.local_models);
+    ingestFlatList(snapshot.ollama_models, "本地模型 (Ollama)");
+    ingestFlatList(snapshot.models);
+    ingestFlatList(snapshot.pool?.models);
+    const pickerGroups = Array.from(groupsMap.entries()).sort(([a], [b]) => {
+      const pa = remoteModelGroupPriority(a, remote.activeTool);
+      const pb = remoteModelGroupPriority(b, remote.activeTool);
+      if (pa !== pb) return pa - pb;
+      return a.localeCompare(b, "zh-CN");
+    }).map(([label, items]) => ({
+      id: label,
+      label,
+      items
+    }));
+    const allItems = pickerGroups.flatMap((g) => g.items);
+    return { pickerGroups, allItems };
+  }
   function registerQuickLaunch(ctx) {
     const { dom, state, actions } = ctx;
     const remoteQlByHost = /* @__PURE__ */ new Map();
     let remoteQlLoadSeq = 0;
+    const rdir = {
+      open: false,
+      hostId: "",
+      connecting: false,
+      loading: false,
+      currentDir: "",
+      parentDir: null,
+      entries: [],
+      errorText: "",
+      lastRequestedDir: "",
+      abort: null,
+      seq: 0
+    };
+    const qlCardEl = dom.qlOverlayEl?.querySelector(".term-ql-card") ?? null;
     function isRemoteTargetHost() {
       return actions.getSelectedTargetHostId() !== LOCAL_HOST_ID;
+    }
+    function getOpenSessionDirsForHost(hostId) {
+      const dirs = [];
+      for (const sid of state.sessionsOrder) {
+        const tab = state.tabs.get(sid);
+        if (tab && tab.hostId === hostId && tab.session.cwd) {
+          const norm = normalizeRemoteDir(tab.session.cwd);
+          if (norm && !dirs.includes(norm)) {
+            dirs.push(norm);
+          }
+        }
+      }
+      return dirs;
+    }
+    function syncRemoteRecentDirs(remote) {
+      const persisted = loadPersistedRemoteDirs(remote.hostId);
+      const sessionDirs = getOpenSessionDirsForHost(remote.hostId);
+      const homeList = remote.homeDir ? [remote.homeDir] : [];
+      remote.recentDirs = mergeRemoteRecentDirs(
+        persisted,
+        sessionDirs,
+        remote.launcherDirs,
+        homeList
+      );
+      if (!remote.projectDir.trim() && remote.recentDirs.length > 0) {
+        remote.projectDir = remote.recentDirs[0];
+      }
     }
     function getOrCreateRemoteQl(hostId) {
       let entry = remoteQlByHost.get(hostId);
       if (!entry) {
-        let defaultDir = "";
-        for (const sid of state.sessionsOrder) {
-          const t = state.tabs.get(sid);
-          if (t && t.hostId === hostId && t.session.cwd) {
-            defaultDir = t.session.cwd;
-            break;
-          }
-        }
         entry = {
           hostId,
           loading: false,
           launching: false,
           activeTool: "agy",
-          projectDir: defaultDir,
+          projectDir: "",
+          homeDir: "",
+          launcherDirs: [],
           selectedModel: "",
           skipPermissions: false,
           errorText: "",
-          models: [],
+          statusSnapshot: null,
           cliStatus: {},
-          recentDirs: defaultDir ? [defaultDir] : []
+          recentDirs: []
         };
         remoteQlByHost.set(hostId, entry);
       }
+      syncRemoteRecentDirs(entry);
       return entry;
     }
     function buildRemoteQuickLaunchState(hostId) {
@@ -14630,24 +15814,8 @@
       const cliMissing = Boolean(cli && !cli.installed);
       const hostLabel = actions.getHostLabel(hostId);
       const hostInfo = actions.getHostById(hostId);
-      const selectedModelObj = remote.selectedModel ? remote.models.find((m) => m.id === remote.selectedModel) : null;
-      const grouped = /* @__PURE__ */ new Map();
-      for (const m of remote.models) {
-        const list = grouped.get(m.groupLabel) || [];
-        list.push({
-          value: m.id,
-          displayName: m.label,
-          sourceBadge: m.badge,
-          groupLabel: m.groupLabel,
-          isAuto: false
-        });
-        grouped.set(m.groupLabel, list);
-      }
-      const pickerGroups = Array.from(grouped.entries()).map(([label, items]) => ({
-        id: label,
-        label,
-        items
-      }));
+      const { pickerGroups, allItems } = buildRemotePickerGroups(remote, hostLabel);
+      const selectedModelObj = remote.selectedModel ? allItems.find((m) => m.value === remote.selectedModel) || null : null;
       const autoItem = {
         value: "",
         displayName: "自动选择（远端推荐）",
@@ -14661,13 +15829,13 @@
       if (remote.loading) disabledReason = `正在连接并读取 ${hostLabel} 配置…`;
       else if (!hostInfo?.connected) disabledReason = `${hostLabel} 尚未连接`;
       else if (cliMissing) disabledReason = `${hostLabel} 未检测到 ${toolMeta.cliBin}`;
-      else if (!dirReady) disabledReason = "请先输入远端主机目录";
+      else if (!dirReady) disabledReason = "请先输入或浏览远端主机目录";
       return {
         activeTool: remote.activeTool,
         toolLabel: toolMeta.label,
         projectDir: remote.projectDir,
         recentDirs: remote.recentDirs,
-        canPickDir: false,
+        canPickDir: true,
         isRemote: false,
         hasUsableAccount: true,
         hasAnyToolAccount: true,
@@ -14682,9 +15850,10 @@
         errorText: remote.errorText,
         errorCode: "",
         errorEgressReason: "",
-        selectedModel: remote.selectedModel,
-        selectedModelDisplay: selectedModelObj ? selectedModelObj.label : "自动选择（远端推荐）",
-        selectedModelBadge: selectedModelObj ? selectedModelObj.badge : hostLabel,
+        selectedModel: selectedModelObj ? selectedModelObj.value : "",
+        selectedModelDisplay: selectedModelObj ? selectedModelObj.displayName : "自动选择（远端推荐）",
+        selectedModelBadge: selectedModelObj ? selectedModelObj.sourceBadge : hostLabel,
+        selectedModelBadgeTone: selectedModelObj?.badgeTone,
         selectedModelIsAuto: !selectedModelObj,
         selectedModelStale: false,
         pickerAutoItem: autoItem,
@@ -14713,7 +15882,7 @@
       ]);
       if (seq !== remoteQlLoadSeq) return;
       if (termRes.status === "fulfilled" && termRes.value) {
-        const rawMap = termRes.value.cli || termRes.value.tools || {};
+        const rawMap = termRes.value.cli_tools || termRes.value.cli || termRes.value.tools || {};
         for (const tid of ["agy", "codex", "claude"]) {
           const info = rawMap[tid];
           if (info && typeof info.installed === "boolean") {
@@ -14723,33 +15892,301 @@
             };
           }
         }
+        const launcherDirs = [];
+        const lastDir = normalizeRemoteDir(termRes.value.last_project_dir);
+        if (lastDir) launcherDirs.push(lastDir);
+        if (Array.isArray(termRes.value.recent_projects)) {
+          for (const item of termRes.value.recent_projects) {
+            const norm = normalizeRemoteDir(item);
+            if (norm && !launcherDirs.includes(norm)) {
+              launcherDirs.push(norm);
+            }
+          }
+        }
+        remote.launcherDirs = launcherDirs;
       }
       if (statusRes.status === "fulfilled" && statusRes.value) {
-        const rawModels = Array.isArray(statusRes.value.models) ? statusRes.value.models : Array.isArray(statusRes.value.pool?.models) ? statusRes.value.pool.models : [];
-        const seen = /* @__PURE__ */ new Set();
-        const parsed = [];
-        for (const m of rawModels) {
-          const id = String(m?.id || "").trim();
-          if (!id || seen.has(id)) continue;
-          seen.add(id);
-          const label = String(m?.display_name || m?.name || id).trim();
-          const groupLabel = String(m?.provider || m?.source || "远端可用模型").trim();
-          parsed.push({ id, label, groupLabel, badge: actions.getHostLabel(hostId) });
-        }
-        remote.models = parsed;
+        remote.statusSnapshot = statusRes.value;
       }
       if (filesRes.status === "fulfilled" && filesRes.value?.dir) {
-        const dir = String(filesRes.value.dir).trim();
+        const dir = normalizeRemoteDir(filesRes.value.dir);
         if (dir) {
-          if (!remote.projectDir.trim()) {
-            remote.projectDir = dir;
-          }
-          if (!remote.recentDirs.includes(dir)) {
-            remote.recentDirs = [dir, ...remote.recentDirs].slice(0, 5);
-          }
+          remote.homeDir = dir;
         }
       }
+      syncRemoteRecentDirs(remote);
       remote.loading = false;
+      renderQuickLaunch();
+    }
+    function isQlRemoteDirPickerOpen() {
+      return rdir.open && Boolean(dom.qlRemoteDirEl && !dom.qlRemoteDirEl.hidden);
+    }
+    function renderRemoteDirPicker() {
+      if (!dom.qlRemoteDirEl) return;
+      const isOpen = rdir.open;
+      dom.qlRemoteDirEl.hidden = !isOpen;
+      if (qlCardEl) {
+        if (isOpen) qlCardEl.dataset.dirPickerOpen = "true";
+        else delete qlCardEl.dataset.dirPickerOpen;
+      }
+      if (dom.qlChooseDirBtn && isRemoteTargetHost()) {
+        dom.qlChooseDirBtn.setAttribute("aria-expanded", String(isOpen));
+      }
+      if (!isOpen) return;
+      const remote = getOrCreateRemoteQl(rdir.hostId);
+      const busy = rdir.connecting || rdir.loading;
+      const displayPath = rdir.currentDir || "—";
+      if (dom.qlRemoteDirPathEl) {
+        let bdi = dom.qlRemoteDirPathEl.querySelector("bdi");
+        if (!bdi) {
+          bdi = document.createElement("bdi");
+          dom.qlRemoteDirPathEl.replaceChildren(bdi);
+        }
+        bdi.textContent = displayPath;
+        dom.qlRemoteDirPathEl.title = rdir.currentDir || "";
+      }
+      if (dom.qlRemoteDirUpBtn) {
+        dom.qlRemoteDirUpBtn.disabled = busy || !rdir.parentDir;
+      }
+      if (dom.qlRemoteDirHomeBtn) {
+        const atHome = Boolean(remote.homeDir) && rdir.currentDir === remote.homeDir;
+        dom.qlRemoteDirHomeBtn.setAttribute("aria-pressed", String(atHome));
+        dom.qlRemoteDirHomeBtn.disabled = busy;
+      }
+      if (dom.qlRemoteDirRefreshBtn) {
+        dom.qlRemoteDirRefreshBtn.disabled = busy;
+      }
+      if (dom.qlRemoteDirSelectBtn) {
+        dom.qlRemoteDirSelectBtn.disabled = busy || !rdir.currentDir;
+      }
+      const filterQuery = (dom.qlRemoteDirFilterInput?.value || "").trim().toLowerCase();
+      if (dom.qlRemoteDirFilterInput) {
+        const shouldShowFilter = !busy && (rdir.entries.length >= REMOTE_DIR_FILTER_MIN_ENTRIES || filterQuery.length > 0);
+        dom.qlRemoteDirFilterInput.hidden = !shouldShowFilter;
+        dom.qlRemoteDirFilterInput.disabled = busy;
+      }
+      if (dom.qlRemoteDirErrorEl) {
+        dom.qlRemoteDirErrorEl.replaceChildren();
+        const err = rdir.errorText.trim();
+        dom.qlRemoteDirErrorEl.hidden = !err;
+        if (err) {
+          const span = document.createElement("span");
+          span.textContent = err;
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "egress-inline-link term-ql-retry-btn";
+          retryBtn.textContent = "重试";
+          retryBtn.addEventListener("click", () => {
+            void loadRemoteDir(rdir.lastRequestedDir, { fallbackHome: false });
+          });
+          dom.qlRemoteDirErrorEl.append(span, retryBtn);
+        }
+      }
+      if (!dom.qlRemoteDirListEl) return;
+      dom.qlRemoteDirListEl.replaceChildren();
+      if (rdir.connecting) {
+        const empty = document.createElement("div");
+        empty.className = "term-ql-rdir-empty";
+        empty.textContent = `正在连接 ${actions.getHostLabel(rdir.hostId)}…`;
+        dom.qlRemoteDirListEl.append(empty);
+        if (dom.qlRemoteDirCountEl) dom.qlRemoteDirCountEl.textContent = "";
+        return;
+      }
+      if (rdir.loading) {
+        const empty = document.createElement("div");
+        empty.className = "term-ql-rdir-empty";
+        empty.textContent = "正在读取远端目录…";
+        dom.qlRemoteDirListEl.append(empty);
+        if (dom.qlRemoteDirCountEl) dom.qlRemoteDirCountEl.textContent = "";
+        return;
+      }
+      const filtered = filterQuery ? rdir.entries.filter((entry) => entry.name.toLowerCase().includes(filterQuery)) : rdir.entries;
+      if (dom.qlRemoteDirCountEl) {
+        if (!rdir.entries.length) {
+          dom.qlRemoteDirCountEl.textContent = "0 个子目录";
+        } else if (filterQuery) {
+          dom.qlRemoteDirCountEl.textContent = `匹配 ${filtered.length} / ${rdir.entries.length} 个子目录`;
+        } else {
+          dom.qlRemoteDirCountEl.textContent = `${rdir.entries.length} 个子目录`;
+        }
+      }
+      if (!filtered.length) {
+        const empty = document.createElement("div");
+        empty.className = "term-ql-rdir-empty";
+        empty.textContent = filterQuery ? "没有匹配的子目录" : "当前目录没有子目录";
+        dom.qlRemoteDirListEl.append(empty);
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const entry of filtered) {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "term-ql-rdir-item";
+        item.setAttribute("role", "option");
+        item.dataset.path = entry.path;
+        item.title = entry.path;
+        const main = document.createElement("span");
+        main.className = "term-ql-rdir-item-main";
+        const nameEl = document.createElement("span");
+        nameEl.className = "term-ql-rdir-item-name";
+        nameEl.textContent = entry.name;
+        main.append(createRemoteDirFolderIcon(), nameEl);
+        const chevron = document.createElement("span");
+        chevron.className = "term-ql-rdir-item-chevron";
+        chevron.setAttribute("aria-hidden", "true");
+        chevron.textContent = "›";
+        item.append(main, chevron);
+        item.addEventListener("click", () => {
+          void loadRemoteDir(entry.path, { fallbackHome: false });
+        });
+        frag.append(item);
+      }
+      dom.qlRemoteDirListEl.append(frag);
+    }
+    function closeQlRemoteDirPicker(restoreFocus = false) {
+      const wasOpen = rdir.open;
+      if (rdir.abort) {
+        rdir.abort.abort();
+        rdir.abort = null;
+      }
+      rdir.seq += 1;
+      rdir.open = false;
+      rdir.hostId = "";
+      rdir.connecting = false;
+      rdir.loading = false;
+      rdir.currentDir = "";
+      rdir.parentDir = null;
+      rdir.entries = [];
+      rdir.errorText = "";
+      rdir.lastRequestedDir = "";
+      if (dom.qlRemoteDirFilterInput) dom.qlRemoteDirFilterInput.value = "";
+      renderRemoteDirPicker();
+      if (wasOpen && restoreFocus && dom.qlChooseDirBtn && !dom.qlChooseDirBtn.disabled) {
+        dom.qlChooseDirBtn.focus({ preventScroll: true });
+      }
+    }
+    async function loadRemoteDir(dirPath, opts = {}) {
+      if (!state.api || !rdir.open || !rdir.hostId) return;
+      if (rdir.abort) {
+        rdir.abort.abort();
+        rdir.abort = null;
+      }
+      const hostId = rdir.hostId;
+      const seq = ++rdir.seq;
+      const controller = new AbortController();
+      rdir.abort = controller;
+      rdir.loading = true;
+      rdir.errorText = "";
+      rdir.lastRequestedDir = dirPath;
+      renderRemoteDirPicker();
+      try {
+        const qs = new URLSearchParams({ limit: "500" });
+        const trimmed = dirPath.trim();
+        if (trimmed) qs.set("dir", trimmed);
+        const data = await state.api(
+          `${apiPathForHost(hostId, "/api/terminal/files")}?${qs.toString()}`,
+          void 0,
+          controller.signal
+        );
+        if (controller.signal.aborted || seq !== rdir.seq || !rdir.open || rdir.hostId !== hostId) {
+          return;
+        }
+        const resolvedDir = normalizeRemoteDir(data?.dir) || normalizeRemoteDir(trimmed);
+        rdir.currentDir = resolvedDir;
+        const remote = getOrCreateRemoteQl(hostId);
+        if (!trimmed && resolvedDir) {
+          remote.homeDir = resolvedDir;
+          syncRemoteRecentDirs(remote);
+        }
+        const parent = normalizeRemoteDir(data?.parent);
+        rdir.parentDir = parent && parent !== resolvedDir ? parent : null;
+        const rawEntries = Array.isArray(data?.entries) ? data.entries : [];
+        rdir.entries = rawEntries.filter((entry) => {
+          if (!entry || typeof entry !== "object") return false;
+          const isDir = entry.kind === "dir" || entry.is_dir === true;
+          return isDir && typeof entry.name === "string" && entry.name.trim().length > 0 && typeof entry.path === "string" && entry.path.trim().length > 0;
+        }).map((entry) => ({
+          name: String(entry.name),
+          path: normalizeRemoteDir(entry.path)
+        })).sort((a, b) => a.name.localeCompare(b.name, void 0, { numeric: true, sensitivity: "base" }));
+        if (dom.qlRemoteDirFilterInput) dom.qlRemoteDirFilterInput.value = "";
+        rdir.loading = false;
+        renderRemoteDirPicker();
+      } catch (err) {
+        if (controller.signal.aborted || seq !== rdir.seq || !rdir.open || rdir.hostId !== hostId) {
+          return;
+        }
+        if (opts.fallbackHome && dirPath.trim()) {
+          rdir.abort = null;
+          rdir.loading = false;
+          await loadRemoteDir("", { fallbackHome: false });
+          return;
+        }
+        rdir.loading = false;
+        const msg = err instanceof Error ? err.message : String(err || "未知错误");
+        rdir.errorText = `无法读取目录：${msg}`;
+        renderRemoteDirPicker();
+      } finally {
+        if (rdir.abort === controller) {
+          rdir.abort = null;
+        }
+      }
+    }
+    async function openOrToggleRemoteDirPicker() {
+      const hostId = actions.getSelectedTargetHostId();
+      if (hostId === LOCAL_HOST_ID || !dom.qlRemoteDirEl) return;
+      if (rdir.open && rdir.hostId === hostId) {
+        closeQlRemoteDirPicker(true);
+        return;
+      }
+      closeQlModelPicker(false);
+      if (rdir.abort) {
+        rdir.abort.abort();
+        rdir.abort = null;
+      }
+      const seq = ++rdir.seq;
+      rdir.open = true;
+      rdir.hostId = hostId;
+      rdir.connecting = false;
+      rdir.loading = false;
+      rdir.currentDir = "";
+      rdir.parentDir = null;
+      rdir.entries = [];
+      rdir.errorText = "";
+      rdir.lastRequestedDir = "";
+      if (dom.qlRemoteDirFilterInput) dom.qlRemoteDirFilterInput.value = "";
+      const remote = getOrCreateRemoteQl(hostId);
+      const hostInfo = actions.getHostById(hostId);
+      if (!hostInfo?.connected) {
+        rdir.connecting = true;
+        renderRemoteDirPicker();
+        const connected = await actions.ensureHostConnected(hostId);
+        if (seq !== rdir.seq || !rdir.open || rdir.hostId !== hostId) return;
+        rdir.connecting = false;
+        if (!connected.ok) {
+          remote.errorText = connected.error || `无法连接 ${actions.getHostLabel(hostId)}`;
+          closeQlRemoteDirPicker(false);
+          renderQuickLaunch();
+          return;
+        }
+        remote.errorText = "";
+        renderQuickLaunch();
+      }
+      const initialDir = remote.projectDir.trim() || remote.homeDir || "";
+      await loadRemoteDir(initialDir, { fallbackHome: true });
+    }
+    function selectCurrentRemoteDir() {
+      if (!rdir.open || !rdir.hostId || rdir.loading || rdir.connecting || !rdir.currentDir) return;
+      const hostId = rdir.hostId;
+      const chosenDir = normalizeRemoteDir(rdir.currentDir);
+      if (!chosenDir) return;
+      const remote = getOrCreateRemoteQl(hostId);
+      remote.projectDir = chosenDir;
+      remote.errorText = "";
+      savePersistedRemoteDir(hostId, chosenDir);
+      syncRemoteRecentDirs(remote);
+      state.qlLastRecentSig = "";
+      closeQlRemoteDirPicker(false);
       renderQuickLaunch();
     }
     function isQlModelPickerOpen() {
@@ -14916,6 +16353,7 @@
         closeQlModelPicker(true);
         return;
       }
+      closeQlRemoteDirPicker(false);
       dom.qlModelSearch.value = "";
       dom.qlModelPanel.hidden = false;
       dom.qlModelTrigger.setAttribute("aria-expanded", "true");
@@ -14941,7 +16379,7 @@
     }
     function renderQlRecentDirs(qlState) {
       if (!dom.qlRecentDirsEl) return;
-      const recent = qlState.recentDirs.slice(0, 5);
+      const recent = qlState.recentDirs.slice(0, REMOTE_QL_MAX_RECENT_DIRS);
       const current = normalizeDirForChipMatch(qlState.projectDir);
       const sig = JSON.stringify([current, recent, qlState.launching]);
       if (sig === state.qlLastRecentSig) return;
@@ -14965,6 +16403,7 @@
           if (isRemoteTargetHost()) {
             const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
             remote.projectDir = dir;
+            remote.errorText = "";
             renderQuickLaunch();
             return;
           }
@@ -14979,7 +16418,24 @@
       dom.qlErrorEl.replaceChildren();
       dom.qlErrorEl.hidden = !message;
       if (!message) return;
-      dom.qlErrorEl.append(document.createTextNode(message));
+      const textSpan = document.createElement("span");
+      textSpan.textContent = message;
+      dom.qlErrorEl.append(textSpan);
+      const targetHostId = actions.getSelectedTargetHostId();
+      if (targetHostId !== LOCAL_HOST_ID && qlState.errorText) {
+        const hostInfo = actions.getHostById(targetHostId);
+        const remote = getOrCreateRemoteQl(targetHostId);
+        if (!hostInfo?.connected && !remote.loading) {
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "egress-inline-link term-ql-retry-btn";
+          retryBtn.textContent = "重试连接";
+          retryBtn.addEventListener("click", () => {
+            void loadRemoteQuickLaunchInfo(targetHostId);
+          });
+          dom.qlErrorEl.append(retryBtn);
+        }
+      }
       const reason = String(qlState.errorEgressReason || "").trim().toLowerCase();
       const isProxyError = qlState.errorCode === "proxy_unavailable" || Boolean(reason) || message.includes("固定出口");
       if (isProxyError) {
@@ -14990,7 +16446,7 @@
           link.target = "_blank";
           link.rel = "noopener noreferrer";
           link.textContent = "续费 / 加油包 ↗";
-          dom.qlErrorEl.append(" ", link);
+          dom.qlErrorEl.append(link);
         } else if (typeof state.callbacks.openEgress === "function") {
           const link = document.createElement("button");
           link.type = "button";
@@ -15000,7 +16456,7 @@
             closeQuickLaunch(false);
             state.callbacks.openEgress?.();
           });
-          dom.qlErrorEl.append(" ", link);
+          dom.qlErrorEl.append(link);
         }
       }
     }
@@ -15040,6 +16496,14 @@
       if (dom.qlChooseDirBtn) {
         dom.qlChooseDirBtn.hidden = !qlState.canPickDir;
         dom.qlChooseDirBtn.disabled = qlState.launching || state.qlDirPicking;
+        if (isRemoteTarget) {
+          dom.qlChooseDirBtn.setAttribute("aria-expanded", String(isQlRemoteDirPickerOpen()));
+        } else {
+          dom.qlChooseDirBtn.removeAttribute("aria-expanded");
+        }
+      }
+      if (!isRemoteTarget && rdir.open) {
+        closeQlRemoteDirPicker(false);
       }
       renderQlRecentDirs(qlState);
       if (dom.qlModelTrigger && dom.qlModelNameEl && dom.qlModelSourceEl) {
@@ -15131,6 +16595,7 @@
         return;
       }
       actions.closeLayoutMenu(false);
+      actions.closeNewShellMenu?.(false);
       const validSlot = !newWorkspace && typeof targetSlotIndex === "number" && actions.isMultiPane() && targetSlotIndex >= 0 && targetSlotIndex < actions.slotCount() ? targetSlotIndex : null;
       state.quickLaunchNewWorkspace = newWorkspace;
       state.quickLaunchTargetSlotIndex = validSlot;
@@ -15142,6 +16607,7 @@
       actions.scheduleNativeLayoutSync({ immediate: true });
       state.qlLastRecentSig = "";
       closeQlModelPicker(false);
+      closeQlRemoteDirPicker(false);
       state.qlUnsubscribe?.();
       state.qlUnsubscribe = window.modelcatLauncher.subscribeQuickLaunch(() => {
         if (!isRemoteTargetHost()) {
@@ -15168,6 +16634,7 @@
     function closeQuickLaunch(restoreFocus = false) {
       if (!state.quickLaunchOpen) return;
       closeQlModelPicker(false);
+      closeQlRemoteDirPicker(false);
       state.quickLaunchOpen = false;
       state.quickLaunchTargetSlotIndex = null;
       state.quickLaunchNewWorkspace = false;
@@ -15190,6 +16657,7 @@
     function onQuickLaunchHostChanged() {
       if (!state.quickLaunchOpen) return;
       closeQlModelPicker(false);
+      closeQlRemoteDirPicker(false);
       state.qlLastRecentSig = "";
       if (isRemoteTargetHost()) {
         void loadRemoteQuickLaunchInfo(actions.getSelectedTargetHostId());
@@ -15237,9 +16705,8 @@
               rows: est.rows
             }
           );
-          if (!remote.recentDirs.includes(dir)) {
-            remote.recentDirs = [dir, ...remote.recentDirs].slice(0, 5);
-          }
+          savePersistedRemoteDir(targetHostId, dir);
+          syncRemoteRecentDirs(remote);
           const sessionPayload = {
             ...created,
             hostId: targetHostId,
@@ -15394,7 +16861,12 @@
       }
     });
     dom.qlChooseDirBtn?.addEventListener("click", () => {
-      if (state.qlDirPicking || !dom.qlChooseDirBtn) return;
+      if (!dom.qlChooseDirBtn) return;
+      if (isRemoteTargetHost()) {
+        void openOrToggleRemoteDirPicker();
+        return;
+      }
+      if (state.qlDirPicking) return;
       state.qlDirPicking = true;
       dom.qlChooseDirBtn.disabled = true;
       void Promise.resolve(window.modelcatLauncher?.pickQuickLaunchDir?.()).catch(() => null).finally(() => {
@@ -15403,6 +16875,30 @@
           dom.qlChooseDirBtn.disabled = Boolean(state.qlLastState?.launching);
         }
       });
+    });
+    dom.qlRemoteDirUpBtn?.addEventListener("click", () => {
+      if (!rdir.parentDir || rdir.loading || rdir.connecting) return;
+      void loadRemoteDir(rdir.parentDir, { fallbackHome: false });
+    });
+    dom.qlRemoteDirHomeBtn?.addEventListener("click", () => {
+      if (rdir.loading || rdir.connecting) return;
+      void loadRemoteDir("", { fallbackHome: false });
+    });
+    dom.qlRemoteDirRefreshBtn?.addEventListener("click", () => {
+      if (rdir.loading || rdir.connecting) return;
+      void loadRemoteDir(rdir.currentDir || rdir.lastRequestedDir, { fallbackHome: false });
+    });
+    dom.qlRemoteDirCloseBtn?.addEventListener("click", () => {
+      closeQlRemoteDirPicker(true);
+    });
+    dom.qlRemoteDirCancelBtn?.addEventListener("click", () => {
+      closeQlRemoteDirPicker(true);
+    });
+    dom.qlRemoteDirSelectBtn?.addEventListener("click", () => {
+      selectCurrentRemoteDir();
+    });
+    dom.qlRemoteDirFilterInput?.addEventListener("input", () => {
+      renderRemoteDirPicker();
     });
     dom.qlSkipPermissionsToggle?.addEventListener("change", () => {
       if (dom.qlSkipPermissionsToggle) {
@@ -15490,6 +16986,8 @@
     });
     actions.isQlModelPickerOpen = isQlModelPickerOpen;
     actions.closeQlModelPicker = closeQlModelPicker;
+    actions.isQlRemoteDirPickerOpen = isQlRemoteDirPickerOpen;
+    actions.closeQlRemoteDirPicker = closeQlRemoteDirPicker;
     actions.renderQuickLaunch = renderQuickLaunch;
     actions.onQuickLaunchHostChanged = onQuickLaunchHostChanged;
     actions.resolveToolbarQuickLaunchSlot = resolveToolbarQuickLaunchSlot;
@@ -15957,6 +17455,7 @@
     function openJumpPalette(triggerEl = null) {
       if (state.remoteMode || !dom.jumpPaletteEl) return;
       actions.closeLayoutMenu(false);
+      actions.closeNewShellMenu?.(false);
       if (state.quickLaunchOpen) {
         actions.closeQuickLaunch(false);
       }
@@ -16568,6 +18067,12 @@
         actions.closeProxyPopover(true);
         return true;
       }
+      if (state.newShellMenuOpen) {
+        if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+        state.lastCloseShortcutAt = now;
+        actions.closeNewShellMenu(true);
+        return true;
+      }
       if (state.jumpPaletteOpen) {
         if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
         state.lastCloseShortcutAt = now;
@@ -16579,6 +18084,8 @@
         state.lastCloseShortcutAt = now;
         if (actions.isQlModelPickerOpen()) {
           actions.closeQlModelPicker(true);
+        } else if (actions.isQlRemoteDirPickerOpen()) {
+          actions.closeQlRemoteDirPicker(true);
         } else {
           actions.closeQuickLaunch(true);
         }
@@ -17062,13 +18569,14 @@
       tabListEl: byId("term-tab-list"),
       jumpBtn: byId("term-jump-btn"),
       quickLaunchBtn: byId("term-quick-launch-btn"),
+      newShellSwitcherEl: byId("term-new-shell-switcher"),
       newShellBtn: byId("term-new-shell"),
+      newShellMenuEl: byId("term-new-shell-menu"),
       zoomRestoreBtn: byId("term-zoom-restore"),
       layoutSwitcherEl: byId("term-layout-switcher"),
       layoutBtn: byId("term-layout-btn"),
       layoutMenuEl: byId("term-layout-menu"),
       filesBtn: byId("term-files-btn"),
-      hostPickerEl: byId("term-host-picker"),
       infoBarEl: byId("term-infobar"),
       infoHostBadgeEl: byId("term-info-host-badge"),
       infoStatePillEl: byId("term-info-state-pill"),
@@ -17099,6 +18607,18 @@
       qlToolsEl: byId("term-ql-tools"),
       qlDirInput: byId("term-ql-dir"),
       qlChooseDirBtn: byId("term-ql-choose-dir"),
+      qlRemoteDirEl: byId("term-ql-remote-dir-picker"),
+      qlRemoteDirUpBtn: byId("term-ql-rdir-up"),
+      qlRemoteDirHomeBtn: byId("term-ql-rdir-home"),
+      qlRemoteDirRefreshBtn: byId("term-ql-rdir-refresh"),
+      qlRemoteDirCloseBtn: byId("term-ql-rdir-close"),
+      qlRemoteDirPathEl: byId("term-ql-rdir-path"),
+      qlRemoteDirFilterInput: byId("term-ql-rdir-filter"),
+      qlRemoteDirErrorEl: byId("term-ql-rdir-error"),
+      qlRemoteDirListEl: byId("term-ql-rdir-list"),
+      qlRemoteDirCountEl: byId("term-ql-rdir-count"),
+      qlRemoteDirCancelBtn: byId("term-ql-rdir-cancel"),
+      qlRemoteDirSelectBtn: byId("term-ql-rdir-select"),
       qlRecentDirsEl: byId("term-ql-recent-dirs"),
       qlModelLabel: byId("term-ql-model-label"),
       qlModelPickerWrap: byId("term-ql-model-picker"),
@@ -17167,6 +18687,7 @@
       draggingWorkspaceId: null,
       pendingTargetSlotIndex: null,
       layoutMenuOpen: false,
+      newShellMenuOpen: false,
       builtGridCols: 0,
       builtGridRows: 0,
       slotNodes: [],
@@ -17680,6 +19201,9 @@
       if (state.layoutMenuOpen && (!target || !dom.layoutSwitcherEl?.contains(target))) {
         actions.closeLayoutMenu(false);
       }
+      if (state.newShellMenuOpen && (!target || !dom.newShellSwitcherEl?.contains(target))) {
+        actions.closeNewShellMenu(false);
+      }
       if (state.quickLaunchOpen && actions.isQlModelPickerOpen() && target) {
         if (!dom.qlModelPickerWrap?.contains(target) && !dom.qlModelLabel?.contains(target)) {
           actions.closeQlModelPicker(false);
@@ -17777,6 +19301,12 @@
           actions.closeQlModelPicker(true);
           return;
         }
+        if (state.quickLaunchOpen && actions.isQlRemoteDirPickerOpen()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          actions.closeQlRemoteDirPicker(true);
+          return;
+        }
         if (state.quickLaunchOpen) {
           ev.preventDefault();
           ev.stopPropagation();
@@ -17792,6 +19322,12 @@
         if (state.layoutMenuOpen) {
           ev.preventDefault();
           actions.closeLayoutMenu(true);
+          return;
+        }
+        if (state.newShellMenuOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          actions.closeNewShellMenu(true);
           return;
         }
         if (state.isPageVisible && actions.isMultiPane() && state.sessionsOrder.length > 0 && state.zoomedSlotIndex === null) {
@@ -17911,7 +19447,15 @@
     dom.quickLaunchBtn?.addEventListener("click", () => {
       actions.openQuickLaunch(actions.resolveToolbarQuickLaunchSlot(), dom.quickLaunchBtn);
     });
-    dom.newShellBtn?.addEventListener("click", () => void actions.createShellSession(void 0, { newWorkspace: true }));
+    dom.newShellBtn?.addEventListener("click", (ev) => {
+      if (actions.isMultiHostAvailable()) {
+        ev.stopPropagation();
+        if (state.newShellMenuOpen) actions.closeNewShellMenu(false);
+        else actions.openNewShellMenu();
+        return;
+      }
+      void actions.createShellSession(void 0, { newWorkspace: true });
+    });
     dom.emptyNewShellBtn?.addEventListener("click", () => void actions.createShellSession(void 0, { newWorkspace: true }));
     dom.emptyLauncherBtn?.addEventListener("click", () => {
       actions.openQuickLaunch(null, dom.emptyLauncherBtn, { newWorkspace: true });
@@ -18076,6 +19620,7 @@
         actions.closeQuickLaunch(false);
         actions.closeJumpPalette(false);
         actions.closeProxyPopover(false);
+        actions.closeNewShellMenu(false);
         actions.hideAttentionToast();
         setBanner("内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。", "error");
       } else if (dom.statusBannerEl?.textContent?.includes("内置终端仅在本机可用")) {
@@ -18184,6 +19729,7 @@
         actions.closeQuickLaunch(false);
         actions.closeJumpPalette(false);
         actions.closeProxyPopover(false);
+        actions.closeNewShellMenu(false);
         actions.closeLayoutMenu(false);
         const activeTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
         const activeEl = document.activeElement;

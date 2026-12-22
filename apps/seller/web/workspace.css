@@ -9340,6 +9340,73 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     gap: 2px;
 }
 
+.term-new-shell-switcher {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+
+.workspace-main .terminal-workspace .term-new-shell-switcher .term-new-btn[aria-expanded="true"] {
+    color: var(--ink);
+    background: var(--selected);
+}
+
+.term-new-shell-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 30;
+    min-width: 196px;
+    max-width: 264px;
+    padding: 5px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    box-shadow: var(--popover-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.term-new-shell-menu[hidden] {
+    display: none !important;
+}
+
+.term-new-shell-menu-hosts {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 240px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.term-new-shell-dot {
+    flex: none;
+}
+
+.term-new-shell-option-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.term-new-shell-option-status {
+    margin-left: 4px;
+}
+
+.term-new-shell-option-status[data-tone="online"] {
+    color: var(--signal);
+}
+
+.term-new-shell-option-status[data-tone="connecting"] {
+    color: var(--link);
+}
+
+.workspace-main .terminal-workspace .term-new-shell-ql-action {
+    color: var(--ink);
+}
+
 .workspace-main .terminal-workspace .term-layout-option {
     display: flex;
     align-items: center;
@@ -10118,6 +10185,12 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     overflow: visible;
 }
 
+.term-ql-card[data-dir-picker-open="true"] .term-ql-body {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    min-height: 0;
+}
+
 .term-ql-head {
     display: flex;
     align-items: center;
@@ -10225,6 +10298,277 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     min-height: 34px;
     padding: 0 11px;
     font-size: 12.5px;
+    white-space: nowrap;
+}
+
+.workspace-main .terminal-workspace .term-ql-dir-btn[aria-expanded="true"] {
+    border-color: var(--input-focus);
+    color: var(--ink);
+    background: var(--selected);
+}
+
+.term-ql-remote-dir {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 2px;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: var(--surface-subtle);
+    min-width: 0;
+}
+
+.term-ql-remote-dir[hidden] {
+    display: none;
+}
+
+.term-ql-rdir-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+}
+
+.term-ql-rdir-nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-nav-btn {
+    height: 25px;
+    min-height: 25px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    font-weight: 520;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--ink);
+    white-space: nowrap;
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-nav-btn:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--control-border);
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-nav-btn[aria-pressed="true"] {
+    color: var(--link);
+    border-color: color-mix(in srgb, var(--link) 45%, var(--border));
+    background: color-mix(in srgb, var(--link) 10%, var(--surface));
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-nav-btn:disabled {
+    opacity: 0.48;
+    cursor: default;
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-close {
+    display: inline-grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    min-height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    font-size: 16px;
+    line-height: 1;
+    color: var(--muted);
+    flex: none;
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-close:hover:not(:disabled) {
+    color: var(--ink);
+    background: var(--hover);
+}
+
+.term-ql-rdir-path-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.term-ql-rdir-path {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 5px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--field);
+    color: var(--ink);
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 11.5px;
+    line-height: 1.4;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: left;
+    user-select: text;
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-filter {
+    box-sizing: border-box;
+    width: 100%;
+    height: 28px;
+    min-height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--control-border);
+    border-radius: 6px;
+    background: var(--field);
+    color: var(--ink);
+    font-size: 12px;
+    margin: 0;
+}
+
+.term-ql-rdir-filter[hidden] {
+    display: none;
+}
+
+.term-ql-rdir-error {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    padding: 7px 9px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border));
+    background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+    color: var(--danger);
+    font-size: 12px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.term-ql-rdir-error[hidden] {
+    display: none;
+}
+
+.term-ql-rdir-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-height: 84px;
+    max-height: 168px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--field);
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-item {
+    width: 100%;
+    min-height: 30px;
+    height: auto;
+    padding: 5px 8px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    text-align: left;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    box-shadow: none;
+    transition: background-color 100ms ease;
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-item:hover {
+    background: var(--hover);
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-item:active {
+    background: var(--selected);
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-item:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+}
+
+.term-ql-rdir-item-main {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.term-ql-rdir-item-icon {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+}
+
+.term-ql-rdir-item:hover .term-ql-rdir-item-icon {
+    color: var(--ink);
+}
+
+.term-ql-rdir-item-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.term-ql-rdir-item-chevron {
+    flex: none;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1;
+}
+
+.term-ql-rdir-empty {
+    margin: auto;
+    padding: 20px 12px;
+    color: var(--muted);
+    font-size: 12px;
+    text-align: center;
+}
+
+.term-ql-rdir-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 2px;
+    min-width: 0;
+}
+
+.term-ql-rdir-count {
+    font-size: 11.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.term-ql-rdir-foot-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+}
+
+.workspace-main .terminal-workspace .term-ql-rdir-cancel,
+.workspace-main .terminal-workspace .term-ql-rdir-select {
+    height: 27px;
+    min-height: 27px;
+    padding: 0 10px;
+    font-size: 12px;
     white-space: nowrap;
 }
 
@@ -10366,6 +10710,10 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 }
 
 .term-ql-error {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
     margin: 0;
     font-size: 12.5px;
     line-height: 1.45;
@@ -10375,6 +10723,19 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 
 .term-ql-error[hidden] {
     display: none;
+}
+
+.workspace-main .terminal-workspace .term-ql-retry-btn {
+    flex: none;
+    height: auto;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    font-size: 12.5px;
+    font-weight: 560;
+    white-space: nowrap;
 }
 
 .term-ql-foot {
@@ -16394,6 +16755,10 @@ mark.term-find-hit.is-current {
 }
 .term-empty-host-picker {
     margin: 2px auto 6px;
+    max-width: min(440px, 100%);
+    max-height: 92px;
+    overflow-y: auto;
+    justify-content: center;
 }
 .term-slot-empty-host-picker {
     margin: 2px auto 6px;
@@ -16405,6 +16770,11 @@ mark.term-find-hit.is-current {
 }
 .term-ql-host-row[hidden] {
     display: none;
+}
+.term-host-picker-ql {
+    max-height: 92px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
 }
 
 :root[data-window-blurred="true"] .topology .topology-core::after,

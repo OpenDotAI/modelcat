@@ -159,6 +159,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             || state.quickLaunchOpen
             || state.jumpPaletteOpen
             || state.layoutMenuOpen
+            || state.newShellMenuOpen
             || state.proxyPopoverOpen
             || state.previewController?.isLightboxOpen()
             || state.previewController?.isFullscreenOpen?.()

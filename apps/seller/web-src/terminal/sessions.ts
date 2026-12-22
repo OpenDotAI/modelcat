@@ -620,6 +620,12 @@ export function registerSessions(ctx: TerminalContext): void {
             actions.closeProxyPopover(true);
             return true;
         }
+        if (state.newShellMenuOpen) {
+            if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+            state.lastCloseShortcutAt = now;
+            actions.closeNewShellMenu(true);
+            return true;
+        }
         if (state.jumpPaletteOpen) {
             if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
             state.lastCloseShortcutAt = now;
@@ -631,6 +637,8 @@ export function registerSessions(ctx: TerminalContext): void {
             state.lastCloseShortcutAt = now;
             if (actions.isQlModelPickerOpen()) {
                 actions.closeQlModelPicker(true);
+            } else if (actions.isQlRemoteDirPickerOpen()) {
+                actions.closeQlRemoteDirPicker(true);
             } else {
                 actions.closeQuickLaunch(true);
             }

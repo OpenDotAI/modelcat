@@ -56,7 +56,6 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     const filenameEl = byId<HTMLSpanElement>('term-preview-filename');
     const openExternalBtn = byId<HTMLButtonElement>('term-preview-open-external');
     const downloadBtn = byId<HTMLButtonElement>('term-preview-download');
-    const insertBtn = byId<HTMLButtonElement>('term-preview-insert');
     const copyBtn = byId<HTMLButtonElement>('term-preview-copy');
     const closeDetailBtn = byId<HTMLButtonElement>('term-preview-detail-close');
     const subbarEl = byId<HTMLDivElement>('term-preview-subbar');
@@ -350,7 +349,6 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             filenameEl,
             openExternalBtn,
             downloadBtn,
-            insertBtn,
             copyBtn,
             subbarEl,
             metaEl,
@@ -426,7 +424,6 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     backBtn?.addEventListener('click', () => detail.returnToBrowser());
     openExternalBtn?.addEventListener('click', () => void detail.openCurrentFileExternal());
     downloadBtn?.addEventListener('click', () => void detail.downloadCurrentFile());
-    insertBtn?.addEventListener('click', () => detail.insertCurrentPath());
     copyBtn?.addEventListener('click', () => void detail.copyCurrentPath());
 
     document.addEventListener('keydown', (ev: KeyboardEvent) => {

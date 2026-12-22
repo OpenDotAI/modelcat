@@ -1,5 +1,5 @@
 use super::manager::ChildKillGuard;
-use super::probe::build_remote_probe_command;
+use super::probe::{build_remote_probe_command, format_ssh_stderr_error};
 use super::*;
 use std::{
     io::Read,
@@ -1141,4 +1141,70 @@ fn atomic_commit_rejects_cancelled_or_superseded_attempt_and_reaps_child() {
 
     mgr.disconnect_sync();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssh_probe_and_forward_args_disable_multiplexing_and_forking() {
+    let probe_args = build_ssh_probe_args_with_timeout("macmini", Some(2222), 20, "echo ok").unwrap();
+    let probe_sep = probe_args.iter().position(|a| a == "--").unwrap();
+    let probe_opts = &probe_args[..probe_sep];
+    for opt in [
+        "ControlMaster=no",
+        "ControlPath=none",
+        "ControlPersist=no",
+        "ForkAfterAuthentication=no",
+        "RemoteCommand=none",
+        "RequestTTY=no",
+    ] {
+        assert!(
+            probe_opts.windows(2).any(|w| w == ["-o", opt]),
+            "expected -o {opt} before `--` in probe args: {probe_args:?}"
+        );
+    }
+    assert_eq!(probe_args[probe_sep + 1], "macmini");
+    assert_eq!(probe_args[probe_sep + 2], "echo ok");
+
+    let fwd_args =
+        build_ssh_forward_args_with_timeout("macmini", Some(2222), 29111, 19701, 20).unwrap();
+    let fwd_l_idx = fwd_args.iter().position(|a| a == "-L").unwrap();
+    let fwd_sep = fwd_args.iter().position(|a| a == "--").unwrap();
+    assert!(fwd_l_idx < fwd_sep);
+    let fwd_opts = &fwd_args[..fwd_l_idx];
+    for opt in [
+        "ControlMaster=no",
+        "ControlPath=none",
+        "ControlPersist=no",
+        "ClearAllForwardings=no",
+        "ForkAfterAuthentication=no",
+        "RemoteCommand=none",
+        "RequestTTY=no",
+    ] {
+        assert!(
+            fwd_opts.windows(2).any(|w| w == ["-o", opt]),
+            "expected -o {opt} before `-L` in forward args: {fwd_args:?}"
+        );
+    }
+    assert_eq!(fwd_args[fwd_sep + 1], "macmini");
+}
+
+#[test]
+fn format_ssh_stderr_error_explains_unexpected_exit_code_zero() {
+    let expected = "SSH 隧道进程意外提前退出（退出码 0），请检查远端 sshd 是否开启 AllowTcpForwarding 或本机 ~/.ssh/config 转发配置";
+    assert_eq!(format_ssh_stderr_error("macmini", "", Some(0)), expected);
+    assert_eq!(
+        format_ssh_stderr_error(
+            "macmini",
+            "Warning: Permanently added 'macmini' (ED25519) to the list of known hosts.\n",
+            Some(0)
+        ),
+        expected
+    );
+    assert_eq!(
+        format_ssh_stderr_error("macmini", "", Some(255)),
+        "SSH 连接失败（退出码 255）"
+    );
+    assert_eq!(
+        format_ssh_stderr_error("macmini", "", None),
+        "SSH 连接意外中断"
+    );
 }

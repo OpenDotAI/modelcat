@@ -34,7 +34,6 @@ export interface PreviewDetailDom {
     filenameEl: HTMLSpanElement | null;
     openExternalBtn: HTMLButtonElement | null;
     downloadBtn: HTMLButtonElement | null;
-    insertBtn: HTMLButtonElement | null;
     copyBtn: HTMLButtonElement | null;
     subbarEl: HTMLDivElement | null;
     metaEl: HTMLSpanElement | null;
@@ -144,7 +143,6 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         filenameEl,
         openExternalBtn,
         downloadBtn,
-        insertBtn,
         copyBtn,
         subbarEl,
         metaEl,
@@ -452,7 +450,6 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
         if (backBtn) {
             backBtn.title = detailReturnTab === 'artifacts' ? '返回会话产物' : '返回工作目录';
         }
-        if (insertBtn) insertBtn.disabled = !filePath;
         if (copyBtn) copyBtn.disabled = !filePath;
         syncDownloadButtons();
     }

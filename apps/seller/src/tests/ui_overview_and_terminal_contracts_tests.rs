@@ -869,7 +869,8 @@ fn terminal_file_preview_drawer_and_clipboard_image_ui_contracts() {
         "id=\"term-preview-filter-all\"",
         "id=\"term-preview-filter-images\"",
         "id=\"term-preview-search\"",
-        "id=\"term-preview-insert\"",
+        "id=\"term-preview-open-external\"",
+        "id=\"term-preview-download\"",
         "id=\"term-preview-copy\"",
     ] {
         assert!(
@@ -877,6 +878,10 @@ fn terminal_file_preview_drawer_and_clipboard_image_ui_contracts() {
             "index.html must include file preview drawer element {expected_id:?}"
         );
     }
+    assert!(
+        !index_html.contains("id=\"term-preview-insert\""),
+        "index.html must not include removed #term-preview-insert header button"
+    );
 
     for expected_cap in [
         "/api/terminal/files",
