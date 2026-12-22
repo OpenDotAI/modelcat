@@ -48,6 +48,7 @@ pub(super) const ACTIVITY_EMIT_MIN_INTERVAL_MS: u64 = 250;
 pub(super) const MAX_WARM_NATIVE_SESSIONS: usize = 16;
 pub(super) const RESIZE_BLANK_DETECT_WINDOW: Duration = Duration::from_millis(800);
 pub(super) const RESIZE_HOLD_MAX_DURATION: Duration = Duration::from_millis(450);
+pub(super) const RESIZE_HOLD_SPARSE_MAX_DURATION: Duration = Duration::from_millis(1200);
 pub(super) const RESIZE_HOLD_SUBSEQUENT_SETTLE_MS: u64 = 35;
 
 fn default_true() -> bool {
@@ -362,9 +363,11 @@ async fn create_slot_on_macos(
             last_pty_resize_at: None,
             pre_resize_non_blank_rows: 0,
             resize_hold_until: None,
+            resize_hold_content_started_at: None,
             resize_hold_saw_blank: false,
             resize_flush_gen: 0,
             resize_flush_task: None,
+            live_resizing: false,
             view_ptr: 0,
             ctx_ptr: 0,
         }),
@@ -775,6 +778,7 @@ pub(super) async fn host_native_terminal_sync_layout(
                         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                         guard.visible = false;
                         guard.focused = false;
+                        guard.live_resizing = false;
                         guard.slot_id.clear();
                     }
                     slot
@@ -827,21 +831,30 @@ pub(super) async fn host_native_terminal_sync_layout(
                     if item.slot.destroyed.load(Ordering::Acquire) {
                         continue;
                     }
-                    let (view_ptr, was_visible, font_changed, theme_changed, fps_changed) = {
+                    let (
+                        view_ptr,
+                        was_visible,
+                        was_live_resizing,
+                        font_changed,
+                        theme_changed,
+                        fps_changed,
+                    ) = {
                         let mut guard = item.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                         let prev_vis = guard.visible;
+                        let prev_live = guard.live_resizing;
                         let fc = (guard.font_size - font_size).abs() > 0.05;
                         let tc = guard.grid.theme() != theme;
                         let fpsc = guard.show_fps_hud != show_fps_hud;
                         guard.font_size = font_size;
                         guard.visible = item.effective_visible;
+                        guard.live_resizing = live_resizing && item.effective_visible;
                         guard.focused =
                             item.rect.focused && item.effective_visible && !overlay_blocked;
                         guard.show_fps_hud = show_fps_hud;
                         if tc {
                             guard.grid.set_theme(theme);
                         }
-                        (guard.view_ptr, prev_vis, fc, tc, fpsc)
+                        (guard.view_ptr, prev_vis, prev_live, fc, tc, fpsc)
                     };
                     if view_ptr == 0 {
                         continue;
@@ -890,27 +903,34 @@ pub(super) async fn host_native_terminal_sync_layout(
                         }
                         if overlay_blocked || !item.effective_visible {
                             modelcat_metal_view_unfocus(view_ptr as *mut std::ffi::c_void);
-                        } else if item.rect.focused {
+                        } else if !live_resizing && item.rect.focused {
+                            // Never steal First Responder from WKWebView during live splitter/drawer
+                            // drag: making the Metal NSView first responder fires `window.blur` in
+                            // WKWebView and aborts the active pointer drag mid-flight.
                             modelcat_metal_view_focus(view_ptr as *mut std::ffi::c_void);
                         }
                     }
                     // Perform at most ONE present per layout sync:
-                    // - Skip during active `live_resizing` drag (CoreAnimation scales the layer at 120 FPS).
+                    // - Skip during active `live_resizing` drag (CoreAnimation clips the layer at 120 FPS).
                     // - Skip if an already-visible view's `on_resize` just presented the reflowed grid.
-                    // - Always present when unhiding a warm pooled view (`!was_visible`) so stale drawables never linger.
-                    // - Skip if the slot is actively holding a blank post-resize clear-screen frame.
+                    // - Always present when unhiding a warm pooled view (`!was_visible`) or ending a live drag
+                    //   (`was_live_resizing && !live_resizing`) so stale drawables never linger.
+                    // - Skip if the slot is actively holding a blank/sparse post-resize clear-screen frame.
                     let already_rendered = was_visible
                         && item.slot.last_render_seq.load(Ordering::Relaxed) != render_seq_before;
                     let skip_for_live_drag =
                         live_resizing && was_visible && !font_changed && !theme_changed;
                     let skip_for_blank_hold =
                         was_visible && !font_changed && !theme_changed && item.slot.is_holding_resize_repaint();
+                    let force_post_drag_present = was_live_resizing && !live_resizing;
                     if item.effective_visible
-                        && !already_rendered
+                        && (!already_rendered || force_post_drag_present)
                         && !skip_for_live_drag
                         && !skip_for_blank_hold
                     {
-                        item.slot.render_now_on_main_thread();
+                        if !(already_rendered && force_post_drag_present) {
+                            item.slot.render_now_on_main_thread();
+                        }
                     }
                 }
                 let _ = tx_done.send(());

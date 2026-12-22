@@ -7916,6 +7916,7 @@
       dom.stageEl.dataset.resizing = "true";
       splitter.el.dataset.dragging = "true";
       document.documentElement.dataset.termResizing = splitter.kind;
+      actions.scheduleNativeLayoutSync({ immediate: true });
       let dragFinished = false;
       const onPointerMove = (moveEv) => {
         if (dragFinished) return;
@@ -7951,10 +7952,12 @@
         if (changed) {
           applyGridTrackTemplates(ctx);
           actions.scheduleNativeLayoutSync();
-          for (const sid of actions.displayedSessionIds()) {
-            const tab = state.tabs.get(sid);
-            if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
-              actions.pinTabToBottom(tab);
+          if (!actions.isNativeRendererActive()) {
+            for (const sid of actions.displayedSessionIds()) {
+              const tab = state.tabs.get(sid);
+              if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
+                actions.pinTabToBottom(tab);
+              }
             }
           }
         }
@@ -19570,7 +19573,7 @@
         scrollFocusedToBottom: actions.scrollFocusedToBottomForPreview,
         onDrawerGeometryStart: (pinBottom = false) => {
           actions.captureDisplayedBottomState(pinBottom);
-          actions.scheduleNativeLayoutSync();
+          actions.scheduleNativeLayoutSync({ immediate: true });
         },
         onDrawerGeometryChange: (forceResize, pinBottom = false) => {
           if (!state.isPageVisible) return;

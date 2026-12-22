@@ -3,7 +3,8 @@
 
 use super::{
     normalize_host_id, NativeTerminalSlotRect, SlotPoolKey, ACTIVITY_EMIT_MIN_INTERVAL_MS,
-    RESIZE_BLANK_DETECT_WINDOW, RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
+    RESIZE_BLANK_DETECT_WINDOW, RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SPARSE_MAX_DURATION,
+    RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
 };
 use channel_node::native_terminal::grid::TerminalGrid;
 use channel_node::native_terminal::ws_client::{WsInbound, WsOutbound};
@@ -52,9 +53,11 @@ pub(super) struct SlotInner {
     pub(super) last_pty_resize_at: Option<Instant>,
     pub(super) pre_resize_non_blank_rows: usize,
     pub(super) resize_hold_until: Option<Instant>,
+    pub(super) resize_hold_content_started_at: Option<Instant>,
     pub(super) resize_hold_saw_blank: bool,
     pub(super) resize_flush_gen: u64,
     pub(super) resize_flush_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub(super) live_resizing: bool,
     #[cfg(target_os = "macos")]
     pub(super) view_ptr: usize,
     #[cfg(target_os = "macos")]
@@ -75,10 +78,10 @@ pub(super) struct SlotInboundEffects {
 
 /// Detects when a post-resize viewport frame is blank or severely sparse compared to the
 /// pre-resize content (e.g. an Ink/React TUI emitting `\x1b[2J` followed by a 1–2 line footer
-/// frame before repainting the full UI 80–300ms later).
+/// frame before repainting the full UI 80–900ms later).
 pub(super) fn is_post_resize_sparse(pre_rows: usize, cur_rows: usize) -> bool {
     (pre_rows > 0 && cur_rows == 0)
-        || (pre_rows >= 6 && (cur_rows <= 2 || cur_rows.saturating_mul(5) < pre_rows))
+        || (pre_rows >= 4 && (cur_rows <= 2 || cur_rows.saturating_mul(4) < pre_rows))
 }
 
 impl SlotInner {
@@ -121,6 +124,7 @@ impl SlotInner {
         }
         self.last_pty_resize_at = Some(now);
         self.resize_hold_until = None;
+        self.resize_hold_content_started_at = None;
         self.resize_hold_saw_blank = false;
         self.abort_resize_flush_locked();
     }
@@ -141,9 +145,10 @@ impl SlotInner {
         let cur_rows = self.grid.visible_non_blank_row_count();
         if is_post_resize_sparse(self.pre_resize_non_blank_rows, cur_rows) {
             self.resize_hold_saw_blank = true;
-            self.resize_hold_until = Some(now + RESIZE_HOLD_MAX_DURATION);
+            self.resize_hold_content_started_at = None;
+            self.resize_hold_until = Some(now + RESIZE_HOLD_SPARSE_MAX_DURATION);
             let gen = self.mint_resize_flush_gen_locked();
-            return Some((gen, RESIZE_HOLD_MAX_DURATION.as_millis() as u64));
+            return Some((gen, RESIZE_HOLD_SPARSE_MAX_DURATION.as_millis() as u64));
         }
         None
     }
@@ -155,6 +160,7 @@ impl SlotInner {
         let was_holding = self.resize_hold_saw_blank || self.resize_hold_until.is_some();
         self.resize_hold_saw_blank = false;
         self.resize_hold_until = None;
+        self.resize_hold_content_started_at = None;
         self.last_pty_resize_at = None;
         self.pre_resize_non_blank_rows = 0;
         self.abort_resize_flush_locked();
@@ -162,7 +168,18 @@ impl SlotInner {
     }
 
     pub(super) fn is_holding_resize_repaint_at(&self, now: Instant) -> bool {
-        self.resize_hold_saw_blank && self.resize_hold_until.is_some_and(|until| now < until)
+        if !self.resize_hold_saw_blank {
+            return false;
+        }
+        let sparse_cap_ok = self.resize_hold_until.is_some_and(|until| now < until);
+        if !sparse_cap_ok {
+            return false;
+        }
+        if let Some(content_started) = self.resize_hold_content_started_at {
+            now < content_started + RESIZE_HOLD_MAX_DURATION
+        } else {
+            true
+        }
     }
 
     pub(super) fn apply_ws_inbound(&mut self, msg: WsInbound) -> SlotInboundEffects {
@@ -207,14 +224,26 @@ impl SlotInner {
                             is_post_resize_sparse(self.pre_resize_non_blank_rows, cur_rows);
                         if self.resize_hold_saw_blank {
                             if let Some(until) = self.resize_hold_until {
-                                if now < until {
-                                    let cap_rem_ms = until
+                                let effective_until = if sparse {
+                                    until
+                                } else {
+                                    let started = *self
+                                        .resize_hold_content_started_at
+                                        .get_or_insert(now);
+                                    // Once non-sparse repainted content starts arriving, bound
+                                    // streaming coalescing to RESIZE_HOLD_MAX_DURATION (450ms)
+                                    // while still letting slow TUIs that took 600–1100ms to start
+                                    // repainting coalesce for 35ms cleanly.
+                                    started + RESIZE_HOLD_MAX_DURATION
+                                };
+                                if now < effective_until {
+                                    let cap_rem_ms = effective_until
                                         .saturating_duration_since(now)
                                         .as_millis()
                                         .max(1) as u64;
                                     // While the viewport is still blank or sparse (e.g. 1-line
-                                    // Ink transitional footer), wait up to the full remaining cap
-                                    // instead of prematurely flushing a blank screen at 45ms.
+                                    // Ink transitional footer), wait up to the 1200ms sparse cap
+                                    // instead of prematurely flashing a blank screen at 450ms.
                                     // Once non-sparse content arrives, coalesce for 35ms.
                                     let delay_ms = if sparse {
                                         cap_rem_ms
@@ -226,6 +255,7 @@ impl SlotInner {
                                 } else {
                                     self.resize_hold_saw_blank = false;
                                     self.resize_hold_until = None;
+                                    self.resize_hold_content_started_at = None;
                                     self.last_pty_resize_at = None;
                                     self.pre_resize_non_blank_rows = 0;
                                     self.abort_resize_flush_locked();
@@ -233,6 +263,7 @@ impl SlotInner {
                                 }
                             } else {
                                 self.resize_hold_saw_blank = false;
+                                self.resize_hold_content_started_at = None;
                                 self.last_pty_resize_at = None;
                                 self.pre_resize_non_blank_rows = 0;
                                 self.abort_resize_flush_locked();
@@ -246,13 +277,14 @@ impl SlotInner {
                         {
                             // TUI just emitted `\x1b[2J` clear-screen or a 1–2 line sparse
                             // transitional frame right after PTY resize. Hold rendering until
-                            // full repainted content settles (35ms) or the 450ms hard cap expires
-                            // so the user never sees a blank/sparse flash.
+                            // full repainted content settles (35ms) or the 1200ms sparse safety
+                            // cap expires so slow Ink TUIs never flash a blank screen.
                             self.resize_hold_saw_blank = true;
-                            self.resize_hold_until = Some(now + RESIZE_HOLD_MAX_DURATION);
+                            self.resize_hold_content_started_at = None;
+                            self.resize_hold_until = Some(now + RESIZE_HOLD_SPARSE_MAX_DURATION);
                             let gen = self.mint_resize_flush_gen_locked();
                             fx.arm_resize_flush =
-                                Some((gen, RESIZE_HOLD_MAX_DURATION.as_millis() as u64));
+                                Some((gen, RESIZE_HOLD_SPARSE_MAX_DURATION.as_millis() as u64));
                         } else {
                             fx.schedule_render = true;
                         }
@@ -439,6 +471,7 @@ impl NativeSlot {
                 let was_holding = guard.resize_hold_saw_blank || guard.resize_hold_until.is_some();
                 guard.resize_hold_saw_blank = false;
                 guard.resize_hold_until = None;
+                guard.resize_hold_content_started_at = None;
                 guard.last_pty_resize_at = None;
                 guard.pre_resize_non_blank_rows = 0;
                 guard.resize_flush_task = None;
@@ -538,7 +571,7 @@ impl NativeSlot {
                 slot.render_dirty.store(false, Ordering::SeqCst);
                 let (frame_opt, search_followup_delay) = {
                     let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.view_ptr == 0 || !guard.visible {
+                    if guard.view_ptr == 0 || !guard.visible || guard.live_resizing {
                         (None, None)
                     } else {
                         guard.grid.flush_search_if_due();
@@ -592,7 +625,7 @@ impl NativeSlot {
         }
         let ((view_ptr, frame), search_followup_delay) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.view_ptr == 0 || !guard.visible {
+            if guard.view_ptr == 0 || !guard.visible || guard.live_resizing {
                 return;
             }
             guard.grid.flush_search_if_due();
