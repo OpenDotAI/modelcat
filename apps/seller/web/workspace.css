@@ -12379,10 +12379,12 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     padding: 10px;
     box-sizing: border-box;
     display: flex;
+    flex-direction: column;
     background: var(--surface-subtle);
 }
 
 .term-preview-html-frame {
+    display: block;
     flex: 1 1 0;
     width: 100%;
     height: 100%;
@@ -13387,6 +13389,9 @@ mark.term-find-hit.is-current {
     border-radius: 8px;
     background: var(--surface-subtle);
     border: 1px solid var(--divider);
+}
+.connections-panel .connection-sources label[hidden] {
+    display: none !important;
 }
 .connections-panel .connection-sources span {
     display: inline-flex;

@@ -21,6 +21,9 @@
     background: var(--surface-subtle);
     border: 1px solid var(--divider);
 }
+.connections-panel .connection-sources label[hidden] {
+    display: none !important;
+}
 .connections-panel .connection-sources span {
     display: inline-flex;
     align-items: center;

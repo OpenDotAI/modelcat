@@ -1,4 +1,5 @@
 import type {
+    ApiCallFn,
     ConnectionItem,
     DrawerController,
     HistoryCallbacks,
@@ -19,6 +20,7 @@ interface CatAccountSummary {
 }
 
 interface ExtendedHistoryCallbacks extends HistoryCallbacks {
+    api?: ApiCallFn;
     getCatSummary?: () => CatAccountSummary | null | undefined;
     getCatGatewayBase?: () => string | null | undefined;
     openWalletSettings?: () => void;
@@ -95,9 +97,16 @@ function numVal(value: unknown): number | undefined {
     let lastFinished = '';
     let completionRev = 0;
     let dirty = false;
+    let lastLoadFailed = false;
     const firstPages = new Map<string, HistoryPageResponse>();
     let pendingRequest: AbortController | null = null;
     let displayedFilter: HistoryFilter | null = null;
+
+    function resolveApiFn(): ((path: string, body?: unknown, signal?: AbortSignal) => Promise<unknown>) | null {
+        if (typeof callbacks.api === 'function') return callbacks.api;
+        if (typeof api === 'function') return api;
+        return null;
+    }
 
     function isLogPanelVisible(): boolean {
         const historyPage = el('history-page');
@@ -293,7 +302,7 @@ function numVal(value: unknown): number | undefined {
         box.append(msg, actionEl);
         box.hidden = false;
 
-        const apiFn = typeof api === 'function' ? api : null;
+        const apiFn = resolveApiFn();
         if (summaryOverride === undefined && (!hasValidBalance || usesOverrideKey) && apiFn) {
             const seq = ++recoverySeq;
             const reqId = r.id;
@@ -633,13 +642,15 @@ function numVal(value: unknown): number | undefined {
         if (filter.status) params.set('status', filter.status);
         if (more && next) params.set('before', next);
         try {
-            if (typeof api !== 'function') throw new Error('API unavailable');
-            const data = (await api(
+            const apiFn = resolveApiFn();
+            if (!apiFn) throw new Error('API unavailable');
+            const data = (await apiFn(
                 '/api/request-history?' + params,
                 null,
                 request.signal
             )) as HistoryPageResponse;
             if (request.signal.aborted) return;
+            lastLoadFailed = false;
             if (!more && completionRev === startRev) {
                 firstPages.delete(key);
                 firstPages.set(key, data);
@@ -654,6 +665,7 @@ function numVal(value: unknown): number | undefined {
             displayPage(data, filter, more);
         } catch (error: unknown) {
             if (request.signal.aborted) return;
+            lastLoadFailed = true;
             if (displayedFilter) {
                 const prevRange = rangeEl.querySelector<HTMLInputElement>(
                     'input[value="' + displayedFilter.days + '"]'
@@ -704,12 +716,15 @@ function numVal(value: unknown): number | undefined {
 
     const historyApi: ModelcatHistory = {
         configure(opts: HistoryCallbacks = {}) {
-            callbacks = (opts || {}) as ExtendedHistoryCallbacks;
+            callbacks = { ...callbacks, ...(opts || {}) } as ExtendedHistoryCallbacks;
+            if (!busy && isLogPanelVisible() && (!loaded || lastLoadFailed || dirty) && resolveApiFn()) {
+                void load(false, loaded);
+            }
         },
         load,
         onLogShow() {
             if (!isLogPanelVisible()) return;
-            if (!busy && (!attempted || dirty)) {
+            if (!busy && (!attempted || dirty || lastLoadFailed)) {
                 void load(false, loaded);
             } else if (!busy) {
                 renderHistory();

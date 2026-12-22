@@ -221,7 +221,7 @@ window.modelcatApiUrl = (path) => {
             <label><input type="radio" name="connection-source" value="cat_platform"><span>CAT 平台 <em class="filter-count" id="filter-count-cat_platform">0</em></span></label>
             <label><input type="radio" name="connection-source" value="subscription"><span>订阅账号 <em class="filter-count" id="filter-count-subscription">0</em></span></label>
             <label><input type="radio" name="connection-source" value="api_key"><span>API Key <em class="filter-count" id="filter-count-api_key">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="local"><span>本地模型 <em class="filter-count" id="filter-count-local">0</em></span></label>
+            <label id="filter-tab-local" hidden><input type="radio" name="connection-source" value="local"><span>Ollama <em class="filter-count" id="filter-count-local">0</em></span></label>
         </div>
         <div class="pool-toolbar-actions">
             <button id="open-client-connect-btn" class="quiet-button" data-icon="link" type="button" aria-haspopup="dialog" aria-controls="local-client-connect-drawer">接入客户端</button>

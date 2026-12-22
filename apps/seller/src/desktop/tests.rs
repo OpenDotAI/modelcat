@@ -60,13 +60,21 @@ fn validate_external_http_url_allows_only_http_and_https() {
 fn classify_webview_navigation_allows_app_and_active_origins_and_never_opens_loopback_or_tokens() {
     let url = |s: &str| tauri::Url::parse(s).unwrap();
 
-    // App shell & blank iframe unload are always allowed in-webview.
+    // App shell, blank iframe unload, and sandboxed HTML preview srcdoc iframes are always allowed in-webview.
     assert_eq!(
         classify_webview_navigation(&url("tauri://localhost/vm.html"), |_| false, None),
         WebviewNavigationDecision::Allow
     );
     assert_eq!(
         classify_webview_navigation(&url("about:blank"), |_| false, None),
+        WebviewNavigationDecision::Allow
+    );
+    assert_eq!(
+        classify_webview_navigation(&url("about:srcdoc"), |_| false, None),
+        WebviewNavigationDecision::Allow
+    );
+    assert_eq!(
+        classify_webview_navigation(&url("about:srcdoc#architecture"), |_| false, None),
         WebviewNavigationDecision::Allow
     );
 
@@ -100,6 +108,8 @@ fn classify_webview_navigation_allows_app_and_active_origins_and_never_opens_loo
         "https://example.com/#foo=1&token=secret",
         "https://example.com/?token=secret",
         "http://example.com/plain-http",
+        "about:srcdoc?leak=1",
+        "about:settings",
     ] {
         assert_eq!(
             classify_webview_navigation(&url(silent_deny), |_| false, None),

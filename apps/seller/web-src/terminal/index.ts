@@ -1208,7 +1208,7 @@ export function initTerminal(): void {
             scrollFocusedToBottom: actions.scrollFocusedToBottomForPreview,
             onDrawerGeometryStart: (pinBottom = false) => {
                 actions.captureDisplayedBottomState(pinBottom);
-                actions.scheduleNativeLayoutSync();
+                actions.scheduleNativeLayoutSync({ immediate: true });
             },
             onDrawerGeometryChange: (forceResize: boolean, pinBottom = false) => {
                 if (!state.isPageVisible) return;

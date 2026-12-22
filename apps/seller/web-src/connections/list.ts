@@ -98,8 +98,19 @@ export function registerList(ctx: ConnectionsContext): void {
   document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('modelcat-visibility', handleVisibilityChange);
 
+  function getLocalSourceTabLabel(): HTMLLabelElement | null {
+    const localInput = sources.querySelector<HTMLInputElement>('input[value="local"]');
+    return localInput ? localInput.closest('label') : null;
+  }
+
   function showSource(next: string, focus = false): void {
-    const normalized = normalizeSource(next);
+    let normalized = normalizeSource(next);
+    if (
+      normalized === 'local' &&
+      state.connections.filter(isLocalModelConnection).length === 0
+    ) {
+      normalized = 'all';
+    }
     const option = sources.querySelector<HTMLInputElement>('input[value="' + normalized + '"]');
     if (option) option.checked = true;
     if (state.source !== normalized) {
@@ -354,6 +365,16 @@ export function registerList(ctx: ConnectionsContext): void {
     if (subscriptionEl) subscriptionEl.textContent = String(subscriptionCount);
     if (apiKeyEl) apiKeyEl.textContent = String(apiKeyCount);
     if (localEl) localEl.textContent = String(localCount);
+
+    const localTab = getLocalSourceTabLabel();
+    if (localTab) {
+      localTab.hidden = localCount === 0;
+    }
+    if (localCount === 0 && state.source === 'local') {
+      state.source = 'all';
+      const allRadio = sources.querySelector<HTMLInputElement>('input[value="all"]');
+      if (allRadio) allRadio.checked = true;
+    }
   }
 
   function filterConnectionsForSource(items: ExtendedConnectionItem[]): ExtendedConnectionItem[] {
