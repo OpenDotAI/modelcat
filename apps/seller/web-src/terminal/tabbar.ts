@@ -92,6 +92,7 @@ export function registerTabBar(ctx: TerminalContext): void {
         if (!hasSessions) {
             state.collapsedSlots.clear();
             closeLayoutMenu(false);
+            closeNewShellMenu(false);
         }
         actions.renderHostPickers();
         state.previewController?.syncHasSessions(hasSessions);
@@ -675,6 +676,7 @@ export function registerTabBar(ctx: TerminalContext): void {
 
     function openLayoutMenu(): void {
         if (!dom.layoutMenuEl || !dom.layoutBtn) return;
+        closeNewShellMenu(false);
         state.layoutMenuOpen = true;
         actions.scheduleNativeLayoutSync({ immediate: true });
         renderLayoutMenuState();
@@ -689,6 +691,139 @@ export function registerTabBar(ctx: TerminalContext): void {
         if (dom.layoutBtn) {
             dom.layoutBtn.setAttribute('aria-expanded', 'false');
             if (restoreFocus) dom.layoutBtn.focus();
+        }
+        actions.scheduleNativeLayoutSync({ immediate: true });
+    }
+
+    function renderNewShellMenu(): void {
+        const multiHost = actions.isMultiHostAvailable();
+        if (dom.newShellBtn) {
+            if (multiHost) {
+                dom.newShellBtn.setAttribute('aria-haspopup', 'menu');
+                dom.newShellBtn.setAttribute('aria-expanded', String(state.newShellMenuOpen));
+            } else {
+                dom.newShellBtn.removeAttribute('aria-haspopup');
+                dom.newShellBtn.setAttribute('aria-expanded', 'false');
+            }
+        }
+        if (!multiHost && state.newShellMenuOpen) {
+            closeNewShellMenu(false);
+        }
+        if (!dom.newShellMenuEl) return;
+        if (!multiHost) {
+            dom.newShellMenuEl.replaceChildren();
+            dom.newShellMenuEl.hidden = true;
+            return;
+        }
+
+        const frag = document.createDocumentFragment();
+        const heading = document.createElement('div');
+        heading.className = 'term-layout-menu-heading';
+        heading.textContent = '新建终端';
+        frag.append(heading);
+
+        const hostsWrap = document.createElement('div');
+        hostsWrap.className = 'term-new-shell-menu-hosts';
+        for (const host of state.hosts) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'term-layout-option term-new-shell-option';
+            btn.setAttribute('role', 'menuitem');
+            btn.dataset.hostId = host.id;
+            btn.dataset.hostKind = host.kind;
+            btn.dataset.connected = String(host.connected);
+            btn.dataset.connecting = String(Boolean(host.connecting));
+            btn.disabled = state.remoteMode || Boolean(host.connecting);
+
+            const dot = document.createElement('span');
+            dot.className = 'term-host-picker-dot term-new-shell-dot';
+            dot.dataset.tone = host.connecting
+                ? 'connecting'
+                : host.connected
+                    ? 'online'
+                    : 'idle';
+            dot.setAttribute('aria-hidden', 'true');
+
+            const label = document.createElement('span');
+            label.className = 'term-layout-option-label term-new-shell-option-label';
+            label.textContent = host.label;
+
+            const status = document.createElement('span');
+            status.className = 'term-layout-option-dim term-new-shell-option-status';
+            if (host.kind === 'ssh') {
+                status.textContent = host.connecting
+                    ? '连接中'
+                    : host.connected
+                        ? '已连接'
+                        : '未连接';
+                status.dataset.tone = host.connecting
+                    ? 'connecting'
+                    : host.connected
+                        ? 'online'
+                        : 'idle';
+            }
+
+            btn.title = host.kind === 'local'
+                ? '在本机新建终端'
+                : host.connected
+                    ? `在 ${host.label}（${host.sshTarget || host.id}）新建终端`
+                    : `连接并在 ${host.label}（${host.sshTarget || host.id}）新建终端`;
+
+            btn.append(dot, label);
+            if (status.textContent) btn.append(status);
+
+            btn.addEventListener('click', ev => {
+                ev.stopPropagation();
+                closeNewShellMenu(false);
+                actions.setSelectedTargetHostId(host.id);
+                void actions.createShellSession(undefined, { newWorkspace: true, hostId: host.id });
+            });
+            hostsWrap.append(btn);
+        }
+        frag.append(hostsWrap);
+
+        const sep = document.createElement('div');
+        sep.className = 'term-layout-menu-sep';
+        sep.setAttribute('role', 'separator');
+        frag.append(sep);
+
+        const qlBtn = document.createElement('button');
+        qlBtn.type = 'button';
+        qlBtn.className = 'term-layout-option term-new-shell-ql-action';
+        qlBtn.setAttribute('role', 'menuitem');
+        qlBtn.dataset.action = 'quick-launch';
+        qlBtn.disabled = state.remoteMode;
+        qlBtn.innerHTML =
+            `<span class="term-layout-option-icon" aria-hidden="true">${SLOT_ICONS.play}</span>` +
+            `<span class="term-layout-option-label">启动 AI 工具…</span>`;
+        qlBtn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            closeNewShellMenu(false);
+            actions.openQuickLaunch(null, dom.newShellBtn, { newWorkspace: true });
+        });
+        frag.append(qlBtn);
+
+        dom.newShellMenuEl.replaceChildren(frag);
+    }
+
+    function openNewShellMenu(): void {
+        if (!dom.newShellMenuEl || !dom.newShellBtn || !actions.isMultiHostAvailable()) return;
+        closeLayoutMenu(false);
+        actions.closeProxyPopover?.(false);
+        state.newShellMenuOpen = true;
+        actions.scheduleNativeLayoutSync({ immediate: true });
+        renderNewShellMenu();
+        dom.newShellMenuEl.hidden = false;
+        dom.newShellBtn.setAttribute('aria-expanded', 'true');
+    }
+
+    function closeNewShellMenu(restoreFocus = false): void {
+        if (!state.newShellMenuOpen) return;
+        state.newShellMenuOpen = false;
+        if (dom.newShellMenuEl) dom.newShellMenuEl.hidden = true;
+        if (dom.newShellBtn) {
+            dom.newShellBtn.setAttribute('aria-expanded', 'false');
+            if (restoreFocus) dom.newShellBtn.focus();
         }
         actions.scheduleNativeLayoutSync({ immediate: true });
     }
@@ -712,4 +847,7 @@ export function registerTabBar(ctx: TerminalContext): void {
     actions.renderLayoutMenuState = renderLayoutMenuState;
     actions.openLayoutMenu = openLayoutMenu;
     actions.closeLayoutMenu = closeLayoutMenu;
+    actions.renderNewShellMenu = renderNewShellMenu;
+    actions.openNewShellMenu = openNewShellMenu;
+    actions.closeNewShellMenu = closeNewShellMenu;
 }

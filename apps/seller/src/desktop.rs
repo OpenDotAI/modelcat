@@ -717,11 +717,12 @@ pub fn run() -> Result<()> {
                         legacy_vm_port,
                     ) {
                         WebviewNavigationDecision::Allow => true,
-                        WebviewNavigationDecision::OpenExternal => {
-                            open_login(target);
-                            false
-                        }
-                        WebviewNavigationDecision::DenySilently => false,
+                        // Never launch the system browser from same-frame navigation (e.g. a
+                        // sandboxed `about:srcdoc` HTML preview running `location.href = ...`
+                        // or `<meta http-equiv="refresh">`). Legitimate external links use
+                        // `target="_blank"` (`.on_new_window`) or `host_open_external_url`.
+                        WebviewNavigationDecision::OpenExternal
+                        | WebviewNavigationDecision::DenySilently => false,
                     }
                 })
                 .on_new_window(|target, _| {

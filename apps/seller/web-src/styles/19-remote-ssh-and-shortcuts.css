@@ -1314,6 +1314,10 @@
 }
 .term-empty-host-picker {
     margin: 2px auto 6px;
+    max-width: min(440px, 100%);
+    max-height: 92px;
+    overflow-y: auto;
+    justify-content: center;
 }
 .term-slot-empty-host-picker {
     margin: 2px auto 6px;
@@ -1325,6 +1329,11 @@
 }
 .term-ql-host-row[hidden] {
     display: none;
+}
+.term-host-picker-ql {
+    max-height: 92px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
 }
 
 :root[data-window-blurred="true"] .topology .topology-core::after,

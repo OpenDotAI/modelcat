@@ -8,8 +8,9 @@ use super::slot::{
 };
 use super::{
     normalize_host_id, parse_active_session_key, resolve_endpoint_for_host_with_lookup,
-    NativeTerminalLayoutSync, NativeTerminalSlotRect, SlotPoolKey, MAX_WARM_NATIVE_SESSIONS,
-    RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
+    NativeTerminalLayoutSync, NativeTerminalManager, NativeTerminalSlotRect, SlotPoolKey,
+    MAX_WARM_NATIVE_SESSIONS, RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SPARSE_MAX_DURATION,
+    RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
 };
 use channel_node::native_terminal::grid::TerminalGrid;
 use channel_node::native_terminal::palette::ThemeKind;
@@ -36,9 +37,11 @@ fn make_slot_inner(viewport_cols: usize, viewport_rows: usize) -> SlotInner {
         last_pty_resize_at: None,
         pre_resize_non_blank_rows: 0,
         resize_hold_until: None,
+        resize_hold_content_started_at: None,
         resize_hold_saw_blank: false,
         resize_flush_gen: 0,
         resize_flush_task: None,
+        live_resizing: false,
         #[cfg(target_os = "macos")]
         view_ptr: 0,
         #[cfg(target_os = "macos")]
@@ -154,7 +157,7 @@ fn replay_aligns_grid_to_server_dims_and_resizes_to_small_viewport_on_replay_don
 }
 
 #[test]
-fn layout_sync_deserializes_show_fps_hud_and_live_resizing_defaults() {
+fn layout_sync_deserializes_show_fps_hud_live_resizing_and_seq_defaults() {
     let omitted: NativeTerminalLayoutSync = serde_json::from_value(json!({
         "enabled": true,
         "overlayBlocked": false,
@@ -165,6 +168,7 @@ fn layout_sync_deserializes_show_fps_hud_and_live_resizing_defaults() {
     .expect("deserialize layout sync without optional flags");
     assert!(!omitted.show_fps_hud, "showFpsHud must default to false");
     assert!(!omitted.live_resizing, "liveResizing must default to false");
+    assert_eq!(omitted.seq, None, "seq must default to None");
 
     let explicit: NativeTerminalLayoutSync = serde_json::from_value(json!({
         "enabled": true,
@@ -173,11 +177,77 @@ fn layout_sync_deserializes_show_fps_hud_and_live_resizing_defaults() {
         "fontSize": 14.0,
         "showFpsHud": true,
         "liveResizing": true,
+        "seq": 42,
         "slots": []
     }))
-    .expect("deserialize layout sync with showFpsHud=true and liveResizing=true");
+    .expect("deserialize layout sync with showFpsHud=true, liveResizing=true, seq=42");
     assert!(explicit.show_fps_hud, "showFpsHud=true must deserialize to true");
     assert!(explicit.live_resizing, "liveResizing=true must deserialize to true");
+    assert_eq!(explicit.seq, Some(42), "seq=42 must deserialize to Some(42)");
+}
+
+#[test]
+fn layout_sync_seq_drops_stale_out_of_order_payloads_and_resets_on_detach() {
+    let mgr = NativeTerminalManager::default();
+
+    // Legacy payloads without seq are always accepted.
+    assert!(mgr.accept_sync_seq(None));
+
+    // Monotonic sequence numbers are accepted.
+    assert!(mgr.accept_sync_seq(Some(10)));
+    assert!(mgr.accept_sync_seq(Some(11)));
+
+    // Out-of-order stale payload (e.g. delayed liveResizing=true arriving after liveResizing=false)
+    // MUST be dropped immediately!
+    assert!(!mgr.accept_sync_seq(Some(10)));
+    assert!(!mgr.accept_sync_seq(Some(1)));
+
+    // Equal or newer seq continues to be accepted.
+    assert!(mgr.accept_sync_seq(Some(11)));
+    assert!(mgr.accept_sync_seq(Some(12)));
+    assert!(!mgr.accept_sync_seq(Some(11)));
+
+    // After detach_all (e.g. shell reload), seq resets cleanly so seq=1 is accepted again.
+    mgr.detach_all();
+    assert!(mgr.accept_sync_seq(Some(1)));
+    assert!(!mgr.accept_sync_seq(Some(0)));
+}
+
+#[test]
+fn is_holding_resize_repaint_at_matches_effective_until_after_late_content_arrival() {
+    let mut inner = make_slot_inner(100, 24);
+    inner.replaying = false;
+
+    let t0 = Instant::now();
+    let full_tui: String = (1..=20)
+        .map(|i| format!("\x1b[{i};1HRow {i:02} content"))
+        .collect();
+    let _ = inner.apply_ws_inbound_at(WsInbound::Output(full_tui.into_bytes()), t0);
+    let pre_rows = inner.grid.visible_non_blank_row_count();
+    inner.note_pty_resize_sent_with_pre_rows(t0, pre_rows);
+
+    // Clear-screen arrives at t0 + 20ms -> sparse cap is t0 + 1220ms.
+    let t_clear = t0 + Duration::from_millis(20);
+    let _ = inner.apply_ws_inbound_at(WsInbound::Output(b"\x1b[2J\x1b[H".to_vec()), t_clear);
+    assert!(inner.is_holding_resize_repaint_at(t_clear + Duration::from_millis(900)));
+
+    // Slow TUI starts streaming repainted content at t0 + 1000ms (just before the 1220ms sparse cap).
+    // effective_until becomes content_started (t0 + 1000ms) + 450ms = t0 + 1450ms.
+    let t_content = t0 + Duration::from_millis(1000);
+    let partial_repaint: String = (1..=10)
+        .map(|i| format!("\x1b[{i};1HRepainted {i:02}"))
+        .collect();
+    let fx = inner.apply_ws_inbound_at(WsInbound::Output(partial_repaint.into_bytes()), t_content);
+    assert!(fx.arm_resize_flush.is_some());
+
+    // At t0 + 1250ms (past original 1220ms sparse cap, but within 450ms of content arrival),
+    // is_holding_resize_repaint_at MUST still return true to match apply_ws_inbound_at!
+    assert!(
+        inner.is_holding_resize_repaint_at(t0 + Duration::from_millis(1250)),
+        "must remain holding until content_started + RESIZE_HOLD_MAX_DURATION"
+    );
+    // Past t0 + 1450ms it MUST return false.
+    assert!(!inner.is_holding_resize_repaint_at(t0 + Duration::from_millis(1460)));
 }
 
 #[test]
@@ -273,7 +343,7 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
     assert!(!inner.grid.is_visible_screen_blank());
 
     // 2) 15ms later, TUI emits `\x1b[2J\x1b[H` clear-screen prior to repainting ->
-    //    MUST suppress render & arm full 450ms safety cap (NOT 45ms!).
+    //    MUST suppress render & arm full 1200ms sparse safety cap (NOT 45ms!).
     let t1 = t0 + Duration::from_millis(15);
     let fx_clear = inner.apply_ws_inbound_at(WsInbound::Output(b"\x1b[2J\x1b[H".to_vec()), t1);
     assert!(inner.grid.is_visible_screen_blank());
@@ -283,8 +353,8 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
     );
     let (gen1, delay1) = fx_clear
         .arm_resize_flush
-        .expect("must arm safety-cap flush timer while blank");
-    assert_eq!(delay1, RESIZE_HOLD_MAX_DURATION.as_millis() as u64);
+        .expect("must arm sparse safety-cap flush timer while blank");
+    assert_eq!(delay1, RESIZE_HOLD_SPARSE_MAX_DURATION.as_millis() as u64);
     assert_eq!(gen1, inner.resize_flush_gen);
     assert!(inner.is_holding_resize_repaint_at(t1));
 
@@ -310,10 +380,13 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
     assert_eq!(delay2, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS);
     assert!(gen2 > gen1, "subsequent arm must bump flush generation");
 
-    // 4) 460ms after t1 (past 450ms hard cap), next chunk MUST flush immediately & clear hold!
-    let t_cap = t1 + Duration::from_millis(460);
+    // 4) 460ms after non-sparse content started (past 450ms non-sparse hard cap), next chunk MUST flush immediately & clear hold!
+    let t_cap = t2 + Duration::from_millis(460);
     let fx_cap = inner.apply_ws_inbound_at(WsInbound::Output(b"Footer row\r\n".to_vec()), t_cap);
-    assert!(fx_cap.schedule_render, "450ms hard cap expiry must flush immediately");
+    assert!(
+        fx_cap.schedule_render,
+        "450ms non-sparse hard cap expiry must flush immediately"
+    );
     assert!(inner.resize_flush_gen > gen2, "hard cap flush must invalidate prior timer gen");
     assert!(!inner.is_holding_resize_repaint_at(t_cap));
 
@@ -354,53 +427,66 @@ fn post_resize_blank_clear_screen_coalesces_until_settle_or_hard_cap_and_cancels
 #[test]
 fn post_resize_sparse_ink_transitional_frame_holds_until_full_repaint() {
     assert!(is_post_resize_sparse(10, 0));
+    assert!(is_post_resize_sparse(4, 1));
+    assert!(is_post_resize_sparse(4, 2));
     assert!(is_post_resize_sparse(20, 1));
     assert!(is_post_resize_sparse(20, 2));
-    assert!(is_post_resize_sparse(20, 3)); // 3 * 5 = 15 < 20
-    assert!(!is_post_resize_sparse(20, 4)); // 4 * 5 = 20
+    assert!(is_post_resize_sparse(20, 4)); // 4 * 4 = 16 < 20
+    assert!(!is_post_resize_sparse(20, 5)); // 5 * 4 = 20
     assert!(!is_post_resize_sparse(20, 18));
     assert!(!is_post_resize_sparse(0, 0));
 
     let mut inner = make_slot_inner(110, 30);
     inner.replaying = false;
 
-    // Populate a realistic 20-row Ink/Antigravity TUI screen before opening Preview Drawer.
+    // Populate a realistic 25-row Ink/Antigravity TUI screen before clicking split-pane (1x1 -> 1x2).
     let t0 = Instant::now();
-    let full_tui: String = (1..=20)
+    let full_tui: String = (1..=25)
         .map(|i| format!("\x1b[{i};1HLine {i:02}: Antigravity TUI content"))
         .collect();
     let fx_init = inner.apply_ws_inbound_at(WsInbound::Output(full_tui.into_bytes()), t0);
     assert!(fx_init.schedule_render);
-    assert_eq!(inner.grid.visible_non_blank_row_count(), 20);
+    assert_eq!(inner.grid.visible_non_blank_row_count(), 25);
 
-    // User clicks "文件" (Preview Drawer opens) -> narrows cols from 110 -> 78.
+    // User clicks split-pane (1x1 -> 1x2) -> narrows cols from 110 -> 54.
     let pre_rows = inner.grid.visible_non_blank_row_count();
-    assert!(inner.apply_viewport_resize(78, 30));
+    assert!(inner.apply_viewport_resize(54, 30));
     inner.note_pty_resize_sent_with_pre_rows(t0, pre_rows);
-    assert_eq!(inner.pre_resize_non_blank_rows, 20);
+    assert_eq!(inner.pre_resize_non_blank_rows, 25);
 
-    // 20ms later, Ink clears the screen and emits ONLY the 1-line footer (`? for shortcuts ...`)!
-    let t1 = t0 + Duration::from_millis(20);
+    // At t=40ms, Ink clears the screen and emits ONLY the 1-line footer (`? for shortcuts ...`)!
+    let t1 = t0 + Duration::from_millis(40);
     let sparse_footer = b"\x1b[2J\x1b[1;1H? for shortcuts                Gemini 4 Neon | high";
     let fx_sparse = inner.apply_ws_inbound_at(WsInbound::Output(sparse_footer.to_vec()), t1);
     assert_eq!(inner.grid.visible_non_blank_row_count(), 1);
     assert!(
         !fx_sparse.schedule_render,
-        "1-line sparse Ink footer after resize must NOT flash 98%-blank screen to GPU"
+        "1-line sparse Ink footer after split-pane resize must NOT flash 98%-blank screen to GPU"
     );
     let (gen_sparse, delay_sparse) = fx_sparse
         .arm_resize_flush
-        .expect("sparse transitional frame must arm full cap timer");
-    assert_eq!(delay_sparse, RESIZE_HOLD_MAX_DURATION.as_millis() as u64);
+        .expect("sparse transitional frame must arm full 1200ms sparse cap timer");
+    assert_eq!(delay_sparse, RESIZE_HOLD_SPARSE_MAX_DURATION.as_millis() as u64);
     assert!(inner.is_holding_resize_repaint_at(t1));
 
-    // Second resize arrives mid-hold while still 1-line sparse -> pre_resize_non_blank_rows MUST stay 20!
+    // Even at t=500ms (past the old 450ms cap!) and t=700ms while Ink is still computing narrow
+    // Markdown wrap, the hold MUST stay active so the 1-line sparse screen never flashes!
+    assert!(
+        inner.is_holding_resize_repaint_at(t1 + Duration::from_millis(500)),
+        "must stay held at 500ms while still sparse"
+    );
+    assert!(
+        inner.is_holding_resize_repaint_at(t1 + Duration::from_millis(700)),
+        "must stay held at 700ms while still sparse"
+    );
+
+    // Second resize arrives mid-hold while still 1-line sparse -> pre_resize_non_blank_rows MUST stay 25!
     let t_mid = t1 + Duration::from_millis(30);
     let cur_mid = inner.grid.visible_non_blank_row_count();
     assert_eq!(cur_mid, 1);
     inner.note_pty_resize_sent_with_pre_rows(t_mid, cur_mid);
     assert_eq!(
-        inner.pre_resize_non_blank_rows, 20,
+        inner.pre_resize_non_blank_rows, 25,
         "second resize during active hold must preserve the larger pre-resize row count"
     );
     let hold_after_mid = inner.begin_sparse_resize_hold_if_needed(t_mid);
@@ -409,24 +495,26 @@ fn post_resize_sparse_ink_transitional_frame_holds_until_full_repaint() {
         "begin_sparse_resize_hold_if_needed must keep hold active when still sparse"
     );
 
-    // 150ms later, Ink finishes rendering all 20 rows at the new narrow width ->
-    // switches to crisp 35ms settle debounce for atomic Metal present!
-    let t2 = t_mid + Duration::from_millis(150);
-    let repainted_tui: String = (1..=20)
+    // At t=750ms after split, Ink finishes rendering all 25 rows at the new narrow width ->
+    // switches immediately to crisp 35ms settle debounce for atomic Metal present!
+    let t2 = t0 + Duration::from_millis(750);
+    let repainted_tui: String = (1..=25)
         .map(|i| format!("\x1b[{i};1HRepainted {i:02}: narrow layout"))
         .collect();
     let fx_full = inner.apply_ws_inbound_at(WsInbound::Output(repainted_tui.into_bytes()), t2);
-    assert_eq!(inner.grid.visible_non_blank_row_count(), 20);
+    assert_eq!(inner.grid.visible_non_blank_row_count(), 25);
     assert!(!fx_full.schedule_render);
     let (gen_settle, delay_settle) = fx_full
         .arm_resize_flush
-        .expect("full repaint must arm 35ms settle flush");
+        .expect("full repaint at 750ms must arm 35ms settle flush");
     assert_eq!(delay_settle, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS);
     assert!(gen_settle > gen_sparse);
 
-    // Verify 450ms safety cap still releases if a program genuinely stayed blank.
-    let t_cap = t_mid + Duration::from_millis(460);
-    assert!(!inner.is_holding_resize_repaint_at(t_cap));
+    // Verify 450ms non-sparse cap still releases after content arrival, and 1200ms sparse cap releases if never repainted.
+    let t_non_sparse_cap = t2 + RESIZE_HOLD_MAX_DURATION + Duration::from_millis(10);
+    assert!(!inner.is_holding_resize_repaint_at(t_non_sparse_cap));
+    let t_sparse_cap = t_mid + RESIZE_HOLD_SPARSE_MAX_DURATION + Duration::from_millis(10);
+    assert!(!inner.is_holding_resize_repaint_at(t_sparse_cap));
 }
 
 #[test]
@@ -937,7 +1025,7 @@ fn sparse_resize_hold_expiry_clears_detect_window_and_never_double_holds() {
     let t0 = Instant::now();
     inner.note_pty_resize_sent(t0);
 
-    // 1) At t0 + 10ms, TUI clears screen and draws 1 sparse footer line -> enters hold until t0 + 460ms.
+    // 1) At t0 + 10ms, TUI clears screen and draws 1 sparse footer line -> enters hold until t0 + 1210ms.
     let fx1 = inner.apply_ws_inbound_at(
         WsInbound::Output(b"\x1b[2J\x1b[Hfooter".to_vec()),
         t0 + Duration::from_millis(10),
@@ -946,11 +1034,11 @@ fn sparse_resize_hold_expiry_clears_detect_window_and_never_double_holds() {
     assert!(fx1.arm_resize_flush.is_some());
     assert!(inner.resize_hold_saw_blank);
 
-    // 2) At t0 + 465ms (past the 450ms hold cap, STILL inside the 800ms RESIZE_BLANK_DETECT_WINDOW),
-    //    sparse output arrives -> hold expires, renders immediately, AND clears last_pty_resize_at + pre_resize_non_blank_rows!
+    // 2) At t0 + 1215ms (past the 1200ms sparse hold cap), sparse output arrives ->
+    //    hold expires, renders immediately, AND clears last_pty_resize_at + pre_resize_non_blank_rows!
     let fx2 = inner.apply_ws_inbound_at(
         WsInbound::Output(b"\x1b[2J\x1b[Hfooter2".to_vec()),
-        t0 + RESIZE_HOLD_MAX_DURATION + Duration::from_millis(15),
+        t0 + RESIZE_HOLD_SPARSE_MAX_DURATION + Duration::from_millis(15),
     );
     assert!(fx2.schedule_render, "expired hold must render immediately");
     assert!(fx2.arm_resize_flush.is_none());
@@ -958,11 +1046,11 @@ fn sparse_resize_hold_expiry_clears_detect_window_and_never_double_holds() {
     assert_eq!(inner.last_pty_resize_at, None);
     assert_eq!(inner.pre_resize_non_blank_rows, 0);
 
-    // 3) At t0 + 500ms (still inside 800ms of t0!), another sparse chunk arrives ->
-    //    MUST render immediately without re-entering a second 450ms hold!
+    // 3) Immediately after expiry, another sparse chunk arrives ->
+    //    MUST render immediately without re-entering a second hold!
     let fx3 = inner.apply_ws_inbound_at(
         WsInbound::Output(b"\x1b[2J\x1b[Hfooter3".to_vec()),
-        t0 + RESIZE_HOLD_MAX_DURATION + Duration::from_millis(50),
+        t0 + RESIZE_HOLD_SPARSE_MAX_DURATION + Duration::from_millis(50),
     );
     assert!(
         fx3.schedule_render,

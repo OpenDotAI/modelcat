@@ -88,13 +88,14 @@ export function initTerminal(): void {
         tabListEl: byId('term-tab-list'),
         jumpBtn: byId<HTMLButtonElement>('term-jump-btn'),
         quickLaunchBtn: byId<HTMLButtonElement>('term-quick-launch-btn'),
+        newShellSwitcherEl: byId('term-new-shell-switcher'),
         newShellBtn: byId<HTMLButtonElement>('term-new-shell'),
+        newShellMenuEl: byId('term-new-shell-menu'),
         zoomRestoreBtn: byId<HTMLButtonElement>('term-zoom-restore'),
         layoutSwitcherEl: byId('term-layout-switcher'),
         layoutBtn: byId<HTMLButtonElement>('term-layout-btn'),
         layoutMenuEl: byId('term-layout-menu'),
         filesBtn: byId<HTMLButtonElement>('term-files-btn'),
-        hostPickerEl: byId('term-host-picker'),
         infoBarEl: byId('term-infobar'),
         infoHostBadgeEl: byId<HTMLSpanElement>('term-info-host-badge'),
         infoStatePillEl: byId<HTMLSpanElement>('term-info-state-pill'),
@@ -125,6 +126,18 @@ export function initTerminal(): void {
         qlToolsEl: byId('term-ql-tools'),
         qlDirInput: byId<HTMLInputElement>('term-ql-dir'),
         qlChooseDirBtn: byId<HTMLButtonElement>('term-ql-choose-dir'),
+        qlRemoteDirEl: byId('term-ql-remote-dir-picker'),
+        qlRemoteDirUpBtn: byId<HTMLButtonElement>('term-ql-rdir-up'),
+        qlRemoteDirHomeBtn: byId<HTMLButtonElement>('term-ql-rdir-home'),
+        qlRemoteDirRefreshBtn: byId<HTMLButtonElement>('term-ql-rdir-refresh'),
+        qlRemoteDirCloseBtn: byId<HTMLButtonElement>('term-ql-rdir-close'),
+        qlRemoteDirPathEl: byId('term-ql-rdir-path'),
+        qlRemoteDirFilterInput: byId<HTMLInputElement>('term-ql-rdir-filter'),
+        qlRemoteDirErrorEl: byId('term-ql-rdir-error'),
+        qlRemoteDirListEl: byId('term-ql-rdir-list'),
+        qlRemoteDirCountEl: byId('term-ql-rdir-count'),
+        qlRemoteDirCancelBtn: byId<HTMLButtonElement>('term-ql-rdir-cancel'),
+        qlRemoteDirSelectBtn: byId<HTMLButtonElement>('term-ql-rdir-select'),
         qlRecentDirsEl: byId('term-ql-recent-dirs'),
         qlModelLabel: byId<HTMLLabelElement>('term-ql-model-label'),
         qlModelPickerWrap: byId('term-ql-model-picker'),
@@ -193,6 +206,7 @@ export function initTerminal(): void {
         draggingWorkspaceId: null,
         pendingTargetSlotIndex: null,
         layoutMenuOpen: false,
+        newShellMenuOpen: false,
         builtGridCols: 0,
         builtGridRows: 0,
         slotNodes: [],
@@ -773,6 +787,9 @@ export function initTerminal(): void {
         if (state.layoutMenuOpen && (!target || !dom.layoutSwitcherEl?.contains(target))) {
             actions.closeLayoutMenu(false);
         }
+        if (state.newShellMenuOpen && (!target || !dom.newShellSwitcherEl?.contains(target))) {
+            actions.closeNewShellMenu(false);
+        }
         if (state.quickLaunchOpen && actions.isQlModelPickerOpen() && target) {
             if (!dom.qlModelPickerWrap?.contains(target) && !dom.qlModelLabel?.contains(target)) {
                 actions.closeQlModelPicker(false);
@@ -900,6 +917,12 @@ export function initTerminal(): void {
                 actions.closeQlModelPicker(true);
                 return;
             }
+            if (state.quickLaunchOpen && actions.isQlRemoteDirPickerOpen()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                actions.closeQlRemoteDirPicker(true);
+                return;
+            }
             if (state.quickLaunchOpen) {
                 ev.preventDefault();
                 ev.stopPropagation();
@@ -915,6 +938,12 @@ export function initTerminal(): void {
             if (state.layoutMenuOpen) {
                 ev.preventDefault();
                 actions.closeLayoutMenu(true);
+                return;
+            }
+            if (state.newShellMenuOpen) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                actions.closeNewShellMenu(true);
                 return;
             }
             if (state.isPageVisible && actions.isMultiPane() && state.sessionsOrder.length > 0 && state.zoomedSlotIndex === null) {
@@ -1087,7 +1116,15 @@ export function initTerminal(): void {
     dom.quickLaunchBtn?.addEventListener('click', () => {
         actions.openQuickLaunch(actions.resolveToolbarQuickLaunchSlot(), dom.quickLaunchBtn);
     });
-    dom.newShellBtn?.addEventListener('click', () => void actions.createShellSession(undefined, { newWorkspace: true }));
+    dom.newShellBtn?.addEventListener('click', ev => {
+        if (actions.isMultiHostAvailable()) {
+            ev.stopPropagation();
+            if (state.newShellMenuOpen) actions.closeNewShellMenu(false);
+            else actions.openNewShellMenu();
+            return;
+        }
+        void actions.createShellSession(undefined, { newWorkspace: true });
+    });
     dom.emptyNewShellBtn?.addEventListener('click', () => void actions.createShellSession(undefined, { newWorkspace: true }));
     dom.emptyLauncherBtn?.addEventListener('click', () => {
         actions.openQuickLaunch(null, dom.emptyLauncherBtn, { newWorkspace: true });
@@ -1208,7 +1245,7 @@ export function initTerminal(): void {
             scrollFocusedToBottom: actions.scrollFocusedToBottomForPreview,
             onDrawerGeometryStart: (pinBottom = false) => {
                 actions.captureDisplayedBottomState(pinBottom);
-                actions.scheduleNativeLayoutSync();
+                actions.scheduleNativeLayoutSync({ immediate: true });
             },
             onDrawerGeometryChange: (forceResize: boolean, pinBottom = false) => {
                 if (!state.isPageVisible) return;
@@ -1259,6 +1296,7 @@ export function initTerminal(): void {
             actions.closeQuickLaunch(false);
             actions.closeJumpPalette(false);
             actions.closeProxyPopover(false);
+            actions.closeNewShellMenu(false);
             actions.hideAttentionToast();
             setBanner('内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。', 'error');
         } else if (dom.statusBannerEl?.textContent?.includes('内置终端仅在本机可用')) {
@@ -1375,6 +1413,7 @@ export function initTerminal(): void {
             actions.closeQuickLaunch(false);
             actions.closeJumpPalette(false);
             actions.closeProxyPopover(false);
+            actions.closeNewShellMenu(false);
             actions.closeLayoutMenu(false);
             const activeTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
             const activeEl = document.activeElement;

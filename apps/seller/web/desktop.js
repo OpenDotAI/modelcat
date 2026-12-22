@@ -9191,6 +9191,10 @@
   var hostShowFpsHud = false;
   var lastGuestSync = null;
   var lastSentSyncKey = "";
+  var syncSeq = 0;
+  var syncInFlight = false;
+  var pendingSyncPayload = null;
+  var pendingDetachAll = false;
   var hostOverlayObserver = null;
   var hostGuestResizeObserver = null;
   function roundCoord(value) {
@@ -9368,13 +9372,41 @@
       ...activeSessions !== void 0 ? { activeSessions } : {}
     };
   }
+  function flushSyncQueue() {
+    if (syncInFlight) return;
+    const nextDetach = pendingDetachAll && !pendingSyncPayload;
+    const nextPayload = pendingSyncPayload;
+    if (!nextDetach && !nextPayload) return;
+    syncInFlight = true;
+    if (nextPayload) {
+      pendingSyncPayload = null;
+      pendingDetachAll = false;
+      void invoke("host_native_terminal_sync_layout", { payload: nextPayload }).catch(() => {
+      }).finally(() => {
+        syncInFlight = false;
+        flushSyncQueue();
+      });
+      return;
+    }
+    pendingDetachAll = false;
+    void invoke("host_native_terminal_detach_all").catch(() => {
+    }).finally(() => {
+      syncInFlight = false;
+      flushSyncQueue();
+    });
+  }
   function dispatchSyncPayload(payload, force = false) {
     if (!nativeTerminalSupported) return;
     const key = JSON.stringify(payload);
     if (!force && key === lastSentSyncKey) return;
     lastSentSyncKey = key;
-    void invoke("host_native_terminal_sync_layout", { payload }).catch(() => {
-    });
+    syncSeq += 1;
+    pendingDetachAll = false;
+    pendingSyncPayload = {
+      ...payload,
+      seq: syncSeq
+    };
+    flushSyncQueue();
   }
   function handleGuestNativeTerminalSync(rawPayload) {
     const parsed = parseGuestSyncData(rawPayload);
@@ -9450,9 +9482,10 @@
   function detachAllNativeTerminals() {
     lastGuestSync = null;
     lastSentSyncKey = "";
+    pendingSyncPayload = null;
     if (!nativeTerminalSupported) return;
-    void invoke("host_native_terminal_detach_all").catch(() => {
-    });
+    pendingDetachAll = true;
+    flushSyncQueue();
   }
   function setHostTerminalRendererPref(rawPref, opts = {}) {
     const next = normalizeRendererPref(rawPref);

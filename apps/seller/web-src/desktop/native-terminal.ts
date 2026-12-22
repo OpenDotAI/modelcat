@@ -34,6 +34,7 @@ export interface NativeTerminalSyncPayload {
     fontSize: number;
     showFpsHud: boolean;
     liveResizing?: boolean;
+    seq?: number;
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
     activeSessions?: NativeActiveSessionRef[];
@@ -58,6 +59,10 @@ let hostRendererPref: TerminalRendererPreference = 'native';
 let hostShowFpsHud = false;
 let lastGuestSync: GuestNativeTerminalSyncData | null = null;
 let lastSentSyncKey = '';
+let syncSeq = 0;
+let syncInFlight = false;
+let pendingSyncPayload: NativeTerminalSyncPayload | null = null;
+let pendingDetachAll = false;
 let hostOverlayObserver: MutationObserver | null = null;
 let hostGuestResizeObserver: ResizeObserver | null = null;
 
@@ -280,12 +285,46 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
     };
 }
 
+function flushSyncQueue(): void {
+    if (syncInFlight) return;
+    const nextDetach = pendingDetachAll && !pendingSyncPayload;
+    const nextPayload = pendingSyncPayload;
+    if (!nextDetach && !nextPayload) return;
+
+    syncInFlight = true;
+    if (nextPayload) {
+        pendingSyncPayload = null;
+        pendingDetachAll = false;
+        void invoke('host_native_terminal_sync_layout', { payload: nextPayload })
+            .catch(() => {})
+            .finally(() => {
+                syncInFlight = false;
+                flushSyncQueue();
+            });
+        return;
+    }
+
+    pendingDetachAll = false;
+    void invoke('host_native_terminal_detach_all')
+        .catch(() => {})
+        .finally(() => {
+            syncInFlight = false;
+            flushSyncQueue();
+        });
+}
+
 function dispatchSyncPayload(payload: NativeTerminalSyncPayload, force = false): void {
     if (!nativeTerminalSupported) return;
     const key = JSON.stringify(payload);
     if (!force && key === lastSentSyncKey) return;
     lastSentSyncKey = key;
-    void invoke('host_native_terminal_sync_layout', { payload }).catch(() => {});
+    syncSeq += 1;
+    pendingDetachAll = false;
+    pendingSyncPayload = {
+        ...payload,
+        seq: syncSeq,
+    };
+    flushSyncQueue();
 }
 
 export function handleGuestNativeTerminalSync(rawPayload: unknown): void {
@@ -367,8 +406,10 @@ export function handleGuestNativeTerminalAction(payload: unknown): void {
 export function detachAllNativeTerminals(): void {
     lastGuestSync = null;
     lastSentSyncKey = '';
+    pendingSyncPayload = null;
     if (!nativeTerminalSupported) return;
-    void invoke('host_native_terminal_detach_all').catch(() => {});
+    pendingDetachAll = true;
+    flushSyncQueue();
 }
 
 export function setHostTerminalRendererPref(

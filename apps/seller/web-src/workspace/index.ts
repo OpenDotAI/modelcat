@@ -94,6 +94,7 @@ function configureSiblingBundles(): void {
     });
 
     window.modelcatHistory?.configure?.({
+        api,
         getCatSummary: () => workspaceState.catAccountSummary,
         getCatGatewayBase: () => resolveCatEgressGatewayBase(),
         openWalletSettings,

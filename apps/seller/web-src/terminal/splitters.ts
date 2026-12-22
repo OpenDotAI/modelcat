@@ -72,6 +72,7 @@ function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNode): voi
     splitter.el.addEventListener('dblclick', ev => {
         ev.preventDefault();
         ev.stopPropagation();
+        cancelActiveSplitterDrag();
         resetWeightsToEqual(ctx);
     });
 
@@ -91,6 +92,7 @@ function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNode): voi
         }
         ev.preventDefault();
         ev.stopPropagation();
+        cancelActiveSplitterDrag();
 
         const def = actions.currentPresetDef();
         const stageRect = dom.stageEl.getBoundingClientRect();
@@ -112,11 +114,18 @@ function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNode): voi
         dom.stageEl.dataset.resizing = 'true';
         splitter.el.dataset.dragging = 'true';
         document.documentElement.dataset.termResizing = splitter.kind;
+        // Enter liveResizing mode on native Metal views immediately before the first pointermove
+        // so hitTest passes through to WKWebView and Metal never steals focus or redraws mid-drag.
+        actions.scheduleNativeLayoutSync({ immediate: true });
 
         let dragFinished = false;
 
         const onPointerMove = (moveEv: PointerEvent): void => {
             if (dragFinished) return;
+            if ((moveEv.buttons & 1) === 0) {
+                finishSplitterDrag();
+                return;
+            }
             let changed = false;
             if (splitter.kind === 'col' || splitter.kind === 'corner') {
                 const idx = splitter.colIndex;
@@ -149,10 +158,12 @@ function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNode): voi
             if (changed) {
                 applyGridTrackTemplates(ctx);
                 actions.scheduleNativeLayoutSync();
-                for (const sid of actions.displayedSessionIds()) {
-                    const tab = state.tabs.get(sid);
-                    if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
-                        actions.pinTabToBottom(tab);
+                if (!actions.isNativeRendererActive()) {
+                    for (const sid of actions.displayedSessionIds()) {
+                        const tab = state.tabs.get(sid);
+                        if (tab && !tab.disposed && tab.wasAtBottomBeforeGeometry) {
+                            actions.pinTabToBottom(tab);
+                        }
                     }
                 }
             }

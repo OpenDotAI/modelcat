@@ -48,6 +48,7 @@ pub(super) const ACTIVITY_EMIT_MIN_INTERVAL_MS: u64 = 250;
 pub(super) const MAX_WARM_NATIVE_SESSIONS: usize = 16;
 pub(super) const RESIZE_BLANK_DETECT_WINDOW: Duration = Duration::from_millis(800);
 pub(super) const RESIZE_HOLD_MAX_DURATION: Duration = Duration::from_millis(450);
+pub(super) const RESIZE_HOLD_SPARSE_MAX_DURATION: Duration = Duration::from_millis(1200);
 pub(super) const RESIZE_HOLD_SUBSEQUENT_SETTLE_MS: u64 = 35;
 
 fn default_true() -> bool {
@@ -139,6 +140,8 @@ pub struct NativeTerminalLayoutSync {
     pub show_fps_hud: bool,
     #[serde(default)]
     pub live_resizing: bool,
+    #[serde(default)]
+    pub seq: Option<u64>,
     pub slots: Vec<NativeTerminalSlotRect>,
     #[serde(default)]
     pub active_session_ids: Option<Vec<String>>,
@@ -184,6 +187,7 @@ pub struct NativeTerminalManager {
     /// coexist cleanly and switching tabs hides/shows live Metal views instantaneously.
     slots: Mutex<HashMap<SlotPoolKey, Arc<NativeSlot>>>,
     activity_seq: AtomicU64,
+    last_sync_seq: AtomicU64,
     sync_lock: tokio::sync::Mutex<()>,
 }
 
@@ -192,7 +196,24 @@ impl NativeTerminalManager {
         self.activity_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// Guards `host_native_terminal_sync_layout` against out-of-order IPC arrival.
+    /// Must be called while holding `sync_lock`. Returns `false` when `seq` is strictly
+    /// older than the latest accepted layout sync so a stale `live_resizing = true` frame
+    /// can never overwrite a completed `live_resizing = false` frame.
+    pub(super) fn accept_sync_seq(&self, seq: Option<u64>) -> bool {
+        let Some(seq) = seq else {
+            return true;
+        };
+        let last = self.last_sync_seq.load(Ordering::Acquire);
+        if seq < last {
+            return false;
+        }
+        self.last_sync_seq.store(seq, Ordering::Release);
+        true
+    }
+
     pub fn detach_all(&self) {
+        self.last_sync_seq.store(0, Ordering::Release);
         let drained: Vec<Arc<NativeSlot>> = {
             let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, v)| v).collect()
@@ -362,9 +383,11 @@ async fn create_slot_on_macos(
             last_pty_resize_at: None,
             pre_resize_non_blank_rows: 0,
             resize_hold_until: None,
+            resize_hold_content_started_at: None,
             resize_hold_saw_blank: false,
             resize_flush_gen: 0,
             resize_flush_task: None,
+            live_resizing: false,
             view_ptr: 0,
             ctx_ptr: 0,
         }),
@@ -551,6 +574,10 @@ pub(super) async fn host_native_terminal_sync_layout(
 ) -> std::result::Result<(), String> {
     let manager = app.state::<Arc<NativeTerminalManager>>();
     let _sync_guard = manager.sync_lock.lock().await;
+
+    if !manager.accept_sync_seq(payload.seq) {
+        return Ok(());
+    }
 
     if !cfg!(target_os = "macos") || !payload.enabled {
         manager.detach_all();
@@ -775,6 +802,7 @@ pub(super) async fn host_native_terminal_sync_layout(
                         let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                         guard.visible = false;
                         guard.focused = false;
+                        guard.live_resizing = false;
                         guard.slot_id.clear();
                     }
                     slot
@@ -835,6 +863,7 @@ pub(super) async fn host_native_terminal_sync_layout(
                         let fpsc = guard.show_fps_hud != show_fps_hud;
                         guard.font_size = font_size;
                         guard.visible = item.effective_visible;
+                        guard.live_resizing = live_resizing && item.effective_visible;
                         guard.focused =
                             item.rect.focused && item.effective_visible && !overlay_blocked;
                         guard.show_fps_hud = show_fps_hud;
@@ -890,15 +919,19 @@ pub(super) async fn host_native_terminal_sync_layout(
                         }
                         if overlay_blocked || !item.effective_visible {
                             modelcat_metal_view_unfocus(view_ptr as *mut std::ffi::c_void);
-                        } else if item.rect.focused {
+                        } else if !live_resizing && item.rect.focused {
+                            // Never steal First Responder from WKWebView during live splitter/drawer
+                            // drag: making the Metal NSView first responder fires `window.blur` in
+                            // WKWebView and aborts the active pointer drag mid-flight.
                             modelcat_metal_view_focus(view_ptr as *mut std::ffi::c_void);
                         }
                     }
                     // Perform at most ONE present per layout sync:
-                    // - Skip during active `live_resizing` drag (CoreAnimation scales the layer at 120 FPS).
+                    // - Skip during active `live_resizing` drag (CoreAnimation clips the layer at 120 FPS).
                     // - Skip if an already-visible view's `on_resize` just presented the reflowed grid.
-                    // - Always present when unhiding a warm pooled view (`!was_visible`) so stale drawables never linger.
-                    // - Skip if the slot is actively holding a blank post-resize clear-screen frame.
+                    // - Present when unhiding a warm pooled view (`!was_visible`) or ending a live drag
+                    //   where grid dims did not change, so stale drawables never linger.
+                    // - Skip if the slot is actively holding a blank/sparse post-resize clear-screen frame.
                     let already_rendered = was_visible
                         && item.slot.last_render_seq.load(Ordering::Relaxed) != render_seq_before;
                     let skip_for_live_drag =

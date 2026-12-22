@@ -11,6 +11,7 @@
 static const NSUInteger kFpsRingCapacity = 256;
 static const CFTimeInterval kFpsWindowSeconds = 1.0;
 static const NSTimeInterval kFpsRefreshInterval = 0.25;
+static const CGFloat kSplitterPassThroughPt = 4.0;
 
 @interface MCFpsHudView : NSVisualEffectView
 @end
@@ -90,6 +91,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     BOOL _isDark;
     uint32_t _bgRGBA;
     BOOL _suppressLayoutRender;
+    BOOL _liveResizing;
 
     // Mouse / drag / scroll state
     NSTrackingArea *_trackingArea;
@@ -146,6 +148,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 - (void)setShowFpsHud:(BOOL)show;
 - (void)syncFpsHudVisibility;
 - (void)syncLayerBackgroundColor;
+- (void)setLiveResizing:(BOOL)liveResizing;
 - (void)setFrameSuppressingRender:(NSRect)frame;
 - (void)getGridCols:(uint32_t *)outCols rows:(uint32_t *)outRows;
 - (void)performSmartPaste;
@@ -177,8 +180,16 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
     self.wantsLayer = YES;
     self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+    // macOS 14+ (Sonoma/Sequoia) defaults NSView.clipsToBounds to NO and resets
+    // self.layer.masksToBounds = NO, which lets an unscaled kCAGravityTopLeft
+    // CAMetalLayer drawable bleed past the splitter edge into adjacent panes during drag!
+    if ([self respondsToSelector:@selector(setClipsToBounds:)]) {
+        self.clipsToBounds = YES;
+    }
 
     CAMetalLayer *metalLayer = (CAMetalLayer *)self.layer;
+    metalLayer.contentsGravity = kCAGravityTopLeft;
+    metalLayer.masksToBounds = YES;
     CGFloat scale = backingScale > 0.0 ? backingScale : (NSScreen.mainScreen.backingScaleFactor ?: 2.0);
     _renderer = [[MCMetalRenderer alloc] initWithLayer:metalLayer
                                             fontSizePt:fontSizePt
@@ -211,6 +222,33 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
 - (BOOL)isOpaque {
     return YES;
+}
+
+- (BOOL)isPointInSplitterPassThroughMargin:(NSPoint)localPoint {
+    NSRect b = self.bounds;
+    if (b.size.width <= 12.0 || b.size.height <= 12.0) {
+        return NO;
+    }
+    return localPoint.x < kSplitterPassThroughPt
+        || localPoint.x > b.size.width - kSplitterPassThroughPt
+        || localPoint.y < kSplitterPassThroughPt
+        || localPoint.y > b.size.height - kSplitterPassThroughPt;
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+    if (_destroyed || self.hidden || _liveResizing) {
+        return nil;
+    }
+    if (self.superview != nil) {
+        // Pass through a 4pt outer perimeter inside the terminal's 8-10pt visual padding
+        // so WKWebView's 1px split-pane dividers (::before inset -3px) and preview drawer
+        // resizer (::before inset -4px) receive hover cursors and pointer drags effortlessly.
+        NSPoint local = [self convertPoint:point fromView:self.superview];
+        if ([self isPointInSplitterPassThroughMargin:local]) {
+            return nil;
+        }
+    }
+    return [super hitTest:point];
 }
 
 - (BOOL)acceptsFirstResponder {
@@ -782,10 +820,24 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     layer.backgroundColor = bg.CGColor;
 }
 
+- (void)setLiveResizing:(BOOL)liveResizing {
+    _liveResizing = liveResizing ? YES : NO;
+}
+
 - (void)setFrameSuppressingRender:(NSRect)frame {
     BOOL prev = _suppressLayoutRender;
     _suppressLayoutRender = YES;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     self.frame = frame;
+    if ([self respondsToSelector:@selector(setClipsToBounds:)]) {
+        self.clipsToBounds = YES;
+    }
+    if (self.layer) {
+        self.layer.contentsGravity = kCAGravityTopLeft;
+        self.layer.masksToBounds = YES;
+    }
+    [CATransaction commit];
     _suppressLayoutRender = prev;
 }
 
@@ -880,11 +932,16 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     }
     [self updateScrollPillFromFrame];
     [self updateSearchCountFromFrame];
+    if (_liveResizing) {
+        // Keep the latest frame buffered while dragging without reallocating drawableSize
+        // or triggering GPU redraws mid-drag; final release performs one crisp redraw.
+        return YES;
+    }
     return [self renderCurrentFrame];
 }
 
 - (BOOL)renderCurrentFrame {
-    if (_destroyed || self.hidden || !_hasFrame || !_renderer) return NO;
+    if (_destroyed || self.hidden || _liveResizing || !_hasFrame || !_renderer) return NO;
     if (self.bounds.size.width <= 1.0 || self.bounds.size.height <= 1.0) return NO;
     CAMetalLayer *metalLayer = (CAMetalLayer *)self.layer;
     if (!metalLayer) return NO;
@@ -1592,7 +1649,11 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 
 - (void)mouseEntered:(NSEvent *)event {
     [super mouseEntered:event];
+    if (_destroyed || self.hidden || _liveResizing) return;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if ([self isPointInSplitterPassThroughMargin:pt]) {
+        return;
+    }
     [self updateHoverAtPoint:pt flags:event.modifierFlags];
     if (!_hoveringLink) {
         [[NSCursor IBeamCursor] set];
@@ -1607,12 +1668,23 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
             _callbacks.on_link_hover(_ctx, 0, 0, 0);
         }
     }
-    [[NSCursor arrowCursor] set];
+    if (!_liveResizing) {
+        [[NSCursor arrowCursor] set];
+    }
 }
 
 - (void)mouseMoved:(NSEvent *)event {
-    if (_destroyed) return;
+    if (_destroyed || self.hidden || _liveResizing) return;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if ([self isPointInSplitterPassThroughMargin:pt]) {
+        if (_hoveringLink) {
+            _hoveringLink = NO;
+            if (_callbacks.on_link_hover) {
+                _callbacks.on_link_hover(_ctx, 0, 0, 0);
+            }
+        }
+        return;
+    }
     [self updateHoverAtPoint:pt flags:event.modifierFlags];
     if (_callbacks.on_mouse_event) {
         uint32_t col = 0, row = 0;
@@ -1879,6 +1951,7 @@ void modelcat_metal_view_set_frame(
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
         BOOL shouldHide = !visible || w <= 1.0 || h <= 1.0;
         if (shouldHide) {
+            [view setLiveResizing:NO];
             if (!view.hidden) {
                 [view restoreWebViewFocusIfNeeded];
                 view.hidden = YES;
@@ -1888,6 +1961,7 @@ void modelcat_metal_view_set_frame(
             // or trigger a spurious resize/redraw when switching back to the same pane size.
             return;
         }
+        [view setLiveResizing:(live_resizing ? YES : NO)];
         [view syncLayerBackgroundColor];
         NSRect nextFrame = NSMakeRect(x, y, fmax(0.0, w), fmax(0.0, h));
         if (!NSEqualRects(view.frame, nextFrame)) {

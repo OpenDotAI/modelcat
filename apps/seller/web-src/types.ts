@@ -209,6 +209,7 @@ export interface NodeSnapshot {
 }
 
 export interface HistoryCallbacks {
+  api?: ApiCallFn;
   getCatSummary?: () => CatAccountSummary | null | undefined;
   getCatGatewayBase?: () => string | null | undefined;
   openWalletSettings?: () => void;

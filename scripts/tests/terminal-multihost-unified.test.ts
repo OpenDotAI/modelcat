@@ -389,22 +389,24 @@ describe('unified multi-host terminal: mixed tabs, cross-host split panes & host
       );
 
       const initialUi = await guestFrame.evaluate(() => {
-        const pickerPills = Array.from(document.querySelectorAll('#term-host-picker .term-host-picker-pill')).map((el) => ({
-          hostId: (el as HTMLElement).dataset.hostId,
-          label: el.textContent?.trim(),
-          pressed: el.getAttribute('aria-pressed'),
-        }));
+        const inlineToolbarPicker = document.getElementById('term-host-picker');
+        const previewInsertBtn = document.getElementById('term-preview-insert');
         const tabBadges = Array.from(document.querySelectorAll('.term-tab .term-tab-host-badge')).map((el) => ({
           text: el.textContent?.trim(),
           kind: (el as HTMLElement).dataset.hostKind,
           hidden: (el as HTMLElement).hidden,
         }));
-        return { pickerPills, tabBadges };
+        return {
+          hasInlineToolbarPicker: Boolean(inlineToolbarPicker),
+          hasPreviewInsertBtn: Boolean(previewInsertBtn),
+          newShellHasPopup: document.getElementById('term-new-shell')?.getAttribute('aria-haspopup'),
+          tabBadges,
+        };
       });
 
-      assert.equal(initialUi.pickerPills.length, 2);
-      assert.equal(initialUi.pickerPills[0].label, '本机');
-      assert.equal(initialUi.pickerPills[1].label, 'Mac Mini');
+      assert.equal(initialUi.hasInlineToolbarPicker, false, 'top-right inline host pills must be removed');
+      assert.equal(initialUi.hasPreviewInsertBtn, false, 'preview detail header insert button must be removed');
+      assert.equal(initialUi.newShellHasPopup, 'menu', 'multi-host + button must expose host menu');
       assert.deepEqual(
         initialUi.tabBadges.map((b) => [b.text, b.kind, b.hidden]),
         [
@@ -520,9 +522,29 @@ describe('unified multi-host terminal: mixed tabs, cross-host split panes & host
       assert.equal(downloadMessages[1].hostId, 'host-macmini');
       assert.equal(downloadMessages[1].path, '/Users/mini/remote-project/remote-report.md');
 
-      // Select Mac Mini in toolbar host picker & click 新建终端 -> POSTs to /api/ssh-proxy/host-macmini/api/terminal/sessions!
-      await guestFrame.click('#term-host-picker .term-host-picker-pill[data-host-id="host-macmini"]');
+      // Click + (#term-new-shell) -> opens multi-host dropdown menu; click Mac Mini -> POSTs to /api/ssh-proxy/host-macmini/api/terminal/sessions!
       await guestFrame.click('#term-new-shell');
+      await guestFrame.waitForFunction(
+        () => {
+          const menu = document.getElementById('term-new-shell-menu');
+          return Boolean(menu && !menu.hidden);
+        },
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+      const menuItems = await guestFrame.evaluate(() =>
+        Array.from(document.querySelectorAll('#term-new-shell-menu [role="menuitem"]')).map((el) => ({
+          hostId: (el as HTMLElement).dataset.hostId || null,
+          action: (el as HTMLElement).dataset.action || null,
+          text: el.textContent?.trim(),
+        })),
+      );
+      assert.equal(menuItems.length, 3);
+      assert.equal(menuItems[0].hostId, 'local');
+      assert.equal(menuItems[1].hostId, 'host-macmini');
+      assert.equal(menuItems[2].action, 'quick-launch');
+
+      await guestFrame.click('#term-new-shell-menu [data-host-id="host-macmini"]');
       await guestFrame.waitForFunction(
         () => ((window as unknown as { __createdSessions: Record<string, unknown[]> }).__createdSessions['host-macmini'] || []).length === 1,
         undefined,

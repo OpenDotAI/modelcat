@@ -184,12 +184,7 @@ export function registerHostsController(ctx: TerminalContext): void {
 
     function renderHostPickers(): void {
         const selected = getSelectedTargetHostId();
-        renderPickerInto(dom.hostPickerEl, {
-            selectedHostId: selected,
-            onSelect: hostId => setSelectedTargetHostId(hostId),
-            compact: true,
-            disabled: state.remoteMode,
-        });
+        actions.renderNewShellMenu?.();
         renderPickerInto(dom.emptyHostPickerEl, {
             selectedHostId: selected,
             onSelect: hostId => setSelectedTargetHostId(hostId),
@@ -298,6 +293,7 @@ export function registerHostsController(ctx: TerminalContext): void {
         const nextConnectedSet = new Set(normalizedHosts.filter(h => h.connected).map(h => h.id));
 
         const prevSidebarHostId = state.activeSidebarHostId;
+        const prevSelectedTargetHostId = state.selectedTargetHostId;
         const nextSidebarHostId = rawActiveHostId !== undefined
             ? normalizeHostId(rawActiveHostId)
             : state.activeSidebarHostId;
@@ -312,6 +308,7 @@ export function registerHostsController(ctx: TerminalContext): void {
         } else if (!normalizedHosts.some(h => h.id === state.selectedTargetHostId)) {
             state.selectedTargetHostId = LOCAL_HOST_ID;
         }
+        const selectedTargetHostChanged = state.selectedTargetHostId !== prevSelectedTargetHostId;
 
         let topologyChanged = prevConnectedSet.size !== nextConnectedSet.size
             || prevIdsSet.size !== normalizedHosts.length;
@@ -330,7 +327,11 @@ export function registerHostsController(ctx: TerminalContext): void {
         actions.renderInfoBar?.();
         state.previewController?.onHostsUpdated?.();
         if (state.quickLaunchOpen) {
-            actions.renderQuickLaunch?.();
+            if (selectedTargetHostChanged) {
+                actions.onQuickLaunchHostChanged?.();
+            } else {
+                actions.renderQuickLaunch?.();
+            }
         }
         if (state.jumpPaletteOpen) {
             actions.renderJumpPaletteList?.(false);

@@ -4,9 +4,31 @@ use super::{
     DEFAULT_CONNECT_TIMEOUT_SECS,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use std::{process::Stdio, time::Duration};
+use std::{process::Stdio, sync::OnceLock, time::Duration};
 
 const PROBE_HEADROOM_SECS: u64 = 4;
+
+static SSH_SUPPORTS_FORK_AFTER_AUTH: OnceLock<bool> = OnceLock::new();
+
+pub(super) fn ssh_supports_fork_after_auth() -> bool {
+    *SSH_SUPPORTS_FORK_AFTER_AUTH.get_or_init(|| {
+        std::process::Command::new(ssh_binary())
+            .args([
+                "-F",
+                "/dev/null",
+                "-G",
+                "-o",
+                "ForkAfterAuthentication=no",
+                "localhost",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    })
+}
 
 pub fn build_ssh_probe_args(
     ssh_target: &str,
@@ -27,6 +49,22 @@ pub fn build_ssh_probe_args_with_timeout(
     connect_timeout_secs: u16,
     remote_cmd: &str,
 ) -> Result<Vec<String>> {
+    build_ssh_probe_args_with_options(
+        ssh_target,
+        ssh_port,
+        connect_timeout_secs,
+        remote_cmd,
+        ssh_supports_fork_after_auth(),
+    )
+}
+
+pub(super) fn build_ssh_probe_args_with_options(
+    ssh_target: &str,
+    ssh_port: Option<u16>,
+    connect_timeout_secs: u16,
+    remote_cmd: &str,
+    supports_fork_after_auth: bool,
+) -> Result<Vec<String>> {
     let target = validate_ssh_target(ssh_target)?;
     let port = validate_optional_port(ssh_port, "SSH 端口")?;
     let timeout = validate_optional_connect_timeout(Some(connect_timeout_secs))?
@@ -38,8 +76,24 @@ pub fn build_ssh_probe_args_with_timeout(
         format!("ConnectTimeout={timeout}"),
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
-        "-T".into(),
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
+        "-o".into(),
+        "ControlPersist=no".into(),
     ];
+    if supports_fork_after_auth {
+        args.push("-o".into());
+        args.push("ForkAfterAuthentication=no".into());
+    }
+    args.extend([
+        "-o".into(),
+        "RemoteCommand=none".into(),
+        "-o".into(),
+        "RequestTTY=no".into(),
+        "-T".into(),
+    ]);
     if let Some(p) = port {
         args.push("-p".into());
         args.push(p.to_string());
@@ -72,6 +126,24 @@ pub fn build_ssh_forward_args_with_timeout(
     remote_port: u16,
     connect_timeout_secs: u16,
 ) -> Result<Vec<String>> {
+    build_ssh_forward_args_with_options(
+        ssh_target,
+        ssh_port,
+        local_port,
+        remote_port,
+        connect_timeout_secs,
+        ssh_supports_fork_after_auth(),
+    )
+}
+
+pub(super) fn build_ssh_forward_args_with_options(
+    ssh_target: &str,
+    ssh_port: Option<u16>,
+    local_port: u16,
+    remote_port: u16,
+    connect_timeout_secs: u16,
+    supports_fork_after_auth: bool,
+) -> Result<Vec<String>> {
     let target = validate_ssh_target(ssh_target)?;
     let port = validate_optional_port(ssh_port, "SSH 端口")?;
     let timeout = validate_optional_connect_timeout(Some(connect_timeout_secs))?
@@ -95,9 +167,27 @@ pub fn build_ssh_forward_args_with_timeout(
         "ServerAliveCountMax=3".into(),
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
+        "-o".into(),
+        "ControlPersist=no".into(),
+        "-o".into(),
+        "ClearAllForwardings=no".into(),
+    ];
+    if supports_fork_after_auth {
+        args.push("-o".into());
+        args.push("ForkAfterAuthentication=no".into());
+    }
+    args.extend([
+        "-o".into(),
+        "RemoteCommand=none".into(),
+        "-o".into(),
+        "RequestTTY=no".into(),
         "-L".into(),
         format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"),
-    ];
+    ]);
     if let Some(p) = port {
         args.push("-p".into());
         args.push(p.to_string());
@@ -267,6 +357,9 @@ pub(super) fn format_ssh_stderr_error(
         return format!("SSH 连接失败：{clipped}");
     }
     match exit_code {
+        Some(0) => {
+            "SSH 隧道进程意外提前退出（退出码 0），请检查远端 sshd 是否开启 AllowTcpForwarding 或本机 ~/.ssh/config 转发配置".into()
+        }
         Some(code) => format!("SSH 连接失败（退出码 {code}）"),
         None => "SSH 连接意外中断".into(),
     }

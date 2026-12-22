@@ -151,6 +151,7 @@ export function registerProxyPopover(ctx: TerminalContext): void {
             return;
         }
         actions.closeLayoutMenu(false);
+        actions.closeNewShellMenu?.(false);
         if (state.proxyPopoverOpen && state.proxyPopoverAnchor && state.proxyPopoverAnchor !== anchor) {
             state.proxyPopoverAnchor.setAttribute('aria-expanded', 'false');
         }

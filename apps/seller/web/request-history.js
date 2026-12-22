@@ -47,9 +47,15 @@
     let lastFinished = "";
     let completionRev = 0;
     let dirty = false;
+    let lastLoadFailed = false;
     const firstPages = /* @__PURE__ */ new Map();
     let pendingRequest = null;
     let displayedFilter = null;
+    function resolveApiFn() {
+      if (typeof callbacks.api === "function") return callbacks.api;
+      if (typeof api === "function") return api;
+      return null;
+    }
     function isLogPanelVisible() {
       const historyPage = el("history-page");
       const logPanel = el("history-log-panel");
@@ -205,7 +211,7 @@
       }
       box.append(msg, actionEl);
       box.hidden = false;
-      const apiFn = typeof api === "function" ? api : null;
+      const apiFn = resolveApiFn();
       if (summaryOverride === void 0 && (!hasValidBalance || usesOverrideKey) && apiFn) {
         const seq = ++recoverySeq;
         const reqId = r.id;
@@ -511,13 +517,15 @@
       if (filter.status) params.set("status", filter.status);
       if (more && next) params.set("before", next);
       try {
-        if (typeof api !== "function") throw new Error("API unavailable");
-        const data = await api(
+        const apiFn = resolveApiFn();
+        if (!apiFn) throw new Error("API unavailable");
+        const data = await apiFn(
           "/api/request-history?" + params,
           null,
           request.signal
         );
         if (request.signal.aborted) return;
+        lastLoadFailed = false;
         if (!more && completionRev === startRev) {
           firstPages.delete(key);
           firstPages.set(key, data);
@@ -532,6 +540,7 @@
         displayPage(data, filter, more);
       } catch (error) {
         if (request.signal.aborted) return;
+        lastLoadFailed = true;
         if (displayedFilter) {
           const prevRange = rangeEl.querySelector(
             'input[value="' + displayedFilter.days + '"]'
@@ -580,12 +589,15 @@
     }
     const historyApi = {
       configure(opts = {}) {
-        callbacks = opts || {};
+        callbacks = { ...callbacks, ...opts || {} };
+        if (!busy && isLogPanelVisible() && (!loaded || lastLoadFailed || dirty) && resolveApiFn()) {
+          void load(false, loaded);
+        }
       },
       load,
       onLogShow() {
         if (!isLogPanelVisible()) return;
-        if (!busy && (!attempted || dirty)) {
+        if (!busy && (!attempted || dirty || lastLoadFailed)) {
           void load(false, loaded);
         } else if (!busy) {
           renderHistory();

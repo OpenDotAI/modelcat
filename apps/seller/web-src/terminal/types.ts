@@ -427,13 +427,14 @@ export interface TerminalDom {
     tabListEl: HTMLElement | null;
     jumpBtn: HTMLButtonElement | null;
     quickLaunchBtn: HTMLButtonElement | null;
+    newShellSwitcherEl: HTMLElement | null;
     newShellBtn: HTMLButtonElement | null;
+    newShellMenuEl: HTMLElement | null;
     zoomRestoreBtn: HTMLButtonElement | null;
     layoutSwitcherEl: HTMLElement | null;
     layoutBtn: HTMLButtonElement | null;
     layoutMenuEl: HTMLElement | null;
     filesBtn: HTMLButtonElement | null;
-    hostPickerEl: HTMLElement | null;
     infoBarEl: HTMLElement | null;
     infoHostBadgeEl: HTMLSpanElement | null;
     infoStatePillEl: HTMLSpanElement | null;
@@ -464,6 +465,18 @@ export interface TerminalDom {
     qlToolsEl: HTMLElement | null;
     qlDirInput: HTMLInputElement | null;
     qlChooseDirBtn: HTMLButtonElement | null;
+    qlRemoteDirEl: HTMLElement | null;
+    qlRemoteDirUpBtn: HTMLButtonElement | null;
+    qlRemoteDirHomeBtn: HTMLButtonElement | null;
+    qlRemoteDirRefreshBtn: HTMLButtonElement | null;
+    qlRemoteDirCloseBtn: HTMLButtonElement | null;
+    qlRemoteDirPathEl: HTMLElement | null;
+    qlRemoteDirFilterInput: HTMLInputElement | null;
+    qlRemoteDirErrorEl: HTMLElement | null;
+    qlRemoteDirListEl: HTMLElement | null;
+    qlRemoteDirCountEl: HTMLElement | null;
+    qlRemoteDirCancelBtn: HTMLButtonElement | null;
+    qlRemoteDirSelectBtn: HTMLButtonElement | null;
     qlRecentDirsEl: HTMLElement | null;
     qlModelLabel: HTMLLabelElement | null;
     qlModelPickerWrap: HTMLElement | null;
@@ -524,6 +537,7 @@ export interface TerminalState {
     draggingWorkspaceId: string | null;
     pendingTargetSlotIndex: number | null;
     layoutMenuOpen: boolean;
+    newShellMenuOpen: boolean;
     builtGridCols: number;
     builtGridRows: number;
     slotNodes: SlotNode[];
@@ -680,6 +694,9 @@ export interface TerminalActions {
     renderLayoutMenuState: () => void;
     openLayoutMenu: () => void;
     closeLayoutMenu: (restoreFocus?: boolean) => void;
+    renderNewShellMenu: () => void;
+    openNewShellMenu: () => void;
+    closeNewShellMenu: (restoreFocus?: boolean) => void;
 
     // Proxy popover
     openProxyPopover: (sessionId: string, anchor: HTMLButtonElement) => void;
@@ -701,6 +718,8 @@ export interface TerminalActions {
     onQuickLaunchHostChanged?: () => void;
     isQlModelPickerOpen: () => boolean;
     closeQlModelPicker: (restoreFocus?: boolean) => void;
+    isQlRemoteDirPickerOpen: () => boolean;
+    closeQlRemoteDirPicker: (restoreFocus?: boolean) => void;
     renderQuickLaunch: () => void;
     resolveToolbarQuickLaunchSlot: () => number | null;
     openQuickLaunch: (

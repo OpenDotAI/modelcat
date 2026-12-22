@@ -1,5 +1,14 @@
 # ModelCat updates
 
+## 0.3.4 (2026-12-23)
+
+- **修复 SSH `ControlMaster` 复用导致的隧道探测与代理异常**：在 SSH 探测与端口转发参数中强制禁用 `ControlMaster`/`ControlPath`/`ControlPersist`，隔离用户全局 `~/.ssh/config` 复用与自定义转发配置（`ClearAllForwardings=yes`、`RemoteCommand=none`、`RequestTTY=no`），并按本地 OpenSSH 版本探测兼容注入 `ForkAfterAuthentication=no`。
+- **新增远程主机目录选择器与远程模型列表加载**：新建远程主机终端时支持内置远程目录浏览弹窗（通过 `/api/ssh-proxy/:host_id/api/terminal/browse` 浏览并选择远端工作目录），快速启动面板自动加载目标主机的模型列表并隔离各主机的配置与状态，避免跨主机切换残留。
+- **精简终端标签栏主机入口与预览抽屉顶栏**：将顶部 `+` 按钮整合为本机 / SSH 远程主机统一下拉菜单，移除重复的独立主机选择器；精简终端文件预览抽屉标题栏多余图标并提升窄宽可读性。
+- **修复原生 Metal 分屏拖拽缩放与状态栏错位**：拖拽分屏分割线前立即进入 `liveResizing` 透传模式避免 Metal 视图抢占鼠标与中途抖动，新增单调递增布局同步序号防止乱序覆盖，并在结束拖拽后准确同步各分栏尺寸与原生金属渲染层坐标。
+- **修复请求历史接口路径、Ollama 连接页签与 HTML 沙箱预览**：修复请求历史页面 API 路径与分页加载异常、修正「连接」页 Ollama 分组展示与样式、放行桌面端 `WKWebView` 内 `about:srcdoc` 沙箱预览导航并为 HTML 预览注入严格 CSP 防护（禁止嵌套 iframe 与表单提交）。
+- **对抗审计与稳定性加固**：补齐 SSH 参数探测、HTML 预览 CSP/导航边界、原生 Metal 布局时序及远程 Quick Launch 竞态防护，并新增完整 Rust 单元/桌面测试与 Playwright WebKit 端到端回归覆盖。
+
 ## 0.3.3 (2026-12-22)
 
 - **同窗多主机统一终端（Unified Multi-Host Terminal）**：支持多条 SSH 隧道并发常驻管理（`SshTunnelManager`）与带鉴权的本机回环代理（`/api/ssh-proxy/:host_id/*` + 一次性 WebSocket 票据），在同一窗口内自由混排本机与多台 SSH 远程主机标签页、支持跨主机分屏、顶部目标主机切换选择器，以及文件预览抽屉自动跟随当前聚焦标签页所属主机；原生 macOS Metal 终端视图按 `(host_id, session_id)` 独立热池化。
