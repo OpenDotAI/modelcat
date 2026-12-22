@@ -65,12 +65,13 @@ interface RemoteStatusPayload extends LauncherSnapshot {
 interface RemoteQlHostState {
     hostId: string;
     loading: boolean;
+    loadSeq: number;
     launching: boolean;
     activeTool: QuickLaunchToolId;
     projectDir: string;
     homeDir: string;
     launcherDirs: string[];
-    selectedModel: string;
+    selectedModelByTool: Partial<Record<QuickLaunchToolId, string>>;
     skipPermissions: boolean;
     errorText: string;
     statusSnapshot: RemoteStatusPayload | null;
@@ -196,6 +197,36 @@ function createRemoteDirFolderIcon(): SVGSVGElement {
     return svg;
 }
 
+function flatRemoteModelMatchesTool(
+    modelId: string,
+    tool: QuickLaunchToolId,
+    explicitProvider = ''
+): boolean {
+    const clean = modelId.replace(/^models\//, '').trim().toLowerCase();
+    const prov = explicitProvider.trim().toLowerCase();
+    if (!clean) return false;
+    if (clean.startsWith('ollama/') || prov.includes('ollama')) {
+        return tool === 'codex';
+    }
+    if (tool === 'agy') {
+        return clean.includes('gemini')
+            || prov.includes('gemini')
+            || prov.includes('antigravity')
+            || prov.includes('google');
+    }
+    if (tool === 'codex') {
+        return /(^|\/)(gpt-|codex|o[134](-|$))/.test(clean)
+            || prov.includes('openai')
+            || prov.includes('codex');
+    }
+    if (tool === 'claude') {
+        return clean.includes('claude')
+            || prov.includes('claude')
+            || prov.includes('anthropic');
+    }
+    return false;
+}
+
 function classifyRemoteModelGroup(id: string, explicitGroup?: string): string {
     const cleanExplicit = String(explicitGroup || '').trim();
     if (cleanExplicit) return cleanExplicit;
@@ -285,54 +316,58 @@ function buildRemotePickerGroups(
                 isAuto: false,
             });
         }
-    }
+    } else {
+        const ingestFlatList = (
+            list: Array<string | RemoteStatusModelEntry> | undefined,
+            fallbackGroup?: string
+        ): void => {
+            if (!Array.isArray(list)) return;
+            for (const raw of list) {
+                if (typeof raw === 'string') {
+                    const rawId = raw.trim();
+                    if (!rawId || isNonChatUtilityModel(rawId)) continue;
+                    const displayName = rawId.replace(/^models\//, '').trim() || rawId;
+                    if (!flatRemoteModelMatchesTool(displayName, remote.activeTool, fallbackGroup)) continue;
+                    if (seenValues.has(rawId) || seenNames.has(displayName.toLowerCase())) continue;
+                    const groupLabel = classifyRemoteModelGroup(displayName, fallbackGroup);
+                    pushItem(groupLabel, {
+                        value: displayName,
+                        displayName,
+                        sourceBadge: hostLabel,
+                        groupLabel,
+                        isAuto: false,
+                    });
+                    continue;
+                }
+                if (raw && typeof raw === 'object') {
+                    const rawId = String(raw.id || raw.name || '').trim();
+                    if (!rawId || isNonChatUtilityModel(rawId)) continue;
+                    const displayName = String(raw.display_name || raw.name || rawId)
+                        .replace(/^models\//, '')
+                        .trim() || rawId;
+                    const explicitGroup = String(raw.provider || raw.source || fallbackGroup || '').trim();
+                    if (!flatRemoteModelMatchesTool(displayName, remote.activeTool, explicitGroup)) continue;
+                    if (seenValues.has(rawId) || seenNames.has(displayName.toLowerCase())) continue;
+                    const groupLabel = classifyRemoteModelGroup(displayName, explicitGroup);
+                    pushItem(groupLabel, {
+                        value: rawId,
+                        displayName,
+                        sourceBadge: String(raw.source || hostLabel).trim() || hostLabel,
+                        groupLabel,
+                        isAuto: false,
+                    });
+                }
+            }
+        };
 
-    const ingestFlatList = (
-        list: Array<string | RemoteStatusModelEntry> | undefined,
-        fallbackGroup?: string
-    ): void => {
-        if (!Array.isArray(list)) return;
-        for (const raw of list) {
-            if (typeof raw === 'string') {
-                const rawId = raw.trim();
-                if (!rawId || isNonChatUtilityModel(rawId)) continue;
-                const displayName = rawId.replace(/^models\//, '').trim() || rawId;
-                if (seenValues.has(rawId) || seenNames.has(displayName.toLowerCase())) continue;
-                const groupLabel = classifyRemoteModelGroup(displayName, fallbackGroup);
-                pushItem(groupLabel, {
-                    value: displayName,
-                    displayName,
-                    sourceBadge: hostLabel,
-                    groupLabel,
-                    isAuto: false,
-                });
-                continue;
-            }
-            if (raw && typeof raw === 'object') {
-                const rawId = String(raw.id || raw.name || '').trim();
-                if (!rawId || isNonChatUtilityModel(rawId)) continue;
-                const displayName = String(raw.display_name || raw.name || rawId)
-                    .replace(/^models\//, '')
-                    .trim() || rawId;
-                if (seenValues.has(rawId) || seenNames.has(displayName.toLowerCase())) continue;
-                const explicitGroup = String(raw.provider || raw.source || fallbackGroup || '').trim();
-                const groupLabel = classifyRemoteModelGroup(displayName, explicitGroup);
-                pushItem(groupLabel, {
-                    value: rawId,
-                    displayName,
-                    sourceBadge: String(raw.source || hostLabel).trim() || hostLabel,
-                    groupLabel,
-                    isAuto: false,
-                });
-            }
+        ingestFlatList(snapshot.available_models);
+        ingestFlatList(snapshot.local_models);
+        if (remote.activeTool === 'codex') {
+            ingestFlatList(snapshot.ollama_models, '本地模型 (Ollama)');
         }
-    };
-
-    ingestFlatList(snapshot.available_models);
-    ingestFlatList(snapshot.local_models);
-    ingestFlatList(snapshot.ollama_models, '本地模型 (Ollama)');
-    ingestFlatList(snapshot.models);
-    ingestFlatList(snapshot.pool?.models);
+        ingestFlatList(snapshot.models);
+        ingestFlatList(snapshot.pool?.models);
+    }
 
     const pickerGroups: QuickLaunchPickerGroup[] = Array.from(groupsMap.entries())
         .sort(([a], [b]) => {
@@ -355,7 +390,6 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
 
     const remoteQlByHost = new Map<string, RemoteQlHostState>();
-    let remoteQlLoadSeq = 0;
 
     const rdir: RemoteDirPickerState = {
         open: false,
@@ -412,12 +446,13 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
             entry = {
                 hostId,
                 loading: false,
+                loadSeq: 0,
                 launching: false,
                 activeTool: 'agy',
                 projectDir: '',
                 homeDir: '',
                 launcherDirs: [],
-                selectedModel: '',
+                selectedModelByTool: {},
                 skipPermissions: false,
                 errorText: '',
                 statusSnapshot: null,
@@ -438,8 +473,9 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         const hostLabel = actions.getHostLabel(hostId);
         const hostInfo = actions.getHostById(hostId);
         const { pickerGroups, allItems } = buildRemotePickerGroups(remote, hostLabel);
-        const selectedModelObj = remote.selectedModel
-            ? allItems.find(m => m.value === remote.selectedModel) || null
+        const rawSelectedModel = remote.selectedModelByTool[remote.activeTool] || '';
+        const selectedModelObj = rawSelectedModel
+            ? allItems.find(m => m.value === rawSelectedModel) || null
             : null;
         const autoItem: QuickLaunchPickerItem = {
             value: '',
@@ -487,75 +523,88 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         };
     }
 
-    async function loadRemoteQuickLaunchInfo(hostId: string): Promise<void> {
+    async function loadRemoteQuickLaunchInfo(
+        hostId: string,
+        opts: { showLoading?: boolean } = {}
+    ): Promise<void> {
         if (!state.api) return;
         const remote = getOrCreateRemoteQl(hostId);
-        const seq = ++remoteQlLoadSeq;
-        remote.loading = true;
-        remote.errorText = '';
-        renderQuickLaunch();
-
-        const connected = await actions.ensureHostConnected(hostId);
-        if (seq !== remoteQlLoadSeq) return;
-        if (!connected.ok) {
-            remote.loading = false;
-            remote.errorText = connected.error || `无法连接 ${actions.getHostLabel(hostId)}`;
-            renderQuickLaunch();
-            return;
+        const seq = ++remote.loadSeq;
+        const showLoading = opts.showLoading !== false;
+        if (showLoading) {
+            remote.loading = true;
+            remote.errorText = '';
+            if (actions.getSelectedTargetHostId() === hostId) {
+                renderQuickLaunch();
+            }
         }
 
-        const [termRes, statusRes, filesRes] = await Promise.allSettled([
-            state.api<{
-                cli_tools?: Record<string, { installed?: boolean; install_command?: string }>;
-                cli?: Record<string, { installed?: boolean; install_command?: string }>;
-                tools?: Record<string, { installed?: boolean; install_command?: string }>;
-                last_project_dir?: string;
-                recent_projects?: string[];
-            }>(apiPathForHost(hostId, '/api/launcher/terminals')),
-            state.api<RemoteStatusPayload>(apiPathForHost(hostId, '/api/status')),
-            state.api<{ dir?: string }>(apiPathForHost(hostId, '/api/terminal/files?limit=1')),
-        ]);
-        if (seq !== remoteQlLoadSeq) return;
-
-        if (termRes.status === 'fulfilled' && termRes.value) {
-            const rawMap = termRes.value.cli_tools || termRes.value.cli || termRes.value.tools || {};
-            for (const tid of ['agy', 'codex', 'claude'] as const) {
-                const info = rawMap[tid];
-                if (info && typeof info.installed === 'boolean') {
-                    remote.cliStatus[tid] = {
-                        installed: info.installed,
-                        installCommand: info.install_command,
-                    };
-                }
+        try {
+            const connected = await actions.ensureHostConnected(hostId);
+            if (remote.loadSeq !== seq) return;
+            if (!connected.ok) {
+                remote.errorText = connected.error || `无法连接 ${actions.getHostLabel(hostId)}`;
+                return;
             }
-            const launcherDirs: string[] = [];
-            const lastDir = normalizeRemoteDir(termRes.value.last_project_dir);
-            if (lastDir) launcherDirs.push(lastDir);
-            if (Array.isArray(termRes.value.recent_projects)) {
-                for (const item of termRes.value.recent_projects) {
-                    const norm = normalizeRemoteDir(item);
-                    if (norm && !launcherDirs.includes(norm)) {
-                        launcherDirs.push(norm);
+
+            const [termRes, statusRes, filesRes] = await Promise.allSettled([
+                state.api<{
+                    cli_tools?: Record<string, { installed?: boolean; install_command?: string }>;
+                    cli?: Record<string, { installed?: boolean; install_command?: string }>;
+                    tools?: Record<string, { installed?: boolean; install_command?: string }>;
+                    last_project_dir?: string;
+                    recent_projects?: string[];
+                }>(apiPathForHost(hostId, '/api/launcher/terminals')),
+                state.api<RemoteStatusPayload>(apiPathForHost(hostId, '/api/status')),
+                state.api<{ dir?: string }>(apiPathForHost(hostId, '/api/terminal/files?limit=1')),
+            ]);
+            if (remote.loadSeq !== seq) return;
+
+            if (termRes.status === 'fulfilled' && termRes.value) {
+                const rawMap = termRes.value.cli_tools || termRes.value.cli || termRes.value.tools || {};
+                for (const tid of ['agy', 'codex', 'claude'] as const) {
+                    const info = rawMap[tid];
+                    if (info && typeof info.installed === 'boolean') {
+                        remote.cliStatus[tid] = {
+                            installed: info.installed,
+                            installCommand: info.install_command,
+                        };
                     }
                 }
+                const launcherDirs: string[] = [];
+                const lastDir = normalizeRemoteDir(termRes.value.last_project_dir);
+                if (lastDir) launcherDirs.push(lastDir);
+                if (Array.isArray(termRes.value.recent_projects)) {
+                    for (const item of termRes.value.recent_projects) {
+                        const norm = normalizeRemoteDir(item);
+                        if (norm && !launcherDirs.includes(norm)) {
+                            launcherDirs.push(norm);
+                        }
+                    }
+                }
+                remote.launcherDirs = launcherDirs;
             }
-            remote.launcherDirs = launcherDirs;
-        }
 
-        if (statusRes.status === 'fulfilled' && statusRes.value) {
-            remote.statusSnapshot = statusRes.value;
-        }
+            if (statusRes.status === 'fulfilled' && statusRes.value) {
+                remote.statusSnapshot = statusRes.value;
+            }
 
-        if (filesRes.status === 'fulfilled' && filesRes.value?.dir) {
-            const dir = normalizeRemoteDir(filesRes.value.dir);
-            if (dir) {
-                remote.homeDir = dir;
+            if (filesRes.status === 'fulfilled' && filesRes.value?.dir) {
+                const dir = normalizeRemoteDir(filesRes.value.dir);
+                if (dir) {
+                    remote.homeDir = dir;
+                }
+            }
+
+            syncRemoteRecentDirs(remote);
+        } finally {
+            if (remote.loadSeq === seq) {
+                remote.loading = false;
+                if (actions.getSelectedTargetHostId() === hostId) {
+                    renderQuickLaunch();
+                }
             }
         }
-
-        syncRemoteRecentDirs(remote);
-        remote.loading = false;
-        renderQuickLaunch();
     }
 
     function isQlRemoteDirPickerOpen(): boolean {
@@ -844,6 +893,9 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
                 return;
             }
             remote.errorText = '';
+            if (!remote.statusSnapshot) {
+                void loadRemoteQuickLaunchInfo(hostId, { showLoading: false });
+            }
             renderQuickLaunch();
         }
 
@@ -1072,7 +1124,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
     function selectQlModelValue(value: string): void {
         if (isRemoteTargetHost()) {
             const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
-            remote.selectedModel = value;
+            remote.selectedModelByTool[remote.activeTool] = value;
             closeQlModelPicker(true);
             renderQuickLaunch();
             return;
@@ -1232,7 +1284,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
             }
         }
 
-        if (!isRemoteTarget && rdir.open) {
+        if (rdir.open && (!isRemoteTarget || rdir.hostId !== targetHostId)) {
             closeQlRemoteDirPicker(false);
         }
 
@@ -1456,12 +1508,13 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
                     return;
                 }
                 const est = actions.estimateSize(targetSlot ?? undefined);
+                const validatedModelId = buildRemoteQuickLaunchState(targetHostId).selectedModel || null;
                 const created = await state.api<TerminalSessionSummary>(
                     apiPathForHost(targetHostId, '/api/terminal/sessions'),
                     {
                         tool: remote.activeTool,
                         cwd: dir,
-                        model_id: remote.selectedModel || null,
+                        model_id: validatedModelId,
                         cross_pool_auto: false,
                         proxy_enabled: false,
                         skip_permissions: remote.skipPermissions,

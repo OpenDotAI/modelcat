@@ -253,7 +253,11 @@ pub(super) fn classify_webview_navigation(
     }
     // Sandboxed HTML previews render inside `<iframe sandbox="allow-scripts" srcdoc="...">`,
     // which WKWebView navigates as `about:srcdoc` (and `about:srcdoc#anchor` for intra-doc links).
-    if target.scheme() == "about" && target.path() == "srcdoc" && target.query().is_none() {
+    if target.scheme() == "about"
+        && target.host_str().is_none()
+        && target.path() == "srcdoc"
+        && target.query().is_none()
+    {
         return WebviewNavigationDecision::Allow;
     }
     if target.scheme() == "tauri" && target.host_str() == Some("localhost") {

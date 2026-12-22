@@ -72,6 +72,7 @@ function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNode): voi
     splitter.el.addEventListener('dblclick', ev => {
         ev.preventDefault();
         ev.stopPropagation();
+        cancelActiveSplitterDrag();
         resetWeightsToEqual(ctx);
     });
 
@@ -91,6 +92,7 @@ function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNode): voi
         }
         ev.preventDefault();
         ev.stopPropagation();
+        cancelActiveSplitterDrag();
 
         const def = actions.currentPresetDef();
         const stageRect = dom.stageEl.getBoundingClientRect();
@@ -120,6 +122,10 @@ function attachSplitterEvents(ctx: TerminalContext, splitter: SplitterNode): voi
 
         const onPointerMove = (moveEv: PointerEvent): void => {
             if (dragFinished) return;
+            if ((moveEv.buttons & 1) === 0) {
+                finishSplitterDrag();
+                return;
+            }
             let changed = false;
             if (splitter.kind === 'col' || splitter.kind === 'corner') {
                 const idx = splitter.colIndex;

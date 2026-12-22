@@ -140,6 +140,8 @@ pub struct NativeTerminalLayoutSync {
     pub show_fps_hud: bool,
     #[serde(default)]
     pub live_resizing: bool,
+    #[serde(default)]
+    pub seq: Option<u64>,
     pub slots: Vec<NativeTerminalSlotRect>,
     #[serde(default)]
     pub active_session_ids: Option<Vec<String>>,
@@ -185,6 +187,7 @@ pub struct NativeTerminalManager {
     /// coexist cleanly and switching tabs hides/shows live Metal views instantaneously.
     slots: Mutex<HashMap<SlotPoolKey, Arc<NativeSlot>>>,
     activity_seq: AtomicU64,
+    last_sync_seq: AtomicU64,
     sync_lock: tokio::sync::Mutex<()>,
 }
 
@@ -193,7 +196,24 @@ impl NativeTerminalManager {
         self.activity_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    /// Guards `host_native_terminal_sync_layout` against out-of-order IPC arrival.
+    /// Must be called while holding `sync_lock`. Returns `false` when `seq` is strictly
+    /// older than the latest accepted layout sync so a stale `live_resizing = true` frame
+    /// can never overwrite a completed `live_resizing = false` frame.
+    pub(super) fn accept_sync_seq(&self, seq: Option<u64>) -> bool {
+        let Some(seq) = seq else {
+            return true;
+        };
+        let last = self.last_sync_seq.load(Ordering::Acquire);
+        if seq < last {
+            return false;
+        }
+        self.last_sync_seq.store(seq, Ordering::Release);
+        true
+    }
+
     pub fn detach_all(&self) {
+        self.last_sync_seq.store(0, Ordering::Release);
         let drained: Vec<Arc<NativeSlot>> = {
             let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, v)| v).collect()
@@ -555,6 +575,10 @@ pub(super) async fn host_native_terminal_sync_layout(
     let manager = app.state::<Arc<NativeTerminalManager>>();
     let _sync_guard = manager.sync_lock.lock().await;
 
+    if !manager.accept_sync_seq(payload.seq) {
+        return Ok(());
+    }
+
     if !cfg!(target_os = "macos") || !payload.enabled {
         manager.detach_all();
         return Ok(());
@@ -831,17 +855,9 @@ pub(super) async fn host_native_terminal_sync_layout(
                     if item.slot.destroyed.load(Ordering::Acquire) {
                         continue;
                     }
-                    let (
-                        view_ptr,
-                        was_visible,
-                        was_live_resizing,
-                        font_changed,
-                        theme_changed,
-                        fps_changed,
-                    ) = {
+                    let (view_ptr, was_visible, font_changed, theme_changed, fps_changed) = {
                         let mut guard = item.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                         let prev_vis = guard.visible;
-                        let prev_live = guard.live_resizing;
                         let fc = (guard.font_size - font_size).abs() > 0.05;
                         let tc = guard.grid.theme() != theme;
                         let fpsc = guard.show_fps_hud != show_fps_hud;
@@ -854,7 +870,7 @@ pub(super) async fn host_native_terminal_sync_layout(
                         if tc {
                             guard.grid.set_theme(theme);
                         }
-                        (guard.view_ptr, prev_vis, prev_live, fc, tc, fpsc)
+                        (guard.view_ptr, prev_vis, fc, tc, fpsc)
                     };
                     if view_ptr == 0 {
                         continue;
@@ -913,8 +929,8 @@ pub(super) async fn host_native_terminal_sync_layout(
                     // Perform at most ONE present per layout sync:
                     // - Skip during active `live_resizing` drag (CoreAnimation clips the layer at 120 FPS).
                     // - Skip if an already-visible view's `on_resize` just presented the reflowed grid.
-                    // - Always present when unhiding a warm pooled view (`!was_visible`) or ending a live drag
-                    //   (`was_live_resizing && !live_resizing`) so stale drawables never linger.
+                    // - Present when unhiding a warm pooled view (`!was_visible`) or ending a live drag
+                    //   where grid dims did not change, so stale drawables never linger.
                     // - Skip if the slot is actively holding a blank/sparse post-resize clear-screen frame.
                     let already_rendered = was_visible
                         && item.slot.last_render_seq.load(Ordering::Relaxed) != render_seq_before;
@@ -922,15 +938,12 @@ pub(super) async fn host_native_terminal_sync_layout(
                         live_resizing && was_visible && !font_changed && !theme_changed;
                     let skip_for_blank_hold =
                         was_visible && !font_changed && !theme_changed && item.slot.is_holding_resize_repaint();
-                    let force_post_drag_present = was_live_resizing && !live_resizing;
                     if item.effective_visible
-                        && (!already_rendered || force_post_drag_present)
+                        && !already_rendered
                         && !skip_for_live_drag
                         && !skip_for_blank_hold
                     {
-                        if !(already_rendered && force_post_drag_present) {
-                            item.slot.render_now_on_main_thread();
-                        }
+                        item.slot.render_now_on_main_thread();
                     }
                 }
                 let _ = tx_done.send(());

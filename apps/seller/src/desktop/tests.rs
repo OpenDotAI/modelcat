@@ -109,6 +109,7 @@ fn classify_webview_navigation_allows_app_and_active_origins_and_never_opens_loo
         "https://example.com/?token=secret",
         "http://example.com/plain-http",
         "about:srcdoc?leak=1",
+        "about://evil/srcdoc",
         "about:settings",
     ] {
         assert_eq!(
@@ -159,6 +160,32 @@ fn classify_webview_navigation_allows_app_and_active_origins_and_never_opens_loo
     assert!(should_open_url_externally_with_flags(&fixture, true, true));
     assert!(!should_open_url_externally_with_flags(&fixture, false, true));
     assert!(!should_open_url_externally_with_flags(&fixture, true, false));
+
+    // Defense-in-depth contract: `.on_navigation` in desktop.rs must NEVER call `open_login`
+    // so sandboxed `about:srcdoc` scripts/meta-refresh cannot trigger drive-by browser launches,
+    // while `.on_new_window` continues opening explicit `target="_blank"` external links.
+    let desktop_rs = include_str!("../desktop.rs");
+    let on_nav_start = desktop_rs
+        .find(".on_navigation(")
+        .expect("desktop.rs must define .on_navigation");
+    let on_new_win_start = desktop_rs[on_nav_start..]
+        .find(".on_new_window(")
+        .map(|off| on_nav_start + off)
+        .expect("desktop.rs must define .on_new_window after .on_navigation");
+    let on_nav_body = &desktop_rs[on_nav_start..on_new_win_start];
+    assert!(
+        !on_nav_body.contains("open_login("),
+        ".on_navigation must block OpenExternal silently without calling open_login: {on_nav_body}"
+    );
+    let on_page_load_start = desktop_rs[on_new_win_start..]
+        .find(".on_page_load(")
+        .map(|off| on_new_win_start + off)
+        .expect("desktop.rs must define .on_page_load after .on_new_window");
+    let on_new_win_body = &desktop_rs[on_new_win_start..on_page_load_start];
+    assert!(
+        on_new_win_body.contains("open_login("),
+        ".on_new_window must still open legitimate target=_blank external links"
+    );
 }
 
 #[test]

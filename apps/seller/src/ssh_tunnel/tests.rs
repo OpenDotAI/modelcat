@@ -1,5 +1,8 @@
 use super::manager::ChildKillGuard;
-use super::probe::{build_remote_probe_command, format_ssh_stderr_error};
+use super::probe::{
+    build_remote_probe_command, build_ssh_forward_args_with_options,
+    build_ssh_probe_args_with_options, format_ssh_stderr_error, ssh_supports_fork_after_auth,
+};
 use super::*;
 use std::{
     io::Read,
@@ -1144,10 +1147,12 @@ fn atomic_commit_rejects_cancelled_or_superseded_attempt_and_reaps_child() {
 }
 
 #[test]
-fn ssh_probe_and_forward_args_disable_multiplexing_and_forking() {
-    let probe_args = build_ssh_probe_args_with_timeout("macmini", Some(2222), 20, "echo ok").unwrap();
-    let probe_sep = probe_args.iter().position(|a| a == "--").unwrap();
-    let probe_opts = &probe_args[..probe_sep];
+fn ssh_probe_and_forward_args_disable_multiplexing_and_gate_fork_after_auth() {
+    // 1) When OpenSSH supports ForkAfterAuthentication (OpenSSH >= 8.9): option IS included.
+    let probe_with_fork =
+        build_ssh_probe_args_with_options("macmini", Some(2222), 20, "echo ok", true).unwrap();
+    let probe_sep = probe_with_fork.iter().position(|a| a == "--").unwrap();
+    let probe_opts = &probe_with_fork[..probe_sep];
     for opt in [
         "ControlMaster=no",
         "ControlPath=none",
@@ -1158,18 +1163,18 @@ fn ssh_probe_and_forward_args_disable_multiplexing_and_forking() {
     ] {
         assert!(
             probe_opts.windows(2).any(|w| w == ["-o", opt]),
-            "expected -o {opt} before `--` in probe args: {probe_args:?}"
+            "expected -o {opt} before `--` in probe args: {probe_with_fork:?}"
         );
     }
-    assert_eq!(probe_args[probe_sep + 1], "macmini");
-    assert_eq!(probe_args[probe_sep + 2], "echo ok");
+    assert_eq!(probe_with_fork[probe_sep + 1], "macmini");
+    assert_eq!(probe_with_fork[probe_sep + 2], "echo ok");
 
-    let fwd_args =
-        build_ssh_forward_args_with_timeout("macmini", Some(2222), 29111, 19701, 20).unwrap();
-    let fwd_l_idx = fwd_args.iter().position(|a| a == "-L").unwrap();
-    let fwd_sep = fwd_args.iter().position(|a| a == "--").unwrap();
+    let fwd_with_fork =
+        build_ssh_forward_args_with_options("macmini", Some(2222), 29111, 19701, 20, true).unwrap();
+    let fwd_l_idx = fwd_with_fork.iter().position(|a| a == "-L").unwrap();
+    let fwd_sep = fwd_with_fork.iter().position(|a| a == "--").unwrap();
     assert!(fwd_l_idx < fwd_sep);
-    let fwd_opts = &fwd_args[..fwd_l_idx];
+    let fwd_opts = &fwd_with_fork[..fwd_l_idx];
     for opt in [
         "ControlMaster=no",
         "ControlPath=none",
@@ -1181,10 +1186,69 @@ fn ssh_probe_and_forward_args_disable_multiplexing_and_forking() {
     ] {
         assert!(
             fwd_opts.windows(2).any(|w| w == ["-o", opt]),
-            "expected -o {opt} before `-L` in forward args: {fwd_args:?}"
+            "expected -o {opt} before `-L` in forward args: {fwd_with_fork:?}"
         );
     }
-    assert_eq!(fwd_args[fwd_sep + 1], "macmini");
+    assert_eq!(fwd_with_fork[fwd_sep + 1], "macmini");
+
+    // 2) When OpenSSH does NOT support ForkAfterAuthentication (e.g. OpenSSH < 8.9): option is omitted
+    //    while all other multiplexing/TTY/RemoteCommand guards remain intact!
+    let probe_no_fork =
+        build_ssh_probe_args_with_options("macmini", Some(2222), 20, "echo ok", false).unwrap();
+    assert!(
+        !probe_no_fork.iter().any(|a| a.contains("ForkAfterAuthentication")),
+        "probe args must omit ForkAfterAuthentication when unsupported: {probe_no_fork:?}"
+    );
+    for opt in [
+        "ControlMaster=no",
+        "ControlPath=none",
+        "ControlPersist=no",
+        "RemoteCommand=none",
+        "RequestTTY=no",
+    ] {
+        assert!(
+            probe_no_fork.windows(2).any(|w| w == ["-o", opt]),
+            "expected -o {opt} in probe_no_fork: {probe_no_fork:?}"
+        );
+    }
+
+    let fwd_no_fork =
+        build_ssh_forward_args_with_options("macmini", Some(2222), 29111, 19701, 20, false)
+            .unwrap();
+    assert!(
+        !fwd_no_fork.iter().any(|a| a.contains("ForkAfterAuthentication")),
+        "forward args must omit ForkAfterAuthentication when unsupported: {fwd_no_fork:?}"
+    );
+    for opt in [
+        "ControlMaster=no",
+        "ControlPath=none",
+        "ControlPersist=no",
+        "ClearAllForwardings=no",
+        "RemoteCommand=none",
+        "RequestTTY=no",
+    ] {
+        assert!(
+            fwd_no_fork.windows(2).any(|w| w == ["-o", opt]),
+            "expected -o {opt} in fwd_no_fork: {fwd_no_fork:?}"
+        );
+    }
+
+    // 3) Default public builders match the cached host probe result consistently.
+    let expected_fork = ssh_supports_fork_after_auth();
+    let probe_default = build_ssh_probe_args_with_timeout("macmini", None, 20, "echo ok").unwrap();
+    let fwd_default = build_ssh_forward_args_with_timeout("macmini", None, 29111, 19701, 20).unwrap();
+    assert_eq!(
+        probe_default
+            .windows(2)
+            .any(|w| w == ["-o", "ForkAfterAuthentication=no"]),
+        expected_fork
+    );
+    assert_eq!(
+        fwd_default
+            .windows(2)
+            .any(|w| w == ["-o", "ForkAfterAuthentication=no"]),
+        expected_fork
+    );
 }
 
 #[test]

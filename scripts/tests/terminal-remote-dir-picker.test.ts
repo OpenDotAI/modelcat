@@ -69,7 +69,12 @@ const MIME_TYPES: Record<string, string> = {
 function resolvePlaywrightBrowser(): { browserType: PlaywrightBrowserType | null; skipReason?: string } {
   const require = createRequire(import.meta.url);
   let mod: PlaywrightModule | null = null;
-  for (const id of ['playwright', 'playwright-core']) {
+  const candidates = [
+    ...(process.env.PLAYWRIGHT_MODULE_PATH ? [process.env.PLAYWRIGHT_MODULE_PATH] : []),
+    'playwright',
+    'playwright-core',
+  ];
+  for (const id of candidates) {
     try {
       mod = require(id) as PlaywrightModule;
       break;
@@ -311,6 +316,50 @@ const mockApi = async (url, body) => {
     };
   }
   if (url === '/api/ssh-proxy/host-macmini/api/status') {
+    if (window.__remoteStatusMode === 'structured') {
+      return {
+        version: '0.3.4',
+        available_models: [
+          'gemini-2.5-pro',
+          'gpt-5.3-codex',
+          'claude-opus-4-6',
+          'ollama/qwen3:8b',
+        ],
+        local_models: ['gemini-2.5-pro', 'gpt-5.3-codex', 'claude-opus-4-6'],
+        ollama_models: ['ollama/qwen3:8b'],
+        connections: [
+          {
+            id: 'conn-agy',
+            label: 'Antigravity',
+            protocol: 'antigravity',
+            enabled: true,
+            models: [{ id: 'gemini-2.5-pro', name: 'gemini-2.5-pro', cli_model: 'gemini-2.5-pro' }],
+          },
+          {
+            id: 'conn-codex',
+            label: 'Codex OAuth',
+            source_kind: 'oauth_codex',
+            protocol: 'responses',
+            enabled: true,
+            models: [{ id: 'gpt-5.3-codex', name: 'gpt-5.3-codex', cli_model: 'gpt-5.3-codex' }],
+          },
+          {
+            id: 'conn-claude',
+            label: 'Claude Official',
+            protocol: 'messages',
+            enabled: true,
+            models: [{ id: 'claude-opus-4-6', name: 'claude-opus-4-6', cli_model: 'claude-opus-4-6' }],
+          },
+          {
+            id: 'conn-ollama',
+            label: 'Ollama',
+            protocol: 'ollama',
+            enabled: true,
+            models: [{ id: 'ollama/qwen3:8b', name: 'ollama/qwen3:8b', cli_model: 'ollama/qwen3:8b' }],
+          },
+        ],
+      };
+    }
     return {
       version: '0.3.4',
       available_models: [
@@ -321,8 +370,27 @@ const mockApi = async (url, body) => {
         'text-embedding-004',
       ],
       local_models: ['gemini-2.5-pro'],
+      ollama_models: ['ollama/qwen3:8b'],
       connections: [],
     };
+  }
+  if (url === '/api/ssh-proxy/host-slow/api/launcher/terminals') {
+    await new Promise((r) => setTimeout(r, 120));
+    return {
+      last_project_dir: '/Users/slow/app',
+      recent_projects: ['/Users/slow/app'],
+      cli_tools: { agy: { installed: true }, codex: { installed: true }, claude: { installed: true } },
+    };
+  }
+  if (url === '/api/ssh-proxy/host-slow/api/status') {
+    await new Promise((r) => setTimeout(r, 120));
+    return { version: '0.3.4', available_models: ['gemini-2.5-pro'], connections: [] };
+  }
+  if (url.startsWith('/api/ssh-proxy/host-slow/api/terminal/files')) {
+    return { dir: '/Users/slow', parent: '/Users', entries: [] };
+  }
+  if (url === '/api/ssh-proxy/host-slow/api/terminal/sessions' && body === undefined) {
+    return { sessions: [] };
   }
   if (url.startsWith('/api/ssh-proxy/host-macmini/api/terminal/files')) {
     const parsed = new URL(url, 'http://127.0.0.1');
@@ -458,22 +526,21 @@ describe('Quick Launch remote directory picker, remote model list, connect retry
         ['/Users/mini/workspace/lab-demo', '/Users/mini'],
       );
 
-      // Verify remote model picker is populated from /api/status `available_models` and filters cleanly!
+      // Verify remote model picker is filtered by active tool (legacy flat fallback):
+      // Under agy -> ONLY Gemini models (never codex/claude/ollama/embedding)!
       await guest.click('#term-ql-model-trigger');
       await guest.waitForFunction(() => !document.getElementById('term-ql-model-panel')?.hidden, undefined, { timeout: 3000, polling: 20 });
-      const modelOptions = await guest.evaluate(() =>
-        Array.from(document.querySelectorAll('#term-ql-model-results .launcher-model-option')).map((el) => ({
-          value: (el as HTMLElement).dataset.value,
-          text: el.textContent?.trim(),
-        })),
+      const agyModelValues = await guest.evaluate(() =>
+        Array.from(document.querySelectorAll('#term-ql-model-results .launcher-model-option')).map((el) => (el as HTMLElement).dataset.value),
       );
-      const modelValues = modelOptions.map((o) => o.value);
-      assert.ok(modelValues.includes('gemini-2.5-pro'), `expected gemini-2.5-pro in ${JSON.stringify(modelValues)}`);
-      assert.ok(modelValues.includes('gpt-5.3-codex'), `expected gpt-5.3-codex in ${JSON.stringify(modelValues)}`);
-      assert.ok(modelValues.includes('claude-opus-4-6'), `expected claude-opus-4-6 in ${JSON.stringify(modelValues)}`);
-      assert.ok(!modelValues.includes('text-embedding-004'), 'non-chat embedding model must be filtered out');
+      assert.ok(agyModelValues.includes('gemini-2.5-pro'), `expected gemini-2.5-pro in ${JSON.stringify(agyModelValues)}`);
+      assert.ok(agyModelValues.includes('gemini-2.5-flash'), `expected gemini-2.5-flash in ${JSON.stringify(agyModelValues)}`);
+      assert.ok(!agyModelValues.includes('gpt-5.3-codex'), `agy must not leak codex models: ${JSON.stringify(agyModelValues)}`);
+      assert.ok(!agyModelValues.includes('claude-opus-4-6'), `agy must not leak claude models: ${JSON.stringify(agyModelValues)}`);
+      assert.ok(!agyModelValues.includes('ollama/qwen3:8b'), `agy must not leak ollama models: ${JSON.stringify(agyModelValues)}`);
+      assert.ok(!agyModelValues.includes('text-embedding-004'), 'non-chat embedding model must be filtered out');
 
-      // Filter model search and pick gemini-2.5-pro.
+      // Filter model search and pick gemini-2.5-pro under agy.
       await guest.fill('#term-ql-model-search', '2.5-pro');
       const filteredValues = await guest.evaluate(() =>
         Array.from(document.querySelectorAll('#term-ql-model-results .launcher-model-option')).map((el) => (el as HTMLElement).dataset.value),
@@ -482,6 +549,38 @@ describe('Quick Launch remote directory picker, remote model list, connect retry
       await guest.click('#term-ql-model-results .launcher-model-option[data-value="gemini-2.5-pro"]');
       const selectedModelName = await guest.evaluate(() => document.getElementById('term-ql-model-name')?.textContent?.trim());
       assert.equal(selectedModelName, 'gemini-2.5-pro');
+
+      // Switching to codex shows codex + ollama models ONLY and resets display to auto (never keeping gemini-2.5-pro)!
+      await guest.click('#term-ql-tools button[data-ql-tool="codex"]');
+      const codexDisplay = await guest.evaluate(() => document.getElementById('term-ql-model-name')?.textContent?.trim());
+      assert.ok(codexDisplay?.includes('自动选择'), `expected auto model on codex switch, got: ${codexDisplay}`);
+      await guest.click('#term-ql-model-trigger');
+      await guest.waitForFunction(() => !document.getElementById('term-ql-model-panel')?.hidden, undefined, { timeout: 3000, polling: 20 });
+      const codexModelValues = await guest.evaluate(() =>
+        Array.from(document.querySelectorAll('#term-ql-model-results .launcher-model-option')).map((el) => (el as HTMLElement).dataset.value),
+      );
+      assert.ok(codexModelValues.includes('gpt-5.3-codex'), `expected gpt-5.3-codex in ${JSON.stringify(codexModelValues)}`);
+      assert.ok(codexModelValues.includes('ollama/qwen3:8b'), `expected ollama model for codex in ${JSON.stringify(codexModelValues)}`);
+      assert.ok(!codexModelValues.includes('gemini-2.5-pro'), `codex must not leak gemini: ${JSON.stringify(codexModelValues)}`);
+      assert.ok(!codexModelValues.includes('claude-opus-4-6'), `codex must not leak claude: ${JSON.stringify(codexModelValues)}`);
+      await guest.click('#term-ql-model-trigger');
+
+      // Switching to claude shows ONLY claude models (zero ollama/gemini/codex)!
+      await guest.click('#term-ql-tools button[data-ql-tool="claude"]');
+      await guest.click('#term-ql-model-trigger');
+      await guest.waitForFunction(() => !document.getElementById('term-ql-model-panel')?.hidden, undefined, { timeout: 3000, polling: 20 });
+      const claudeModelValues = await guest.evaluate(() =>
+        Array.from(document.querySelectorAll('#term-ql-model-results .launcher-model-option')).map((el) => (el as HTMLElement).dataset.value),
+      );
+      assert.ok(claudeModelValues.includes('claude-opus-4-6'), `expected claude-opus-4-6 in ${JSON.stringify(claudeModelValues)}`);
+      assert.ok(!claudeModelValues.includes('gpt-5.3-codex'), `claude must not leak codex: ${JSON.stringify(claudeModelValues)}`);
+      assert.ok(!claudeModelValues.includes('ollama/qwen3:8b'), `claude must not leak ollama: ${JSON.stringify(claudeModelValues)}`);
+      await guest.click('#term-ql-model-trigger');
+
+      // Switch back to agy -> remembers gemini-2.5-pro!
+      await guest.click('#term-ql-tools button[data-ql-tool="agy"]');
+      const rememberedAgyModel = await guest.evaluate(() => document.getElementById('term-ql-model-name')?.textContent?.trim());
+      assert.equal(rememberedAgyModel, 'gemini-2.5-pro');
 
       // Open inline Remote Directory Picker via 浏览 button!
       // Initial dir `/Users/mini/workspace/lab-demo` is not in remoteFs -> automatically falls back to remote $HOME `/Users/mini`!
@@ -645,6 +744,230 @@ describe('Quick Launch remote directory picker, remote model list, connect retry
         undefined,
         { timeout: 5000, polling: 20 },
       );
+
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+      await context.close();
+    }
+  });
+
+  it('prevents cross-tool/Ollama leakage with structured /api/status, guards per-host loadSeq & rdir host switch, closes newShellMenu, and refreshes status after 浏览 connect', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const context = await browser!.newContext({ viewport: { width: 1280, height: 820 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+
+    try {
+      await page.goto(`http://127.0.0.1:${port}/harness.html`, { waitUntil: 'load' });
+      const guest = page.frames().find((f) => f.url().includes('/guest.html'));
+      assert.ok(guest, 'expected guest iframe');
+
+      await guest.waitForFunction(() => document.querySelectorAll('.term-tab').length === 1, undefined, { timeout: 5000, polling: 20 });
+
+      // Enable structured /api/status mode on Mac Mini (with connections + available_models + ollama_models).
+      await guest.evaluate(() => {
+        (window as unknown as { __remoteStatusMode: string }).__remoteStatusMode = 'structured';
+      });
+
+      // Push 3-host roster: local + connected Mac Mini + connected Slow Host.
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __hostsRoster: Array<Record<string, unknown>>;
+          __sendToGuest: (m: Record<string, unknown>) => void;
+        };
+        w.__hostsRoster = [
+          { id: 'local', label: '本机', kind: 'local', connected: true },
+          { id: 'host-macmini', label: 'Mac Mini', kind: 'ssh', sshTarget: 'macmini', connected: true },
+          { id: 'host-slow', label: 'Slow Box', kind: 'ssh', sshTarget: 'slowbox', connected: true },
+        ];
+        w.__sendToGuest({
+          type: 'modelcat:hosts-updated',
+          activeHostId: 'local',
+          hosts: w.__hostsRoster,
+        });
+      });
+
+      // 1) Finding #8: Open #term-new-shell-menu, then switch layout preset -> menu closes cleanly!
+      await guest.click('#term-new-shell');
+      await guest.waitForFunction(() => !document.getElementById('term-new-shell-menu')?.hidden, undefined, { timeout: 3000, polling: 20 });
+      await guest.click('#term-info-proxy-badge');
+      await guest.waitForFunction(() => Boolean(document.getElementById('term-new-shell-menu')?.hidden), undefined, { timeout: 3000, polling: 20 });
+
+      // Reopen #term-new-shell-menu, click workspace tab -> menu closes cleanly!
+      await guest.click('#term-new-shell');
+      await guest.waitForFunction(() => !document.getElementById('term-new-shell-menu')?.hidden, undefined, { timeout: 3000, polling: 20 });
+      await guest.click('.term-tab-main');
+      await guest.waitForFunction(() => Boolean(document.getElementById('term-new-shell-menu')?.hidden), undefined, { timeout: 3000, polling: 20 });
+
+      // 2) Finding #6 (per-host loadSeq): Open Quick Launch, click Slow Box, immediately switch to Mac Mini before Slow Box resolves,
+      //    then switch back to Slow Box -> Slow Box must NOT be stranded in loading=true!
+      await guest.click('#term-quick-launch-btn');
+      await guest.waitForFunction(() => !document.getElementById('term-quick-launch')?.hidden, undefined, { timeout: 3000, polling: 20 });
+      await guest.click('#term-ql-host-picker [data-host-id="host-slow"]');
+      await guest.click('#term-ql-host-picker [data-host-id="host-macmini"]');
+
+      // Wait for Mac Mini structured status to load.
+      await guest.waitForFunction(
+        () => (document.getElementById('term-ql-dir') as HTMLInputElement | null)?.value === '/Users/mini/workspace/lab-demo',
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+
+      // Verify Slow Box finished cleanly in the background (switching back shows submit enabled, never stuck loading).
+      await guest.click('#term-ql-host-picker [data-host-id="host-slow"]');
+      await guest.waitForFunction(
+        () =>
+          (document.getElementById('term-ql-dir') as HTMLInputElement | null)?.value === '/Users/slow/app'
+          && !(document.getElementById('term-ql-submit') as HTMLButtonElement | null)?.disabled,
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+
+      // 3) Findings #4 & #5 (structured /api/status): Switch to Mac Mini, verify zero cross-tool/Ollama leakage!
+      await guest.click('#term-ql-host-picker [data-host-id="host-macmini"]');
+      await guest.waitForFunction(
+        () => (document.getElementById('term-ql-dir') as HTMLInputElement | null)?.value === '/Users/mini/workspace/lab-demo',
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+
+      // Under agy: ONLY gemini-2.5-pro (no gpt-5.3-codex, claude-opus-4-6, ollama/qwen3:8b)!
+      await guest.click('#term-ql-model-trigger');
+      await guest.waitForFunction(() => !document.getElementById('term-ql-model-panel')?.hidden, undefined, { timeout: 3000, polling: 20 });
+      const structuredAgyModels = await guest.evaluate(() =>
+        Array.from(document.querySelectorAll('#term-ql-model-results .launcher-model-option')).map((el) => (el as HTMLElement).dataset.value),
+      );
+      assert.deepEqual(structuredAgyModels, ['', 'gemini-2.5-pro']);
+
+      // Select gemini-2.5-pro under agy, then switch to claude and submit -> MUST submit model_id: null (NEVER gemini-2.5-pro)!
+      await guest.click('#term-ql-model-results .launcher-model-option[data-value="gemini-2.5-pro"]');
+      await guest.click('#term-ql-tools button[data-ql-tool="claude"]');
+      await guest.click('#term-ql-model-trigger');
+      const structuredClaudeModels = await guest.evaluate(() =>
+        Array.from(document.querySelectorAll('#term-ql-model-results .launcher-model-option')).map((el) => (el as HTMLElement).dataset.value),
+      );
+      assert.deepEqual(structuredClaudeModels, ['', 'claude-opus-4-6']);
+      await guest.click('#term-ql-model-trigger');
+
+      await guest.click('#term-ql-submit');
+      await guest.waitForFunction(
+        () => ((window as unknown as { __createdSessions: Record<string, Array<{ tool_kind: string; model_id: string | null }>> }).__createdSessions['host-macmini'] || []).length === 1,
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+      const launchedSession = await guest.evaluate(
+        () => (window as unknown as { __createdSessions: Record<string, Array<{ tool_kind: string; model_id: string | null }>> }).__createdSessions['host-macmini'][0],
+      );
+      assert.equal(launchedSession.tool_kind, 'claude');
+      assert.equal(launchedSession.model_id, null, 'switching tools must NEVER submit stale model ID from another tool');
+
+      // 4) Finding #6 (stale host rdir guard on roster update): Reopen Quick Launch on Mac Mini, open rdir,
+      //    then receive hosts-updated switching activeHostId to local -> rdir MUST close immediately!
+      await guest.click('#term-quick-launch-btn');
+      await guest.waitForFunction(() => !document.getElementById('term-quick-launch')?.hidden, undefined, { timeout: 3000, polling: 20 });
+      await guest.click('#term-ql-host-picker [data-host-id="host-macmini"]');
+      await guest.click('#term-ql-choose-dir');
+      await guest.waitForFunction(() => !document.getElementById('term-ql-remote-dir-picker')?.hidden, undefined, { timeout: 4000, polling: 20 });
+
+      await page.evaluate(() => {
+        (window as unknown as { __sendToGuest: (m: Record<string, unknown>) => void }).__sendToGuest({
+          type: 'modelcat:hosts-updated',
+          activeHostId: 'local',
+          hosts: [{ id: 'local', label: '本机', kind: 'local', connected: true }],
+        });
+      });
+      await guest.waitForFunction(() => Boolean(document.getElementById('term-ql-remote-dir-picker')?.hidden), undefined, { timeout: 3000, polling: 20 });
+
+      // 5) Finding #11 (refresh remote /api/status & /api/launcher/terminals after connecting via 浏览):
+      //    Reset to a brand-new disconnected host whose initial auto-connect fails, then recover via 浏览 button!
+      await guest.click('#term-ql-close');
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __connectOutcome: { ok: boolean; error?: string };
+          __hostsRoster: Array<Record<string, unknown>>;
+          __sendToGuest: (m: Record<string, unknown>) => void;
+        };
+        w.__connectOutcome = { ok: false, error: '首次连接失败' };
+        w.__hostsRoster = [
+          { id: 'local', label: '本机', kind: 'local', connected: true },
+          { id: 'host-slow', label: 'Slow Box', kind: 'ssh', sshTarget: 'slowbox', connected: false },
+        ];
+        w.__sendToGuest({
+          type: 'modelcat:hosts-updated',
+          activeHostId: 'local',
+          hosts: w.__hostsRoster,
+        });
+      });
+
+      // Open fresh page for clean remoteQlByHost state (statusSnapshot === null for host-macmini).
+      const page2 = await context.newPage();
+      page2.on('pageerror', (err) => errors.push(`page2 pageerror: ${err.message}`));
+      try {
+        await page2.goto(`http://127.0.0.1:${port}/harness.html`, { waitUntil: 'load' });
+        const guest2 = page2.frames().find((f) => f.url().includes('/guest.html'));
+        assert.ok(guest2, 'expected guest2 iframe');
+        await guest2.waitForFunction(() => document.querySelectorAll('.term-tab').length === 1, undefined, { timeout: 5000, polling: 20 });
+
+        await page2.evaluate(() => {
+          const w = window as unknown as {
+            __connectOutcome: { ok: boolean; error?: string };
+            __hostsRoster: Array<Record<string, unknown>>;
+            __sendToGuest: (m: Record<string, unknown>) => void;
+          };
+          w.__connectOutcome = { ok: false, error: '首次连接失败' };
+          w.__hostsRoster = [
+            { id: 'local', label: '本机', kind: 'local', connected: true },
+            { id: 'host-macmini', label: 'Mac Mini', kind: 'ssh', sshTarget: 'macmini', connected: false },
+          ];
+          w.__sendToGuest({
+            type: 'modelcat:hosts-updated',
+            activeHostId: 'local',
+            hosts: w.__hostsRoster,
+          });
+        });
+
+        await guest2.click('#term-quick-launch-btn');
+        await guest2.waitForFunction(() => !document.getElementById('term-quick-launch')?.hidden, undefined, { timeout: 3000, polling: 20 });
+        await guest2.click('#term-ql-host-picker [data-host-id="host-macmini"]');
+        await guest2.waitForFunction(() => Boolean(document.querySelector('#term-ql-error .term-ql-retry-btn')), undefined, { timeout: 4000, polling: 20 });
+
+        // Now flip connect to succeed and click 浏览 directly!
+        await page2.evaluate(() => {
+          (window as unknown as { __connectOutcome: { ok: boolean } }).__connectOutcome = { ok: true };
+        });
+        await guest2.click('#term-ql-choose-dir');
+
+        // rdir opens & loads remote $HOME while background refresh ALSO fetches /api/status + /api/launcher/terminals!
+        await guest2.waitForFunction(
+          () =>
+            !document.getElementById('term-ql-remote-dir-picker')?.hidden
+            && document.getElementById('term-ql-rdir-path')?.title === '/Users/mini',
+          undefined,
+          { timeout: 5000, polling: 20 },
+        );
+        await guest2.waitForFunction(
+          () => {
+            const calls = (window as unknown as { __apiCalls: Array<{ url: string }> }).__apiCalls;
+            return calls.some((c) => c.url === '/api/ssh-proxy/host-macmini/api/status')
+              && calls.some((c) => c.url === '/api/ssh-proxy/host-macmini/api/launcher/terminals');
+          },
+          undefined,
+          { timeout: 5000, polling: 20 },
+        );
+        // Confirm rdir stayed open throughout the background refresh!
+        const rdirStillOpen = await guest2.evaluate(() => !document.getElementById('term-ql-remote-dir-picker')?.hidden);
+        assert.equal(rdirStillOpen, true, 'background status refresh after 浏览 connect must keep rdir open');
+      } finally {
+        await page2.close();
+      }
 
       assert.deepEqual(errors, []);
     } finally {

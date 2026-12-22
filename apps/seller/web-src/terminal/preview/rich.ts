@@ -144,6 +144,47 @@ function createSourceCodeView(
 // HTML Sandboxed Preview (.html / .htm)
 // ============================================================================
 
+const HTML_PREVIEW_CSP_META =
+    '<meta http-equiv="Content-Security-Policy" content="frame-src \'none\'; child-src \'none\'; form-action \'none\';">';
+
+function findUncommentedTagEnd(html: string, tagRegex: RegExp): number {
+    let pos = 0;
+    while (pos < html.length) {
+        const commentIdx = html.indexOf('<!--', pos);
+        const slice = commentIdx >= 0 ? html.slice(pos, commentIdx) : html.slice(pos);
+        const match = tagRegex.exec(slice);
+        if (match) {
+            return pos + match.index + match[0].length;
+        }
+        if (commentIdx < 0) break;
+        const commentEnd = html.indexOf('-->', commentIdx + 4);
+        if (commentEnd < 0) break;
+        pos = commentEnd + 3;
+    }
+    return -1;
+}
+
+export function injectHtmlPreviewCsp(rawHtml: string): string {
+    // Only search for <head>/<html>/<!doctype> before any <body/<script/<style tag so
+    // literal strings inside inline scripts can never trick the insertion point.
+    const bodyOrScriptIdx = findUncommentedTagEnd(rawHtml, /<(?:body|script|style)(?:\s|>)/i);
+    const preamble = bodyOrScriptIdx >= 0 ? rawHtml.slice(0, bodyOrScriptIdx) : rawHtml;
+
+    const headEnd = findUncommentedTagEnd(preamble, /<head(?:\s[^>]*)?>/i);
+    if (headEnd >= 0) {
+        return rawHtml.slice(0, headEnd) + HTML_PREVIEW_CSP_META + rawHtml.slice(headEnd);
+    }
+    const htmlEnd = findUncommentedTagEnd(preamble, /<html(?:\s[^>]*)?>/i);
+    if (htmlEnd >= 0) {
+        return rawHtml.slice(0, htmlEnd) + HTML_PREVIEW_CSP_META + rawHtml.slice(htmlEnd);
+    }
+    const doctypeEnd = findUncommentedTagEnd(preamble, /<!doctype\b[^>]*>/i);
+    if (doctypeEnd >= 0) {
+        return rawHtml.slice(0, doctypeEnd) + HTML_PREVIEW_CSP_META + rawHtml.slice(doctypeEnd);
+    }
+    return HTML_PREVIEW_CSP_META + rawHtml;
+}
+
 export function renderHtmlRichPreview(
     data: RichPreviewData,
     ctx: RichPreviewRenderContext
@@ -188,10 +229,11 @@ export function renderHtmlRichPreview(
             iframe.className = 'term-preview-html-frame';
             // Strictly opaque null-origin sandbox: allow scripts/CSS/SVG/Canvas,
             // zero access to host DOM, cookies, storage, top navigation, or popups.
+            // Inject CSP blocking nested iframes and form submissions.
             iframe.setAttribute('sandbox', 'allow-scripts');
             iframe.setAttribute('referrerpolicy', 'no-referrer');
             iframe.setAttribute('title', data.name || 'HTML 预览');
-            iframe.srcdoc = rawHtml;
+            iframe.srcdoc = injectHtmlPreviewCsp(rawHtml);
 
             wrap.append(iframe);
             ctx.contentEl.append(wrap);

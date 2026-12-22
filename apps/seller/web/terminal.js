@@ -3965,6 +3965,40 @@
     syncWrap();
     return { el, wrapBtn };
   }
+  var HTML_PREVIEW_CSP_META = `<meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'; form-action 'none';">`;
+  function findUncommentedTagEnd(html, tagRegex) {
+    let pos = 0;
+    while (pos < html.length) {
+      const commentIdx = html.indexOf("<!--", pos);
+      const slice = commentIdx >= 0 ? html.slice(pos, commentIdx) : html.slice(pos);
+      const match = tagRegex.exec(slice);
+      if (match) {
+        return pos + match.index + match[0].length;
+      }
+      if (commentIdx < 0) break;
+      const commentEnd = html.indexOf("-->", commentIdx + 4);
+      if (commentEnd < 0) break;
+      pos = commentEnd + 3;
+    }
+    return -1;
+  }
+  function injectHtmlPreviewCsp(rawHtml) {
+    const bodyOrScriptIdx = findUncommentedTagEnd(rawHtml, /<(?:body|script|style)(?:\s|>)/i);
+    const preamble = bodyOrScriptIdx >= 0 ? rawHtml.slice(0, bodyOrScriptIdx) : rawHtml;
+    const headEnd = findUncommentedTagEnd(preamble, /<head(?:\s[^>]*)?>/i);
+    if (headEnd >= 0) {
+      return rawHtml.slice(0, headEnd) + HTML_PREVIEW_CSP_META + rawHtml.slice(headEnd);
+    }
+    const htmlEnd = findUncommentedTagEnd(preamble, /<html(?:\s[^>]*)?>/i);
+    if (htmlEnd >= 0) {
+      return rawHtml.slice(0, htmlEnd) + HTML_PREVIEW_CSP_META + rawHtml.slice(htmlEnd);
+    }
+    const doctypeEnd = findUncommentedTagEnd(preamble, /<!doctype\b[^>]*>/i);
+    if (doctypeEnd >= 0) {
+      return rawHtml.slice(0, doctypeEnd) + HTML_PREVIEW_CSP_META + rawHtml.slice(doctypeEnd);
+    }
+    return HTML_PREVIEW_CSP_META + rawHtml;
+  }
   function renderHtmlRichPreview(data, ctx) {
     const rawHtml = data.content ?? "";
     let viewMode = "preview";
@@ -4000,7 +4034,7 @@
         iframe.setAttribute("sandbox", "allow-scripts");
         iframe.setAttribute("referrerpolicy", "no-referrer");
         iframe.setAttribute("title", data.name || "HTML 预览");
-        iframe.srcdoc = rawHtml;
+        iframe.srcdoc = injectHtmlPreviewCsp(rawHtml);
         wrap.append(iframe);
         ctx.contentEl.append(wrap);
         ctx.onBodyRendered?.({ findSupported: false, fullscreenSupported: true });
@@ -7887,6 +7921,7 @@
     splitter.el.addEventListener("dblclick", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
+      cancelActiveSplitterDrag();
       resetWeightsToEqual(ctx);
     });
     splitter.el.addEventListener("pointerdown", (ev) => {
@@ -7899,6 +7934,7 @@
       }
       ev.preventDefault();
       ev.stopPropagation();
+      cancelActiveSplitterDrag();
       const def = actions.currentPresetDef();
       const stageRect = dom.stageEl.getBoundingClientRect();
       const availW = Math.max(1, stageRect.width - Math.max(0, def.cols - 1));
@@ -7920,6 +7956,10 @@
       let dragFinished = false;
       const onPointerMove = (moveEv) => {
         if (dragFinished) return;
+        if ((moveEv.buttons & 1) === 0) {
+          finishSplitterDrag();
+          return;
+        }
         let changed = false;
         if (splitter.kind === "col" || splitter.kind === "corner") {
           const idx = splitter.colIndex;
@@ -10011,6 +10051,7 @@
       const prevIdsSet = new Set(state.hosts.map((h) => h.id));
       const nextConnectedSet = new Set(normalizedHosts.filter((h) => h.connected).map((h) => h.id));
       const prevSidebarHostId = state.activeSidebarHostId;
+      const prevSelectedTargetHostId = state.selectedTargetHostId;
       const nextSidebarHostId = rawActiveHostId !== void 0 ? normalizeHostId(rawActiveHostId) : state.activeSidebarHostId;
       state.hosts = normalizedHosts;
       state.activeSidebarHostId = normalizedHosts.some((h) => h.id === nextSidebarHostId) ? nextSidebarHostId : LOCAL_HOST_ID;
@@ -10019,6 +10060,7 @@
       } else if (!normalizedHosts.some((h) => h.id === state.selectedTargetHostId)) {
         state.selectedTargetHostId = LOCAL_HOST_ID;
       }
+      const selectedTargetHostChanged = state.selectedTargetHostId !== prevSelectedTargetHostId;
       let topologyChanged = prevConnectedSet.size !== nextConnectedSet.size || prevIdsSet.size !== normalizedHosts.length;
       if (!topologyChanged) {
         for (const id of nextConnectedSet) {
@@ -10034,7 +10076,11 @@
       actions.renderInfoBar?.();
       state.previewController?.onHostsUpdated?.();
       if (state.quickLaunchOpen) {
-        actions.renderQuickLaunch?.();
+        if (selectedTargetHostChanged) {
+          actions.onQuickLaunchHostChanged?.();
+        } else {
+          actions.renderQuickLaunch?.();
+        }
       }
       if (state.jumpPaletteOpen) {
         actions.renderJumpPaletteList?.(false);
@@ -11083,6 +11129,7 @@
         return;
       }
       actions.closeLayoutMenu(false);
+      actions.closeNewShellMenu?.(false);
       if (state.proxyPopoverOpen && state.proxyPopoverAnchor && state.proxyPopoverAnchor !== anchor) {
         state.proxyPopoverAnchor.setAttribute("aria-expanded", "false");
       }
@@ -13632,6 +13679,7 @@
     }
     function switchLayoutPreset(nextPreset, _opts = {}) {
       actions.closeProxyPopover(false);
+      actions.closeNewShellMenu?.(false);
       if (nextPreset === state.layoutPreset) {
         actions.closeLayoutMenu(false);
         return;
@@ -13716,6 +13764,7 @@
       const focus = opts.focus !== false;
       actions.closeProxyPopover(false);
       actions.closeLayoutMenu(false);
+      actions.closeNewShellMenu?.(false);
       if (workspaceId === state.activeWorkspaceId) {
         actions.syncActiveWorkspaceFromState();
         syncActiveFromFocusedSlot();
@@ -14013,6 +14062,7 @@
       if (!hasSessions) {
         state.collapsedSlots.clear();
         closeLayoutMenu(false);
+        closeNewShellMenu(false);
       }
       actions.renderHostPickers();
       state.previewController?.syncHasSessions(hasSessions);
@@ -15605,6 +15655,24 @@
     svg.append(path);
     return svg;
   }
+  function flatRemoteModelMatchesTool(modelId, tool, explicitProvider = "") {
+    const clean = modelId.replace(/^models\//, "").trim().toLowerCase();
+    const prov = explicitProvider.trim().toLowerCase();
+    if (!clean) return false;
+    if (clean.startsWith("ollama/") || prov.includes("ollama")) {
+      return tool === "codex";
+    }
+    if (tool === "agy") {
+      return clean.includes("gemini") || prov.includes("gemini") || prov.includes("antigravity") || prov.includes("google");
+    }
+    if (tool === "codex") {
+      return /(^|\/)(gpt-|codex|o[134](-|$))/.test(clean) || prov.includes("openai") || prov.includes("codex");
+    }
+    if (tool === "claude") {
+      return clean.includes("claude") || prov.includes("claude") || prov.includes("anthropic");
+    }
+    return false;
+  }
   function classifyRemoteModelGroup(id, explicitGroup) {
     const cleanExplicit = String(explicitGroup || "").trim();
     if (cleanExplicit) return cleanExplicit;
@@ -15685,47 +15753,52 @@
           isAuto: false
         });
       }
-    }
-    const ingestFlatList = (list, fallbackGroup) => {
-      if (!Array.isArray(list)) return;
-      for (const raw of list) {
-        if (typeof raw === "string") {
-          const rawId = raw.trim();
-          if (!rawId || isNonChatUtilityModel(rawId)) continue;
-          const displayName = rawId.replace(/^models\//, "").trim() || rawId;
-          if (seenValues.has(rawId) || seenNames.has(displayName.toLowerCase())) continue;
-          const groupLabel = classifyRemoteModelGroup(displayName, fallbackGroup);
-          pushItem(groupLabel, {
-            value: displayName,
-            displayName,
-            sourceBadge: hostLabel,
-            groupLabel,
-            isAuto: false
-          });
-          continue;
+    } else {
+      const ingestFlatList = (list, fallbackGroup) => {
+        if (!Array.isArray(list)) return;
+        for (const raw of list) {
+          if (typeof raw === "string") {
+            const rawId = raw.trim();
+            if (!rawId || isNonChatUtilityModel(rawId)) continue;
+            const displayName = rawId.replace(/^models\//, "").trim() || rawId;
+            if (!flatRemoteModelMatchesTool(displayName, remote.activeTool, fallbackGroup)) continue;
+            if (seenValues.has(rawId) || seenNames.has(displayName.toLowerCase())) continue;
+            const groupLabel = classifyRemoteModelGroup(displayName, fallbackGroup);
+            pushItem(groupLabel, {
+              value: displayName,
+              displayName,
+              sourceBadge: hostLabel,
+              groupLabel,
+              isAuto: false
+            });
+            continue;
+          }
+          if (raw && typeof raw === "object") {
+            const rawId = String(raw.id || raw.name || "").trim();
+            if (!rawId || isNonChatUtilityModel(rawId)) continue;
+            const displayName = String(raw.display_name || raw.name || rawId).replace(/^models\//, "").trim() || rawId;
+            const explicitGroup = String(raw.provider || raw.source || fallbackGroup || "").trim();
+            if (!flatRemoteModelMatchesTool(displayName, remote.activeTool, explicitGroup)) continue;
+            if (seenValues.has(rawId) || seenNames.has(displayName.toLowerCase())) continue;
+            const groupLabel = classifyRemoteModelGroup(displayName, explicitGroup);
+            pushItem(groupLabel, {
+              value: rawId,
+              displayName,
+              sourceBadge: String(raw.source || hostLabel).trim() || hostLabel,
+              groupLabel,
+              isAuto: false
+            });
+          }
         }
-        if (raw && typeof raw === "object") {
-          const rawId = String(raw.id || raw.name || "").trim();
-          if (!rawId || isNonChatUtilityModel(rawId)) continue;
-          const displayName = String(raw.display_name || raw.name || rawId).replace(/^models\//, "").trim() || rawId;
-          if (seenValues.has(rawId) || seenNames.has(displayName.toLowerCase())) continue;
-          const explicitGroup = String(raw.provider || raw.source || fallbackGroup || "").trim();
-          const groupLabel = classifyRemoteModelGroup(displayName, explicitGroup);
-          pushItem(groupLabel, {
-            value: rawId,
-            displayName,
-            sourceBadge: String(raw.source || hostLabel).trim() || hostLabel,
-            groupLabel,
-            isAuto: false
-          });
-        }
+      };
+      ingestFlatList(snapshot.available_models);
+      ingestFlatList(snapshot.local_models);
+      if (remote.activeTool === "codex") {
+        ingestFlatList(snapshot.ollama_models, "本地模型 (Ollama)");
       }
-    };
-    ingestFlatList(snapshot.available_models);
-    ingestFlatList(snapshot.local_models);
-    ingestFlatList(snapshot.ollama_models, "本地模型 (Ollama)");
-    ingestFlatList(snapshot.models);
-    ingestFlatList(snapshot.pool?.models);
+      ingestFlatList(snapshot.models);
+      ingestFlatList(snapshot.pool?.models);
+    }
     const pickerGroups = Array.from(groupsMap.entries()).sort(([a], [b]) => {
       const pa = remoteModelGroupPriority(a, remote.activeTool);
       const pb = remoteModelGroupPriority(b, remote.activeTool);
@@ -15742,7 +15815,6 @@
   function registerQuickLaunch(ctx) {
     const { dom, state, actions } = ctx;
     const remoteQlByHost = /* @__PURE__ */ new Map();
-    let remoteQlLoadSeq = 0;
     const rdir = {
       open: false,
       hostId: "",
@@ -15793,12 +15865,13 @@
         entry = {
           hostId,
           loading: false,
+          loadSeq: 0,
           launching: false,
           activeTool: "agy",
           projectDir: "",
           homeDir: "",
           launcherDirs: [],
-          selectedModel: "",
+          selectedModelByTool: {},
           skipPermissions: false,
           errorText: "",
           statusSnapshot: null,
@@ -15818,7 +15891,8 @@
       const hostLabel = actions.getHostLabel(hostId);
       const hostInfo = actions.getHostById(hostId);
       const { pickerGroups, allItems } = buildRemotePickerGroups(remote, hostLabel);
-      const selectedModelObj = remote.selectedModel ? allItems.find((m) => m.value === remote.selectedModel) || null : null;
+      const rawSelectedModel = remote.selectedModelByTool[remote.activeTool] || "";
+      const selectedModelObj = rawSelectedModel ? allItems.find((m) => m.value === rawSelectedModel) || null : null;
       const autoItem = {
         value: "",
         displayName: "自动选择（远端推荐）",
@@ -15863,63 +15937,73 @@
         pickerGroups
       };
     }
-    async function loadRemoteQuickLaunchInfo(hostId) {
+    async function loadRemoteQuickLaunchInfo(hostId, opts = {}) {
       if (!state.api) return;
       const remote = getOrCreateRemoteQl(hostId);
-      const seq = ++remoteQlLoadSeq;
-      remote.loading = true;
-      remote.errorText = "";
-      renderQuickLaunch();
-      const connected = await actions.ensureHostConnected(hostId);
-      if (seq !== remoteQlLoadSeq) return;
-      if (!connected.ok) {
-        remote.loading = false;
-        remote.errorText = connected.error || `无法连接 ${actions.getHostLabel(hostId)}`;
-        renderQuickLaunch();
-        return;
-      }
-      const [termRes, statusRes, filesRes] = await Promise.allSettled([
-        state.api(apiPathForHost(hostId, "/api/launcher/terminals")),
-        state.api(apiPathForHost(hostId, "/api/status")),
-        state.api(apiPathForHost(hostId, "/api/terminal/files?limit=1"))
-      ]);
-      if (seq !== remoteQlLoadSeq) return;
-      if (termRes.status === "fulfilled" && termRes.value) {
-        const rawMap = termRes.value.cli_tools || termRes.value.cli || termRes.value.tools || {};
-        for (const tid of ["agy", "codex", "claude"]) {
-          const info = rawMap[tid];
-          if (info && typeof info.installed === "boolean") {
-            remote.cliStatus[tid] = {
-              installed: info.installed,
-              installCommand: info.install_command
-            };
-          }
+      const seq = ++remote.loadSeq;
+      const showLoading = opts.showLoading !== false;
+      if (showLoading) {
+        remote.loading = true;
+        remote.errorText = "";
+        if (actions.getSelectedTargetHostId() === hostId) {
+          renderQuickLaunch();
         }
-        const launcherDirs = [];
-        const lastDir = normalizeRemoteDir(termRes.value.last_project_dir);
-        if (lastDir) launcherDirs.push(lastDir);
-        if (Array.isArray(termRes.value.recent_projects)) {
-          for (const item of termRes.value.recent_projects) {
-            const norm = normalizeRemoteDir(item);
-            if (norm && !launcherDirs.includes(norm)) {
-              launcherDirs.push(norm);
+      }
+      try {
+        const connected = await actions.ensureHostConnected(hostId);
+        if (remote.loadSeq !== seq) return;
+        if (!connected.ok) {
+          remote.errorText = connected.error || `无法连接 ${actions.getHostLabel(hostId)}`;
+          return;
+        }
+        const [termRes, statusRes, filesRes] = await Promise.allSettled([
+          state.api(apiPathForHost(hostId, "/api/launcher/terminals")),
+          state.api(apiPathForHost(hostId, "/api/status")),
+          state.api(apiPathForHost(hostId, "/api/terminal/files?limit=1"))
+        ]);
+        if (remote.loadSeq !== seq) return;
+        if (termRes.status === "fulfilled" && termRes.value) {
+          const rawMap = termRes.value.cli_tools || termRes.value.cli || termRes.value.tools || {};
+          for (const tid of ["agy", "codex", "claude"]) {
+            const info = rawMap[tid];
+            if (info && typeof info.installed === "boolean") {
+              remote.cliStatus[tid] = {
+                installed: info.installed,
+                installCommand: info.install_command
+              };
             }
           }
+          const launcherDirs = [];
+          const lastDir = normalizeRemoteDir(termRes.value.last_project_dir);
+          if (lastDir) launcherDirs.push(lastDir);
+          if (Array.isArray(termRes.value.recent_projects)) {
+            for (const item of termRes.value.recent_projects) {
+              const norm = normalizeRemoteDir(item);
+              if (norm && !launcherDirs.includes(norm)) {
+                launcherDirs.push(norm);
+              }
+            }
+          }
+          remote.launcherDirs = launcherDirs;
         }
-        remote.launcherDirs = launcherDirs;
-      }
-      if (statusRes.status === "fulfilled" && statusRes.value) {
-        remote.statusSnapshot = statusRes.value;
-      }
-      if (filesRes.status === "fulfilled" && filesRes.value?.dir) {
-        const dir = normalizeRemoteDir(filesRes.value.dir);
-        if (dir) {
-          remote.homeDir = dir;
+        if (statusRes.status === "fulfilled" && statusRes.value) {
+          remote.statusSnapshot = statusRes.value;
+        }
+        if (filesRes.status === "fulfilled" && filesRes.value?.dir) {
+          const dir = normalizeRemoteDir(filesRes.value.dir);
+          if (dir) {
+            remote.homeDir = dir;
+          }
+        }
+        syncRemoteRecentDirs(remote);
+      } finally {
+        if (remote.loadSeq === seq) {
+          remote.loading = false;
+          if (actions.getSelectedTargetHostId() === hostId) {
+            renderQuickLaunch();
+          }
         }
       }
-      syncRemoteRecentDirs(remote);
-      remote.loading = false;
-      renderQuickLaunch();
     }
     function isQlRemoteDirPickerOpen() {
       return rdir.open && Boolean(dom.qlRemoteDirEl && !dom.qlRemoteDirEl.hidden);
@@ -16173,6 +16257,9 @@
           return;
         }
         remote.errorText = "";
+        if (!remote.statusSnapshot) {
+          void loadRemoteQuickLaunchInfo(hostId, { showLoading: false });
+        }
         renderQuickLaunch();
       }
       const initialDir = remote.projectDir.trim() || remote.homeDir || "";
@@ -16366,7 +16453,7 @@
     function selectQlModelValue(value) {
       if (isRemoteTargetHost()) {
         const remote = getOrCreateRemoteQl(actions.getSelectedTargetHostId());
-        remote.selectedModel = value;
+        remote.selectedModelByTool[remote.activeTool] = value;
         closeQlModelPicker(true);
         renderQuickLaunch();
         return;
@@ -16505,7 +16592,7 @@
           dom.qlChooseDirBtn.removeAttribute("aria-expanded");
         }
       }
-      if (!isRemoteTarget && rdir.open) {
+      if (rdir.open && (!isRemoteTarget || rdir.hostId !== targetHostId)) {
         closeQlRemoteDirPicker(false);
       }
       renderQlRecentDirs(qlState);
@@ -16695,12 +16782,13 @@
             return;
           }
           const est = actions.estimateSize(targetSlot ?? void 0);
+          const validatedModelId = buildRemoteQuickLaunchState(targetHostId).selectedModel || null;
           const created = await state.api(
             apiPathForHost(targetHostId, "/api/terminal/sessions"),
             {
               tool: remote.activeTool,
               cwd: dir,
-              model_id: remote.selectedModel || null,
+              model_id: validatedModelId,
               cross_pool_auto: false,
               proxy_enabled: false,
               skip_permissions: remote.skipPermissions,

@@ -820,6 +820,60 @@ describe('v0.3.4 core bugs & UX regressions (WebKit E2E)', () => {
       );
       assert.equal(resizesAfterRelease, 1, 'Web mode must send exactly ONE PTY resize on splitter release');
 
+      // Finding #9: Re-entrant pointerdown cancels prior drag cleanly AND pointermove with buttons === 0 recovers!
+      await guestFrame.evaluate(() => {
+        const splitter = document.querySelector<HTMLElement>('.term-splitter-col')!;
+        const rect = splitter.getBoundingClientRect();
+        // Start first drag
+        splitter.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 11,
+            clientX: rect.left + 1,
+            clientY: rect.top + 40,
+          }),
+        );
+        // Start re-entrant second drag without pointerup on the first
+        splitter.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            buttons: 1,
+            pointerId: 12,
+            clientX: rect.left + 1,
+            clientY: rect.top + 40,
+          }),
+        );
+      });
+      const draggingBeforeRecovery = await guestFrame.evaluate(
+        () => document.getElementById('term-stage')?.dataset.resizing ?? null,
+      );
+      assert.equal(draggingBeforeRecovery, 'true');
+
+      // Dispatch pointermove with buttons: 0 (missed pointerup recovery) -> must immediately finish drag!
+      await guestFrame.evaluate(() => {
+        window.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            cancelable: true,
+            buttons: 0,
+            pointerId: 12,
+            clientX: 400,
+            clientY: 200,
+          }),
+        );
+      });
+      const afterButtonsZeroRecovery = await guestFrame.evaluate(() => ({
+        stageResizing: document.getElementById('term-stage')?.dataset.resizing ?? null,
+        docResizing: document.documentElement.dataset.termResizing ?? null,
+      }));
+      assert.equal(afterButtonsZeroRecovery.stageResizing, null, 'buttons===0 pointermove must clear stage resizing');
+      assert.equal(afterButtonsZeroRecovery.docResizing, null, 'buttons===0 pointermove must clear document resizing');
+
       await maybeScreenshot(page, '01-split-pane-dragged-72pct.png');
       assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
     } finally {
@@ -1011,6 +1065,9 @@ describe('v0.3.4 core bugs & UX regressions (WebKit E2E)', () => {
           sandbox: iframe.getAttribute('sandbox'),
           referrerPolicy: iframe.getAttribute('referrerpolicy'),
           srcdocLen: iframe.srcdoc.length,
+          hasCspMeta: iframe.srcdoc.includes(
+            `<meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'; form-action 'none';">`,
+          ),
           width: rect.width,
           height: rect.height,
         };
@@ -1018,6 +1075,7 @@ describe('v0.3.4 core bugs & UX regressions (WebKit E2E)', () => {
 
       assert.equal(drawerFrameInfo.sandbox, 'allow-scripts');
       assert.equal(drawerFrameInfo.referrerPolicy, 'no-referrer');
+      assert.equal(drawerFrameInfo.hasCspMeta, true, 'HTML preview srcdoc must inject frame-src/child-src/form-action none CSP');
       assert.ok(drawerFrameInfo.srcdocLen > 30_000, `expected >30KB srcdoc, got ${drawerFrameInfo.srcdocLen}`);
       assert.ok(drawerFrameInfo.width > 240, `expected iframe width > 240, got ${drawerFrameInfo.width}`);
       assert.ok(drawerFrameInfo.height > 300, `expected iframe height > 300, got ${drawerFrameInfo.height}`);

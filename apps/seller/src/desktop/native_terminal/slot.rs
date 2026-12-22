@@ -171,15 +171,15 @@ impl SlotInner {
         if !self.resize_hold_saw_blank {
             return false;
         }
-        let sparse_cap_ok = self.resize_hold_until.is_some_and(|until| now < until);
-        if !sparse_cap_ok {
-            return false;
-        }
-        if let Some(content_started) = self.resize_hold_content_started_at {
-            now < content_started + RESIZE_HOLD_MAX_DURATION
+        let effective_until = if let Some(content_started) = self.resize_hold_content_started_at {
+            content_started + RESIZE_HOLD_MAX_DURATION
         } else {
-            true
-        }
+            let Some(until) = self.resize_hold_until else {
+                return false;
+            };
+            until
+        };
+        now < effective_until
     }
 
     pub(super) fn apply_ws_inbound(&mut self, msg: WsInbound) -> SlotInboundEffects {

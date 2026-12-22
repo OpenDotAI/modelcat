@@ -92,6 +92,7 @@ export function registerTabBar(ctx: TerminalContext): void {
         if (!hasSessions) {
             state.collapsedSlots.clear();
             closeLayoutMenu(false);
+            closeNewShellMenu(false);
         }
         actions.renderHostPickers();
         state.previewController?.syncHasSessions(hasSessions);

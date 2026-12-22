@@ -379,6 +379,7 @@ export function registerGrid(ctx: TerminalContext): void {
         _opts: { autoFillBackground?: boolean } = {}
     ): void {
         actions.closeProxyPopover(false);
+        actions.closeNewShellMenu?.(false);
         if (nextPreset === state.layoutPreset) {
             actions.closeLayoutMenu(false);
             return;
@@ -479,6 +480,7 @@ export function registerGrid(ctx: TerminalContext): void {
         const focus = opts.focus !== false;
         actions.closeProxyPopover(false);
         actions.closeLayoutMenu(false);
+        actions.closeNewShellMenu?.(false);
 
         if (workspaceId === state.activeWorkspaceId) {
             actions.syncActiveWorkspaceFromState();

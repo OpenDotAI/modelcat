@@ -11,6 +11,7 @@
 static const NSUInteger kFpsRingCapacity = 256;
 static const CFTimeInterval kFpsWindowSeconds = 1.0;
 static const NSTimeInterval kFpsRefreshInterval = 0.25;
+static const CGFloat kSplitterPassThroughPt = 4.0;
 
 @interface MCFpsHudView : NSVisualEffectView
 @end
@@ -223,21 +224,27 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     return YES;
 }
 
+- (BOOL)isPointInSplitterPassThroughMargin:(NSPoint)localPoint {
+    NSRect b = self.bounds;
+    if (b.size.width <= 12.0 || b.size.height <= 12.0) {
+        return NO;
+    }
+    return localPoint.x < kSplitterPassThroughPt
+        || localPoint.x > b.size.width - kSplitterPassThroughPt
+        || localPoint.y < kSplitterPassThroughPt
+        || localPoint.y > b.size.height - kSplitterPassThroughPt;
+}
+
 - (NSView *)hitTest:(NSPoint)point {
     if (_destroyed || self.hidden || _liveResizing) {
         return nil;
     }
-    NSRect b = self.bounds;
-    if (b.size.width > 12.0 && b.size.height > 12.0 && self.superview != nil) {
+    if (self.superview != nil) {
         // Pass through a 4pt outer perimeter inside the terminal's 8-10pt visual padding
         // so WKWebView's 1px split-pane dividers (::before inset -3px) and preview drawer
         // resizer (::before inset -4px) receive hover cursors and pointer drags effortlessly.
         NSPoint local = [self convertPoint:point fromView:self.superview];
-        static const CGFloat kSplitterPassThroughPt = 4.0;
-        if (local.x < kSplitterPassThroughPt
-            || local.x > b.size.width - kSplitterPassThroughPt
-            || local.y < kSplitterPassThroughPt
-            || local.y > b.size.height - kSplitterPassThroughPt) {
+        if ([self isPointInSplitterPassThroughMargin:local]) {
             return nil;
         }
     }
@@ -1642,7 +1649,11 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 
 - (void)mouseEntered:(NSEvent *)event {
     [super mouseEntered:event];
+    if (_destroyed || self.hidden || _liveResizing) return;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if ([self isPointInSplitterPassThroughMargin:pt]) {
+        return;
+    }
     [self updateHoverAtPoint:pt flags:event.modifierFlags];
     if (!_hoveringLink) {
         [[NSCursor IBeamCursor] set];
@@ -1657,12 +1668,23 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
             _callbacks.on_link_hover(_ctx, 0, 0, 0);
         }
     }
-    [[NSCursor arrowCursor] set];
+    if (!_liveResizing) {
+        [[NSCursor arrowCursor] set];
+    }
 }
 
 - (void)mouseMoved:(NSEvent *)event {
-    if (_destroyed) return;
+    if (_destroyed || self.hidden || _liveResizing) return;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if ([self isPointInSplitterPassThroughMargin:pt]) {
+        if (_hoveringLink) {
+            _hoveringLink = NO;
+            if (_callbacks.on_link_hover) {
+                _callbacks.on_link_hover(_ctx, 0, 0, 0);
+            }
+        }
+        return;
+    }
     [self updateHoverAtPoint:pt flags:event.modifierFlags];
     if (_callbacks.on_mouse_event) {
         uint32_t col = 0, row = 0;

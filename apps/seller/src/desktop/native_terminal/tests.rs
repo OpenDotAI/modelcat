@@ -8,8 +8,9 @@ use super::slot::{
 };
 use super::{
     normalize_host_id, parse_active_session_key, resolve_endpoint_for_host_with_lookup,
-    NativeTerminalLayoutSync, NativeTerminalSlotRect, SlotPoolKey, MAX_WARM_NATIVE_SESSIONS,
-    RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SPARSE_MAX_DURATION, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
+    NativeTerminalLayoutSync, NativeTerminalManager, NativeTerminalSlotRect, SlotPoolKey,
+    MAX_WARM_NATIVE_SESSIONS, RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SPARSE_MAX_DURATION,
+    RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
 };
 use channel_node::native_terminal::grid::TerminalGrid;
 use channel_node::native_terminal::palette::ThemeKind;
@@ -156,7 +157,7 @@ fn replay_aligns_grid_to_server_dims_and_resizes_to_small_viewport_on_replay_don
 }
 
 #[test]
-fn layout_sync_deserializes_show_fps_hud_and_live_resizing_defaults() {
+fn layout_sync_deserializes_show_fps_hud_live_resizing_and_seq_defaults() {
     let omitted: NativeTerminalLayoutSync = serde_json::from_value(json!({
         "enabled": true,
         "overlayBlocked": false,
@@ -167,6 +168,7 @@ fn layout_sync_deserializes_show_fps_hud_and_live_resizing_defaults() {
     .expect("deserialize layout sync without optional flags");
     assert!(!omitted.show_fps_hud, "showFpsHud must default to false");
     assert!(!omitted.live_resizing, "liveResizing must default to false");
+    assert_eq!(omitted.seq, None, "seq must default to None");
 
     let explicit: NativeTerminalLayoutSync = serde_json::from_value(json!({
         "enabled": true,
@@ -175,11 +177,77 @@ fn layout_sync_deserializes_show_fps_hud_and_live_resizing_defaults() {
         "fontSize": 14.0,
         "showFpsHud": true,
         "liveResizing": true,
+        "seq": 42,
         "slots": []
     }))
-    .expect("deserialize layout sync with showFpsHud=true and liveResizing=true");
+    .expect("deserialize layout sync with showFpsHud=true, liveResizing=true, seq=42");
     assert!(explicit.show_fps_hud, "showFpsHud=true must deserialize to true");
     assert!(explicit.live_resizing, "liveResizing=true must deserialize to true");
+    assert_eq!(explicit.seq, Some(42), "seq=42 must deserialize to Some(42)");
+}
+
+#[test]
+fn layout_sync_seq_drops_stale_out_of_order_payloads_and_resets_on_detach() {
+    let mgr = NativeTerminalManager::default();
+
+    // Legacy payloads without seq are always accepted.
+    assert!(mgr.accept_sync_seq(None));
+
+    // Monotonic sequence numbers are accepted.
+    assert!(mgr.accept_sync_seq(Some(10)));
+    assert!(mgr.accept_sync_seq(Some(11)));
+
+    // Out-of-order stale payload (e.g. delayed liveResizing=true arriving after liveResizing=false)
+    // MUST be dropped immediately!
+    assert!(!mgr.accept_sync_seq(Some(10)));
+    assert!(!mgr.accept_sync_seq(Some(1)));
+
+    // Equal or newer seq continues to be accepted.
+    assert!(mgr.accept_sync_seq(Some(11)));
+    assert!(mgr.accept_sync_seq(Some(12)));
+    assert!(!mgr.accept_sync_seq(Some(11)));
+
+    // After detach_all (e.g. shell reload), seq resets cleanly so seq=1 is accepted again.
+    mgr.detach_all();
+    assert!(mgr.accept_sync_seq(Some(1)));
+    assert!(!mgr.accept_sync_seq(Some(0)));
+}
+
+#[test]
+fn is_holding_resize_repaint_at_matches_effective_until_after_late_content_arrival() {
+    let mut inner = make_slot_inner(100, 24);
+    inner.replaying = false;
+
+    let t0 = Instant::now();
+    let full_tui: String = (1..=20)
+        .map(|i| format!("\x1b[{i};1HRow {i:02} content"))
+        .collect();
+    let _ = inner.apply_ws_inbound_at(WsInbound::Output(full_tui.into_bytes()), t0);
+    let pre_rows = inner.grid.visible_non_blank_row_count();
+    inner.note_pty_resize_sent_with_pre_rows(t0, pre_rows);
+
+    // Clear-screen arrives at t0 + 20ms -> sparse cap is t0 + 1220ms.
+    let t_clear = t0 + Duration::from_millis(20);
+    let _ = inner.apply_ws_inbound_at(WsInbound::Output(b"\x1b[2J\x1b[H".to_vec()), t_clear);
+    assert!(inner.is_holding_resize_repaint_at(t_clear + Duration::from_millis(900)));
+
+    // Slow TUI starts streaming repainted content at t0 + 1000ms (just before the 1220ms sparse cap).
+    // effective_until becomes content_started (t0 + 1000ms) + 450ms = t0 + 1450ms.
+    let t_content = t0 + Duration::from_millis(1000);
+    let partial_repaint: String = (1..=10)
+        .map(|i| format!("\x1b[{i};1HRepainted {i:02}"))
+        .collect();
+    let fx = inner.apply_ws_inbound_at(WsInbound::Output(partial_repaint.into_bytes()), t_content);
+    assert!(fx.arm_resize_flush.is_some());
+
+    // At t0 + 1250ms (past original 1220ms sparse cap, but within 450ms of content arrival),
+    // is_holding_resize_repaint_at MUST still return true to match apply_ws_inbound_at!
+    assert!(
+        inner.is_holding_resize_repaint_at(t0 + Duration::from_millis(1250)),
+        "must remain holding until content_started + RESIZE_HOLD_MAX_DURATION"
+    );
+    // Past t0 + 1450ms it MUST return false.
+    assert!(!inner.is_holding_resize_repaint_at(t0 + Duration::from_millis(1460)));
 }
 
 #[test]

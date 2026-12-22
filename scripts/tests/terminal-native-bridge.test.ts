@@ -1177,6 +1177,16 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
                     return mock.supported;
                   case 'host_native_terminal_sync_layout':
                     if (args?.payload) mock.syncCalls.push(args.payload as NativeSyncPayload);
+                    if ((mock as unknown as { syncDelayMs?: number }).syncDelayMs) {
+                      (mock as unknown as { syncInFlightCount?: number }).syncInFlightCount =
+                        ((mock as unknown as { syncInFlightCount?: number }).syncInFlightCount || 0) + 1;
+                      try {
+                        await new Promise((r) => setTimeout(r, (mock as unknown as { syncDelayMs?: number }).syncDelayMs));
+                      } finally {
+                        (mock as unknown as { syncInFlightCount?: number }).syncInFlightCount =
+                          Math.max(0, ((mock as unknown as { syncInFlightCount?: number }).syncInFlightCount || 1) - 1);
+                      }
+                    }
                     return null;
                   case 'host_native_terminal_focus':
                     mock.focusCalls.push(String(args?.slotId ?? ''));
@@ -1444,6 +1454,51 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
         const toggle = document.getElementById('terminal-fps-hud') as HTMLInputElement | null;
         return Boolean(toggle && !toggle.checked && localStorage.getItem('modelcat_terminal_fps_hud_v1') === 'false');
       });
+
+      // Finding #3: Back-to-back liveResizing=true -> intermediate frames -> liveResizing=false
+      // MUST send strictly monotonic `seq` values and coalesce intermediate frames while an IPC
+      // is in flight so `liveResizing=false` always arrives strictly last!
+      await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState & { syncDelayMs?: number } }).__DESKTOP_NATIVE_MOCK__;
+        m.syncCalls.length = 0;
+        m.syncDelayMs = 40;
+      });
+      await localFrame.evaluate(() => {
+        const base = {
+          enabled: true,
+          overlayBlocked: false,
+          theme: 'light',
+          fontSize: 13,
+          slots: [{ slotId: 'slot-0', sessionId: 'sess-local', x: 10, y: 10, width: 400, height: 300, focused: true, visible: true }],
+        };
+        window.parent.postMessage({ type: 'native-terminal-sync', payload: { ...base, liveResizing: true } }, '*');
+        window.parent.postMessage({ type: 'native-terminal-sync', payload: { ...base, liveResizing: true, slots: [{ ...base.slots[0], width: 420 }] } }, '*');
+        window.parent.postMessage({ type: 'native-terminal-sync', payload: { ...base, liveResizing: true, slots: [{ ...base.slots[0], width: 460 }] } }, '*');
+        window.parent.postMessage({ type: 'native-terminal-sync', payload: { ...base, liveResizing: false, slots: [{ ...base.slots[0], width: 480 }] } }, '*');
+      });
+      await page.waitForFunction(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState & { syncInFlightCount?: number } }).__DESKTOP_NATIVE_MOCK__;
+        return m.syncCalls.length >= 2
+          && (m.syncCalls.at(-1) as NativeSyncPayload & { liveResizing?: boolean })?.liveResizing === false
+          && !m.syncInFlightCount;
+      });
+      const seqCheck = await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState & { syncDelayMs?: number } }).__DESKTOP_NATIVE_MOCK__;
+        m.syncDelayMs = 0;
+        return m.syncCalls.map((c) => ({
+          seq: (c as NativeSyncPayload & { seq?: number }).seq,
+          liveResizing: (c as NativeSyncPayload & { liveResizing?: boolean }).liveResizing,
+          width: c.slots[0]?.width,
+        }));
+      });
+      assert.equal(seqCheck.length, 2, `expected coalesced 2 IPC calls (first in-flight + final settled), got: ${JSON.stringify(seqCheck)}`);
+      assert.equal(seqCheck[0].liveResizing, true);
+      assert.equal(seqCheck[1].liveResizing, false);
+      assert.equal(seqCheck[1].width, 480);
+      assert.ok(
+        typeof seqCheck[0].seq === 'number' && typeof seqCheck[1].seq === 'number' && seqCheck[1].seq > seqCheck[0].seq,
+        `expected strictly increasing seq values, got: ${JSON.stringify(seqCheck)}`,
+      );
 
       // Toggle to web in Desktop Settings -> detaches native terminals & notifies guest!
       await page.click('#native-terminal-renderer input[value="web"]');
