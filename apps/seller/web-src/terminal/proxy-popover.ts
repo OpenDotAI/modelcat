@@ -1,4 +1,4 @@
-import { apiPathForHost } from './hosts';
+import { LOCAL_HOST_ID, apiPathForHost } from './hosts';
 import type { TerminalContext, TerminalProxyStatus } from './types';
 import { isProxyStatusAvailable } from './utils';
 
@@ -69,6 +69,7 @@ export function registerProxyPopover(ctx: TerminalContext): void {
             return;
         }
         const s = tab.session;
+        const directLabel = tab.hostId === LOCAL_HOST_ID ? '本机直连' : '远端直连';
         dom.proxyPopoverEl.replaceChildren();
 
         const titleEl = document.createElement('div');
@@ -79,7 +80,7 @@ export function registerProxyPopover(ctx: TerminalContext): void {
                 ? `当前会话：${region} 代理分流`
                 : '当前会话：固定出口代理分流';
         } else {
-            titleEl.textContent = '当前会话：本机直连';
+            titleEl.textContent = `当前会话：${directLabel}`;
         }
 
         const noteEl = document.createElement('p');
@@ -94,7 +95,7 @@ export function registerProxyPopover(ctx: TerminalContext): void {
             switchBtn.type = 'button';
             switchBtn.className = 'primary term-proxy-popover-btn';
             switchBtn.dataset.proxySwitchAction = 'direct';
-            switchBtn.textContent = '切换为本机直连并重启';
+            switchBtn.textContent = `切换为${directLabel}并重启`;
             switchBtn.addEventListener('click', ev => {
                 ev.stopPropagation();
                 closeProxyPopover(false);

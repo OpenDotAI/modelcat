@@ -219,13 +219,19 @@ export function registerTabBar(ctx: TerminalContext): void {
             }
             const showHostBadge = occupied.some(e => actions.shouldShowHostBadge(e.tab.hostId));
             let hostBadgeText = '';
+            let hostBadgeTitle = '';
             let hostBadgeKind: 'local' | 'ssh' | 'mixed' = 'local';
             if (showHostBadge) {
                 if (distinctHostIds.size > 1) {
                     hostBadgeText = '多主机';
                     hostBadgeKind = 'mixed';
+                    const hostList = Array.from(distinctHostIds)
+                        .map(id => actions.getHostBadgeTitle(id))
+                        .join(', ');
+                    hostBadgeTitle = `多主机：${hostList}`;
                 } else if (focusedEntry) {
-                    hostBadgeText = actions.getHostLabel(focusedEntry.tab.hostId);
+                    hostBadgeText = actions.getCompactHostLabel(focusedEntry.tab.hostId);
+                    hostBadgeTitle = actions.getHostBadgeTitle(focusedEntry.tab.hostId);
                     hostBadgeKind = focusedEntry.tab.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
                 }
             }
@@ -416,8 +422,12 @@ export function registerTabBar(ctx: TerminalContext): void {
                     if (hostBadgeSpan.textContent !== hostBadgeText) {
                         hostBadgeSpan.textContent = hostBadgeText;
                     }
+                    if (hostBadgeSpan.title !== hostBadgeTitle) {
+                        hostBadgeSpan.title = hostBadgeTitle;
+                    }
                 } else {
                     hostBadgeSpan.hidden = true;
+                    hostBadgeSpan.title = '';
                     delete hostBadgeSpan.dataset.hostKind;
                 }
             }
@@ -497,15 +507,20 @@ export function registerTabBar(ctx: TerminalContext): void {
         if (dom.infoHostBadgeEl) {
             const showBadge = actions.shouldShowHostBadge(tab.hostId);
             if (showBadge) {
-                const label = actions.getHostLabel(tab.hostId);
+                const label = actions.getCompactHostLabel(tab.hostId);
+                const badgeTitle = actions.getHostBadgeTitle(tab.hostId);
                 dom.infoHostBadgeEl.hidden = false;
                 dom.infoHostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
                 dom.infoHostBadgeEl.dataset.hostId = tab.hostId;
                 if (dom.infoHostBadgeEl.textContent !== label) {
                     dom.infoHostBadgeEl.textContent = label;
                 }
+                if (dom.infoHostBadgeEl.title !== badgeTitle) {
+                    dom.infoHostBadgeEl.title = badgeTitle;
+                }
             } else {
                 dom.infoHostBadgeEl.hidden = true;
+                dom.infoHostBadgeEl.title = '';
                 delete dom.infoHostBadgeEl.dataset.hostKind;
                 delete dom.infoHostBadgeEl.dataset.hostId;
             }
@@ -515,7 +530,7 @@ export function registerTabBar(ctx: TerminalContext): void {
             dom.infoCwdEl.title = s.cwd || '';
         }
         if (dom.infoProxyBadgeEl) {
-            const badge = formatProxyBadge(s, false);
+            const badge = formatProxyBadge(s, false, { isRemoteHost: tab.hostId !== LOCAL_HOST_ID });
             dom.infoProxyBadgeEl.textContent = badge.text;
             dom.infoProxyBadgeEl.dataset.mode = badge.mode;
             dom.infoProxyBadgeEl.title = badge.title;

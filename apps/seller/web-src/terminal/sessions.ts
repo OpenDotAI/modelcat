@@ -454,7 +454,8 @@ export function registerSessions(ctx: TerminalContext): void {
                         cols: initialSize.cols,
                         rows: initialSize.rows,
                     });
-                    state.notify('固定出口暂不可用，已使用本机直连打开终端');
+                    const directLabel = targetHostId === LOCAL_HOST_ID ? '本机直连' : '远端直连';
+                    state.notify(`固定出口暂不可用，已使用${directLabel}打开终端`);
                 } else {
                     throw err;
                 }
@@ -1112,7 +1113,8 @@ export function registerSessions(ctx: TerminalContext): void {
                 actions.attachSession(created);
             }
             if (proxyModeChanged) {
-                state.notify(nextProxyEnabled ? '已切换为代理分流并重启当前终端' : '已切换为本机直连并重启当前终端');
+                const directLabel = targetHostId === LOCAL_HOST_ID ? '本机直连' : '远端直连';
+                state.notify(nextProxyEnabled ? '已切换为代理分流并重启当前终端' : `已切换为${directLabel}并重启当前终端`);
             }
         } catch (err: unknown) {
             const errInfo = asApiError(err);

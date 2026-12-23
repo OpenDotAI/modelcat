@@ -3,6 +3,33 @@ import type { TerminalContext, TerminalHostInfo } from './types';
 export const LOCAL_HOST_ID = 'local';
 const SSH_TAB_KEY_PREFIX = 'ssh:';
 const CONNECT_SSH_HOST_TIMEOUT_MS = 135_000;
+const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const CJK_RE = /[\u2e80-\u9fff\uf900-\ufaff]/;
+
+export function formatCompactHostLabel(raw: string): string {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed || trimmed === '本机') return '本机';
+    if (/\s/.test(trimmed) || CJK_RE.test(trimmed)) {
+        return trimmed;
+    }
+    const atIdx = trimmed.indexOf('@');
+    let hostPart = atIdx > 0 && atIdx < trimmed.length - 1
+        ? trimmed.slice(atIdx + 1)
+        : trimmed;
+    if (/^[^:]+:\d+$/.test(hostPart)) {
+        hostPart = hostPart.slice(0, hostPart.lastIndexOf(':'));
+    }
+    if (IPV4_RE.test(hostPart)) {
+        return hostPart;
+    }
+    if (hostPart.includes('.')) {
+        const firstLabel = hostPart.split('.')[0]?.trim();
+        if (firstLabel) {
+            return firstLabel;
+        }
+    }
+    return hostPart || trimmed;
+}
 
 export function normalizeHostId(raw: unknown): string {
     if (typeof raw !== 'string') return LOCAL_HOST_ID;
@@ -97,6 +124,22 @@ export function registerHostsController(ctx: TerminalContext): void {
         const found = getHostById(normalized);
         if (found?.label) return found.label;
         return normalized === LOCAL_HOST_ID ? '本机' : normalized;
+    }
+
+    function getCompactHostLabel(hostId: string): string {
+        return formatCompactHostLabel(getHostLabel(hostId));
+    }
+
+    function getHostBadgeTitle(hostId: string): string {
+        const normalized = normalizeHostId(hostId);
+        if (normalized === LOCAL_HOST_ID) return '本机';
+        const found = getHostById(normalized);
+        const fullLabel = getHostLabel(normalized);
+        const target = found?.sshTarget?.trim();
+        if (target && target !== fullLabel) {
+            return `${fullLabel} (${target})`;
+        }
+        return fullLabel;
     }
 
     function shouldShowHostBadge(hostId?: string | null): boolean {
@@ -382,6 +425,8 @@ export function registerHostsController(ctx: TerminalContext): void {
     actions.isMultiHostAvailable = isMultiHostAvailable;
     actions.getHostById = getHostById;
     actions.getHostLabel = getHostLabel;
+    actions.getCompactHostLabel = getCompactHostLabel;
+    actions.getHostBadgeTitle = getHostBadgeTitle;
     actions.shouldShowHostBadge = shouldShowHostBadge;
     actions.getSelectedTargetHostId = getSelectedTargetHostId;
     actions.setSelectedTargetHostId = setSelectedTargetHostId;

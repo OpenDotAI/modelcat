@@ -1190,41 +1190,87 @@
 /* Unified Multi-Host Terminal: Host Badges & Target Host Pickers */
 .term-host-badge {
     flex: none;
-    display: inline-flex;
-    align-items: center;
-    max-width: 96px;
-    height: 18px;
-    padding: 0 6px;
-    border-radius: 999px;
+    display: inline-block;
+    vertical-align: middle;
+    max-width: 88px;
+    height: 17px;
+    line-height: 17px;
+    padding: 0 5px;
+    box-sizing: border-box;
+    border: none;
+    border-radius: 4px;
     font-size: 10.5px;
-    font-weight: 560;
-    line-height: 1;
-    letter-spacing: 0.01em;
+    font-weight: 500;
+    letter-spacing: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    border: 1px solid var(--divider);
-    background: var(--surface-subtle);
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
     color: var(--muted);
 }
 .term-host-badge[hidden] {
     display: none;
 }
 .term-host-badge[data-host-kind="ssh"] {
-    border-color: color-mix(in srgb, var(--link) 34%, var(--divider));
     background: color-mix(in srgb, var(--link) 11%, transparent);
-    color: var(--link);
+    color: color-mix(in srgb, var(--link) 82%, var(--ink));
 }
 .term-host-badge[data-host-kind="mixed"] {
-    border-color: color-mix(in srgb, var(--signal) 34%, var(--divider));
     background: color-mix(in srgb, var(--signal) 11%, transparent);
-    color: var(--signal);
+    color: color-mix(in srgb, var(--signal) 82%, var(--ink));
+}
+:root[data-theme="dark"] .term-host-badge:not(.term-info-host-badge) {
+    background: color-mix(in srgb, var(--ink) 9%, transparent);
+}
+:root[data-theme="dark"] .term-host-badge:not(.term-info-host-badge)[data-host-kind="ssh"] {
+    background: color-mix(in srgb, var(--link) 16%, transparent);
+    color: color-mix(in srgb, var(--link) 88%, var(--ink));
+}
+:root[data-theme="dark"] .term-host-badge:not(.term-info-host-badge)[data-host-kind="mixed"] {
+    background: color-mix(in srgb, var(--signal) 16%, transparent);
+    color: color-mix(in srgb, var(--signal) 88%, var(--ink));
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .term-host-badge:not(.term-info-host-badge) {
+        background: color-mix(in srgb, var(--ink) 9%, transparent);
+    }
+    :root:not([data-theme="light"]) .term-host-badge:not(.term-info-host-badge)[data-host-kind="ssh"] {
+        background: color-mix(in srgb, var(--link) 16%, transparent);
+        color: color-mix(in srgb, var(--link) 88%, var(--ink));
+    }
+    :root:not([data-theme="light"]) .term-host-badge:not(.term-info-host-badge)[data-host-kind="mixed"] {
+        background: color-mix(in srgb, var(--signal) 16%, transparent);
+        color: color-mix(in srgb, var(--signal) 88%, var(--ink));
+    }
 }
 .term-tab-host-badge {
     margin-right: 1px;
 }
-.term-info-host-badge {
-    margin-right: 4px;
+.term-host-badge.term-info-host-badge,
+.term-host-badge.term-info-host-badge[data-host-kind="local"],
+.term-host-badge.term-info-host-badge[data-host-kind="ssh"],
+.term-host-badge.term-info-host-badge[data-host-kind="mixed"] {
+    max-width: 140px;
+    height: auto;
+    line-height: 1.3;
+    padding: 0;
+    margin-right: -4px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    font-family: "JetBrains Mono", "SF Mono", Menlo, monospace;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
+}
+.term-host-badge.term-info-host-badge[data-host-kind="ssh"] {
+    color: color-mix(in srgb, var(--link) 76%, var(--muted));
+}
+.term-host-badge.term-info-host-badge::after {
+    content: ":";
+    margin-left: 1px;
+    color: var(--ink-tertiary);
+    opacity: 0.72;
 }
 .term-slot-host-badge {
     margin-right: 2px;

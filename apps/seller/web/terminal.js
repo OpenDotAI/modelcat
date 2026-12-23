@@ -5862,17 +5862,18 @@
         return 4;
     }
   }
-  function formatProxyBadge(s, _compact = false) {
+  function formatProxyBadge(s, _compact = false, opts) {
+    const directLabel = opts?.isRemoteHost ? "远端直连" : "本机直连";
     if (s.proxy_enabled) {
       const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : "";
       const text = region ? `${region} 分流` : "固定出口";
-      const title = "当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为本机直连并重启";
+      const title = `当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为${directLabel}并重启`;
       return { text, mode: "proxy", title };
     }
     return {
-      text: "本机直连",
+      text: directLabel,
       mode: "direct",
-      title: "当前会话为本机直连，点击可切换为代理分流并重启"
+      title: `当前会话为${directLabel}，点击可切换为代理分流并重启`
     };
   }
   function isTerminalProtocolReport(chunk) {
@@ -7336,15 +7337,20 @@
       const hostId = host.getFocusedSessionHostId?.() || "local";
       const show = Boolean(host.isMultiHost?.()) || hostId !== "local";
       if (show) {
-        const label = host.getHostLabel?.(hostId) || (hostId === "local" ? "本机" : hostId);
+        const label = host.getCompactHostLabel?.(hostId) || host.getHostLabel?.(hostId) || (hostId === "local" ? "本机" : hostId);
+        const badgeTitle = host.getHostBadgeTitle?.(hostId) || host.getHostLabel?.(hostId) || label;
         previewHostBadgeEl.hidden = false;
         previewHostBadgeEl.dataset.hostKind = hostId === "local" ? "local" : "ssh";
         previewHostBadgeEl.dataset.hostId = hostId;
         if (previewHostBadgeEl.textContent !== label) {
           previewHostBadgeEl.textContent = label;
         }
+        if (previewHostBadgeEl.title !== badgeTitle) {
+          previewHostBadgeEl.title = badgeTitle;
+        }
       } else {
         previewHostBadgeEl.hidden = true;
+        previewHostBadgeEl.title = "";
         delete previewHostBadgeEl.dataset.hostKind;
         delete previewHostBadgeEl.dataset.hostId;
       }
@@ -9819,6 +9825,30 @@
   var LOCAL_HOST_ID = "local";
   var SSH_TAB_KEY_PREFIX = "ssh:";
   var CONNECT_SSH_HOST_TIMEOUT_MS = 135e3;
+  var IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+  var CJK_RE = /[\u2e80-\u9fff\uf900-\ufaff]/;
+  function formatCompactHostLabel(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed || trimmed === "本机") return "本机";
+    if (/\s/.test(trimmed) || CJK_RE.test(trimmed)) {
+      return trimmed;
+    }
+    const atIdx = trimmed.indexOf("@");
+    let hostPart = atIdx > 0 && atIdx < trimmed.length - 1 ? trimmed.slice(atIdx + 1) : trimmed;
+    if (/^[^:]+:\d+$/.test(hostPart)) {
+      hostPart = hostPart.slice(0, hostPart.lastIndexOf(":"));
+    }
+    if (IPV4_RE.test(hostPart)) {
+      return hostPart;
+    }
+    if (hostPart.includes(".")) {
+      const firstLabel = hostPart.split(".")[0]?.trim();
+      if (firstLabel) {
+        return firstLabel;
+      }
+    }
+    return hostPart || trimmed;
+  }
   function normalizeHostId(raw) {
     if (typeof raw !== "string") return LOCAL_HOST_ID;
     const trimmed = raw.trim();
@@ -9890,6 +9920,20 @@
       const found = getHostById(normalized);
       if (found?.label) return found.label;
       return normalized === LOCAL_HOST_ID ? "本机" : normalized;
+    }
+    function getCompactHostLabel(hostId) {
+      return formatCompactHostLabel(getHostLabel(hostId));
+    }
+    function getHostBadgeTitle(hostId) {
+      const normalized = normalizeHostId(hostId);
+      if (normalized === LOCAL_HOST_ID) return "本机";
+      const found = getHostById(normalized);
+      const fullLabel = getHostLabel(normalized);
+      const target = found?.sshTarget?.trim();
+      if (target && target !== fullLabel) {
+        return `${fullLabel} (${target})`;
+      }
+      return fullLabel;
     }
     function shouldShowHostBadge(hostId) {
       if (state.hosts.length > 1) return true;
@@ -10127,6 +10171,8 @@
     actions.isMultiHostAvailable = isMultiHostAvailable;
     actions.getHostById = getHostById;
     actions.getHostLabel = getHostLabel;
+    actions.getCompactHostLabel = getCompactHostLabel;
+    actions.getHostBadgeTitle = getHostBadgeTitle;
     actions.shouldShowHostBadge = shouldShowHostBadge;
     actions.getSelectedTargetHostId = getSelectedTargetHostId;
     actions.setSelectedTargetHostId = setSelectedTargetHostId;
@@ -11055,6 +11101,7 @@
         return;
       }
       const s = tab.session;
+      const directLabel = tab.hostId === LOCAL_HOST_ID ? "本机直连" : "远端直连";
       dom.proxyPopoverEl.replaceChildren();
       const titleEl = document.createElement("div");
       titleEl.className = "term-proxy-popover-title";
@@ -11062,7 +11109,7 @@
         const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : "";
         titleEl.textContent = region ? `当前会话：${region} 代理分流` : "当前会话：固定出口代理分流";
       } else {
-        titleEl.textContent = "当前会话：本机直连";
+        titleEl.textContent = `当前会话：${directLabel}`;
       }
       const noteEl = document.createElement("p");
       noteEl.className = "term-proxy-popover-note";
@@ -11074,7 +11121,7 @@
         switchBtn.type = "button";
         switchBtn.className = "primary term-proxy-popover-btn";
         switchBtn.dataset.proxySwitchAction = "direct";
-        switchBtn.textContent = "切换为本机直连并重启";
+        switchBtn.textContent = `切换为${directLabel}并重启`;
         switchBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           closeProxyPopover(false);
@@ -12963,13 +13010,15 @@
       pill.className = "quiet-button term-slot-attach-pill";
       pill.dataset.slotAttachSession = sid;
       const showHost = actions.shouldShowHostBadge(t.hostId);
-      const hostLabel = showHost ? actions.getHostLabel(t.hostId) : "";
-      pill.title = `移入此窗格：${hostLabel ? `[${hostLabel}] ` : ""}${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
+      const fullHostLabel = showHost ? actions.getHostLabel(t.hostId) : "";
+      const compactHostLabel = showHost ? actions.getCompactHostLabel(t.hostId) : "";
+      pill.title = `移入此窗格：${fullHostLabel ? `[${fullHostLabel}] ` : ""}${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
       if (showHost) {
         const hostBadge = document.createElement("span");
         hostBadge.className = "term-host-badge term-slot-attach-host";
         hostBadge.dataset.hostKind = t.hostId === LOCAL_HOST_ID ? "local" : "ssh";
-        hostBadge.textContent = hostLabel;
+        hostBadge.textContent = compactHostLabel;
+        hostBadge.title = actions.getHostBadgeTitle(t.hostId);
         pill.append(hostBadge);
       }
       const toolSpan = document.createElement("span");
@@ -13064,14 +13113,20 @@
         node.dotEl.title = agentStateLabel(agentState);
         const showHostBadge = actions.shouldShowHostBadge(tab.hostId);
         const hostLabel = showHostBadge ? actions.getHostLabel(tab.hostId) : "";
+        const compactHostLabel = showHostBadge ? actions.getCompactHostLabel(tab.hostId) : "";
+        const hostBadgeTitle = showHostBadge ? actions.getHostBadgeTitle(tab.hostId) : "";
         if (showHostBadge) {
           node.hostBadgeEl.hidden = false;
           node.hostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? "local" : "ssh";
-          if (node.hostBadgeEl.textContent !== hostLabel) {
-            node.hostBadgeEl.textContent = hostLabel;
+          if (node.hostBadgeEl.textContent !== compactHostLabel) {
+            node.hostBadgeEl.textContent = compactHostLabel;
+          }
+          if (node.hostBadgeEl.title !== hostBadgeTitle) {
+            node.hostBadgeEl.title = hostBadgeTitle;
           }
         } else {
           node.hostBadgeEl.hidden = true;
+          node.hostBadgeEl.title = "";
           delete node.hostBadgeEl.dataset.hostKind;
         }
         const toolName = toolBadgeText(s.tool_kind);
@@ -13109,7 +13164,7 @@
         if (s.last_line) tooltipLines.push(s.last_line);
         const tooltip = tooltipLines.join("\n");
         if (node.metaEl.title !== tooltip) node.metaEl.title = tooltip;
-        const badge = formatProxyBadge(s, true);
+        const badge = formatProxyBadge(s, true, { isRemoteHost: tab.hostId !== LOCAL_HOST_ID });
         node.proxyEl.hidden = false;
         if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
         node.proxyEl.dataset.mode = badge.mode;
@@ -13134,6 +13189,7 @@
         delete node.headEl.dataset.agentState;
         node.dotEl.title = "";
         node.hostBadgeEl.hidden = true;
+        node.hostBadgeEl.title = "";
         delete node.hostBadgeEl.dataset.hostKind;
         node.statePillEl.hidden = true;
         delete node.statePillEl.dataset.agentState;
@@ -14169,13 +14225,17 @@
         }
         const showHostBadge = occupied.some((e) => actions.shouldShowHostBadge(e.tab.hostId));
         let hostBadgeText = "";
+        let hostBadgeTitle = "";
         let hostBadgeKind = "local";
         if (showHostBadge) {
           if (distinctHostIds.size > 1) {
             hostBadgeText = "多主机";
             hostBadgeKind = "mixed";
+            const hostList = Array.from(distinctHostIds).map((id) => actions.getHostBadgeTitle(id)).join(", ");
+            hostBadgeTitle = `多主机：${hostList}`;
           } else if (focusedEntry) {
-            hostBadgeText = actions.getHostLabel(focusedEntry.tab.hostId);
+            hostBadgeText = actions.getCompactHostLabel(focusedEntry.tab.hostId);
+            hostBadgeTitle = actions.getHostBadgeTitle(focusedEntry.tab.hostId);
             hostBadgeKind = focusedEntry.tab.hostId === LOCAL_HOST_ID ? "local" : "ssh";
           }
         }
@@ -14345,8 +14405,12 @@
             if (hostBadgeSpan.textContent !== hostBadgeText) {
               hostBadgeSpan.textContent = hostBadgeText;
             }
+            if (hostBadgeSpan.title !== hostBadgeTitle) {
+              hostBadgeSpan.title = hostBadgeTitle;
+            }
           } else {
             hostBadgeSpan.hidden = true;
+            hostBadgeSpan.title = "";
             delete hostBadgeSpan.dataset.hostKind;
           }
         }
@@ -14417,15 +14481,20 @@
       if (dom.infoHostBadgeEl) {
         const showBadge = actions.shouldShowHostBadge(tab.hostId);
         if (showBadge) {
-          const label = actions.getHostLabel(tab.hostId);
+          const label = actions.getCompactHostLabel(tab.hostId);
+          const badgeTitle = actions.getHostBadgeTitle(tab.hostId);
           dom.infoHostBadgeEl.hidden = false;
           dom.infoHostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? "local" : "ssh";
           dom.infoHostBadgeEl.dataset.hostId = tab.hostId;
           if (dom.infoHostBadgeEl.textContent !== label) {
             dom.infoHostBadgeEl.textContent = label;
           }
+          if (dom.infoHostBadgeEl.title !== badgeTitle) {
+            dom.infoHostBadgeEl.title = badgeTitle;
+          }
         } else {
           dom.infoHostBadgeEl.hidden = true;
+          dom.infoHostBadgeEl.title = "";
           delete dom.infoHostBadgeEl.dataset.hostKind;
           delete dom.infoHostBadgeEl.dataset.hostId;
         }
@@ -14435,7 +14504,7 @@
         dom.infoCwdEl.title = s.cwd || "";
       }
       if (dom.infoProxyBadgeEl) {
-        const badge = formatProxyBadge(s, false);
+        const badge = formatProxyBadge(s, false, { isRemoteHost: tab.hostId !== LOCAL_HOST_ID });
         dom.infoProxyBadgeEl.textContent = badge.text;
         dom.infoProxyBadgeEl.dataset.mode = badge.mode;
         dom.infoProxyBadgeEl.title = badge.title;
@@ -17228,7 +17297,8 @@
         hostBadge = document.createElement("span");
         hostBadge.className = "term-host-badge term-toast-host-badge";
         hostBadge.dataset.hostKind = hostId === LOCAL_HOST_ID ? "local" : "ssh";
-        hostBadge.textContent = actions.getHostLabel(hostId);
+        hostBadge.textContent = actions.getCompactHostLabel(hostId);
+        hostBadge.title = actions.getHostBadgeTitle(hostId);
       }
       const toolSpan = document.createElement("span");
       toolSpan.className = "term-toast-tool";
@@ -17362,10 +17432,12 @@
           return false;
         }
         if (tokens.length === 0) return true;
-        const proxy = formatProxyBadge(session, true).text;
         const hostId = normalizeHostId(session.hostId ?? state.tabs.get(id)?.hostId);
+        const proxy = formatProxyBadge(session, true, { isRemoteHost: hostId !== LOCAL_HOST_ID }).text;
         const haystack = [
           actions.getHostLabel(hostId),
+          actions.getCompactHostLabel(hostId),
+          actions.getHostById(hostId)?.sshTarget || "",
           hostId,
           toolBadgeText(session.tool_kind),
           session.tool_kind || "",
@@ -17472,7 +17544,8 @@
             hostBadge = document.createElement("span");
             hostBadge.className = "term-host-badge term-jp-host-badge";
             hostBadge.dataset.hostKind = hostId === LOCAL_HOST_ID ? "local" : "ssh";
-            hostBadge.textContent = actions.getHostLabel(hostId);
+            hostBadge.textContent = actions.getCompactHostLabel(hostId);
+            hostBadge.title = actions.getHostBadgeTitle(hostId);
           }
           const toolEl = document.createElement("span");
           toolEl.className = "term-jp-tool";
@@ -17490,7 +17563,7 @@
             statePill.textContent = pillText;
             badgesWrap.append(statePill);
           }
-          const egressInfo = formatProxyBadge(s, true);
+          const egressInfo = formatProxyBadge(s, true, { isRemoteHost: hostId !== LOCAL_HOST_ID });
           const egressTag = document.createElement("span");
           egressTag.className = "term-jp-egress";
           egressTag.dataset.mode = egressInfo.mode;
@@ -18017,7 +18090,8 @@
               cols: initialSize.cols,
               rows: initialSize.rows
             });
-            state.notify("固定出口暂不可用，已使用本机直连打开终端");
+            const directLabel = targetHostId === LOCAL_HOST_ID ? "本机直连" : "远端直连";
+            state.notify(`固定出口暂不可用，已使用${directLabel}打开终端`);
           } else {
             throw err;
           }
@@ -18606,7 +18680,8 @@
           actions.attachSession(created);
         }
         if (proxyModeChanged) {
-          state.notify(nextProxyEnabled ? "已切换为代理分流并重启当前终端" : "已切换为本机直连并重启当前终端");
+          const directLabel = targetHostId === LOCAL_HOST_ID ? "本机直连" : "远端直连";
+          state.notify(nextProxyEnabled ? "已切换为代理分流并重启当前终端" : `已切换为${directLabel}并重启当前终端`);
         }
       } catch (err) {
         const errInfo = asApiError(err);
@@ -19606,6 +19681,8 @@
           return tab ? tab.remoteSessionId : sessionId;
         },
         getHostLabel: (hostId) => actions.getHostLabel(hostId),
+        getCompactHostLabel: (hostId) => actions.getCompactHostLabel(hostId),
+        getHostBadgeTitle: (hostId) => actions.getHostBadgeTitle(hostId),
         isMultiHost: () => actions.isMultiHostAvailable(),
         apiPathForHost: (hostId, path) => apiPathForHost(hostId, path),
         focusSlotElement: (target) => {

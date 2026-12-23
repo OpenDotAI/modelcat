@@ -77,15 +77,24 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         const hostId = host.getFocusedSessionHostId?.() || 'local';
         const show = Boolean(host.isMultiHost?.()) || hostId !== 'local';
         if (show) {
-            const label = host.getHostLabel?.(hostId) || (hostId === 'local' ? '本机' : hostId);
+            const label = host.getCompactHostLabel?.(hostId)
+                || host.getHostLabel?.(hostId)
+                || (hostId === 'local' ? '本机' : hostId);
+            const badgeTitle = host.getHostBadgeTitle?.(hostId)
+                || host.getHostLabel?.(hostId)
+                || label;
             previewHostBadgeEl.hidden = false;
             previewHostBadgeEl.dataset.hostKind = hostId === 'local' ? 'local' : 'ssh';
             previewHostBadgeEl.dataset.hostId = hostId;
             if (previewHostBadgeEl.textContent !== label) {
                 previewHostBadgeEl.textContent = label;
             }
+            if (previewHostBadgeEl.title !== badgeTitle) {
+                previewHostBadgeEl.title = badgeTitle;
+            }
         } else {
             previewHostBadgeEl.hidden = true;
+            previewHostBadgeEl.title = '';
             delete previewHostBadgeEl.dataset.hostKind;
             delete previewHostBadgeEl.dataset.hostId;
         }

@@ -180,7 +180,8 @@ export function registerJumpPalette(ctx: TerminalContext): void {
             hostBadge = document.createElement('span');
             hostBadge.className = 'term-host-badge term-toast-host-badge';
             hostBadge.dataset.hostKind = hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
-            hostBadge.textContent = actions.getHostLabel(hostId);
+            hostBadge.textContent = actions.getCompactHostLabel(hostId);
+            hostBadge.title = actions.getHostBadgeTitle(hostId);
         }
 
         const toolSpan = document.createElement('span');
@@ -332,10 +333,12 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                 return false;
             }
             if (tokens.length === 0) return true;
-            const proxy = formatProxyBadge(session, true).text;
             const hostId = normalizeHostId(session.hostId ?? state.tabs.get(id)?.hostId);
+            const proxy = formatProxyBadge(session, true, { isRemoteHost: hostId !== LOCAL_HOST_ID }).text;
             const haystack = [
                 actions.getHostLabel(hostId),
+                actions.getCompactHostLabel(hostId),
+                actions.getHostById(hostId)?.sshTarget || '',
                 hostId,
                 toolBadgeText(session.tool_kind),
                 session.tool_kind || '',
@@ -466,7 +469,8 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                     hostBadge = document.createElement('span');
                     hostBadge.className = 'term-host-badge term-jp-host-badge';
                     hostBadge.dataset.hostKind = hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
-                    hostBadge.textContent = actions.getHostLabel(hostId);
+                    hostBadge.textContent = actions.getCompactHostLabel(hostId);
+                    hostBadge.title = actions.getHostBadgeTitle(hostId);
                 }
 
                 const toolEl = document.createElement('span');
@@ -489,7 +493,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                     badgesWrap.append(statePill);
                 }
 
-                const egressInfo = formatProxyBadge(s, true);
+                const egressInfo = formatProxyBadge(s, true, { isRemoteHost: hostId !== LOCAL_HOST_ID });
                 const egressTag = document.createElement('span');
                 egressTag.className = 'term-jp-egress';
                 egressTag.dataset.mode = egressInfo.mode;

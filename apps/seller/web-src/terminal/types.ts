@@ -707,6 +707,8 @@ export interface TerminalActions {
     isMultiHostAvailable: () => boolean;
     getHostById: (hostId: string) => TerminalHostInfo | undefined;
     getHostLabel: (hostId: string) => string;
+    getCompactHostLabel: (hostId: string) => string;
+    getHostBadgeTitle: (hostId: string) => string;
     shouldShowHostBadge: (hostId?: string | null) => boolean;
     getSelectedTargetHostId: () => string;
     setSelectedTargetHostId: (hostId: string) => void;

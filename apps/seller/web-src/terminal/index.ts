@@ -1186,6 +1186,8 @@ export function initTerminal(): void {
                 return tab ? tab.remoteSessionId : sessionId;
             },
             getHostLabel: (hostId: string) => actions.getHostLabel(hostId),
+            getCompactHostLabel: (hostId: string) => actions.getCompactHostLabel(hostId),
+            getHostBadgeTitle: (hostId: string) => actions.getHostBadgeTitle(hostId),
             isMultiHost: () => actions.isMultiHostAvailable(),
             apiPathForHost: (hostId: string, path: string) => apiPathForHost(hostId, path),
             focusSlotElement: (target: EventTarget | null) => {
