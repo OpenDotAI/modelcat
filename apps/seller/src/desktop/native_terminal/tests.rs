@@ -7,7 +7,8 @@ use super::slot::{
     RENDER_MIN_INTERVAL,
 };
 use super::{
-    normalize_host_id, parse_active_session_key, resolve_endpoint_for_host_with_lookup,
+    normalize_host_id, normalize_native_shortcut_bindings, normalize_native_shortcut_key,
+    parse_active_session_key, resolve_endpoint_for_host_with_lookup, NativeShortcutBinding,
     NativeTerminalLayoutSync, NativeTerminalManager, NativeTerminalSlotRect, SlotPoolKey,
     MAX_WARM_NATIVE_SESSIONS, RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SPARSE_MAX_DURATION,
     RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
@@ -1058,4 +1059,93 @@ fn sparse_resize_hold_expiry_clears_detect_window_and_never_double_holds() {
     );
     assert!(fx3.arm_resize_flush.is_none());
     assert!(!inner.resize_hold_saw_blank);
+}
+
+#[test]
+fn native_shortcut_bindings_deserialize_normalize_and_filter_unsafe_combos() {
+    assert_eq!(normalize_native_shortcut_key(" "), Some("Space".into()));
+    assert_eq!(normalize_native_shortcut_key("enter"), Some("Enter".into()));
+    assert_eq!(normalize_native_shortcut_key("f12"), Some("F12".into()));
+    assert_eq!(normalize_native_shortcut_key("{"), Some("[".into()));
+    assert_eq!(normalize_native_shortcut_key("+"), Some("=".into()));
+    assert_eq!(normalize_native_shortcut_key("P"), Some("p".into()));
+    assert_eq!(normalize_native_shortcut_key(""), None);
+
+    let payload: NativeTerminalLayoutSync = serde_json::from_value(json!({
+        "enabled": true,
+        "overlayBlocked": false,
+        "theme": "dark",
+        "fontSize": 13.0,
+        "slots": [],
+        "shortcuts": [
+            { "action": "jump_palette", "key": "J", "cmd": true, "ctrl": false, "alt": false, "shift": false },
+            { "action": "prev_tab", "key": "{", "cmd": true, "ctrl": false, "alt": false, "shift": true },
+            { "action": "toggle_zoom", "key": "enter", "cmd": true, "ctrl": false, "alt": false, "shift": true },
+            { "action": "unsafe_ctrl_c", "key": "c", "cmd": false, "ctrl": true, "alt": false, "shift": false },
+            { "action": "unsafe_bare_opt", "key": "[", "cmd": false, "ctrl": false, "alt": true, "shift": false },
+            { "action": "unsafe_unmodified", "key": "k", "cmd": false, "ctrl": false, "alt": false, "shift": false },
+            { "action": "ctrl_alt_custom", "key": "f5", "cmd": false, "ctrl": true, "alt": true, "shift": false },
+            { "action": "duplicate_combo", "key": "j", "cmd": true, "ctrl": false, "alt": false, "shift": false }
+        ]
+    }))
+    .expect("deserialize layout sync with shortcuts");
+
+    let raw = payload.shortcuts.expect("shortcuts present");
+    let normalized = normalize_native_shortcut_bindings(&raw);
+    assert_eq!(
+        normalized,
+        vec![
+            NativeShortcutBinding {
+                action: "jump_palette".into(),
+                key: "j".into(),
+                cmd: true,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            },
+            NativeShortcutBinding {
+                action: "prev_tab".into(),
+                key: "[".into(),
+                cmd: true,
+                ctrl: false,
+                alt: false,
+                shift: true,
+            },
+            NativeShortcutBinding {
+                action: "toggle_zoom".into(),
+                key: "Enter".into(),
+                cmd: true,
+                ctrl: false,
+                alt: false,
+                shift: true,
+            },
+            NativeShortcutBinding {
+                action: "ctrl_alt_custom".into(),
+                key: "F5".into(),
+                cmd: false,
+                ctrl: true,
+                alt: true,
+                shift: false,
+            },
+        ]
+    );
+
+    let mgr = NativeTerminalManager::default();
+    let (none_before, changed_none) = mgr.update_shortcuts(None);
+    assert_eq!(none_before, None);
+    assert!(!changed_none);
+
+    let (first, changed1) = mgr.update_shortcuts(Some(&raw));
+    assert!(changed1);
+    assert_eq!(first.as_deref(), Some(normalized.as_slice()));
+
+    // Identical update is deduplicated (changed = false).
+    let (second, changed2) = mgr.update_shortcuts(Some(&raw));
+    assert!(!changed2);
+    assert_eq!(second, first);
+
+    // Omitting shortcuts preserves the previously synced table.
+    let (omitted, changed_omitted) = mgr.update_shortcuts(None);
+    assert!(!changed_omitted);
+    assert_eq!(omitted, first);
 }

@@ -598,3 +598,94 @@
     background: var(--hover);
 }
 
+/* Native Metal Top-Docked Attention Strip (sits in HTML chrome above #term-workspace-body, never occluded by Metal NSView) */
+.term-attention-toast[data-docked="native-bar"] {
+    position: relative;
+    inset: auto;
+    z-index: auto;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: auto;
+    max-width: none;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 8px 0 12px;
+    border: 0;
+    border-bottom: 1px solid var(--divider);
+    border-radius: 0;
+    background: var(--surface-subtle);
+    box-shadow: none;
+}
+
+.term-attention-toast[data-docked="native-bar"][data-tone="blocked"] {
+    background: color-mix(in srgb, var(--horizon-amber) 11%, var(--surface));
+    border-bottom-color: color-mix(in srgb, var(--horizon-amber) 38%, var(--divider));
+    box-shadow: inset 3px 0 0 var(--horizon-amber);
+}
+
+.term-attention-toast[data-docked="native-bar"][data-tone="done"] {
+    background: color-mix(in srgb, var(--focus) 9%, var(--surface));
+    border-bottom-color: color-mix(in srgb, var(--focus) 34%, var(--divider));
+    box-shadow: inset 3px 0 0 var(--focus);
+}
+
+.workspace-main .terminal-workspace .term-attention-toast[data-docked="native-bar"] .term-toast-main,
+.term-attention-toast[data-docked="native-bar"] .term-toast-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 26px;
+    min-height: 26px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    overflow: hidden;
+}
+
+.workspace-main .terminal-workspace .term-attention-toast[data-docked="native-bar"] .term-toast-main:hover,
+.term-attention-toast[data-docked="native-bar"] .term-toast-main:hover {
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.term-attention-toast[data-docked="native-bar"] .term-toast-top {
+    display: contents;
+}
+
+.term-attention-toast[data-docked="native-bar"] .term-toast-dir {
+    flex: 0 1 160px;
+}
+
+.term-attention-toast[data-docked="native-bar"] .term-toast-line {
+    order: 1;
+    flex: 1 1 80px;
+    padding-left: 0;
+    font-size: 11.5px;
+    color: var(--muted);
+}
+
+.term-attention-toast[data-docked="native-bar"] .term-toast-cta {
+    order: 2;
+    margin-left: auto;
+    padding-left: 4px;
+}
+
+.workspace-main .terminal-workspace .term-attention-toast[data-docked="native-bar"] .term-toast-close,
+.term-attention-toast[data-docked="native-bar"] .term-toast-close {
+    width: 22px;
+    height: 22px;
+    min-height: 22px;
+    border: 0;
+    background: transparent;
+}
+
+.workspace-main .terminal-workspace .term-attention-toast[data-docked="native-bar"] .term-toast-close:hover,
+.term-attention-toast[data-docked="native-bar"] .term-toast-close:hover {
+    color: var(--ink);
+    background: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+

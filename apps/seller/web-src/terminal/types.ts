@@ -117,6 +117,15 @@ export interface NativeActiveSessionRef {
     sessionId: string;
 }
 
+export interface NativeShortcutBinding {
+    action: string;
+    key: string;
+    cmd: boolean;
+    ctrl: boolean;
+    alt: boolean;
+    shift: boolean;
+}
+
 export interface NativeTerminalSyncPayload {
     enabled: boolean;
     overlayBlocked: boolean;
@@ -126,6 +135,7 @@ export interface NativeTerminalSyncPayload {
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
     activeSessions?: NativeActiveSessionRef[];
+    shortcuts?: NativeShortcutBinding[];
 }
 
 export interface NativePastePeekPayload {
@@ -732,6 +742,7 @@ export interface TerminalActions {
     closeQuickLaunch: (restoreFocus?: boolean) => void;
 
     // Jump palette & Attention toast
+    syncAttentionToastPlacement: () => void;
     hideAttentionToast: () => void;
     dismissAttentionToastIfDisplayed: () => void;
     showAttentionToast: (session: TerminalSession, kind: 'blocked' | 'done') => void;

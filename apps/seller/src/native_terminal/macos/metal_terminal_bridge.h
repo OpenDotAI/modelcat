@@ -120,6 +120,17 @@ typedef struct {
 } ModelCatTerminalFrame;
 
 typedef struct {
+    const uint8_t *action_utf8;
+    size_t action_len;
+    const uint8_t *key_utf8;
+    size_t key_len;
+    uint8_t cmd;
+    uint8_t ctrl;
+    uint8_t alt;
+    uint8_t shift;
+} ModelCatShortcutBinding;
+
+typedef struct {
     void (*on_text_input)(void *ctx, const uint8_t *utf8, size_t len);
     void (*on_key_event)(void *ctx, uint16_t special_key, uint32_t codepoint, uint8_t mods);
     void (*on_mouse_event)(
@@ -193,6 +204,12 @@ bool modelcat_metal_view_update_frame(void *view_ptr, const ModelCatTerminalFram
 void modelcat_metal_view_set_search_open(void *view_ptr, bool open);
 
 void modelcat_metal_view_set_show_fps(void *view_ptr, bool show);
+
+void modelcat_metal_view_set_shortcuts(
+    void *view_ptr,
+    const ModelCatShortcutBinding *bindings,
+    size_t count
+);
 
 void modelcat_metal_view_get_grid_size(void *view_ptr, uint32_t *out_cols, uint32_t *out_rows);
 

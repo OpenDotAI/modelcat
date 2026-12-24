@@ -1,8 +1,9 @@
-import type { PaneFocusDirection, ShortcutActionId } from '../shortcuts';
+import { SHORTCUT_ACTION_IDS, type PaneFocusDirection, type ShortcutActionId } from '../shortcuts';
 import { makeTabKey, normalizeHostId, parseTabKey } from './hosts';
 import { openTerminalExternalUrl } from './links';
 import type {
     NativeActiveSessionRef,
+    NativeShortcutBinding,
     NativeTerminalActionPayload,
     NativeTerminalSlotRect,
     NativeTerminalSyncPayload,
@@ -223,6 +224,25 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         return refs;
     }
 
+    function collectNativeShortcutBindings(): NativeShortcutBinding[] {
+        const bindings: NativeShortcutBinding[] = [];
+        const cfg = state.shortcutsConfig?.bindings;
+        if (!cfg) return bindings;
+        for (const action of SHORTCUT_ACTION_IDS) {
+            const b = cfg[action];
+            if (!b || typeof b.key !== 'string' || !b.key.trim()) continue;
+            bindings.push({
+                action,
+                key: b.key.trim(),
+                cmd: state.isMac ? Boolean(b.mod) : false,
+                ctrl: state.isMac ? Boolean(b.ctrl) : Boolean(b.mod || b.ctrl),
+                alt: Boolean(b.alt),
+                shift: Boolean(b.shift),
+            });
+        }
+        return bindings;
+    }
+
     function flushNativeLayoutSync(force = false): void {
         if (!isNativeRendererActive()) return;
         const overlayBlocked = isNativeOverlayBlocked();
@@ -239,6 +259,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             slots: collectVisibleNativeSlots(),
             activeSessionIds: [...state.sessionsOrder],
             activeSessions: collectActiveNativeSessions(),
+            shortcuts: collectNativeShortcutBindings(),
         };
         const key = JSON.stringify(payload);
         if (!force && key === lastSentSyncKey) return;
@@ -347,6 +368,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         } else {
             delete dom.stageEl.dataset.nativeRenderer;
         }
+        actions.syncAttentionToastPlacement?.();
         actions.renderLayoutMenuState?.();
         actions.syncWebFpsHud?.();
 

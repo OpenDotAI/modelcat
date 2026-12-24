@@ -9361,6 +9361,25 @@
         activeSessions.push({ ...hid ? { hostId: hid } : {}, sessionId: sid });
       }
     }
+    let shortcuts;
+    if (Array.isArray(rec.shortcuts)) {
+      shortcuts = [];
+      for (const item of rec.shortcuts) {
+        if (!item || typeof item !== "object") continue;
+        const b = item;
+        const action = typeof b.action === "string" ? b.action.trim() : "";
+        const key = typeof b.key === "string" ? b.key.trim() : "";
+        if (!action || !key) continue;
+        shortcuts.push({
+          action,
+          key,
+          cmd: Boolean(b.cmd),
+          ctrl: Boolean(b.ctrl),
+          alt: Boolean(b.alt),
+          shift: Boolean(b.shift)
+        });
+      }
+    }
     return {
       enabled: rec.enabled !== false,
       overlayBlocked: Boolean(rec.overlayBlocked),
@@ -9369,7 +9388,8 @@
       liveResizing: Boolean(rec.liveResizing),
       slots,
       ...activeSessionIds !== void 0 ? { activeSessionIds } : {},
-      ...activeSessions !== void 0 ? { activeSessions } : {}
+      ...activeSessions !== void 0 ? { activeSessions } : {},
+      ...shortcuts !== void 0 ? { shortcuts } : {}
     };
   }
   function flushSyncQueue() {
@@ -9426,7 +9446,8 @@
       liveResizing: Boolean(parsed.liveResizing),
       slots: translateSlotsToDesktopViewport(parsed.slots),
       ...parsed.activeSessionIds !== void 0 ? { activeSessionIds: parsed.activeSessionIds } : {},
-      ...parsed.activeSessions !== void 0 ? { activeSessions: parsed.activeSessions } : {}
+      ...parsed.activeSessions !== void 0 ? { activeSessions: parsed.activeSessions } : {},
+      ...parsed.shortcuts !== void 0 ? { shortcuts: parsed.shortcuts } : {}
     };
     dispatchSyncPayload(payload);
   }
@@ -9461,7 +9482,8 @@
       liveResizing: Boolean(lastGuestSync.liveResizing),
       slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
       ...lastGuestSync.activeSessionIds !== void 0 ? { activeSessionIds: lastGuestSync.activeSessionIds } : {},
-      ...lastGuestSync.activeSessions !== void 0 ? { activeSessions: lastGuestSync.activeSessions } : {}
+      ...lastGuestSync.activeSessions !== void 0 ? { activeSessions: lastGuestSync.activeSessions } : {},
+      ...lastGuestSync.shortcuts !== void 0 ? { shortcuts: lastGuestSync.shortcuts } : {}
     }, !overlayBlocked);
   }
   function handleGuestNativeTerminalFocus(slotId, opts = {}) {

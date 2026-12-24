@@ -704,6 +704,7 @@ export function initTerminal(): void {
     function setShortcutsConfig(rawConfig: unknown): void {
         state.shortcutsConfig = sanitizeShortcutsConfig(rawConfig, state.isMac);
         syncShortcutTooltips();
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
     }
 
     function handleShortcutAction(action: string, opts?: { tabIndex?: number; dir?: string }): void {
@@ -1386,6 +1387,7 @@ export function initTerminal(): void {
             syncRemoteUi();
             if (state.remoteMode) return;
             actions.reconcileStageLayout();
+            actions.syncAttentionToastPlacement();
             actions.dismissAttentionToastIfDisplayed();
             actions.syncTabStreams();
             actions.scheduleNativeLayoutSync({ immediate: true, force: true });
@@ -1409,6 +1411,7 @@ export function initTerminal(): void {
             finishStuckTerminalSelection();
             cancelActiveSplitterDrag();
             state.isPageVisible = false;
+            actions.syncAttentionToastPlacement();
             state.previewController?.onWorkspaceHide();
             actions.scheduleNativeLayoutSync({ immediate: true });
             actions.syncWebFpsHud?.();
