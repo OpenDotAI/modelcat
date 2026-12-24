@@ -119,8 +119,8 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                                     ...latest.session,
                                     ...res.session,
                                     id: latest.id,
-                                    hostId: latest.hostId,
-                                    remoteSessionId: latest.remoteSessionId,
+                                    host_id: latest.hostId,
+                                    remote_session_id: latest.remoteSessionId,
                                 };
                             }
                         }
@@ -214,7 +214,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         dot.dataset.agentState = kind;
         dot.setAttribute('aria-hidden', 'true');
 
-        const hostId = normalizeHostId(session.hostId ?? state.tabs.get(session.id)?.hostId);
+        const hostId = normalizeHostId(session.host_id ?? state.tabs.get(session.id)?.hostId);
         const showHost = actions.shouldShowHostBadge(hostId);
         let hostBadge: HTMLSpanElement | null = null;
         if (showHost) {
@@ -378,7 +378,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                 return false;
             }
             if (tokens.length === 0) return true;
-            const hostId = normalizeHostId(session.hostId ?? state.tabs.get(id)?.hostId);
+            const hostId = normalizeHostId(session.host_id ?? state.tabs.get(id)?.hostId);
             const proxy = formatProxyBadge(session, true, { isRemoteHost: hostId !== LOCAL_HOST_ID }).text;
             const haystack = [
                 actions.getHostLabel(hostId),
@@ -507,7 +507,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                 dot.dataset.agentState = entry.state;
                 dot.setAttribute('aria-hidden', 'true');
 
-                const hostId = normalizeHostId(s.hostId ?? state.tabs.get(entry.id)?.hostId);
+                const hostId = normalizeHostId(s.host_id ?? state.tabs.get(entry.id)?.hostId);
                 const showHost = actions.shouldShowHostBadge(hostId);
                 let hostBadge: HTMLSpanElement | null = null;
                 if (showHost) {

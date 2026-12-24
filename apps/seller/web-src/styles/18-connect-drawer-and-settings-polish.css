@@ -560,7 +560,8 @@
 }
 .workspace-main #settings .host-proxy-segments,
 .workspace-main #settings .host-shortcut-segments,
-.workspace-main #settings #appearance {
+.workspace-main #settings #appearance,
+.workspace-main #settings #native-terminal-renderer {
     padding: 2px;
     min-height: 32px;
     box-sizing: border-box;
@@ -570,13 +571,15 @@
 }
 .workspace-main #settings .host-proxy-segments > button,
 .workspace-main #settings .host-shortcut-segments > button,
-.workspace-main #settings #appearance span {
+.workspace-main #settings #appearance span,
+.workspace-main #settings #native-terminal-renderer span {
     height: 26px;
     min-height: 26px;
     padding: 0 10px;
     border-radius: 5px;
     font-size: 12.5px;
-    line-height: 26px;
+    line-height: 24px;
+    white-space: nowrap;
 }
 .workspace-main #settings .settings-inline-number input {
     height: 32px;

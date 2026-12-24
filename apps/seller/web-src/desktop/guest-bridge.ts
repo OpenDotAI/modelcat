@@ -195,6 +195,10 @@ function sanitizeUntrustedNativeTerminalSyncPayload(rawPayload: unknown): unknow
 let guestLoadSeq = 0;
 let pendingTerminalAttach: { session: Record<string, unknown>; hostId?: string } | null = null;
 
+export function clearPendingTerminalAttach(): void {
+    pendingTerminalAttach = null;
+}
+
 export const visibilityState = {
     hostWindowVisible: !document.hidden,
     hostWindowFocused: typeof document.hasFocus === 'function' ? document.hasFocus() : true,

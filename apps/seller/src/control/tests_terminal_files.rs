@@ -1236,6 +1236,16 @@ fn classify_preview_file_covers_extended_languages_basenames_and_utf8_sniff_fall
     assert!(!is_sniffed_text_bytes(&[0u8, 1, 2, 3, 255]));
     assert!(!is_sniffed_text_bytes(b"hello\x00world"));
     assert!(!is_sniffed_text_bytes(&[1u8, 2, 3, 4, 5, 6, 7]));
+    // 1-3 byte non-NUL binary buffers must NEVER be trimmed to "" and misclassified as text
+    assert!(!is_sniffed_text_bytes(&[0xFF]));
+    assert!(!is_sniffed_text_bytes(&[0xFF, 0xFE]));
+    assert!(!is_sniffed_text_bytes(&[0xFF, 0xFE, 0xFD]));
+    assert!(!is_sniffed_text_bytes(&[0xE4, 0xB8]));
+    assert!(!is_sniffed_text_bytes(b"abc\xFF"));
+    // Valid multi-byte UTF-8 CJK text split right at the 8 KiB probe boundary MUST classify as text
+    let cjk_full = "中文配置".repeat(1024);
+    assert!(cjk_full.len() > 8192);
+    assert!(is_sniffed_text_bytes(&cjk_full.as_bytes()[..8192]));
 
     // End-to-end HTTP checks on /api/terminal/file-content
     crate::testenv::with_temp_data_dir("terminal-file-classify-sniff", || {
@@ -1255,6 +1265,8 @@ fn classify_preview_file_covers_extended_languages_basenames_and_utf8_sniff_fall
             std::fs::write(workdir.join("Dockerfile.prod"), "FROM scratch\nCOPY app /app\n").unwrap();
             std::fs::write(workdir.join("notes.custom"), "custom utf-8 text 内容 = 123\n").unwrap();
             std::fs::write(workdir.join("data.custombin"), [0x7f, b'E', b'L', b'F', 0x00, 0x02, 0xff]).unwrap();
+            std::fs::write(workdir.join("tiny.rawbin"), [0xFF, 0xFE, 0xFD]).unwrap();
+            std::fs::write(workdir.join("cjk8k.custom"), "中文配置".repeat(1024)).unwrap();
 
             let enc_dir = percent_encode_header_value(&workdir.to_string_lossy());
 
@@ -1266,6 +1278,8 @@ fn classify_preview_file_covers_extended_languages_basenames_and_utf8_sniff_fall
                 ("Dockerfile.prod", "text", None),
                 ("notes.custom", "text", Some("text")),
                 ("data.custombin", "binary", None),
+                ("tiny.rawbin", "binary", None),
+                ("cjk8k.custom", "text", Some("text")),
             ] {
                 let resp = r
                     .clone()

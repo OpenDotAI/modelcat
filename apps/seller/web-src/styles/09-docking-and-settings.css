@@ -657,7 +657,8 @@
     font-size: .82rem;
     color: var(--ink);
 }
-#host-general-panel #appearance {
+#host-general-panel #appearance,
+#host-general-panel #native-terminal-renderer {
     background: var(--surface-subtle);
     flex: none;
 }

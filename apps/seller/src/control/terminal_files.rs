@@ -312,6 +312,16 @@ pub(super) fn classify_preview_file(path: &std::path::Path, is_dir: bool) -> (&'
     (kind, ext)
 }
 
+fn valid_utf8_prefix_at_boundary(buf: &[u8]) -> Option<&str> {
+    match std::str::from_utf8(buf) {
+        Ok(s) => Some(s),
+        Err(err) if err.error_len().is_none() && err.valid_up_to() > 0 => {
+            std::str::from_utf8(&buf[..err.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
+}
+
 pub(super) fn is_sniffed_text_bytes(sample: &[u8]) -> bool {
     if sample.is_empty() {
         return true;
@@ -319,8 +329,7 @@ pub(super) fn is_sniffed_text_bytes(sample: &[u8]) -> bool {
     if sample.contains(&0u8) {
         return false;
     }
-    let slice = truncate_utf8_boundary(sample);
-    if let Ok(text) = std::str::from_utf8(slice) {
+    if let Some(text) = valid_utf8_prefix_at_boundary(sample) {
         let mut total = 0usize;
         let mut bad_ctrl = 0usize;
         for ch in text.chars() {
@@ -330,17 +339,18 @@ pub(super) fn is_sniffed_text_bytes(sample: &[u8]) -> bool {
                 bad_ctrl += 1;
             }
         }
-        return total == 0 || (bad_ctrl * 50) <= total;
+        return total > 0 && (bad_ctrl * 50) <= total;
     }
+    let slice = truncate_utf8_boundary(sample);
     // Fallback for mostly printable ASCII/UTF-8 text with occasional non-UTF8 bytes:
-    // require >= 95% printable ASCII or valid UTF-8 continuation/lead bytes and zero NULs.
+    // require >= 95% printable ASCII and zero NULs.
     let mut printable = 0usize;
     for &b in slice {
         if matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b | 0x20..=0x7e) {
             printable += 1;
         }
     }
-    (printable * 100) >= (slice.len() * 95)
+    !slice.is_empty() && (printable * 100) >= (slice.len() * 95)
 }
 
 fn image_mime_for_ext(ext: &str) -> &'static str {
@@ -483,40 +493,38 @@ fn truncate_utf8_boundary(buf: &[u8]) -> &[u8] {
     if buf.is_empty() {
         return buf;
     }
-    if std::str::from_utf8(buf).is_ok() {
-        return buf;
-    }
-    // Trim up to 3 trailing bytes if a multi-byte UTF-8 character was split at the cap boundary.
-    let max_trim = buf.len().min(3);
-    for trim in 1..=max_trim {
-        let end = buf.len() - trim;
-        if std::str::from_utf8(&buf[..end]).is_ok() {
-            return &buf[..end];
+    match std::str::from_utf8(buf) {
+        Ok(_) => buf,
+        Err(err) => {
+            if err.error_len().is_none() && err.valid_up_to() > 0 {
+                return &buf[..err.valid_up_to()];
+            }
+            // Fallback: if invalid bytes exist earlier in the file, still trim a genuine
+            // incomplete trailing multi-byte sequence while never shrinking to empty.
+            let mut end = buf.len();
+            let mut back = 0usize;
+            while end > 0 && back < 4 && (buf[end - 1] & 0b1100_0000) == 0b1000_0000 {
+                end -= 1;
+                back += 1;
+            }
+            if end > 0 {
+                let lead = buf[end - 1];
+                let expected_len = if (lead & 0b1110_0000) == 0b1100_0000 {
+                    2
+                } else if (lead & 0b1111_0000) == 0b1110_0000 {
+                    3
+                } else if (lead & 0b1111_1000) == 0b1111_0000 {
+                    4
+                } else {
+                    1
+                };
+                if expected_len > 1 && 1 + back < expected_len && end - 1 > 0 {
+                    return &buf[..end - 1];
+                }
+            }
+            buf
         }
     }
-    // Fallback: if invalid bytes exist earlier in the file, still trim an incomplete trailing sequence.
-    let mut end = buf.len();
-    let mut back = 0usize;
-    while end > 0 && back < 4 && (buf[end - 1] & 0b1100_0000) == 0b1000_0000 {
-        end -= 1;
-        back += 1;
-    }
-    if end > 0 && back > 0 {
-        let lead = buf[end - 1];
-        let expected_len = if (lead & 0b1110_0000) == 0b1100_0000 {
-            2
-        } else if (lead & 0b1111_0000) == 0b1110_0000 {
-            3
-        } else if (lead & 0b1111_1000) == 0b1111_0000 {
-            4
-        } else {
-            1
-        };
-        if 1 + back < expected_len {
-            return &buf[..end - 1];
-        }
-    }
-    buf
 }
 
 pub(super) async fn terminal_files_list(

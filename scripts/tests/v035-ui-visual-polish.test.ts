@@ -428,6 +428,8 @@ describe(
                   return 'light';
                 case 'desktop_menu_bar':
                   return { enabled: true, supported: true };
+                case 'host_native_terminal_supported':
+                  return true;
                 case 'desktop_update_menu_bar_status':
                   return null;
                 case 'host_target_get':
@@ -628,6 +630,10 @@ describe(
           const chooseBtn = document.getElementById('download-dir-choose')!;
           const toggleBtn = document.getElementById('target-mode-toggle')!;
           const menuSwitch = document.getElementById('keep-in-menu-bar') as HTMLInputElement;
+          const appearanceFieldset = document.getElementById('appearance')!;
+          const rendererFieldset = document.getElementById('native-terminal-renderer')!;
+          const appearanceCheckedSpan = appearanceFieldset.querySelector<HTMLElement>('input:checked + span')!;
+          const rendererCheckedSpan = rendererFieldset.querySelector<HTMLElement>('input:checked + span')!;
           const probe = document.createElement('div');
           probe.style.backgroundColor = 'var(--signal)';
           document.body.append(probe);
@@ -640,12 +646,32 @@ describe(
             toggleBorder: getComputedStyle(toggleBtn).borderColor,
             menuSwitchBg: getComputedStyle(menuSwitch).backgroundColor,
             signalRgb,
+            rendererRowHidden: Boolean(document.getElementById('native-terminal-renderer-row')?.hidden),
+            appearanceHeight: Math.round(appearanceFieldset.getBoundingClientRect().height),
+            rendererHeight: Math.round(rendererFieldset.getBoundingClientRect().height),
+            appearanceRadius: getComputedStyle(appearanceFieldset).borderRadius,
+            rendererRadius: getComputedStyle(rendererFieldset).borderRadius,
+            appearanceSpanHeight: Math.round(appearanceCheckedSpan.getBoundingClientRect().height),
+            rendererSpanHeight: Math.round(rendererCheckedSpan.getBoundingClientRect().height),
+            appearanceSpanRadius: getComputedStyle(appearanceCheckedSpan).borderRadius,
+            rendererSpanRadius: getComputedStyle(rendererCheckedSpan).borderRadius,
+            appearanceSpanBorder: getComputedStyle(appearanceCheckedSpan).borderColor,
+            rendererSpanBorder: getComputedStyle(rendererCheckedSpan).borderColor,
+            appearanceSpanFontSize: getComputedStyle(appearanceCheckedSpan).fontSize,
+            rendererSpanFontSize: getComputedStyle(rendererCheckedSpan).fontSize,
           };
         });
         assert.equal(settingsStyle.chooseBg, settingsStyle.toggleBg, `${theme}: 更改 bg must match 编辑`);
         assert.equal(settingsStyle.chooseBorder, settingsStyle.toggleBorder, `${theme}: 更改 border must match 编辑`);
         assert.notEqual(settingsStyle.chooseBorder, 'rgba(0, 0, 0, 0)', `${theme}: 更改 must have visible border`);
         assert.equal(settingsStyle.menuSwitchBg, settingsStyle.signalRgb, `${theme}: menu-bar switch ON must use --signal`);
+        assert.equal(settingsStyle.rendererRowHidden, false, `${theme}: #native-terminal-renderer-row must be visible on macOS`);
+        assert.equal(settingsStyle.rendererHeight, settingsStyle.appearanceHeight, `${theme}: #native-terminal-renderer height must match #appearance`);
+        assert.equal(settingsStyle.rendererRadius, settingsStyle.appearanceRadius, `${theme}: #native-terminal-renderer border-radius must match #appearance`);
+        assert.equal(settingsStyle.rendererSpanHeight, settingsStyle.appearanceSpanHeight, `${theme}: renderer segment height must match appearance segment`);
+        assert.equal(settingsStyle.rendererSpanRadius, settingsStyle.appearanceSpanRadius, `${theme}: renderer segment border-radius must match appearance segment`);
+        assert.equal(settingsStyle.rendererSpanBorder, settingsStyle.appearanceSpanBorder, `${theme}: renderer checked segment border must match appearance`);
+        assert.equal(settingsStyle.rendererSpanFontSize, settingsStyle.appearanceSpanFontSize, `${theme}: renderer segment font-size must match appearance`);
       }
 
       await ctx.close();

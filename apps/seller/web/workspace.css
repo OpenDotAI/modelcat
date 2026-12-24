@@ -3732,14 +3732,17 @@ input, textarea { caret-color: var(--input-focus); }
 .account-panel .login-options { border-top:1px solid var(--border); padding-top:.75rem; }
 .account-panel #account-status { margin:.75rem 0 0; }
 #appearance { grid-template-columns:repeat(3, minmax(0, 1fr)); margin:0; min-width:0; }
-#appearance span {
+#native-terminal-renderer { grid-template-columns:repeat(2, minmax(0, 1fr)); margin:0; min-width:0; }
+#appearance span,
+#native-terminal-renderer span {
     padding: .3rem .8rem;
     border: 1px solid transparent;
     border-radius: 5px;
     color: var(--muted);
     transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
-#appearance input:checked + span {
+#appearance input:checked + span,
+#native-terminal-renderer input:checked + span {
     background: var(--surface);
     color: var(--ink);
     font-weight: 600;
@@ -6443,7 +6446,8 @@ input, textarea { caret-color: var(--input-focus); }
     font-size: .82rem;
     color: var(--ink);
 }
-#host-general-panel #appearance {
+#host-general-panel #appearance,
+#host-general-panel #native-terminal-renderer {
     background: var(--surface-subtle);
     flex: none;
 }
@@ -15411,7 +15415,8 @@ mark.term-find-hit.is-current {
 }
 .workspace-main #settings .host-proxy-segments,
 .workspace-main #settings .host-shortcut-segments,
-.workspace-main #settings #appearance {
+.workspace-main #settings #appearance,
+.workspace-main #settings #native-terminal-renderer {
     padding: 2px;
     min-height: 32px;
     box-sizing: border-box;
@@ -15421,13 +15426,15 @@ mark.term-find-hit.is-current {
 }
 .workspace-main #settings .host-proxy-segments > button,
 .workspace-main #settings .host-shortcut-segments > button,
-.workspace-main #settings #appearance span {
+.workspace-main #settings #appearance span,
+.workspace-main #settings #native-terminal-renderer span {
     height: 26px;
     min-height: 26px;
     padding: 0 10px;
     border-radius: 5px;
     font-size: 12.5px;
-    line-height: 26px;
+    line-height: 24px;
+    white-space: nowrap;
 }
 .workspace-main #settings .settings-inline-number input {
     height: 32px;

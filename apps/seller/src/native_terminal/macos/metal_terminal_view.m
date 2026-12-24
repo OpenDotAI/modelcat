@@ -1201,6 +1201,16 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     return nil;
 }
 
+- (BOOL)emitShortcutRespectingRepeat:(NSString *)shortcut event:(NSEvent *)event {
+    if (event.isARepeat &&
+        ![shortcut isEqualToString:@"zoom_in"] &&
+        ![shortcut isEqualToString:@"zoom_out"]) {
+        return YES;
+    }
+    [self emitShortcut:shortcut];
+    return YES;
+}
+
 - (BOOL)handleCommandShortcut:(NSEvent *)event {
     NSEventModifierFlags flags = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
@@ -1239,33 +1249,34 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     // Built-in macOS copy/paste/close/tab-number/pane-direction shortcuts (always preserved).
     if (flags == NSEventModifierFlagCommand) {
         if ([canonicalKey isEqualToString:@"c"] || [chars isEqualToString:@"c"]) {
+            if (event.isARepeat) return YES;
             [self discardMarkedTextIfNeeded];
             if (_callbacks.on_copy_request) _callbacks.on_copy_request(_ctx);
             return YES;
         }
         if ([canonicalKey isEqualToString:@"v"] || [chars isEqualToString:@"v"]) {
+            if (event.isARepeat) return YES;
             [self discardMarkedTextIfNeeded];
             [self performSmartPaste];
             return YES;
         }
         if ([canonicalKey isEqualToString:@"w"] || [chars isEqualToString:@"w"]) {
-            [self emitShortcut:@"close_tab"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"close_tab" event:event];
         }
         if (canonicalKey.length == 1) {
             unichar digit = [canonicalKey characterAtIndex:0];
             if (digit >= '1' && digit <= '9') {
-                [self emitShortcut:[NSString stringWithFormat:@"tab_number:%c", (char)digit]];
-                return YES;
+                return [self emitShortcutRespectingRepeat:[NSString stringWithFormat:@"tab_number:%c", (char)digit]
+                                                    event:event];
             }
         }
     }
 
     if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagOption)) {
-        if (kc == 123) { [self emitShortcut:@"pane_dir:left"]; return YES; }
-        if (kc == 124) { [self emitShortcut:@"pane_dir:right"]; return YES; }
-        if (kc == 126) { [self emitShortcut:@"pane_dir:up"]; return YES; }
-        if (kc == 125) { [self emitShortcut:@"pane_dir:down"]; return YES; }
+        if (kc == 123) { return [self emitShortcutRespectingRepeat:@"pane_dir:left" event:event]; }
+        if (kc == 124) { return [self emitShortcutRespectingRepeat:@"pane_dir:right" event:event]; }
+        if (kc == 126) { return [self emitShortcutRespectingRepeat:@"pane_dir:up" event:event]; }
+        if (kc == 125) { return [self emitShortcutRespectingRepeat:@"pane_dir:down" event:event]; }
     }
 
     // User-synced customizable shortcuts (overrides defaults & Cmd+F / Cmd+Alt+F if explicitly bound).
@@ -1276,19 +1287,18 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
                                                         alt:hasAlt
                                                       shift:hasShift];
         if (matched.length > 0) {
-            [self emitShortcut:matched];
-            return YES;
+            return [self emitShortcutRespectingRepeat:matched event:event];
         }
         // Built-in search & FPS HUD shortcuts when not overridden by custom bindings.
         if (flags == NSEventModifierFlagCommand && ([canonicalKey isEqualToString:@"f"] || [chars isEqualToString:@"f"])) {
+            if (event.isARepeat) return YES;
             [self discardMarkedTextIfNeeded];
             [self setSearchBarOpen:YES];
             return YES;
         }
         if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagOption) &&
             (kc == 3 || [canonicalKey isEqualToString:@"f"] || [chars isEqualToString:@"f"])) {
-            [self emitShortcut:@"toggle_fps_hud"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"toggle_fps_hud" event:event];
         }
         return NO;
     }
@@ -1296,65 +1306,56 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     // Legacy fallback defaults (used only before the WebUI syncs ShortcutsConfig).
     if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
         if (kc == 36 || kc == 76) {
-            [self emitShortcut:@"toggle_zoom"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"toggle_zoom" event:event];
         }
         if ([chars isEqualToString:@"n"] || kc == 45) {
-            [self emitShortcut:@"quick_launch"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"quick_launch" event:event];
         }
         if ([chars isEqualToString:@"d"] || kc == 2) {
-            [self emitShortcut:@"split_down"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"split_down" event:event];
         }
         if ([chars isEqualToString:@"["] || [chars isEqualToString:@"{"] || kc == 33) {
-            [self emitShortcut:@"prev_tab"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"prev_tab" event:event];
         }
         if ([chars isEqualToString:@"]"] || [chars isEqualToString:@"}"] || kc == 30) {
-            [self emitShortcut:@"next_tab"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"next_tab" event:event];
         }
     }
 
     if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagOption)) {
-        if (kc == 3 || [chars isEqualToString:@"f"]) { [self emitShortcut:@"toggle_fps_hud"]; return YES; }
+        if (kc == 3 || [chars isEqualToString:@"f"]) {
+            return [self emitShortcutRespectingRepeat:@"toggle_fps_hud" event:event];
+        }
     }
 
     if (flags == NSEventModifierFlagCommand ||
         (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ([chars isEqualToString:@"+"] || [chars isEqualToString:@"="]))) {
         if ([chars isEqualToString:@"f"]) {
+            if (event.isARepeat) return YES;
             [self discardMarkedTextIfNeeded];
             [self setSearchBarOpen:YES];
             return YES;
         }
         if ([chars isEqualToString:@"k"]) {
-            [self emitShortcut:@"clear_terminal"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"clear_terminal" event:event];
         }
         if ([chars isEqualToString:@"d"]) {
-            [self emitShortcut:@"split_right"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"split_right" event:event];
         }
         if ([chars isEqualToString:@"t"]) {
-            [self emitShortcut:@"new_terminal_tab"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"new_terminal_tab" event:event];
         }
         if ([chars isEqualToString:@"p"]) {
-            [self emitShortcut:@"jump_palette"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"jump_palette" event:event];
         }
         if ([chars isEqualToString:@"+"] || [chars isEqualToString:@"="]) {
-            [self emitShortcut:@"zoom_in"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"zoom_in" event:event];
         }
         if ([chars isEqualToString:@"-"]) {
-            [self emitShortcut:@"zoom_out"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"zoom_out" event:event];
         }
         if ([chars isEqualToString:@"0"]) {
-            [self emitShortcut:@"zoom_reset"];
-            return YES;
+            return [self emitShortcutRespectingRepeat:@"zoom_reset" event:event];
         }
     }
 

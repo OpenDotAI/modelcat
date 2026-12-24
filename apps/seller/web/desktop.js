@@ -5850,8 +5850,14 @@
   var pendingSwitchHost = null;
   var connectingHostIds = /* @__PURE__ */ new Set();
   var backgroundConnectingHostIds = /* @__PURE__ */ new Set();
+  var backgroundConnectGen = /* @__PURE__ */ new Map();
   var explicitlyDisconnectedHostIds = /* @__PURE__ */ new Set();
   var droppedHostIds = /* @__PURE__ */ new Set();
+  function bumpBackgroundConnectGen(hostId) {
+    const next = (backgroundConnectGen.get(hostId) ?? 0) + 1;
+    backgroundConnectGen.set(hostId, next);
+    return next;
+  }
   var backgroundReconnectTimers = /* @__PURE__ */ new Map();
   var EDIT_HOST_ICON_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6 2.5 13.5l.9-3.1 7.9-7.7Z"/></svg>';
   var SSH_HEALTH_POLL_MS = 5e3;
@@ -6475,12 +6481,16 @@
       }
     }
     if (targetId) {
+      bumpBackgroundConnectGen(targetId);
       connectingHostIds.delete(targetId);
       backgroundConnectingHostIds.delete(targetId);
       if (sshDialogConnectingHostId === targetId) {
         sshDialogConnectingHostId = null;
       }
     } else {
+      for (const id of backgroundConnectingHostIds) {
+        bumpBackgroundConnectGen(id);
+      }
       connectingHostIds.clear();
       backgroundConnectingHostIds.clear();
       sshDialogConnectingHostId = null;
@@ -6939,18 +6949,34 @@
     if (!isNavigatorOnline()) {
       return { ok: false, error: "当前网络已断开，请恢复网络后重试" };
     }
+    if (opts.auto && explicitlyDisconnectedHostIds.has(id)) {
+      return { ok: false };
+    }
     if (!opts.auto) {
       cancelBackgroundSshReconnect(id);
+      explicitlyDisconnectedHostIds.delete(id);
     }
-    explicitlyDisconnectedHostIds.delete(id);
+    const gen = bumpBackgroundConnectGen(id);
     backgroundConnectingHostIds.add(id);
     sendHostsUpdatedToGuest();
     try {
       await invoke("ssh_host_connect", { id, activateSidebar: false });
+      const staleOrRevoked = gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id);
+      if (staleOrRevoked) {
+        const ownedByForeground = !explicitlyDisconnectedHostIds.has(id) && desktopState.sshHosts.some((h) => h.id === id) && (desktopState.activeSshHost?.host_id === id || connectingHostIds.has(id));
+        if (!ownedByForeground) {
+          void invoke("ssh_host_disconnect", { id }).catch(() => {
+          });
+        }
+        return { ok: false };
+      }
       explicitlyDisconnectedHostIds.delete(id);
       droppedHostIds.delete(id);
       cancelBackgroundSshReconnect(id);
       const list = await invoke("ssh_hosts_list");
+      if (gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id)) {
+        return { ok: false };
+      }
       applySshHostsList(list);
       if (isHostVisible()) {
         startSshHealthPoll();
@@ -6960,16 +6986,20 @@
       const msg = error instanceof Error ? error.message : String(error || "无法建立 SSH 隧道");
       return { ok: false, error: msg };
     } finally {
-      backgroundConnectingHostIds.delete(id);
+      if (gen === backgroundConnectGen.get(id)) {
+        backgroundConnectingHostIds.delete(id);
+      }
       sendHostsUpdatedToGuest();
     }
   }
   async function disconnectSshHost(id) {
     if (sshSwitchToLocalInFlight || !id) return;
+    clearPendingTerminalAttach();
+    bumpBackgroundConnectGen(id);
     explicitlyDisconnectedHostIds.add(id);
     droppedHostIds.delete(id);
     cancelBackgroundSshReconnect(id);
-    if (pendingSwitchHost?.id === id) {
+    if (pendingSwitchHost?.id === id || backgroundConnectingHostIds.has(id)) {
       await cancelSshConnect(id);
     }
     const wasActiveSidebar = desktopState.activeSshHost?.host_id === id;
@@ -7084,6 +7114,7 @@
     } else {
       cancelSshAutoReconnect();
     }
+    bumpBackgroundConnectGen(id);
     explicitlyDisconnectedHostIds.delete(id);
     cancelBackgroundSshReconnect(id);
     const targetHostMeta = desktopState.sshHosts.find((h) => h.id === id);
@@ -7233,11 +7264,11 @@
           startSshHealthPoll();
         } else {
           stopSshHealthPoll();
-          if (scheduleAfterFailure) {
-            scheduleSshAutoReconnect(
-              resetAfterBusy ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS } : void 0
-            );
-          }
+        }
+        if (scheduleAfterFailure) {
+          scheduleSshAutoReconnect(
+            resetAfterBusy ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS } : void 0
+          );
         }
         renderSshHostUi();
         if (desktopState.sshMenuOpen) renderSshHostMenu();
@@ -7247,6 +7278,7 @@
   }
   async function switchToLocalHost(opts = {}) {
     if (sshSwitchToLocalInFlight) return;
+    clearPendingTerminalAttach();
     const preemptingConnect = sshConnectInFlight;
     const pendingCancelId = preemptingConnect ? pendingSwitchHost?.id ?? null : null;
     if (preemptingConnect) {
@@ -7301,6 +7333,9 @@
       desktopState.activeSshHost = null;
       cancelSshAutoReconnect();
       resetHostNodeCaches();
+      if (!shouldDisconnect && activeId && droppedHostIds.has(activeId)) {
+        scheduleBackgroundSshReconnect(activeId, { resetAttempts: false });
+      }
       if (stayOnLocalTerminal) {
         desktopState.runtimeHealth = { vm_running: true, node_running: true };
         render();
@@ -7374,10 +7409,11 @@
   }
   async function deleteSshHost(id) {
     if (sshSwitchToLocalInFlight) return;
+    bumpBackgroundConnectGen(id);
     explicitlyDisconnectedHostIds.add(id);
     droppedHostIds.delete(id);
     cancelBackgroundSshReconnect(id);
-    if (pendingSwitchHost?.id === id) {
+    if (pendingSwitchHost?.id === id || backgroundConnectingHostIds.has(id)) {
       await cancelSshConnect(id);
     }
     const wasActive = desktopState.activeSshHost?.host_id === id;
@@ -9326,6 +9362,7 @@
       clearHostEgressProxyWarmupTimer();
       stopHostEgressPoll();
     }
+    if (destination !== "terminal") clearPendingTerminalAttach();
     if (destination !== "overview") skipWorkspaceArrival();
     if (destination === "settings" || destination === "egress" || destination === "remote") cancelDocking();
     if (desktopState.guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: "workspace-hidden" });
@@ -10210,6 +10247,9 @@
   }
   var guestLoadSeq = 0;
   var pendingTerminalAttach = null;
+  function clearPendingTerminalAttach() {
+    pendingTerminalAttach = null;
+  }
   var visibilityState = {
     hostWindowVisible: !document.hidden,
     hostWindowFocused: typeof document.hasFocus === "function" ? document.hasFocus() : true

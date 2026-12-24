@@ -401,6 +401,9 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
           sshConnectCalls: 0,
           sshBackgroundConnectCalls: 0,
           sshDisconnectCalls: 0,
+          sshCancelConnectCalls: [] as string[],
+          sshDisconnectHostIds: [] as string[],
+          extraHosts: [] as Array<Record<string, unknown>>,
           hideMainWindowCalls: 0,
           externalOpenUrls: [] as string[],
           holdDisconnect: false,
@@ -431,6 +434,7 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                 local_port: mock.sshConnected ? cfg.sshPort : null,
                 active_origin: mock.sshConnected ? cfg.sshOrigin : null,
               },
+              ...mock.extraHosts,
             ],
             active_host_id: mock.sshActiveHostId,
             active_origin: mock.sshConnected ? cfg.sshOrigin : null,
@@ -507,7 +511,9 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                           return;
                         }
                         mock.sshConnected = true;
-                        mock.sshActiveHostId = hostDef.id;
+                        if (args?.activateSidebar !== false) {
+                          mock.sshActiveHostId = hostDef.id;
+                        }
                         mock.sshListError = null;
                         resolve({
                           host_id: hostDef.id,
@@ -544,12 +550,14 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                     web_assets_etag: mock.sshWebAssetsEtag,
                   };
                 case 'ssh_host_cancel_connect':
+                  mock.sshCancelConnectCalls.push(String(args?.id ?? ''));
                   return true;
                 case 'ssh_host_select_local':
                   mock.sshActiveHostId = null;
                   return buildSshList();
                 case 'ssh_host_disconnect':
                   mock.sshDisconnectCalls += 1;
+                  mock.sshDisconnectHostIds.push(String(args?.id ?? ''));
                   if (mock.holdDisconnect) {
                     mock.disconnectPending = true;
                     return new Promise((resolve) => {
@@ -2226,6 +2234,241 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       );
       assert.equal(afterReconnect.sshConnected, true, 'background tunnel must be restored');
       assert.equal(afterReconnect.sshActiveHostId, null, 'background reconnect must NOT hijack sidebar away from Local');
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 18 (Finding #1): foreground SSH auto-reconnect continues retrying even while another background SSH tunnel is live', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      // Add a second live background SSH tunnel while active host (host-macmini) drops and fails 1st retry.
+      await h.page.evaluate(() => {
+        const mock = (window as unknown as {
+          __TEST_TAURI__: {
+            sshConnected: boolean;
+            sshListError: string | null;
+            sshConnectErrorQueue: string[];
+            extraHosts: Array<Record<string, unknown>>;
+          };
+        }).__TEST_TAURI__;
+        mock.extraHosts = [
+          {
+            id: 'host-bg-live',
+            name: 'BG Live Server',
+            ssh_target: 'ops@bg-live.local',
+            ssh_port: 22,
+            remote_port: 19701,
+            has_saved_token: true,
+            last_connected_at: null,
+            connected: true,
+            local_port: 29999,
+            active_origin: 'http://127.0.0.1:29999',
+          },
+        ];
+        mock.sshConnected = false;
+        mock.sshListError = 'SSH 隧道已断开';
+        // First auto-reconnect fails transiently, second succeeds!
+        mock.sshConnectErrorQueue = ['temporary network timeout'];
+      });
+
+      // Health poll detects active host drop -> schedules 1st auto-reconnect at +2000ms.
+      await h.page.clock.runFor(5200);
+      assert.equal((await h.snapshot()).sshConnectCalls, 1, 'initial connect count before auto-reconnect');
+
+      // Advance past 1st backoff (2000ms) -> 1st retry fires and fails, MUST schedule 2nd retry despite host-bg-live being connected!
+      await h.page.clock.runFor(2200);
+      assert.equal((await h.snapshot()).sshConnectCalls, 2, '1st foreground auto-reconnect should fire');
+
+      // Advance past 2nd backoff (5000ms) -> 2nd retry fires and succeeds!
+      await h.page.clock.runFor(5200);
+      const afterSecondRetry = await h.snapshot();
+      const mockConnected = await h.page.evaluate(
+        () => (window as unknown as { __TEST_TAURI__: { sshConnected: boolean } }).__TEST_TAURI__.sshConnected,
+      );
+      assert.equal(afterSecondRetry.sshConnectCalls, 3, '2nd foreground auto-reconnect must NOT stall when background tunnel exists');
+      assert.equal(mockConnected, true, 'foreground SSH host must recover on 2nd auto-reconnect');
+      assert.equal(afterSecondRetry.switcherState, 'online', 'switcher must show online after foreground recovery');
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 19 (Finding #2): explicit disconnect/delete during in-flight background SSH reconnect cancels and reaps late-resolving tunnel', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      // Move to Local terminal keeping Mac mini connected in background, then drop Mac mini so background reconnect starts.
+      const localOrigin = `http://127.0.0.1:${localGuestPort}`;
+      await h.page.click('[data-nav-id="terminal"]');
+      await h.page.clock.runFor(400);
+      await h.page.waitForFunction(
+        (expectedOrigin: string) => {
+          const frame = document.getElementById('workspace-frame') as HTMLIFrameElement | null;
+          return Boolean(frame && frame.src && new URL(frame.src).origin === expectedOrigin);
+        },
+        localOrigin,
+        { timeout: 5000, polling: 20 },
+      );
+      await h.page.clock.runFor(600);
+      await h.page.click('#sidebar-host-switcher');
+      await h.page.click('[data-host-choice="local"]');
+      await h.page.clock.runFor(400);
+
+      // Drop Mac mini and hold the upcoming background ssh_host_connect in flight!
+      await h.page.evaluate(() => {
+        const mock = (window as unknown as {
+          __TEST_TAURI__: {
+            sshConnected: boolean;
+            sshListError: string | null;
+            holdConnect: boolean;
+            sshCancelConnectCalls: string[];
+            sshDisconnectHostIds: string[];
+          };
+        }).__TEST_TAURI__;
+        mock.sshConnected = false;
+        mock.sshListError = 'SSH 隧道已断开';
+        mock.holdConnect = true;
+        mock.sshCancelConnectCalls = [];
+        mock.sshDisconnectHostIds = [];
+        window.dispatchEvent(new Event('online'));
+      });
+      await h.page.clock.runFor(200);
+      // Advance past 2000ms backoff so connectSshHostInBackground enters in-flight state!
+      await h.page.clock.runFor(2300);
+
+      const pendingState = await h.page.evaluate(() => {
+        const mock = (window as unknown as { __TEST_TAURI__: { connectPending: boolean } }).__TEST_TAURI__;
+        return { connectPending: mock.connectPending };
+      });
+      assert.equal(pendingState.connectPending, true, 'background ssh_host_connect must be in flight');
+
+      // While background reconnect is in flight, user opens host menu and clicks 取消 (cancel) / or deletes host!
+      // Test explicit delete via menu arm + confirm while background connect is still in flight.
+      await h.page.click('#sidebar-host-switcher');
+      await h.page.waitForFunction(
+        () => !document.getElementById('sidebar-host-menu')?.hidden,
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+      // Verify Cancel button is shown and clicking delete (or cancel) triggers ssh_host_cancel_connect!
+      await h.page.click('[data-cancel-ssh-host="host-macmini"]');
+      await h.page.clock.runFor(100);
+
+      // Now simulate the cancelled backend ssh_host_connect racing and resolving late!
+      await h.page.evaluate(() => {
+        const mock = (window as unknown as {
+          __TEST_TAURI__: { resolveConnectFn: ((err?: string) => void) | null };
+        }).__TEST_TAURI__;
+        mock.resolveConnectFn?.();
+      });
+      await h.page.clock.runFor(200);
+
+      const afterRace = await h.page.evaluate(() => {
+        const mock = (window as unknown as {
+          __TEST_TAURI__: {
+            sshConnected: boolean;
+            sshCancelConnectCalls: string[];
+            sshDisconnectHostIds: string[];
+          };
+        }).__TEST_TAURI__;
+        return {
+          sshConnected: mock.sshConnected,
+          cancelCalls: [...mock.sshCancelConnectCalls],
+          disconnectHostIds: [...mock.sshDisconnectHostIds],
+        };
+      });
+      assert.ok(
+        afterRace.cancelCalls.includes('host-macmini'),
+        `must invoke ssh_host_cancel_connect for host-macmini (got ${JSON.stringify(afterRace.cancelCalls)})`,
+      );
+      assert.ok(
+        afterRace.disconnectHostIds.includes('host-macmini'),
+        `late-resolving cancelled background connect must immediately reap via ssh_host_disconnect (got ${JSON.stringify(afterRace.disconnectHostIds)})`,
+      );
+      assert.equal(afterRace.sshConnected, false, 'reaped background tunnel must stay disconnected');
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 20 (Finding #3): non-destructive switch from dropped active SSH host to Local hands off auto-reconnect to background', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      // Drop active SSH host Mac mini.
+      await h.page.evaluate(() => {
+        const mock = (window as unknown as {
+          __TEST_TAURI__: {
+            sshConnected: boolean;
+            sshListError: string | null;
+            sshBackgroundConnectCalls: number;
+          };
+        }).__TEST_TAURI__;
+        mock.sshConnected = false;
+        mock.sshListError = 'SSH 隧道已断开';
+        mock.sshBackgroundConnectCalls = 0;
+      });
+      // Let health poll detect the drop (populates droppedHostIds + schedules foreground auto-reconnect).
+      await h.page.clock.runFor(5200);
+      assert.equal((await h.snapshot()).sshConnectCalls, 1);
+
+      // Non-destructively switch sidebar to Local via host switcher menu (disconnectActive: false).
+      await h.page.click('#sidebar-host-switcher');
+      await h.page.click('[data-host-choice="local"]');
+      await h.page.clock.runFor(400);
+
+      // Advance clock past background reconnect backoff (2000ms) -> background auto-reconnect MUST fire and restore Mac mini!
+      await h.page.clock.runFor(2500);
+
+      const afterHandoff = await h.page.evaluate(() => {
+        const mock = (window as unknown as {
+          __TEST_TAURI__: {
+            sshConnected: boolean;
+            sshActiveHostId: string | null;
+            sshBackgroundConnectCalls: number;
+          };
+        }).__TEST_TAURI__;
+        return {
+          sshConnected: mock.sshConnected,
+          sshActiveHostId: mock.sshActiveHostId,
+          bgConnectCalls: mock.sshBackgroundConnectCalls,
+        };
+      });
+      assert.ok(
+        afterHandoff.bgConnectCalls >= 1,
+        `non-destructive switch to Local must schedule background reconnect for dropped active host (got ${afterHandoff.bgConnectCalls})`,
+      );
+      assert.equal(afterHandoff.sshConnected, true, 'dropped host must recover in background after switching to Local');
+      assert.equal(afterHandoff.sshActiveHostId, null, 'background recovery must keep sidebar on Local');
 
       h.assertNoErrors();
     } finally {

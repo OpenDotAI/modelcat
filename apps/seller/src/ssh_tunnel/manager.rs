@@ -65,16 +65,23 @@ struct ActiveTunnel {
     origin: String,
     token: String,
     web_assets_etag: Option<String>,
-    child: Child,
+    child: Option<Child>,
     stderr_buf: Arc<Mutex<String>>,
     disconnected: bool,
     last_error: Option<String>,
 }
 
 impl ActiveTunnel {
+    fn take_child_for_reap(&mut self) -> Option<Child> {
+        self.disconnected = true;
+        self.child.take()
+    }
+
     fn kill_and_reap(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         self.disconnected = true;
     }
 
@@ -89,9 +96,14 @@ impl ActiveTunnel {
         if self.disconnected {
             return false;
         }
-        match self.child.try_wait() {
+        let Some(child) = self.child.as_mut() else {
+            self.disconnected = true;
+            return false;
+        };
+        match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
+                self.child = None;
                 self.disconnected = true;
                 let stderr = self.stderr_snapshot();
                 self.last_error = Some(format_ssh_stderr_error(
@@ -581,9 +593,10 @@ impl SshTunnelManager {
             }
         }
 
-        {
+        let children_to_reap: Vec<Child> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut any_died = false;
+            let mut to_reap = Vec::new();
             for (tunnel_gen, host_id, origin, check) in probe_results {
                 let Some(tunnel) = st.tunnels.get_mut(&host_id) else {
                     continue;
@@ -601,7 +614,9 @@ impl SshTunnelManager {
                         }
                     }
                     None => {
-                        tunnel.kill_and_reap();
+                        if let Some(child) = tunnel.take_child_for_reap() {
+                            to_reap.push(child);
+                        }
                         tunnel.last_error = Some("SSH 隧道健康检查超时或已断开".to_string());
                         any_died = true;
                     }
@@ -610,6 +625,17 @@ impl SshTunnelManager {
             if any_died {
                 self.rebuild_allowed_origins(&st);
             }
+            to_reap
+        };
+
+        if !children_to_reap.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for mut child in children_to_reap {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            })
+            .await;
         }
 
         self.list_response()
@@ -1072,7 +1098,7 @@ impl SshTunnelManager {
             origin,
             token: token.to_owned(),
             web_assets_etag: None,
-            child,
+            child: Some(child),
             stderr_buf: Arc::new(Mutex::new(String::new())),
             disconnected: false,
             last_error: None,
@@ -1136,7 +1162,7 @@ impl SshTunnelManager {
                 origin,
                 token: token.to_owned(),
                 web_assets_etag: None,
-                child,
+                child: Some(child),
                 stderr_buf: Arc::new(Mutex::new(String::new())),
                 disconnected: false,
                 last_error: None,
@@ -1343,7 +1369,7 @@ impl SshTunnelManager {
             origin: origin.clone(),
             token: probe.token.clone(),
             web_assets_etag: web_assets_etag.clone(),
-            child,
+            child: Some(child),
             stderr_buf,
             disconnected: false,
             last_error: None,
