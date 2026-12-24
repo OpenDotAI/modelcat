@@ -1,4 +1,5 @@
 import type { XtermTerminal } from '../types';
+import { apiPathForHost } from './hosts';
 import {
     LAYOUT_PRESET_MAP,
     MIN_COL_WEIGHT,
@@ -877,13 +878,19 @@ export function registerGeometry(ctx: TerminalContext): void {
                     tab.lastCols = finalCols;
                     tab.lastRows = finalRows;
                     tab.pendingRedrawOnFit = false;
-                } else if (state.api && !state.remoteMode) {
+                } else if (state.api && !state.remoteMode && !tab.hostDisconnected) {
                     tab.lastCols = finalCols;
                     tab.lastRows = finalRows;
-                    void state.api(`/api/terminal/sessions/${encodeURIComponent(tab.id)}/resize`, {
-                        cols: finalCols,
-                        rows: finalRows,
-                    }).catch(() => {
+                    void state.api(
+                        apiPathForHost(
+                            tab.hostId,
+                            `/api/terminal/sessions/${encodeURIComponent(tab.remoteSessionId)}/resize`
+                        ),
+                        {
+                            cols: finalCols,
+                            rows: finalRows,
+                        }
+                    ).catch(() => {
                         if (tab.lastCols === finalCols && tab.lastRows === finalRows) {
                             tab.lastCols = 0;
                             tab.lastRows = 0;

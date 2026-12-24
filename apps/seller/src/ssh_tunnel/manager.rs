@@ -531,6 +531,90 @@ impl SshTunnelManager {
         None
     }
 
+    /// Run a fast parallel `/healthz` probe against ALL currently live tunnels (active AND background)
+    /// so dead/half-open tunnels (e.g. after macOS sleep/wake) are detected and marked disconnected
+    /// immediately instead of waiting for SSH `ServerAliveInterval` timeout.
+    pub async fn probe_all_tunnels(&self) -> SshHostsListResponse {
+        let targets: Vec<(u64, String, String)> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut any_died = false;
+            let mut live = Vec::new();
+            for tunnel in st.tunnels.values_mut() {
+                let was_live = !tunnel.disconnected;
+                if tunnel.poll_liveness() {
+                    live.push((
+                        tunnel.tunnel_gen,
+                        tunnel.host_id.clone(),
+                        tunnel.origin.clone(),
+                    ));
+                } else if was_live {
+                    any_died = true;
+                }
+            }
+            if any_died {
+                self.rebuild_allowed_origins(&st);
+            }
+            live
+        };
+
+        if targets.is_empty() {
+            return self.list_response();
+        }
+
+        let Ok(http) = shared_healthz_probe_client() else {
+            return self.list_response();
+        };
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (tunnel_gen, host_id, origin) in targets {
+            let client = http.clone();
+            join_set.spawn(async move {
+                let check = check_forwarded_healthz(&client, &origin).await;
+                (tunnel_gen, host_id, origin, check)
+            });
+        }
+
+        let mut probe_results = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(item) = joined {
+                probe_results.push(item);
+            }
+        }
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut any_died = false;
+            for (tunnel_gen, host_id, origin, check) in probe_results {
+                let Some(tunnel) = st.tunnels.get_mut(&host_id) else {
+                    continue;
+                };
+                if tunnel.tunnel_gen != tunnel_gen
+                    || tunnel.origin != origin
+                    || tunnel.disconnected
+                {
+                    continue;
+                }
+                match check {
+                    Some(ok) => {
+                        if let Some(etag) = ok.web_assets_etag {
+                            tunnel.web_assets_etag = Some(etag);
+                        }
+                    }
+                    None => {
+                        tunnel.kill_and_reap();
+                        tunnel.last_error = Some("SSH 隧道健康检查超时或已断开".to_string());
+                        any_died = true;
+                    }
+                }
+            }
+            if any_died {
+                self.rebuild_allowed_origins(&st);
+            }
+        }
+
+        self.list_response()
+    }
+
     pub fn list_response(&self) -> SshHostsListResponse {
         let (active_status, tunnel_map, all_tunnels, connected_host_ids) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());

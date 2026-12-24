@@ -490,6 +490,7 @@ pub fn run() -> Result<()> {
             host_commands::host_start_local,
             host_commands::host_stop_local,
             host_commands::ssh_hosts_list,
+            host_commands::ssh_host_probe_all,
             host_commands::ssh_host_save,
             host_commands::ssh_host_delete,
             host_commands::ssh_host_connect,

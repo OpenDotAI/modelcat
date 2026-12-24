@@ -317,7 +317,7 @@ export async function openPage(
         ? doesGuestOriginMatchLocal()
         : wantsActiveSshOrigin
             ? desktopState.guestOrigin === desktopState.activeSshHost?.origin
-            : (!desktopState.activeSshHost || doesGuestOriginMatchLocal());
+            : !desktopState.activeSshHost;
     if (usesGuest(page) && desktopState.guestReady && originMatchesDesired) {
         if (!document.body.hasAttribute('data-guest-visible')) {
             render();

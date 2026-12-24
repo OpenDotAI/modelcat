@@ -34,6 +34,7 @@ export interface TerminalHostInfo {
     connected: boolean;
     connecting?: boolean;
     error?: string;
+    disconnectReason?: 'explicit' | 'dropped';
 }
 
 export interface TerminalRuntimeCallbacks extends TerminalCallbacks {
@@ -207,6 +208,10 @@ export interface TabEntry {
     session: TerminalSession;
     paneEl: HTMLDivElement;
     paneInnerEl: HTMLDivElement;
+    hostDisconnectNoticeEl: HTMLDivElement;
+    hostDisconnectTextEl: HTMLSpanElement;
+    hostDisconnectBtnEl: HTMLButtonElement;
+    hostDisconnected: boolean;
     scrollToBottomBtn: HTMLButtonElement;
     scrollToBottomLabelEl: HTMLSpanElement;
     scrollToBottomVisible: boolean;
@@ -436,6 +441,7 @@ export interface TerminalDom {
     layoutMenuEl: HTMLElement | null;
     filesBtn: HTMLButtonElement | null;
     infoBarEl: HTMLElement | null;
+    infoHostGroupEl: HTMLSpanElement | null;
     infoHostBadgeEl: HTMLSpanElement | null;
     infoStatePillEl: HTMLSpanElement | null;
     infoCwdEl: HTMLElement | null;
@@ -475,7 +481,6 @@ export interface TerminalDom {
     qlRemoteDirErrorEl: HTMLElement | null;
     qlRemoteDirListEl: HTMLElement | null;
     qlRemoteDirCountEl: HTMLElement | null;
-    qlRemoteDirCancelBtn: HTMLButtonElement | null;
     qlRemoteDirSelectBtn: HTMLButtonElement | null;
     qlRecentDirsEl: HTMLElement | null;
     qlModelLabel: HTMLLabelElement | null;
@@ -643,6 +648,7 @@ export interface TerminalActions {
     sendWsJson: (tab: TabEntry | null | undefined, payload: TerminalWsOutgoingMessage) => boolean;
     sendTerminalInputChunk: (entry: TabEntry, chunk: string) => void;
     ensureTab: (session: TerminalSession, opts?: { deferConnect?: boolean }) => TabEntry;
+    syncTabHostDisconnectNotice: (tab: TabEntry) => void;
     showReconnectBanner: (tab: TabEntry) => void;
     suspendTabWs: (tab: TabEntry) => void;
     syncTabStreams: () => void;

@@ -187,7 +187,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             const sessionId = state.slotSessionIds[node.index] ?? null;
             if (!sessionId) continue;
             const tab = state.tabs.get(sessionId);
-            if (!tab || tab.disposed) continue;
+            if (!tab || tab.disposed || tab.hostDisconnected) continue;
 
             let rect = node.bodyEl.getBoundingClientRect();
             if (rect.width < 4 || rect.height < 4) {

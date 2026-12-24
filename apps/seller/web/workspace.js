@@ -4956,6 +4956,13 @@
             "*"
           );
         }
+      } else if (message?.type === "attach-session" && message.session && typeof message.session === "object") {
+        const hostId = typeof message.hostId === "string" && message.hostId.trim() ? message.hostId.trim() : void 0;
+        window.modelcatTerminal?.attachSession?.(
+          message.session,
+          null,
+          hostId ? { hostId } : void 0
+        );
       }
     });
     if (!workspaceState.token) reportWorkspaceReady();
@@ -4965,6 +4972,8 @@
   function configureSiblingBundles() {
     window.modelcatFormatApiError = formatFriendlyApiError;
     window.modelcatConnections?.configure(api, refresh, {
+      embedded,
+      inDesktop,
       openCatRelaySettings,
       onCatRelayConfigChanged(detail = null) {
         const kind = detail?.kind || "config";
@@ -5014,6 +5023,10 @@
         if (addKind) window.modelcatConnections?.openAdd(addKind);
       },
       openEmbeddedTerminal(session) {
+        if (embedded && isSshHost) {
+          parent.postMessage({ type: "page", page: "terminal", session }, "*");
+          return;
+        }
         showPage("terminal", true);
         window.modelcatTerminal?.attachSession?.(session);
       },

@@ -1272,3 +1272,150 @@ fn format_ssh_stderr_error_explains_unexpected_exit_code_zero() {
         "SSH 连接意外中断"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn probe_all_tunnels_detects_dead_background_tunnel_and_preserves_healthy_tunnels() {
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join(format!(
+        "modelcat-ssh-probe-all-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let mgr = SshTunnelManager::new(dir.join(SSH_HOSTS_FILE));
+
+    mgr.save_host(SshHostSaveInput {
+        id: Some("host-healthy".into()),
+        name: "Healthy BG".into(),
+        ssh_target: "healthy-box".into(),
+        ssh_port: None,
+        remote_port: Some(19701),
+        connect_timeout_secs: None,
+        remote_token: None,
+        clear_token: false,
+    })
+    .unwrap();
+    mgr.save_host(SshHostSaveInput {
+        id: Some("host-dead".into()),
+        name: "Dead BG".into(),
+        ssh_target: "dead-box".into(),
+        ssh_port: None,
+        remote_port: Some(19701),
+        connect_timeout_secs: None,
+        remote_token: None,
+        clear_token: false,
+    })
+    .unwrap();
+
+    // Start a tiny loopback HTTP server answering /healthz for host-healthy.
+    let healthy_listener = TcpListener::bind("127.0.0.1:0").expect("bind healthy server");
+    let healthy_port = healthy_listener.local_addr().unwrap().port();
+    let server_handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = healthy_listener.accept() {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let body = r#"{"ok":true,"name":"channel-node","web_assets_etag":"etag-bg-1"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // Allocate and immediately drop a loopback port for host-dead so /healthz fails immediately,
+    // while its SSH child process is still alive (simulating a half-open/stale tunnel after sleep/wake).
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        l.local_addr().unwrap().port()
+    };
+
+    let (gen_h, rx_h) = mgr.begin_connect_attempt("host-healthy");
+    let child_h = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep healthy");
+    mgr.commit_test_tunnel_if_attempt_active(
+        "host-healthy",
+        gen_h,
+        &rx_h,
+        "healthy-box",
+        healthy_port,
+        19701,
+        "tok-healthy",
+        child_h,
+        false, // background tunnel (active_host_id remains None!)
+    )
+    .expect("commit healthy background tunnel");
+
+    let (gen_d, rx_d) = mgr.begin_connect_attempt("host-dead");
+    let child_d = Command::new("/bin/sleep")
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep dead");
+    let dead_pid = child_d.id() as libc::pid_t;
+    mgr.commit_test_tunnel_if_attempt_active(
+        "host-dead",
+        gen_d,
+        &rx_d,
+        "dead-box",
+        dead_port,
+        19701,
+        "tok-dead",
+        child_d,
+        false, // background tunnel (active_host_id remains None!)
+    )
+    .expect("commit dead background tunnel");
+
+    // Before probe, both background tunnels appear connected because their processes are still alive.
+    assert!(mgr.endpoint_for_host("host-healthy").is_some());
+    assert!(mgr.endpoint_for_host("host-dead").is_some());
+    assert!(mgr.is_origin_allowed(&format!("http://127.0.0.1:{dead_port}")));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let res = rt.block_on(mgr.probe_all_tunnels());
+    let _ = server_handle.join();
+
+    let healthy_view = res
+        .hosts
+        .iter()
+        .find(|h| h.id == "host-healthy")
+        .expect("host-healthy view");
+    assert!(healthy_view.connected, "healthy background tunnel must remain connected");
+    assert_eq!(healthy_view.error, None);
+
+    let healthy_tunnel = res
+        .tunnels
+        .iter()
+        .find(|t| t.host_id.as_deref() == Some("host-healthy"))
+        .expect("host-healthy tunnel status");
+    assert_eq!(healthy_tunnel.web_assets_etag.as_deref(), Some("etag-bg-1"));
+
+    let dead_view = res
+        .hosts
+        .iter()
+        .find(|h| h.id == "host-dead")
+        .expect("host-dead view");
+    assert!(!dead_view.connected, "dead background tunnel must be marked disconnected immediately");
+    assert!(dead_view.error.is_some(), "dead background tunnel should report an error");
+    assert!(mgr.endpoint_for_host("host-dead").is_none());
+    assert!(
+        !mgr.is_origin_allowed(&format!("http://127.0.0.1:{dead_port}")),
+        "dead tunnel origin must be removed from allowed_origins"
+    );
+    assert_ne!(
+        unsafe { libc::kill(dead_pid, 0) },
+        0,
+        "dead background tunnel child must be killed & reaped"
+    );
+
+    mgr.disconnect_sync();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -174,6 +174,7 @@ export function registerTabBar(ctx: TerminalContext): void {
                 ?? null;
 
             const hasUnread = occupied.some(e => e.tab.unread && (!isActive || !actions.isTabDisplayed(e.sid)));
+            const hasDisconnectedHost = occupied.some(e => e.tab.hostDisconnected);
             const isAllExited = occupied.length > 0 && bestAgentState === 'exited';
             const statusAttr = isAllExited ? 'exited' : (hasUnread ? 'unread' : 'running');
 
@@ -396,6 +397,11 @@ export function registerTabBar(ctx: TerminalContext): void {
             item.dataset.multipane = String(isWsMulti);
             item.dataset.status = statusAttr;
             item.dataset.agentState = bestAgentState;
+            if (hasDisconnectedHost) {
+                item.dataset.hostDisconnected = 'true';
+            } else {
+                delete item.dataset.hostDisconnected;
+            }
             if (focusedEntry) {
                 item.dataset.sessionId = focusedEntry.sid;
                 item.dataset.hostId = focusedEntry.tab.hostId;
@@ -504,14 +510,31 @@ export function registerTabBar(ctx: TerminalContext): void {
             dom.infoStatePillEl.textContent = '';
             delete dom.infoStatePillEl.dataset.agentState;
         }
+        if (dom.infoBarEl) {
+            if (tab.hostDisconnected) {
+                dom.infoBarEl.dataset.hostDisconnected = 'true';
+            } else {
+                delete dom.infoBarEl.dataset.hostDisconnected;
+            }
+        }
         if (dom.infoHostBadgeEl) {
             const showBadge = actions.shouldShowHostBadge(tab.hostId);
+            const hostGroupEl = dom.infoHostGroupEl
+                || (dom.infoHostBadgeEl.parentElement?.classList.contains('term-info-host-group')
+                    ? dom.infoHostBadgeEl.parentElement
+                    : null);
             if (showBadge) {
                 const label = actions.getCompactHostLabel(tab.hostId);
                 const badgeTitle = actions.getHostBadgeTitle(tab.hostId);
+                if (hostGroupEl) hostGroupEl.hidden = false;
                 dom.infoHostBadgeEl.hidden = false;
                 dom.infoHostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
                 dom.infoHostBadgeEl.dataset.hostId = tab.hostId;
+                if (tab.hostDisconnected) {
+                    dom.infoHostBadgeEl.dataset.hostDisconnected = 'true';
+                } else {
+                    delete dom.infoHostBadgeEl.dataset.hostDisconnected;
+                }
                 if (dom.infoHostBadgeEl.textContent !== label) {
                     dom.infoHostBadgeEl.textContent = label;
                 }
@@ -519,10 +542,12 @@ export function registerTabBar(ctx: TerminalContext): void {
                     dom.infoHostBadgeEl.title = badgeTitle;
                 }
             } else {
+                if (hostGroupEl) hostGroupEl.hidden = true;
                 dom.infoHostBadgeEl.hidden = true;
                 dom.infoHostBadgeEl.title = '';
                 delete dom.infoHostBadgeEl.dataset.hostKind;
                 delete dom.infoHostBadgeEl.dataset.hostId;
+                delete dom.infoHostBadgeEl.dataset.hostDisconnected;
             }
         }
         if (dom.infoCwdEl) {

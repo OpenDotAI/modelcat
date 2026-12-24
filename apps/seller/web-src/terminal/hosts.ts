@@ -16,10 +16,13 @@ export function formatCompactHostLabel(raw: string): string {
     let hostPart = atIdx > 0 && atIdx < trimmed.length - 1
         ? trimmed.slice(atIdx + 1)
         : trimmed;
-    if (/^[^:]+:\d+$/.test(hostPart)) {
+    const bracketedIpv6 = /^\[([^\]]+)\](?::\d+)?$/.exec(hostPart);
+    if (bracketedIpv6) {
+        hostPart = bracketedIpv6[1];
+    } else if (/^[^:]+:\d+$/.test(hostPart)) {
         hostPart = hostPart.slice(0, hostPart.lastIndexOf(':'));
     }
-    if (IPV4_RE.test(hostPart)) {
+    if (hostPart.includes(':') || IPV4_RE.test(hostPart)) {
         return hostPart;
     }
     if (hostPart.includes('.')) {
@@ -311,6 +314,9 @@ export function registerHostsController(ctx: TerminalContext): void {
             const label = typeof rec.label === 'string' && rec.label.trim()
                 ? rec.label.trim()
                 : (kind === 'local' ? '本机' : id);
+            const disconnectReason = rec.disconnectReason === 'explicit' || rec.disconnectReason === 'dropped'
+                ? rec.disconnectReason
+                : undefined;
             normalizedHosts.push({
                 id,
                 label,
@@ -319,6 +325,7 @@ export function registerHostsController(ctx: TerminalContext): void {
                 connected: Boolean(rec.connected),
                 connecting: Boolean(rec.connecting),
                 error: typeof rec.error === 'string' && rec.error.trim() ? rec.error.trim() : undefined,
+                ...(disconnectReason ? { disconnectReason } : {}),
             });
         }
 
@@ -332,8 +339,18 @@ export function registerHostsController(ctx: TerminalContext): void {
         }
 
         const prevConnectedSet = new Set(state.hosts.filter(h => h.connected).map(h => h.id));
+        const prevDroppedSet = new Set(
+            state.hosts
+                .filter(h => h.kind === 'ssh' && !h.connected && h.disconnectReason === 'dropped')
+                .map(h => h.id)
+        );
         const prevIdsSet = new Set(state.hosts.map(h => h.id));
         const nextConnectedSet = new Set(normalizedHosts.filter(h => h.connected).map(h => h.id));
+        const nextDroppedSet = new Set(
+            normalizedHosts
+                .filter(h => h.kind === 'ssh' && !h.connected && h.disconnectReason === 'dropped')
+                .map(h => h.id)
+        );
 
         const prevSidebarHostId = state.activeSidebarHostId;
         const prevSelectedTargetHostId = state.selectedTargetHostId;
@@ -353,11 +370,51 @@ export function registerHostsController(ctx: TerminalContext): void {
         }
         const selectedTargetHostChanged = state.selectedTargetHostId !== prevSelectedTargetHostId;
 
+        const hostById = new Map<string, TerminalHostInfo>();
+        for (const h of normalizedHosts) hostById.set(h.id, h);
+
+        let anyTabHostStateChanged = false;
+        for (const tab of state.tabs.values()) {
+            if (tab.hostId === LOCAL_HOST_ID) continue;
+            const host = hostById.get(tab.hostId);
+            if (host && host.connected) {
+                if (tab.hostDisconnected) {
+                    tab.hostDisconnected = false;
+                    tab.disconnected = false;
+                    tab.reconnectAttempts = 0;
+                    anyTabHostStateChanged = true;
+                }
+                actions.syncTabHostDisconnectNotice?.(tab);
+            } else if (host && !host.connected && host.disconnectReason === 'dropped') {
+                if (!tab.hostDisconnected) {
+                    tab.hostDisconnected = true;
+                    anyTabHostStateChanged = true;
+                }
+                actions.suspendTabWs?.(tab);
+                actions.syncTabHostDisconnectNotice?.(tab);
+            } else {
+                if (tab.hostDisconnected) {
+                    tab.hostDisconnected = false;
+                    anyTabHostStateChanged = true;
+                }
+                actions.syncTabHostDisconnectNotice?.(tab);
+            }
+        }
+
         let topologyChanged = prevConnectedSet.size !== nextConnectedSet.size
-            || prevIdsSet.size !== normalizedHosts.length;
+            || prevIdsSet.size !== normalizedHosts.length
+            || prevDroppedSet.size !== nextDroppedSet.size;
         if (!topologyChanged) {
             for (const id of nextConnectedSet) {
                 if (!prevConnectedSet.has(id)) {
+                    topologyChanged = true;
+                    break;
+                }
+            }
+        }
+        if (!topologyChanged) {
+            for (const id of nextDroppedSet) {
+                if (!prevDroppedSet.has(id)) {
                     topologyChanged = true;
                     break;
                 }
@@ -378,6 +435,11 @@ export function registerHostsController(ctx: TerminalContext): void {
         }
         if (state.jumpPaletteOpen) {
             actions.renderJumpPaletteList?.(false);
+        }
+
+        if (anyTabHostStateChanged || topologyChanged) {
+            actions.syncTabStreams?.();
+            actions.scheduleNativeLayoutSync?.({ immediate: true, force: true });
         }
 
         if (topologyChanged && state.api && !state.remoteMode) {

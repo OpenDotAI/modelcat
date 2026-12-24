@@ -517,8 +517,15 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
             node.slotEl.dataset.status = statusAttr;
             node.slotEl.dataset.agentState = agentState;
             node.slotEl.dataset.hostId = tab.hostId;
+            if (tab.hostDisconnected) {
+                node.slotEl.dataset.hostDisconnected = 'true';
+            } else {
+                delete node.slotEl.dataset.hostDisconnected;
+            }
             node.headEl.dataset.agentState = agentState;
-            node.dotEl.title = agentStateLabel(agentState);
+            node.dotEl.title = tab.hostDisconnected
+                ? `${actions.getHostLabel(tab.hostId)} 连接已断开`
+                : agentStateLabel(agentState);
 
             const showHostBadge = actions.shouldShowHostBadge(tab.hostId);
             const hostLabel = showHostBadge ? actions.getHostLabel(tab.hostId) : '';
@@ -603,6 +610,7 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
             node.slotEl.dataset.status = 'empty';
             delete node.slotEl.dataset.agentState;
             delete node.slotEl.dataset.hostId;
+            delete node.slotEl.dataset.hostDisconnected;
             delete node.headEl.dataset.agentState;
             node.dotEl.title = '';
             node.hostBadgeEl.hidden = true;

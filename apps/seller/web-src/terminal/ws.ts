@@ -436,10 +436,39 @@ export function registerWsController(ctx: TerminalContext): void {
         return Boolean(
             tab &&
             !tab.disposed &&
+            !tab.hostDisconnected &&
             !state.remoteMode &&
             tab.session.status === 'running' &&
             !actions.isNativeRendererActive()
         );
+    }
+
+    function syncTabHostDisconnectNotice(tab: TabEntry): void {
+        if (tab.disposed) return;
+        const noticeEl = tab.hostDisconnectNoticeEl;
+        const textEl = tab.hostDisconnectTextEl;
+        const btnEl = tab.hostDisconnectBtnEl;
+        if (!tab.hostDisconnected || tab.hostId === LOCAL_HOST_ID) {
+            noticeEl.hidden = true;
+            delete tab.paneEl.dataset.hostDisconnected;
+            btnEl.disabled = false;
+            return;
+        }
+        const host = actions.getHostById(tab.hostId);
+        const compactLabel = actions.getCompactHostLabel(tab.hostId);
+        const isConnecting = Boolean(host?.connecting);
+        noticeEl.hidden = false;
+        tab.paneEl.dataset.hostDisconnected = 'true';
+        noticeEl.dataset.connecting = String(isConnecting);
+        if (isConnecting) {
+            textEl.textContent = `正在重连 ${compactLabel}…`;
+            btnEl.textContent = '重连中…';
+            btnEl.disabled = true;
+        } else {
+            textEl.textContent = `${compactLabel} 连接已断开`;
+            btnEl.textContent = `重连 ${compactLabel}`;
+            btnEl.disabled = false;
+        }
     }
 
     function showReconnectBanner(tab: TabEntry): void {
@@ -899,6 +928,19 @@ export function registerWsController(ctx: TerminalContext): void {
         paneEl.hidden = true;
         const paneInnerEl = document.createElement('div');
         paneInnerEl.className = 'term-pane-inner';
+        const hostDisconnectNoticeEl = document.createElement('div');
+        hostDisconnectNoticeEl.className = 'term-host-disconnect-notice';
+        hostDisconnectNoticeEl.setAttribute('role', 'status');
+        hostDisconnectNoticeEl.hidden = true;
+        const hostDisconnectDotEl = document.createElement('span');
+        hostDisconnectDotEl.className = 'term-host-disconnect-dot';
+        hostDisconnectDotEl.setAttribute('aria-hidden', 'true');
+        const hostDisconnectTextEl = document.createElement('span');
+        hostDisconnectTextEl.className = 'term-host-disconnect-text';
+        const hostDisconnectBtnEl = document.createElement('button');
+        hostDisconnectBtnEl.type = 'button';
+        hostDisconnectBtnEl.className = 'quiet-button term-host-disconnect-btn';
+        hostDisconnectNoticeEl.append(hostDisconnectDotEl, hostDisconnectTextEl, hostDisconnectBtnEl);
         const scrollToBottomBtn = document.createElement('button');
         scrollToBottomBtn.type = 'button';
         scrollToBottomBtn.className = 'term-scroll-bottom-btn';
@@ -918,7 +960,7 @@ export function registerWsController(ctx: TerminalContext): void {
         scrollToBottomLabelEl.className = 'term-scroll-bottom-label';
         scrollToBottomLabelEl.textContent = '回到底部';
         scrollToBottomBtn.append(scrollToBottomDotEl, scrollToBottomIconWrap, scrollToBottomLabelEl);
-        paneEl.append(paneInnerEl, scrollToBottomBtn);
+        paneEl.append(hostDisconnectNoticeEl, paneInnerEl, scrollToBottomBtn);
         dom.parkingEl.append(paneEl);
 
         const TerminalCtor = window.Terminal;
@@ -965,6 +1007,10 @@ export function registerWsController(ctx: TerminalContext): void {
         const parsedKey = parseTabKey(session.id);
         const hostId = normalizeHostId(session.host_id ?? parsedKey.hostId);
         const remoteSessionId = session.remote_session_id || parsedKey.sessionId;
+        const initialHost = hostId !== LOCAL_HOST_ID ? actions.getHostById(hostId) : undefined;
+        const initialHostDisconnected = Boolean(
+            initialHost && !initialHost.connected && initialHost.disconnectReason === 'dropped'
+        );
         const entry: TabEntry = {
             id: session.id,
             hostId,
@@ -977,6 +1023,10 @@ export function registerWsController(ctx: TerminalContext): void {
             },
             paneEl,
             paneInnerEl,
+            hostDisconnectNoticeEl,
+            hostDisconnectTextEl,
+            hostDisconnectBtnEl,
+            hostDisconnected: initialHostDisconnected,
             scrollToBottomBtn,
             scrollToBottomLabelEl,
             scrollToBottomVisible: false,
@@ -1353,7 +1403,38 @@ export function registerWsController(ctx: TerminalContext): void {
             });
         }
 
+        hostDisconnectBtnEl.addEventListener('click', ev => {
+            ev.stopPropagation();
+            if (entry.disposed || entry.hostId === LOCAL_HOST_ID) return;
+            const compactLabel = actions.getCompactHostLabel(entry.hostId);
+            hostDisconnectBtnEl.disabled = true;
+            hostDisconnectBtnEl.textContent = '重连中…';
+            hostDisconnectTextEl.textContent = `正在重连 ${compactLabel}…`;
+            hostDisconnectNoticeEl.dataset.connecting = 'true';
+            void actions.ensureHostConnected(entry.hostId).then(res => {
+                if (entry.disposed) return;
+                if (res.ok) {
+                    entry.hostDisconnected = false;
+                    entry.disconnected = false;
+                    entry.reconnectAttempts = 0;
+                    syncTabHostDisconnectNotice(entry);
+                    actions.renderTabBar();
+                    actions.renderSlotHeaders();
+                    actions.renderInfoBar();
+                    actions.syncTabStreams();
+                    actions.scheduleNativeLayoutSync({ immediate: true, force: true });
+                    void actions.syncSessionsFromServer(false);
+                } else {
+                    syncTabHostDisconnectNotice(entry);
+                    if (res.error) {
+                        hostDisconnectTextEl.textContent = `${compactLabel} 重连失败：${res.error}`;
+                    }
+                }
+            });
+        });
+
         state.tabs.set(session.id, entry);
+        syncTabHostDisconnectNotice(entry);
         if (entry.session.status === 'exited') {
             writeExitNotice(entry, entry.session.exit_code ?? null);
         } else if (!opts.deferConnect && shouldStreamTab(entry)) {
@@ -1399,6 +1480,7 @@ export function registerWsController(ctx: TerminalContext): void {
     actions.sendWsJson = sendWsJson;
     actions.sendTerminalInputChunk = sendTerminalInputChunk;
     actions.ensureTab = ensureTab;
+    actions.syncTabHostDisconnectNotice = syncTabHostDisconnectNotice;
     actions.showReconnectBanner = showReconnectBanner;
     actions.suspendTabWs = suspendTabWs;
     actions.syncTabStreams = syncTabStreams;

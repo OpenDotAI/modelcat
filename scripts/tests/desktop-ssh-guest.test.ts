@@ -397,7 +397,9 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
           sshConnectStickyError: null as string | null,
           sshConnectErrorQueue: [] as string[],
           sshHostsListCalls: 0,
+          sshHostProbeAllCalls: 0,
           sshConnectCalls: 0,
+          sshBackgroundConnectCalls: 0,
           sshDisconnectCalls: 0,
           hideMainWindowCalls: 0,
           externalOpenUrls: [] as string[],
@@ -486,8 +488,14 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                 case 'ssh_hosts_list':
                   mock.sshHostsListCalls += 1;
                   return buildSshList();
+                case 'ssh_host_probe_all':
+                  mock.sshHostProbeAllCalls += 1;
+                  return buildSshList();
                 case 'ssh_host_connect':
                   mock.sshConnectCalls += 1;
+                  if (args?.activateSidebar === false) {
+                    mock.sshBackgroundConnectCalls += 1;
+                  }
                   if (mock.holdConnect) {
                     mock.connectPending = true;
                     return new Promise((resolve, reject) => {
@@ -521,7 +529,9 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
                     throw mock.sshConnectStickyError;
                   }
                   mock.sshConnected = true;
-                  mock.sshActiveHostId = hostDef.id;
+                  if (args?.activateSidebar !== false) {
+                    mock.sshActiveHostId = hostDef.id;
+                  }
                   mock.sshListError = null;
                   return {
                     host_id: hostDef.id,
@@ -1945,6 +1955,277 @@ describe('desktop shell SSH guest weak-network & race guards (Playwright)', () =
       );
       assert.equal(closeRequests.length, 1, 'host must forward shortcut-close-terminal to guest');
       assert.equal(hideCalls, 0, 'handled guest close must not hide main window');
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 15 (Trap 3a): disconnected SSH host on Local unified terminal must NEVER show Local Overview when clicking Overview', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      // Navigate to Terminal -> desktop loads Local unified terminal origin while Mac mini stays active in sidebar.
+      const localOrigin = `http://127.0.0.1:${localGuestPort}`;
+      await h.page.click('[data-nav-id="terminal"]');
+      await h.page.clock.runFor(400);
+      await h.page.waitForFunction(
+        (expectedOrigin: string) => {
+          const frame = document.getElementById('workspace-frame') as HTMLIFrameElement | null;
+          return Boolean(frame && frame.src && new URL(frame.src).origin === expectedOrigin);
+        },
+        localOrigin,
+        { timeout: 5000, polling: 20 },
+      );
+      await h.page.clock.runFor(600);
+
+      // Simulate Mac mini SSH tunnel dying involuntarily.
+      await h.page.evaluate(() => {
+        const mock = (window as unknown as {
+          __TEST_TAURI__: { sshConnected: boolean; sshListError: string | null; sshConnectStickyError: string | null };
+        }).__TEST_TAURI__;
+        mock.sshConnected = false;
+        mock.sshListError = 'SSH 隧道已断开';
+        mock.sshConnectStickyError = '网络不可达';
+      });
+      await h.page.clock.runFor(5200);
+
+      // Wait for reconnect bar to appear while activeSshHost is disconnected.
+      await h.page.waitForFunction(
+        () => {
+          const bar = document.getElementById('ssh-reconnect-bar');
+          return Boolean(bar && !bar.hidden);
+        },
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+
+      // Now click Overview under the disconnected Mac mini sidebar header!
+      // Trap 3a regression would reuse the Local iframe and display Local Overview under Mac mini's header.
+      await h.page.click('[data-nav-id="overview"]');
+      await h.page.clock.runFor(400);
+
+      const afterOverview = await h.snapshot();
+      assert.equal(
+        afterOverview.guestVisible,
+        false,
+        'disconnected SSH host must NOT display Local Overview guest iframe',
+      );
+      assert.equal(
+        afterOverview.guestSrc,
+        '',
+        'guest iframe src must be cleared when switching away from Local terminal on a disconnected SSH host',
+      );
+      assert.equal(afterOverview.reconnectHidden, false, 'SSH reconnect bar must stay visible');
+      assert.equal(afterOverview.switcherMode, 'ssh');
+      assert.equal(afterOverview.switcherState, 'error');
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 16 (Trap 3b): SSH Launcher posting {type:page, page:terminal} switches iframe back to Local unified terminal origin and forwards pending session attach', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      // Ensure we are on SSH Launcher (`local`) hosted on the SSH guest origin.
+      const localOrigin = `http://127.0.0.1:${localGuestPort}`;
+      const sshOrigin = `http://127.0.0.1:${sshGuestPort}`;
+      await h.page.click('[data-nav-id="local"]');
+      await h.page.clock.runFor(400);
+
+      let sshLauncherFrame: PlaywrightFrame | undefined;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        sshLauncherFrame = h.page.frames().find((f) => {
+          try {
+            return new URL(f.url()).origin === sshOrigin;
+          } catch {
+            return false;
+          }
+        });
+        if (sshLauncherFrame) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(sshLauncherFrame, 'expected SSH Launcher frame on sshOrigin');
+
+      // Simulate SSH Launcher opening embedded terminal by posting { type: 'page', page: 'terminal', session } to parent!
+      await sshLauncherFrame.evaluate(() => {
+        window.parent.postMessage(
+          {
+            type: 'page',
+            page: 'terminal',
+            session: {
+              id: 'ssh-launched-42',
+              tool: 'claude',
+              cwd: '/srv/project',
+              status: 'running',
+            },
+          },
+          '*',
+        );
+      });
+
+      // Host must NOT stay on sshOrigin; it must switch the guest iframe to localOrigin?page=terminal!
+      await h.page.waitForFunction(
+        (expectedOrigin: string) => {
+          const frame = document.getElementById('workspace-frame') as HTMLIFrameElement | null;
+          if (!frame || !frame.src) return false;
+          try {
+            const u = new URL(frame.src);
+            return u.origin === expectedOrigin && u.searchParams.get('page') === 'terminal';
+          } catch {
+            return false;
+          }
+        },
+        localOrigin,
+        { timeout: 5000, polling: 20 },
+      );
+
+      // Verify sidebar still shows Mac mini while guest is on Local unified terminal origin.
+      const snap = await h.snapshot();
+      assert.equal(new URL(snap.guestSrc).origin, localOrigin);
+      assert.equal(new URL(snap.guestSrc).searchParams.get('page'), 'terminal');
+      assert.equal(snap.switcherMode, 'ssh');
+      assert.equal(snap.switcherLabel, 'Mac mini');
+
+      h.assertNoErrors();
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('Scenario 17: background SSH tunnel wake probe (ssh_host_probe_all) detects drop, emits disconnectReason:dropped, and auto-reconnects in background', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const h = await createHarness();
+    try {
+      const initialFrame = await h.connectMacMini();
+      await h.releaseSshWorkspaceReady(initialFrame);
+      await h.page.clock.runFor(1500);
+
+      // Go to Terminal (Local origin) then switch sidebar back to Local WITHOUT disconnecting Mac mini!
+      const localOrigin = `http://127.0.0.1:${localGuestPort}`;
+      await h.page.click('[data-nav-id="terminal"]');
+      await h.page.clock.runFor(400);
+      await h.page.waitForFunction(
+        (expectedOrigin: string) => {
+          const frame = document.getElementById('workspace-frame') as HTMLIFrameElement | null;
+          return Boolean(frame && frame.src && new URL(frame.src).origin === expectedOrigin);
+        },
+        localOrigin,
+        { timeout: 5000, polling: 20 },
+      );
+      await h.page.clock.runFor(600);
+
+      await h.page.click('#sidebar-host-switcher');
+      await h.page.click('[data-host-choice="local"]');
+      await h.page.clock.runFor(400);
+
+      // Capture modelcat:hosts-updated messages received by the Local unified terminal iframe.
+      const localFrame = h.page.frames().find((f) => {
+        try {
+          return new URL(f.url()).origin === localOrigin;
+        } catch {
+          return false;
+        }
+      });
+      assert.ok(localFrame, 'expected Local unified terminal iframe');
+      await localFrame.evaluate(() => {
+        const w = window as unknown as { __hostUpdates?: unknown[] };
+        w.__hostUpdates = [];
+        window.addEventListener('message', (ev) => {
+          if (ev.data && ev.data.type === 'modelcat:hosts-updated') {
+            w.__hostUpdates!.push(ev.data);
+          }
+        });
+      });
+
+      // Simulate sleep/wake where Mac mini background tunnel died during sleep:
+      // 1) Set sshConnected = false (will be reported by ssh_host_probe_all on wake).
+      // 2) Dispatch online event (simulating network wake) while activeSshHost is null!
+      await h.page.evaluate(() => {
+        const mock = (window as unknown as {
+          __TEST_TAURI__: {
+            sshConnected: boolean;
+            sshListError: string | null;
+            sshHostProbeAllCalls: number;
+            sshBackgroundConnectCalls: number;
+          };
+        }).__TEST_TAURI__;
+        mock.sshConnected = false;
+        mock.sshListError = 'SSH 隧道健康检查超时或已断开';
+        mock.sshHostProbeAllCalls = 0;
+        mock.sshBackgroundConnectCalls = 0;
+        window.dispatchEvent(new Event('online'));
+      });
+
+      await h.page.clock.runFor(200);
+
+      const afterProbe = await h.page.evaluate(() => {
+        const mock = (window as unknown as {
+          __TEST_TAURI__: { sshHostProbeAllCalls: number; sshBackgroundConnectCalls: number };
+        }).__TEST_TAURI__;
+        return {
+          probeAllCalls: mock.sshHostProbeAllCalls,
+          bgConnectCalls: mock.sshBackgroundConnectCalls,
+        };
+      });
+      assert.ok(
+        afterProbe.probeAllCalls >= 1,
+        `expected ssh_host_probe_all to run on online wake even when sidebar is on Local (got ${afterProbe.probeAllCalls})`,
+      );
+
+      // Guest must receive disconnectReason: 'dropped' (NOT 'explicit')!
+      const droppedUpdate = await localFrame.evaluate(() => {
+        const updates = ((window as unknown as { __hostUpdates?: Array<{ hosts: Array<Record<string, unknown>> }> }).__hostUpdates || []);
+        for (const u of updates) {
+          const mac = u.hosts?.find((x) => x.id === 'host-macmini');
+          if (mac && mac.connected === false) return mac;
+        }
+        return null;
+      });
+      assert.ok(droppedUpdate, 'expected hosts-updated with Mac mini connected=false');
+      assert.equal(droppedUpdate.disconnectReason, 'dropped');
+
+      // Advance clock past first background backoff (2000ms) -> background auto-reconnect must fire!
+      await h.page.clock.runFor(2500);
+
+      const afterReconnect = await h.page.evaluate(() => {
+        const mock = (window as unknown as {
+          __TEST_TAURI__: { sshConnected: boolean; sshActiveHostId: string | null; sshBackgroundConnectCalls: number };
+        }).__TEST_TAURI__;
+        return {
+          sshConnected: mock.sshConnected,
+          sshActiveHostId: mock.sshActiveHostId,
+          bgConnectCalls: mock.sshBackgroundConnectCalls,
+        };
+      });
+      assert.ok(
+        afterReconnect.bgConnectCalls >= 1,
+        `expected background auto-reconnect with activateSidebar:false (got ${afterReconnect.bgConnectCalls})`,
+      );
+      assert.equal(afterReconnect.sshConnected, true, 'background tunnel must be restored');
+      assert.equal(afterReconnect.sshActiveHostId, null, 'background reconnect must NOT hijack sidebar away from Local');
 
       h.assertNoErrors();
     } finally {

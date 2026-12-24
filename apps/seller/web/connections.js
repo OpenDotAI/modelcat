@@ -6939,6 +6939,8 @@
       refresh: void 0,
       signature: "",
       wizardTrigger: void 0,
+      configuredEmbedded: void 0,
+      configuredInDesktop: void 0,
       openCatRelaySettingsCb: null,
       onCatRelayConfigChangedCb: null,
       connectionPanel: noopDrawer,
@@ -7028,8 +7030,18 @@
     function refreshAsync() {
       return Promise.resolve(state.refresh?.());
     }
-    const isEmbeddedDesktop = () => typeof embedded !== "undefined" && Boolean(embedded);
-    const isInDesktop = () => typeof inDesktop !== "undefined" && Boolean(inDesktop);
+    const isInDesktop = () => {
+      if (typeof state.configuredInDesktop === "boolean") return state.configuredInDesktop;
+      const params = new URLSearchParams(location.search);
+      return params.get("desktop") === "1" || document.body.classList.contains("desktop");
+    };
+    const isEmbeddedDesktop = () => {
+      if (typeof state.configuredEmbedded === "boolean") return state.configuredEmbedded;
+      const params = new URLSearchParams(location.search);
+      const desktopFlag = params.get("desktop") === "1" || document.body.classList.contains("desktop");
+      const embeddedFlag = params.get("embedded") === "1" || document.body.classList.contains("embedded");
+      return desktopFlag && embeddedFlag && window.parent !== window;
+    };
     const settingsPageName = () => "「设置」";
     function isWindowAwake() {
       return !document.hidden && document.documentElement.dataset.windowHidden !== "true";
@@ -7203,6 +7215,8 @@
       configure(call, update, opts = {}) {
         state.api = call;
         state.refresh = update;
+        state.configuredEmbedded = typeof opts?.embedded === "boolean" ? opts.embedded : void 0;
+        state.configuredInDesktop = typeof opts?.inDesktop === "boolean" ? opts.inDesktop : void 0;
         state.openCatRelaySettingsCb = typeof opts?.openCatRelaySettings === "function" ? opts.openCatRelaySettings : null;
         state.onCatRelayConfigChangedCb = typeof opts?.onCatRelayConfigChanged === "function" ? opts.onCatRelayConfigChanged : null;
       },

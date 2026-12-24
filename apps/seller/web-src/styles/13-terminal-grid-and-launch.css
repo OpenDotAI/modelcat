@@ -1311,7 +1311,6 @@
     flex: none;
 }
 
-.workspace-main .terminal-workspace .term-ql-rdir-cancel,
 .workspace-main .terminal-workspace .term-ql-rdir-select {
     height: 27px;
     min-height: 27px;

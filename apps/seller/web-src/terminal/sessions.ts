@@ -138,15 +138,13 @@ export function registerSessions(ctx: TerminalContext): void {
         try {
             // Poll Local AND all currently connected SSH hosts in parallel!
             const pollTargets: string[] = [LOCAL_HOST_ID];
-            const knownHostIds = new Set<string>([LOCAL_HOST_ID]);
-            const disconnectedHostIds = new Set<string>();
+            const droppedHostIds = new Set<string>();
             for (const h of state.hosts) {
-                knownHostIds.add(h.id);
                 if (h.kind === 'ssh') {
                     if (h.connected) {
                         pollTargets.push(h.id);
-                    } else {
-                        disconnectedHostIds.add(h.id);
+                    } else if (h.disconnectReason === 'dropped') {
+                        droppedHostIds.add(h.id);
                     }
                 }
             }
@@ -190,13 +188,17 @@ export function registerSessions(ctx: TerminalContext): void {
             // If EVERY host poll failed (e.g. server momentarily restarting), bail out cleanly.
             if (succeededHostIds.size === 0) return;
 
-            // Preserve tabs belonging to temporarily disconnected saved SSH hosts only if
-            // the host still exists in the roster? Actually, if an SSH host was explicitly
-            // disconnected (`!host.connected`), prune its dead tabs cleanly so users aren't
-            // stuck with dead tabs from a disconnected host (they'll re-appear automatically
-            // on reconnect!). And if a host was deleted, prune its tabs too.
-            void knownHostIds;
-            void disconnectedHostIds;
+            // Involuntarily dropped SSH hosts (sleep / Wi-Fi hiccup / tunnel drop):
+            // NEVER dispose their open tabs or collapse persisted mixed Local+SSH split layouts!
+            // Explicitly disconnected or deleted SSH hosts are NOT in `droppedHostIds` and are pruned cleanly.
+            for (const existingId of state.sessionsOrder) {
+                const existingTab = state.tabs.get(existingId);
+                if (existingTab && droppedHostIds.has(existingTab.hostId)) {
+                    existingTab.hostDisconnected = true;
+                    actions.syncTabHostDisconnectNotice(existingTab);
+                    list.push(existingTab.session);
+                }
+            }
 
             const prevOrder = state.sessionsOrder;
             let structuralChanged = list.length !== prevOrder.length;
@@ -700,7 +702,7 @@ export function registerSessions(ctx: TerminalContext): void {
             );
         } catch (err: unknown) {
             const errInfo = asApiError(err);
-            if (errInfo.status !== 404 && errInfo.status !== 503) {
+            if (!closingTab?.hostDisconnected && errInfo.status !== 404 && errInfo.status !== 502 && errInfo.status !== 503) {
                 const msg = '关闭会话失败：' + errorMessage(err);
                 actions.setBanner(msg, 'error');
                 state.notify(msg);
@@ -889,7 +891,7 @@ export function registerSessions(ctx: TerminalContext): void {
                             deletedIds.add(sid);
                         } catch (err: unknown) {
                             const errInfo = asApiError(err);
-                            if (errInfo.status === 404 || errInfo.status === 503) {
+                            if (closingTab?.hostDisconnected || errInfo.status === 404 || errInfo.status === 502 || errInfo.status === 503) {
                                 deletedIds.add(sid);
                             } else if (!firstError) {
                                 firstError = err;
