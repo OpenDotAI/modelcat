@@ -975,10 +975,25 @@ export function renderSshHostMenu(): void {
         const nameEl = document.createElement('span');
         nameEl.className = 'ssh-host-menu-name';
         nameEl.textContent = host.name;
-        const subEl = document.createElement('span');
-        subEl.className = 'ssh-host-menu-sub';
-        subEl.textContent = isConnecting ? `正在连接 ${host.ssh_target}…` : host.ssh_target;
-        meta.append(nameEl, subEl);
+        meta.append(nameEl);
+        const trimmedName = host.name.trim();
+        const trimmedTarget = host.ssh_target.trim();
+        const hasCustomPort = Boolean(host.ssh_port && host.ssh_port !== 22);
+        const sameNameAndTarget = trimmedName === trimmedTarget;
+        const subText = isConnecting
+            ? (sameNameAndTarget ? '正在连接…' : `正在连接 ${trimmedTarget}…`)
+            : sameNameAndTarget
+                ? (hasCustomPort ? `端口 ${host.ssh_port}` : '')
+                : (hasCustomPort ? `${trimmedTarget}:${host.ssh_port}` : trimmedTarget);
+        if (subText) {
+            const subEl = document.createElement('span');
+            subEl.className = 'ssh-host-menu-sub';
+            subEl.textContent = subText;
+            meta.append(subEl);
+        }
+        itemBtn.title = sameNameAndTarget
+            ? (hasCustomPort ? `${trimmedTarget}:${host.ssh_port}` : trimmedTarget)
+            : `${trimmedName} (${hasCustomPort ? `${trimmedTarget}:${host.ssh_port}` : trimmedTarget})`;
 
         const check = document.createElement('span');
         check.className = 'ssh-host-menu-check';

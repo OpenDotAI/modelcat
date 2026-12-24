@@ -182,7 +182,12 @@ export function renderHostCatRelayRegionsPills(res: HostCatRelayRegionsResponse 
         pill.textContent = formatRegionPillLabel(region);
         pills.append(pill);
     }
-    if (egressState.profile?.mode === 'wss_relay') {
+    if (
+        egressState.profile?.mode === 'wss_relay'
+        || egressState.profile?.mode === 'anytls'
+        || egressState.profile?.mode === 'suspended'
+        || egressState.profile?.mode === 'offline'
+    ) {
         renderHostEgressProfile(egressState.profile);
     }
 }

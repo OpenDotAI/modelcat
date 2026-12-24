@@ -282,8 +282,83 @@
     de: "德国 (DE)",
     uk: "英国 (UK)",
     gb: "英国 (GB)",
-    nl: "荷兰 (NL)"
+    nl: "荷兰 (NL)",
+    fr: "法国 (FR)",
+    ca: "加拿大 (CA)",
+    au: "澳大利亚 (AU)"
   };
+  var REGION_COUNTRY_NAMES = {
+    kr: "韩国",
+    sg: "新加坡",
+    my: "马来西亚",
+    us: "美国",
+    jp: "日本",
+    hk: "香港",
+    tw: "台湾",
+    eu: "欧洲",
+    de: "德国",
+    uk: "英国",
+    gb: "英国",
+    nl: "荷兰",
+    fr: "法国",
+    ca: "加拿大",
+    au: "澳大利亚"
+  };
+  var REGION_CITY_NAMES = {
+    tokyo: "东京",
+    tyo: "东京",
+    osaka: "大阪",
+    osa: "大阪",
+    seoul: "首尔",
+    icn: "首尔",
+    sel: "首尔",
+    singapore: "新加坡",
+    sin: "新加坡",
+    hongkong: "香港",
+    hkg: "香港",
+    taipei: "台北",
+    tpe: "台北",
+    west: "美西",
+    east: "美东",
+    central: "美中",
+    losangeles: "洛杉矶",
+    lax: "洛杉矶",
+    sanjose: "圣何塞",
+    siliconvalley: "圣何塞",
+    sjc: "圣何塞",
+    seattle: "西雅图",
+    sea: "西雅图",
+    newyork: "纽约",
+    nyc: "纽约",
+    ashburn: "阿什本",
+    iad: "阿什本",
+    dallas: "达拉斯",
+    dfw: "达拉斯",
+    chicago: "芝加哥",
+    ord: "芝加哥",
+    frankfurt: "法兰克福",
+    fra: "法兰克福",
+    london: "伦敦",
+    lon: "伦敦",
+    lhr: "伦敦",
+    amsterdam: "阿姆斯特丹",
+    ams: "阿姆斯特丹",
+    paris: "巴黎",
+    par: "巴黎",
+    cdg: "巴黎",
+    kualalumpur: "吉隆坡",
+    kl: "吉隆坡",
+    kul: "吉隆坡",
+    toronto: "多伦多",
+    yyz: "多伦多",
+    vancouver: "温哥华",
+    yvr: "温哥华",
+    sydney: "悉尼",
+    syd: "悉尼"
+  };
+  function sanitizeCatRegionText(raw) {
+    return raw.replace(/\s*\u00b7\s*/g, " ").replace(/\s{2,}/g, " ").trim();
+  }
   function renderCatEgressMetaItems(el, items) {
     if (!el) return;
     el.replaceChildren();
@@ -297,8 +372,34 @@
     }
   }
   function formatCatEgressRegionLabel(code) {
-    const key = String(code || "").trim().toLowerCase();
-    return REGION_LABEL_MAP[key] || (key ? key.toUpperCase() : "");
+    const raw = String(code || "").trim();
+    if (!raw) return "";
+    const key = raw.toLowerCase();
+    const knownRegions = workspaceState.catEgressRegionsState?.regions;
+    if (Array.isArray(knownRegions) && knownRegions.length > 0) {
+      const matched = knownRegions.find((r) => String(r?.id || "").trim().toLowerCase() === key);
+      if (matched) {
+        if (REGION_LABEL_MAP[key]) return REGION_LABEL_MAP[key];
+        const cleanLabel = sanitizeCatRegionText(String(matched.label || ""));
+        if (cleanLabel) {
+          return cleanLabel.replace(
+            /\(([a-z]{2,4})\)/g,
+            (_, c) => "(" + c.toUpperCase() + ")"
+          );
+        }
+      }
+    }
+    if (REGION_LABEL_MAP[key]) return REGION_LABEL_MAP[key];
+    const compound = key.match(/^([a-z]{2})[-_](.+)$/);
+    if (compound) {
+      const country = REGION_COUNTRY_NAMES[compound[1]];
+      const citySlug = compound[2].replace(/[-_\s]+/g, "");
+      const city = REGION_CITY_NAMES[citySlug] || REGION_CITY_NAMES[compound[2]];
+      if (country && city) {
+        return country === city ? country : `${country} ${city}`;
+      }
+    }
+    return sanitizeCatRegionText(raw).toUpperCase();
   }
   function resolveCatEgressGatewayBase(explicitGateway = "") {
     const gatewayInput = $("#cat-relay-gateway-input");
@@ -1416,8 +1517,8 @@
     renderWorkspaceRuntime();
     reportWorkspaceReady(true);
     finishStandaloneDocking();
-    const usagePanelVisible = workspaceState.currentPage === "requests" && workspaceState.requestsView === "usage";
-    if (usagePanelVisible) {
+    const chartsVisible = workspaceState.currentPage === "overview" || workspaceState.currentPage === "requests" && workspaceState.requestsView === "usage";
+    if (chartsVisible) {
       window.modelcatVisuals?.renderCharts(s);
     }
     syncWarmupPlacement(s);
@@ -2490,6 +2591,9 @@
       });
     }
     if (tab === "overview") {
+      if (workspaceState.nodeSnapshot) {
+        window.modelcatVisuals?.renderCharts(workspaceState.nodeSnapshot);
+      }
       void refreshTraffic();
       if (workspaceState.token) void refreshOverviewCatStatus(false);
     }
@@ -3122,7 +3226,7 @@
     const defId = String(res.default_region || "").trim();
     const chosen = defId && res.regions.find((r) => r && r.id === defId) || res.regions[0];
     if (!chosen) return "";
-    return formatCatEgressRegionLabel(chosen.id) || String(chosen.label || chosen.id || "").toUpperCase();
+    return formatCatEgressRegionLabel(chosen.id) || sanitizeCatRegionText(String(chosen.label || chosen.id || "")).toUpperCase();
   }
   function renderCatRelayRegionsPills(res) {
     workspaceState.catEgressRegionsState = res || null;
@@ -3131,7 +3235,7 @@
     if (!pills) return;
     pills.replaceChildren();
     const syncStandardTitle = () => {
-      if (workspaceState.catEgressProfile?.mode === "wss_relay" || workspaceState.catEgressProfile?.mode === "standard") {
+      if (workspaceState.catEgressProfile?.mode === "wss_relay" || workspaceState.catEgressProfile?.mode === "standard" || workspaceState.catEgressProfile?.mode === "anytls" || workspaceState.catEgressProfile?.mode === "suspended" || workspaceState.catEgressProfile?.mode === "offline") {
         renderCatEgressProfile(workspaceState.catEgressProfile);
       }
     };
@@ -3166,7 +3270,7 @@
       const isDefault = Boolean(res.default_region && region.id === res.default_region);
       const pill = document.createElement("span");
       pill.className = "cat-region-pill" + (isDefault ? " is-default" : "");
-      const rawLabel = formatCatEgressRegionLabel(region.id) || String(region.label || region.id || "");
+      const rawLabel = formatCatEgressRegionLabel(region.id) || sanitizeCatRegionText(String(region.label || region.id || ""));
       pill.textContent = rawLabel.replace(
         /\(([a-z]{2,4})\)/g,
         (_, code) => "(" + code.toUpperCase() + ")"
@@ -3613,7 +3717,7 @@
       badge.textContent = "未连接";
       setCatEgressAlert("配置 CAT API Key 后自动启用固定出口", true, "muted");
     } else {
-      if (titleEl) titleEl.textContent = "连接异常";
+      if (titleEl) titleEl.textContent = "固定出口";
       if (dotEl) dotEl.dataset.tone = "error";
       badge.dataset.tone = "error";
       badge.textContent = "连接异常";

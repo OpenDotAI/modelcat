@@ -382,6 +382,8 @@
 #connection-back { flex: none; padding-inline: .25rem .45rem; color: var(--muted); }
 .app-drawer > header { flex-wrap: wrap; }
 #connection-wizard-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#connection-wizard-title:focus,
+#connection-wizard-title:focus-visible { outline: none; box-shadow: none; }
 #connection-cancel { margin-inline-start: auto; flex: none; }
 .workspace-main .connections-panel { border-top: 0; padding-top: 0; }
 .connections-panel > header { justify-content: space-between; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--divider); }

@@ -54,13 +54,28 @@
     color: var(--muted);
     font-weight: 500;
 }
-.segments > button:hover:not(:disabled) { color: var(--ink); background: var(--hover); border-color: transparent; }
-.segments > button[aria-pressed="true"] {
+.segments > button:hover:not(:disabled):not([aria-pressed="true"]) { color: var(--ink); background: var(--hover); border-color: transparent; }
+.segments > button[aria-pressed="true"],
+.segments > button[aria-pressed="true"]:hover:not(:disabled) {
     background: var(--surface);
     color: var(--ink);
     font-weight: 600;
     border-color: var(--border);
     box-shadow: 0 1px 2px rgba(0, 0, 0, .06);
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .segments > button[aria-pressed="true"],
+    :root:not([data-theme="light"]) .segments > button[aria-pressed="true"]:hover:not(:disabled) {
+        background: var(--surface);
+        border-color: var(--control-border);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, .28);
+    }
+}
+:root[data-theme="dark"] .segments > button[aria-pressed="true"],
+:root[data-theme="dark"] .segments > button[aria-pressed="true"]:hover:not(:disabled) {
+    background: var(--surface);
+    border-color: var(--control-border);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .28);
 }
 
 /* ==========================================================================
@@ -116,7 +131,10 @@
     font-size: 13px;
     white-space: nowrap;
 }
-.tool-badge-sub {
+.tool-badge-sub,
+.segments .tool-badge-sub {
+    padding: 0;
+    border-radius: 0;
     font-size: 11px;
     font-weight: 480;
     color: var(--ink-tertiary);
@@ -170,7 +188,12 @@
     width: 100%;
     min-height: 24px;
 }
+.launcher-fields .launcher-model-terminal-grid .field-label-row,
 .launcher-model-terminal-grid .field-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: nowrap;
     height: 24px;
     min-height: 24px;
 }

@@ -1136,16 +1136,17 @@
       manageLink.href = egressUrl;
       manageLink.textContent = mode === "wss_relay" ? "查看出口方案 ↗" : "管理 ↗";
     }
+    const knownRegions = egressState.regions?.regions;
     let telemetryParts = [];
     if (mode === "anytls") {
       const tierBase = resolveEgressTierBadgeBase(profile.tier);
-      const regionLabel = formatEgressRegionLabel(profile.region) || tierBase;
+      const regionLabel = formatEgressRegionLabel(profile.region, knownRegions) || tierBase;
       if (titleEl) titleEl.textContent = regionLabel;
       telemetryParts = formatEgressTelemetrySummary(profile);
       syncHostAnyTlsReadinessBanner(profile);
     } else if (mode === "suspended") {
       const info = classifySuspendedEgress(profile.error_code);
-      const regionLabel = formatEgressRegionLabel(profile.region) || "固定出口";
+      const regionLabel = formatEgressRegionLabel(profile.region, knownRegions) || "固定出口";
       if (titleEl) titleEl.textContent = info.kind === "no_seat" ? "固定出口" : regionLabel;
       if (dotEl) dotEl.dataset.tone = info.dotTone;
       badge.dataset.tone = info.badgeTone;
@@ -1156,7 +1157,7 @@
         actionHref: egressUrl
       });
     } else if (mode === "offline") {
-      const regionLabel = formatEgressRegionLabel(profile.region) || "固定出口";
+      const regionLabel = formatEgressRegionLabel(profile.region, knownRegions) || "固定出口";
       if (titleEl) titleEl.textContent = regionLabel;
       if (dotEl) dotEl.dataset.tone = "error";
       badge.dataset.tone = "error";
@@ -1176,7 +1177,7 @@
       badge.textContent = "未连接";
       setHostEgressAlert("配置 CAT API Key 后自动启用固定出口", true, "muted");
     } else {
-      if (titleEl) titleEl.textContent = "连接异常";
+      if (titleEl) titleEl.textContent = "固定出口";
       if (dotEl) dotEl.dataset.tone = "error";
       badge.dataset.tone = "error";
       badge.textContent = "连接异常";
@@ -1319,7 +1320,7 @@
       completedCurrent = true;
       if (res?.tun_conflict) setHostEgressConflictNote(res.tun_conflict);
       if (res?.ok) {
-        const loc = formatEgressRegionLabel(res.egress_loc) || String(res.egress_loc || "");
+        const loc = formatEgressRegionLabel(res.egress_loc, egressState.regions?.regions) || String(res.egress_loc || "");
         const latency = Number.isFinite(Number(res.latency_ms)) ? Math.round(Number(res.latency_ms)) + " ms" : "";
         const parts = [res.egress_ip || "", loc, latency].filter(Boolean);
         hostEgressLastCheckAt = Date.now();
@@ -3161,22 +3162,116 @@
     ca: "加拿大 (CA)",
     au: "澳大利亚 (AU)"
   };
-  function formatEgressRegionLabel(code) {
+  var EGRESS_COUNTRY_NAMES = {
+    kr: "韩国",
+    jp: "日本",
+    us: "美国",
+    sg: "新加坡",
+    my: "马来西亚",
+    hk: "香港",
+    tw: "台湾",
+    de: "德国",
+    eu: "欧洲",
+    uk: "英国",
+    gb: "英国",
+    nl: "荷兰",
+    fr: "法国",
+    ca: "加拿大",
+    au: "澳大利亚"
+  };
+  var EGRESS_CITY_NAMES = {
+    tokyo: "东京",
+    tyo: "东京",
+    osaka: "大阪",
+    osa: "大阪",
+    seoul: "首尔",
+    icn: "首尔",
+    sel: "首尔",
+    singapore: "新加坡",
+    sin: "新加坡",
+    hongkong: "香港",
+    hkg: "香港",
+    taipei: "台北",
+    tpe: "台北",
+    west: "美西",
+    east: "美东",
+    central: "美中",
+    losangeles: "洛杉矶",
+    lax: "洛杉矶",
+    sanjose: "圣何塞",
+    siliconvalley: "圣何塞",
+    sjc: "圣何塞",
+    seattle: "西雅图",
+    sea: "西雅图",
+    newyork: "纽约",
+    nyc: "纽约",
+    ashburn: "阿什本",
+    iad: "阿什本",
+    dallas: "达拉斯",
+    dfw: "达拉斯",
+    chicago: "芝加哥",
+    ord: "芝加哥",
+    frankfurt: "法兰克福",
+    fra: "法兰克福",
+    london: "伦敦",
+    lon: "伦敦",
+    lhr: "伦敦",
+    amsterdam: "阿姆斯特丹",
+    ams: "阿姆斯特丹",
+    paris: "巴黎",
+    par: "巴黎",
+    cdg: "巴黎",
+    kualalumpur: "吉隆坡",
+    kl: "吉隆坡",
+    kul: "吉隆坡",
+    toronto: "多伦多",
+    yyz: "多伦多",
+    vancouver: "温哥华",
+    yvr: "温哥华",
+    sydney: "悉尼",
+    syd: "悉尼"
+  };
+  function sanitizeRegionDisplayText(raw) {
+    return raw.replace(/\s*\u00b7\s*/g, " ").replace(/\s{2,}/g, " ").trim();
+  }
+  function formatEgressRegionLabel(code, regions) {
     const raw = String(code || "").trim();
     if (!raw) return "";
     const lower = raw.toLowerCase();
-    return EGRESS_REGION_LABELS[lower] || raw.toUpperCase();
+    if (Array.isArray(regions) && regions.length > 0) {
+      const matched = regions.find((r) => String(r?.id || "").trim().toLowerCase() === lower);
+      if (matched) {
+        const pillLabel = formatRegionPillLabel(matched);
+        if (pillLabel) return pillLabel;
+      }
+    }
+    if (EGRESS_REGION_LABELS[lower]) {
+      return EGRESS_REGION_LABELS[lower];
+    }
+    const compound = lower.match(/^([a-z]{2})[-_](.+)$/);
+    if (compound) {
+      const country = EGRESS_COUNTRY_NAMES[compound[1]];
+      const citySlug = compound[2].replace(/[-_\s]+/g, "");
+      const city = EGRESS_CITY_NAMES[citySlug] || EGRESS_CITY_NAMES[compound[2]];
+      if (country && city) {
+        return country === city ? country : `${country} ${city}`;
+      }
+    }
+    return sanitizeRegionDisplayText(raw).toUpperCase();
   }
   function formatRegionPillLabel(region) {
     const id = String(region?.id || "").trim();
     if (id && EGRESS_REGION_LABELS[id.toLowerCase()]) {
       return EGRESS_REGION_LABELS[id.toLowerCase()];
     }
-    const label = String(region?.label || "").trim();
+    const label = sanitizeRegionDisplayText(String(region?.label || ""));
     if (label) {
       return label.replace(/\(([a-z]{2,4})\)/g, (_, code) => "(" + code.toUpperCase() + ")");
     }
-    return id ? id.toUpperCase() : "";
+    if (id) {
+      return formatEgressRegionLabel(id);
+    }
+    return "";
   }
   function resolveEgressTierBadgeBase(tier) {
     const lower = String(tier || "").trim().toLowerCase();
@@ -3657,7 +3752,7 @@
       pill.textContent = formatRegionPillLabel(region);
       pills.append(pill);
     }
-    if (egressState.profile?.mode === "wss_relay") {
+    if (egressState.profile?.mode === "wss_relay" || egressState.profile?.mode === "anytls" || egressState.profile?.mode === "suspended" || egressState.profile?.mode === "offline") {
       renderHostEgressProfile(egressState.profile);
     }
   }
@@ -6579,10 +6674,19 @@
       const nameEl = document.createElement("span");
       nameEl.className = "ssh-host-menu-name";
       nameEl.textContent = host.name;
-      const subEl = document.createElement("span");
-      subEl.className = "ssh-host-menu-sub";
-      subEl.textContent = isConnecting ? `正在连接 ${host.ssh_target}…` : host.ssh_target;
-      meta.append(nameEl, subEl);
+      meta.append(nameEl);
+      const trimmedName = host.name.trim();
+      const trimmedTarget = host.ssh_target.trim();
+      const hasCustomPort = Boolean(host.ssh_port && host.ssh_port !== 22);
+      const sameNameAndTarget = trimmedName === trimmedTarget;
+      const subText = isConnecting ? sameNameAndTarget ? "正在连接…" : `正在连接 ${trimmedTarget}…` : sameNameAndTarget ? hasCustomPort ? `端口 ${host.ssh_port}` : "" : hasCustomPort ? `${trimmedTarget}:${host.ssh_port}` : trimmedTarget;
+      if (subText) {
+        const subEl = document.createElement("span");
+        subEl.className = "ssh-host-menu-sub";
+        subEl.textContent = subText;
+        meta.append(subEl);
+      }
+      itemBtn.title = sameNameAndTarget ? hasCustomPort ? `${trimmedTarget}:${host.ssh_port}` : trimmedTarget : `${trimmedName} (${hasCustomPort ? `${trimmedTarget}:${host.ssh_port}` : trimmedTarget})`;
       const check = document.createElement("span");
       check.className = "ssh-host-menu-check";
       check.setAttribute("aria-hidden", "true");

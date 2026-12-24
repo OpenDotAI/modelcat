@@ -602,12 +602,17 @@
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
     transition: transform 140ms ease, background-color 140ms ease;
 }
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .settings-switch-row input[type="checkbox"][role="switch"]:not(:checked)::before {
+        background: rgba(255, 255, 255, 0.86);
+    }
+}
 :root[data-theme="dark"] .settings-switch-row input[type="checkbox"][role="switch"]:not(:checked)::before {
     background: rgba(255, 255, 255, 0.86);
 }
 .settings-switch-row input[type="checkbox"][role="switch"]:checked {
-    background: var(--accent);
-    border-color: var(--accent);
+    background: var(--signal);
+    border-color: var(--signal);
 }
 .settings-switch-row input[type="checkbox"][role="switch"]:checked::before {
     transform: translateX(16px);
