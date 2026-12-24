@@ -412,16 +412,17 @@ export function renderHostEgressProfile(profile: HostEgressProfile | null | unde
         manageLink.textContent = mode === 'wss_relay' ? '查看出口方案 ↗' : '管理 ↗';
     }
 
+    const knownRegions = egressState.regions?.regions;
     let telemetryParts: string[] = [];
     if (mode === 'anytls') {
         const tierBase = resolveEgressTierBadgeBase(profile.tier);
-        const regionLabel = formatEgressRegionLabel(profile.region) || tierBase;
+        const regionLabel = formatEgressRegionLabel(profile.region, knownRegions) || tierBase;
         if (titleEl) titleEl.textContent = regionLabel;
         telemetryParts = formatEgressTelemetrySummary(profile);
         syncHostAnyTlsReadinessBanner(profile);
     } else if (mode === 'suspended') {
         const info = classifySuspendedEgress(profile.error_code);
-        const regionLabel = formatEgressRegionLabel(profile.region) || '固定出口';
+        const regionLabel = formatEgressRegionLabel(profile.region, knownRegions) || '固定出口';
         if (titleEl) titleEl.textContent = info.kind === 'no_seat' ? '固定出口' : regionLabel;
         if (dotEl) dotEl.dataset.tone = info.dotTone;
         badge.dataset.tone = info.badgeTone;
@@ -434,7 +435,7 @@ export function renderHostEgressProfile(profile: HostEgressProfile | null | unde
             actionHref: egressUrl,
         });
     } else if (mode === 'offline') {
-        const regionLabel = formatEgressRegionLabel(profile.region) || '固定出口';
+        const regionLabel = formatEgressRegionLabel(profile.region, knownRegions) || '固定出口';
         if (titleEl) titleEl.textContent = regionLabel;
         if (dotEl) dotEl.dataset.tone = 'error';
         badge.dataset.tone = 'error';
@@ -454,7 +455,7 @@ export function renderHostEgressProfile(profile: HostEgressProfile | null | unde
         badge.textContent = '未连接';
         setHostEgressAlert('配置 CAT API Key 后自动启用固定出口', true, 'muted');
     } else {
-        if (titleEl) titleEl.textContent = '连接异常';
+        if (titleEl) titleEl.textContent = '固定出口';
         if (dotEl) dotEl.dataset.tone = 'error';
         badge.dataset.tone = 'error';
         badge.textContent = '连接异常';
@@ -621,7 +622,7 @@ export async function runHostCatRelayCheck(
         completedCurrent = true;
         if (res?.tun_conflict) setHostEgressConflictNote(res.tun_conflict);
         if (res?.ok) {
-            const loc = formatEgressRegionLabel(res.egress_loc) || String(res.egress_loc || '');
+            const loc = formatEgressRegionLabel(res.egress_loc, egressState.regions?.regions) || String(res.egress_loc || '');
             const latency = Number.isFinite(Number(res.latency_ms)) ? (Math.round(Number(res.latency_ms)) + ' ms') : '';
             const parts = [res.egress_ip || '', loc, latency].filter(Boolean);
             hostEgressLastCheckAt = Date.now();

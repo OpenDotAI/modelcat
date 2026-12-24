@@ -171,18 +171,26 @@ const HINT_ALIASES: Record<string, CodeLanguageSpec> = {
     kotlin: LANG_SPECS.kotlin,
     objc: LANG_SPECS.objc,
     'objective-c': LANG_SPECS.objc,
+    objectivec: LANG_SPECS.objc,
+    'obj-c': LANG_SPECS.objc,
     'c++': { id: 'cpp', label: 'C++', grammar: 'cpp' },
     csharp: LANG_SPECS.csharp,
     'c#': LANG_SPECS.csharp,
     ruby: LANG_SPECS.ruby,
     shell: LANG_SPECS.shell,
     shellscript: LANG_SPECS.shell,
+    'shell-session': LANG_SPECS.shell,
+    console: LANG_SPECS.shell,
+    terminal: LANG_SPECS.shell,
     dockerfile: LANG_SPECS.dockerfile,
     docker: LANG_SPECS.dockerfile,
     makefile: LANG_SPECS.makefile,
     make: LANG_SPECS.makefile,
     protobuf: LANG_SPECS.proto,
     terraform: { id: 'terraform', label: 'Terraform', grammar: 'hcl' },
+    json5: { id: 'jsonc', label: 'JSON', grammar: 'json' },
+    dotenv: { id: 'env', label: 'Env', grammar: 'ini' },
+    sass: { id: 'scss', label: 'SCSS', grammar: 'css' },
 };
 
 const BASENAME_TO_SPEC: Record<string, CodeLanguageSpec> = {
@@ -1741,11 +1749,12 @@ export function renderHighlightedMarkdownCode(
     source: string,
     langHint?: string | null
 ): void {
-    const language = detectCodeLanguage(null, langHint);
+    const language = detectCodeLanguage(langHint, langHint);
     if (!language || source.length > MAX_HIGHLIGHT_BYTES) {
         codeEl.textContent = source;
         return;
     }
+    codeEl.dataset.lang = language.id;
     const normalized = source.replace(/\r\n?/g, '\n');
     const lines = normalized.split('\n');
     if (lines.length > MAX_HIGHLIGHT_LINES) {

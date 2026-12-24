@@ -1136,16 +1136,17 @@
       manageLink.href = egressUrl;
       manageLink.textContent = mode === "wss_relay" ? "查看出口方案 ↗" : "管理 ↗";
     }
+    const knownRegions = egressState.regions?.regions;
     let telemetryParts = [];
     if (mode === "anytls") {
       const tierBase = resolveEgressTierBadgeBase(profile.tier);
-      const regionLabel = formatEgressRegionLabel(profile.region) || tierBase;
+      const regionLabel = formatEgressRegionLabel(profile.region, knownRegions) || tierBase;
       if (titleEl) titleEl.textContent = regionLabel;
       telemetryParts = formatEgressTelemetrySummary(profile);
       syncHostAnyTlsReadinessBanner(profile);
     } else if (mode === "suspended") {
       const info = classifySuspendedEgress(profile.error_code);
-      const regionLabel = formatEgressRegionLabel(profile.region) || "固定出口";
+      const regionLabel = formatEgressRegionLabel(profile.region, knownRegions) || "固定出口";
       if (titleEl) titleEl.textContent = info.kind === "no_seat" ? "固定出口" : regionLabel;
       if (dotEl) dotEl.dataset.tone = info.dotTone;
       badge.dataset.tone = info.badgeTone;
@@ -1156,7 +1157,7 @@
         actionHref: egressUrl
       });
     } else if (mode === "offline") {
-      const regionLabel = formatEgressRegionLabel(profile.region) || "固定出口";
+      const regionLabel = formatEgressRegionLabel(profile.region, knownRegions) || "固定出口";
       if (titleEl) titleEl.textContent = regionLabel;
       if (dotEl) dotEl.dataset.tone = "error";
       badge.dataset.tone = "error";
@@ -1176,7 +1177,7 @@
       badge.textContent = "未连接";
       setHostEgressAlert("配置 CAT API Key 后自动启用固定出口", true, "muted");
     } else {
-      if (titleEl) titleEl.textContent = "连接异常";
+      if (titleEl) titleEl.textContent = "固定出口";
       if (dotEl) dotEl.dataset.tone = "error";
       badge.dataset.tone = "error";
       badge.textContent = "连接异常";
@@ -1319,7 +1320,7 @@
       completedCurrent = true;
       if (res?.tun_conflict) setHostEgressConflictNote(res.tun_conflict);
       if (res?.ok) {
-        const loc = formatEgressRegionLabel(res.egress_loc) || String(res.egress_loc || "");
+        const loc = formatEgressRegionLabel(res.egress_loc, egressState.regions?.regions) || String(res.egress_loc || "");
         const latency = Number.isFinite(Number(res.latency_ms)) ? Math.round(Number(res.latency_ms)) + " ms" : "";
         const parts = [res.egress_ip || "", loc, latency].filter(Boolean);
         hostEgressLastCheckAt = Date.now();
@@ -3161,22 +3162,116 @@
     ca: "加拿大 (CA)",
     au: "澳大利亚 (AU)"
   };
-  function formatEgressRegionLabel(code) {
+  var EGRESS_COUNTRY_NAMES = {
+    kr: "韩国",
+    jp: "日本",
+    us: "美国",
+    sg: "新加坡",
+    my: "马来西亚",
+    hk: "香港",
+    tw: "台湾",
+    de: "德国",
+    eu: "欧洲",
+    uk: "英国",
+    gb: "英国",
+    nl: "荷兰",
+    fr: "法国",
+    ca: "加拿大",
+    au: "澳大利亚"
+  };
+  var EGRESS_CITY_NAMES = {
+    tokyo: "东京",
+    tyo: "东京",
+    osaka: "大阪",
+    osa: "大阪",
+    seoul: "首尔",
+    icn: "首尔",
+    sel: "首尔",
+    singapore: "新加坡",
+    sin: "新加坡",
+    hongkong: "香港",
+    hkg: "香港",
+    taipei: "台北",
+    tpe: "台北",
+    west: "美西",
+    east: "美东",
+    central: "美中",
+    losangeles: "洛杉矶",
+    lax: "洛杉矶",
+    sanjose: "圣何塞",
+    siliconvalley: "圣何塞",
+    sjc: "圣何塞",
+    seattle: "西雅图",
+    sea: "西雅图",
+    newyork: "纽约",
+    nyc: "纽约",
+    ashburn: "阿什本",
+    iad: "阿什本",
+    dallas: "达拉斯",
+    dfw: "达拉斯",
+    chicago: "芝加哥",
+    ord: "芝加哥",
+    frankfurt: "法兰克福",
+    fra: "法兰克福",
+    london: "伦敦",
+    lon: "伦敦",
+    lhr: "伦敦",
+    amsterdam: "阿姆斯特丹",
+    ams: "阿姆斯特丹",
+    paris: "巴黎",
+    par: "巴黎",
+    cdg: "巴黎",
+    kualalumpur: "吉隆坡",
+    kl: "吉隆坡",
+    kul: "吉隆坡",
+    toronto: "多伦多",
+    yyz: "多伦多",
+    vancouver: "温哥华",
+    yvr: "温哥华",
+    sydney: "悉尼",
+    syd: "悉尼"
+  };
+  function sanitizeRegionDisplayText(raw) {
+    return raw.replace(/\s*\u00b7\s*/g, " ").replace(/\s{2,}/g, " ").trim();
+  }
+  function formatEgressRegionLabel(code, regions) {
     const raw = String(code || "").trim();
     if (!raw) return "";
     const lower = raw.toLowerCase();
-    return EGRESS_REGION_LABELS[lower] || raw.toUpperCase();
+    if (Array.isArray(regions) && regions.length > 0) {
+      const matched = regions.find((r) => String(r?.id || "").trim().toLowerCase() === lower);
+      if (matched) {
+        const pillLabel = formatRegionPillLabel(matched);
+        if (pillLabel) return pillLabel;
+      }
+    }
+    if (EGRESS_REGION_LABELS[lower]) {
+      return EGRESS_REGION_LABELS[lower];
+    }
+    const compound = lower.match(/^([a-z]{2})[-_](.+)$/);
+    if (compound) {
+      const country = EGRESS_COUNTRY_NAMES[compound[1]];
+      const citySlug = compound[2].replace(/[-_\s]+/g, "");
+      const city = EGRESS_CITY_NAMES[citySlug] || EGRESS_CITY_NAMES[compound[2]];
+      if (country && city) {
+        return country === city ? country : `${country} ${city}`;
+      }
+    }
+    return sanitizeRegionDisplayText(raw).toUpperCase();
   }
   function formatRegionPillLabel(region) {
     const id = String(region?.id || "").trim();
     if (id && EGRESS_REGION_LABELS[id.toLowerCase()]) {
       return EGRESS_REGION_LABELS[id.toLowerCase()];
     }
-    const label = String(region?.label || "").trim();
+    const label = sanitizeRegionDisplayText(String(region?.label || ""));
     if (label) {
       return label.replace(/\(([a-z]{2,4})\)/g, (_, code) => "(" + code.toUpperCase() + ")");
     }
-    return id ? id.toUpperCase() : "";
+    if (id) {
+      return formatEgressRegionLabel(id);
+    }
+    return "";
   }
   function resolveEgressTierBadgeBase(tier) {
     const lower = String(tier || "").trim().toLowerCase();
@@ -3657,7 +3752,7 @@
       pill.textContent = formatRegionPillLabel(region);
       pills.append(pill);
     }
-    if (egressState.profile?.mode === "wss_relay") {
+    if (egressState.profile?.mode === "wss_relay" || egressState.profile?.mode === "anytls" || egressState.profile?.mode === "suspended" || egressState.profile?.mode === "offline") {
       renderHostEgressProfile(egressState.profile);
     }
   }
@@ -5755,6 +5850,15 @@
   var pendingSwitchHost = null;
   var connectingHostIds = /* @__PURE__ */ new Set();
   var backgroundConnectingHostIds = /* @__PURE__ */ new Set();
+  var backgroundConnectGen = /* @__PURE__ */ new Map();
+  var explicitlyDisconnectedHostIds = /* @__PURE__ */ new Set();
+  var droppedHostIds = /* @__PURE__ */ new Set();
+  function bumpBackgroundConnectGen(hostId) {
+    const next = (backgroundConnectGen.get(hostId) ?? 0) + 1;
+    backgroundConnectGen.set(hostId, next);
+    return next;
+  }
+  var backgroundReconnectTimers = /* @__PURE__ */ new Map();
   var EDIT_HOST_ICON_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6 2.5 13.5l.9-3.1 7.9-7.7Z"/></svg>';
   var SSH_HEALTH_POLL_MS = 5e3;
   var SSH_ONLINE_SETTLE_DELAY_MS = 500;
@@ -5795,6 +5899,144 @@
     sshAutoReconnect.status = "idle";
     sshAutoReconnect.pendingOnVisible = false;
     sshAutoReconnect.resetAttemptsAfterBusy = false;
+  }
+  function clearBackgroundReconnectTimer(entry) {
+    clearTimeout(entry.timer);
+    entry.timer = 0;
+  }
+  function cancelBackgroundSshReconnect(hostId) {
+    if (hostId) {
+      const entry = backgroundReconnectTimers.get(hostId);
+      if (entry) {
+        clearBackgroundReconnectTimer(entry);
+        backgroundReconnectTimers.delete(hostId);
+      }
+      return;
+    }
+    for (const entry of backgroundReconnectTimers.values()) {
+      clearBackgroundReconnectTimer(entry);
+    }
+    backgroundReconnectTimers.clear();
+  }
+  function scheduleBackgroundSshReconnect(hostId, opts = {}) {
+    if (!hostId) return;
+    if (desktopState.activeSshHost?.host_id === hostId) {
+      cancelBackgroundSshReconnect(hostId);
+      return;
+    }
+    if (explicitlyDisconnectedHostIds.has(hostId) || !droppedHostIds.has(hostId)) {
+      cancelBackgroundSshReconnect(hostId);
+      return;
+    }
+    const hostRecord = desktopState.sshHosts.find((h) => h.id === hostId);
+    if (!hostRecord || hostRecord.connected) {
+      cancelBackgroundSshReconnect(hostId);
+      return;
+    }
+    if (connectingHostIds.has(hostId) || backgroundConnectingHostIds.has(hostId)) {
+      const existing = backgroundReconnectTimers.get(hostId);
+      if (existing) clearBackgroundReconnectTimer(existing);
+      return;
+    }
+    let entry = backgroundReconnectTimers.get(hostId);
+    if (!entry || opts.resetAttempts) {
+      if (entry) clearBackgroundReconnectTimer(entry);
+      entry = {
+        timer: 0,
+        attempts: 0,
+        status: "idle",
+        pendingOnVisible: false
+      };
+      backgroundReconnectTimers.set(hostId, entry);
+    }
+    if (isNonRetryableSshError(hostRecord.error || "")) {
+      clearBackgroundReconnectTimer(entry);
+      entry.status = "non_retryable";
+      entry.pendingOnVisible = false;
+      return;
+    }
+    if (!isNavigatorOnline()) {
+      clearBackgroundReconnectTimer(entry);
+      entry.status = "waiting_online";
+      entry.pendingOnVisible = false;
+      return;
+    }
+    if (entry.attempts >= SSH_AUTO_RECONNECT_BACKOFF_MS.length) {
+      clearBackgroundReconnectTimer(entry);
+      entry.status = "exhausted";
+      entry.pendingOnVisible = false;
+      return;
+    }
+    if (!isHostVisible()) {
+      clearBackgroundReconnectTimer(entry);
+      entry.status = "paused_hidden";
+      entry.pendingOnVisible = true;
+      return;
+    }
+    clearBackgroundReconnectTimer(entry);
+    const delayMs = opts.delayMs ?? SSH_AUTO_RECONNECT_BACKOFF_MS[entry.attempts];
+    entry.status = "scheduled";
+    entry.pendingOnVisible = false;
+    entry.timer = window.setTimeout(() => {
+      const latest = backgroundReconnectTimers.get(hostId);
+      if (!latest) return;
+      latest.timer = 0;
+      void runBackgroundSshReconnectAttempt(hostId);
+    }, delayMs);
+  }
+  async function runBackgroundSshReconnectAttempt(hostId) {
+    const entry = backgroundReconnectTimers.get(hostId);
+    if (!entry) return;
+    if (desktopState.activeSshHost?.host_id === hostId || explicitlyDisconnectedHostIds.has(hostId) || !droppedHostIds.has(hostId)) {
+      cancelBackgroundSshReconnect(hostId);
+      return;
+    }
+    const hostRecord = desktopState.sshHosts.find((h) => h.id === hostId);
+    if (!hostRecord || hostRecord.connected) {
+      cancelBackgroundSshReconnect(hostId);
+      return;
+    }
+    if (connectingHostIds.has(hostId) || backgroundConnectingHostIds.has(hostId)) {
+      return;
+    }
+    if (isNonRetryableSshError(hostRecord.error || "")) {
+      clearBackgroundReconnectTimer(entry);
+      entry.status = "non_retryable";
+      return;
+    }
+    if (!isNavigatorOnline()) {
+      clearBackgroundReconnectTimer(entry);
+      entry.status = "waiting_online";
+      return;
+    }
+    if (!isHostVisible()) {
+      clearBackgroundReconnectTimer(entry);
+      entry.status = "paused_hidden";
+      entry.pendingOnVisible = true;
+      return;
+    }
+    if (entry.attempts >= SSH_AUTO_RECONNECT_BACKOFF_MS.length) {
+      clearBackgroundReconnectTimer(entry);
+      entry.status = "exhausted";
+      return;
+    }
+    const res = await connectSshHostInBackground(hostId, { activateSidebar: false, auto: true });
+    if (res.ok) {
+      cancelBackgroundSshReconnect(hostId);
+      return;
+    }
+    const latest = backgroundReconnectTimers.get(hostId);
+    if (!latest || explicitlyDisconnectedHostIds.has(hostId) || !droppedHostIds.has(hostId)) {
+      cancelBackgroundSshReconnect(hostId);
+      return;
+    }
+    latest.attempts += 1;
+    if (isNonRetryableSshError(res.error || "")) {
+      clearBackgroundReconnectTimer(latest);
+      latest.status = "non_retryable";
+      return;
+    }
+    scheduleBackgroundSshReconnect(hostId);
   }
   function scheduleSshAutoReconnect(opts = {}) {
     const active = desktopState.activeSshHost;
@@ -5884,6 +6126,13 @@
     scheduleSshAutoReconnect({ resetAttempts: true });
   }
   function pauseSshAutoReconnectForHidden() {
+    for (const entry of backgroundReconnectTimers.values()) {
+      if (entry.status === "scheduled") {
+        clearBackgroundReconnectTimer(entry);
+        entry.status = "paused_hidden";
+        entry.pendingOnVisible = true;
+      }
+    }
     const active = desktopState.activeSshHost;
     if (!active || !active.disconnected) return;
     if (sshAutoReconnect.status === "scheduled") {
@@ -5894,6 +6143,13 @@
     }
   }
   function resumeSshAutoReconnectOnVisible() {
+    for (const hostId of droppedHostIds) {
+      if (desktopState.activeSshHost?.host_id === hostId) continue;
+      if (explicitlyDisconnectedHostIds.has(hostId)) continue;
+      const entry = backgroundReconnectTimers.get(hostId);
+      if (entry && entry.status === "non_retryable") continue;
+      scheduleBackgroundSshReconnect(hostId, { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS });
+    }
     const active = desktopState.activeSshHost;
     if (!active || !active.disconnected) return;
     if (desktopState.sshBusy) {
@@ -5919,6 +6175,15 @@
     void runSshAutoReconnectAttempt(active.host_id);
   }
   function handleSshNetworkOnline() {
+    if (hasAnyConnectedSshTunnel() && isHostVisible() && !desktopState.sshBusy) {
+      void probeAllSshTunnelsOnce();
+    }
+    for (const hostId of droppedHostIds) {
+      if (desktopState.activeSshHost?.host_id === hostId) continue;
+      if (explicitlyDisconnectedHostIds.has(hostId)) continue;
+      if (!isNavigatorOnline()) continue;
+      scheduleBackgroundSshReconnect(hostId, { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS });
+    }
     const active = desktopState.activeSshHost;
     if (!active) return;
     if (desktopState.sshBusy) {
@@ -5926,9 +6191,6 @@
       return;
     }
     if (!active.disconnected) {
-      if (isHostVisible()) {
-        void pollSshTunnelHealthOnce();
-      }
       return;
     }
     if (isNonRetryableSshError(active.error)) {
@@ -5942,6 +6204,14 @@
     renderSshHostUi();
   }
   function handleSshNetworkOffline() {
+    for (const [hostId, entry] of backgroundReconnectTimers.entries()) {
+      clearBackgroundReconnectTimer(entry);
+      entry.pendingOnVisible = false;
+      const hostRecord = desktopState.sshHosts.find((h) => h.id === hostId);
+      if (!isNonRetryableSshError(hostRecord?.error || "")) {
+        entry.status = "waiting_online";
+      }
+    }
     const active = desktopState.activeSshHost;
     if (!active || !active.disconnected) return;
     clearSshAutoReconnectTimer();
@@ -5986,14 +6256,24 @@
       const isActive = desktopState.activeSshHost?.host_id === h.id;
       const isActiveDisconnected = Boolean(isActive && desktopState.activeSshHost?.disconnected);
       const isActiveConnected = Boolean(isActive && !desktopState.activeSshHost?.disconnected);
+      const isConnected = isActiveDisconnected ? false : isActiveConnected || Boolean(h.connected);
+      let disconnectReason;
+      if (!isConnected) {
+        if (explicitlyDisconnectedHostIds.has(h.id)) {
+          disconnectReason = "explicit";
+        } else if (droppedHostIds.has(h.id) || isActiveDisconnected) {
+          disconnectReason = "dropped";
+        }
+      }
       hosts.push({
         id: h.id,
         label: h.name,
         kind: "ssh",
         sshTarget: h.ssh_target,
-        connected: isActiveDisconnected ? false : isActiveConnected || Boolean(h.connected),
+        connected: isConnected,
         connecting: connectingHostIds.has(h.id) || backgroundConnectingHostIds.has(h.id),
-        error: isActiveDisconnected ? desktopState.activeSshHost?.error || h.error || void 0 : h.error || void 0
+        error: isActiveDisconnected ? desktopState.activeSshHost?.error || h.error || void 0 : h.error || void 0,
+        ...disconnectReason ? { disconnectReason } : {}
       });
     }
     const activeHostId = desktopState.activeSshHost?.host_id ?? "local";
@@ -6026,8 +6306,39 @@
   }
   function applySshHostsList(res) {
     if (!res) return;
+    const prevConnectedIds = /* @__PURE__ */ new Set();
+    for (const prev of desktopState.sshHosts) {
+      if (prev.connected) prevConnectedIds.add(prev.id);
+    }
+    if (desktopState.activeSshHost && !desktopState.activeSshHost.disconnected) {
+      prevConnectedIds.add(desktopState.activeSshHost.host_id);
+    }
     desktopState.sshHosts = Array.isArray(res.hosts) ? res.hosts : [];
     desktopState.sshAliases = Array.isArray(res.ssh_aliases) ? res.ssh_aliases : [];
+    const validHostIds = new Set(desktopState.sshHosts.map((h) => h.id));
+    for (const id of Array.from(droppedHostIds)) {
+      if (!validHostIds.has(id)) {
+        droppedHostIds.delete(id);
+        cancelBackgroundSshReconnect(id);
+      }
+    }
+    for (const id of Array.from(explicitlyDisconnectedHostIds)) {
+      if (!validHostIds.has(id)) {
+        explicitlyDisconnectedHostIds.delete(id);
+      }
+    }
+    for (const h of desktopState.sshHosts) {
+      if (h.connected) {
+        explicitlyDisconnectedHostIds.delete(h.id);
+        droppedHostIds.delete(h.id);
+        cancelBackgroundSshReconnect(h.id);
+      } else if (prevConnectedIds.has(h.id) && !explicitlyDisconnectedHostIds.has(h.id)) {
+        droppedHostIds.add(h.id);
+        if (desktopState.activeSshHost?.host_id !== h.id) {
+          scheduleBackgroundSshReconnect(h.id, { resetAttempts: true });
+        }
+      }
+    }
     if (desktopState.activeSshHost) {
       const updatedRecord = desktopState.sshHosts.find((h) => h.id === desktopState.activeSshHost?.host_id);
       if (updatedRecord && updatedRecord.name && updatedRecord.name !== desktopState.activeSshHost.name) {
@@ -6043,6 +6354,9 @@
       if (!stillMatches || !res.connected) {
         const wasAlreadyDisconnected = desktopState.activeSshHost.disconnected;
         const nextError = res.error && res.error.trim() ? res.error.trim() : "SSH 隧道已断开";
+        if (!explicitlyDisconnectedHostIds.has(desktopState.activeSshHost.host_id)) {
+          droppedHostIds.add(desktopState.activeSshHost.host_id);
+        }
         desktopState.activeSshHost = {
           ...desktopState.activeSshHost,
           disconnected: true,
@@ -6134,6 +6448,28 @@
       sshHealthCheckInFlight = false;
     }
   }
+  async function probeAllSshTunnelsOnce() {
+    if (sshHealthCheckInFlight || desktopState.sshBusy || !hasAnyConnectedSshTunnel() || !isHostVisible()) {
+      return;
+    }
+    sshHealthCheckInFlight = true;
+    try {
+      let res = null;
+      try {
+        res = await invoke("ssh_host_probe_all");
+      } catch {
+        res = null;
+      }
+      if (!res || !Array.isArray(res.hosts)) {
+        const probeAssets = Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
+        res = await invoke("ssh_hosts_list", { probeAssets });
+      }
+      applySshHostsList(res);
+    } catch {
+    } finally {
+      sshHealthCheckInFlight = false;
+    }
+  }
   async function cancelSshConnect(hostId) {
     const targetId = typeof hostId === "string" && hostId.trim() ? hostId.trim() : null;
     if (!targetId || pendingSwitchHost?.id === targetId) {
@@ -6145,12 +6481,16 @@
       }
     }
     if (targetId) {
+      bumpBackgroundConnectGen(targetId);
       connectingHostIds.delete(targetId);
       backgroundConnectingHostIds.delete(targetId);
       if (sshDialogConnectingHostId === targetId) {
         sshDialogConnectingHostId = null;
       }
     } else {
+      for (const id of backgroundConnectingHostIds) {
+        bumpBackgroundConnectGen(id);
+      }
       connectingHostIds.clear();
       backgroundConnectingHostIds.clear();
       sshDialogConnectingHostId = null;
@@ -6344,10 +6684,19 @@
       const nameEl = document.createElement("span");
       nameEl.className = "ssh-host-menu-name";
       nameEl.textContent = host.name;
-      const subEl = document.createElement("span");
-      subEl.className = "ssh-host-menu-sub";
-      subEl.textContent = isConnecting ? `正在连接 ${host.ssh_target}…` : host.ssh_target;
-      meta.append(nameEl, subEl);
+      meta.append(nameEl);
+      const trimmedName = host.name.trim();
+      const trimmedTarget = host.ssh_target.trim();
+      const hasCustomPort = Boolean(host.ssh_port && host.ssh_port !== 22);
+      const sameNameAndTarget = trimmedName === trimmedTarget;
+      const subText = isConnecting ? sameNameAndTarget ? "正在连接…" : `正在连接 ${trimmedTarget}…` : sameNameAndTarget ? hasCustomPort ? `端口 ${host.ssh_port}` : "" : hasCustomPort ? `${trimmedTarget}:${host.ssh_port}` : trimmedTarget;
+      if (subText) {
+        const subEl = document.createElement("span");
+        subEl.className = "ssh-host-menu-sub";
+        subEl.textContent = subText;
+        meta.append(subEl);
+      }
+      itemBtn.title = sameNameAndTarget ? hasCustomPort ? `${trimmedTarget}:${host.ssh_port}` : trimmedTarget : `${trimmedName} (${hasCustomPort ? `${trimmedTarget}:${host.ssh_port}` : trimmedTarget})`;
       const check = document.createElement("span");
       check.className = "ssh-host-menu-check";
       check.setAttribute("aria-hidden", "true");
@@ -6600,11 +6949,34 @@
     if (!isNavigatorOnline()) {
       return { ok: false, error: "当前网络已断开，请恢复网络后重试" };
     }
+    if (opts.auto && explicitlyDisconnectedHostIds.has(id)) {
+      return { ok: false };
+    }
+    if (!opts.auto) {
+      cancelBackgroundSshReconnect(id);
+      explicitlyDisconnectedHostIds.delete(id);
+    }
+    const gen = bumpBackgroundConnectGen(id);
     backgroundConnectingHostIds.add(id);
     sendHostsUpdatedToGuest();
     try {
       await invoke("ssh_host_connect", { id, activateSidebar: false });
+      const staleOrRevoked = gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id);
+      if (staleOrRevoked) {
+        const ownedByForeground = !explicitlyDisconnectedHostIds.has(id) && desktopState.sshHosts.some((h) => h.id === id) && (desktopState.activeSshHost?.host_id === id || connectingHostIds.has(id));
+        if (!ownedByForeground) {
+          void invoke("ssh_host_disconnect", { id }).catch(() => {
+          });
+        }
+        return { ok: false };
+      }
+      explicitlyDisconnectedHostIds.delete(id);
+      droppedHostIds.delete(id);
+      cancelBackgroundSshReconnect(id);
       const list = await invoke("ssh_hosts_list");
+      if (gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id)) {
+        return { ok: false };
+      }
       applySshHostsList(list);
       if (isHostVisible()) {
         startSshHealthPoll();
@@ -6614,13 +6986,20 @@
       const msg = error instanceof Error ? error.message : String(error || "无法建立 SSH 隧道");
       return { ok: false, error: msg };
     } finally {
-      backgroundConnectingHostIds.delete(id);
+      if (gen === backgroundConnectGen.get(id)) {
+        backgroundConnectingHostIds.delete(id);
+      }
       sendHostsUpdatedToGuest();
     }
   }
   async function disconnectSshHost(id) {
     if (sshSwitchToLocalInFlight || !id) return;
-    if (pendingSwitchHost?.id === id) {
+    clearPendingTerminalAttach();
+    bumpBackgroundConnectGen(id);
+    explicitlyDisconnectedHostIds.add(id);
+    droppedHostIds.delete(id);
+    cancelBackgroundSshReconnect(id);
+    if (pendingSwitchHost?.id === id || backgroundConnectingHostIds.has(id)) {
       await cancelSshConnect(id);
     }
     const wasActiveSidebar = desktopState.activeSshHost?.host_id === id;
@@ -6735,6 +7114,9 @@
     } else {
       cancelSshAutoReconnect();
     }
+    bumpBackgroundConnectGen(id);
+    explicitlyDisconnectedHostIds.delete(id);
+    cancelBackgroundSshReconnect(id);
     const targetHostMeta = desktopState.sshHosts.find((h) => h.id === id);
     const targetName = targetHostMeta?.name || targetHostMeta?.ssh_target || id;
     const mySeq = ++sshConnectSeq;
@@ -6758,6 +7140,9 @@
         return false;
       }
       cancelSshAutoReconnect();
+      explicitlyDisconnectedHostIds.delete(res.host_id);
+      droppedHostIds.delete(res.host_id);
+      cancelBackgroundSshReconnect(res.host_id);
       desktopState.sshSwitchError = null;
       desktopState.activeSshHost = {
         host_id: res.host_id,
@@ -6879,11 +7264,11 @@
           startSshHealthPoll();
         } else {
           stopSshHealthPoll();
-          if (scheduleAfterFailure) {
-            scheduleSshAutoReconnect(
-              resetAfterBusy ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS } : void 0
-            );
-          }
+        }
+        if (scheduleAfterFailure) {
+          scheduleSshAutoReconnect(
+            resetAfterBusy ? { resetAttempts: true, delayMs: SSH_ONLINE_SETTLE_DELAY_MS } : void 0
+          );
         }
         renderSshHostUi();
         if (desktopState.sshMenuOpen) renderSshHostMenu();
@@ -6893,6 +7278,7 @@
   }
   async function switchToLocalHost(opts = {}) {
     if (sshSwitchToLocalInFlight) return;
+    clearPendingTerminalAttach();
     const preemptingConnect = sshConnectInFlight;
     const pendingCancelId = preemptingConnect ? pendingSwitchHost?.id ?? null : null;
     if (preemptingConnect) {
@@ -6927,6 +7313,9 @@
     renderSshHostUi();
     try {
       if (shouldDisconnect) {
+        explicitlyDisconnectedHostIds.add(activeId);
+        droppedHostIds.delete(activeId);
+        cancelBackgroundSshReconnect(activeId);
         try {
           const list = await invoke("ssh_host_disconnect", { id: activeId });
           desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
@@ -6944,6 +7333,9 @@
       desktopState.activeSshHost = null;
       cancelSshAutoReconnect();
       resetHostNodeCaches();
+      if (!shouldDisconnect && activeId && droppedHostIds.has(activeId)) {
+        scheduleBackgroundSshReconnect(activeId, { resetAttempts: false });
+      }
       if (stayOnLocalTerminal) {
         desktopState.runtimeHealth = { vm_running: true, node_running: true };
         render();
@@ -7017,7 +7409,11 @@
   }
   async function deleteSshHost(id) {
     if (sshSwitchToLocalInFlight) return;
-    if (pendingSwitchHost?.id === id) {
+    bumpBackgroundConnectGen(id);
+    explicitlyDisconnectedHostIds.add(id);
+    droppedHostIds.delete(id);
+    cancelBackgroundSshReconnect(id);
+    if (pendingSwitchHost?.id === id || backgroundConnectingHostIds.has(id)) {
       await cancelSshConnect(id);
     }
     const wasActive = desktopState.activeSshHost?.host_id === id;
@@ -8966,6 +9362,7 @@
       clearHostEgressProxyWarmupTimer();
       stopHostEgressPoll();
     }
+    if (destination !== "terminal") clearPendingTerminalAttach();
     if (destination !== "overview") skipWorkspaceArrival();
     if (destination === "settings" || destination === "egress" || destination === "remote") cancelDocking();
     if (desktopState.guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: "workspace-hidden" });
@@ -8981,7 +9378,7 @@
     const myOpenSeq = ++openPageSeq;
     const wantsLocalForTerminal = page === "terminal" && desktopState.targetMode === "local_host";
     const wantsActiveSshOrigin = !wantsLocalForTerminal && Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
-    const originMatchesDesired = wantsLocalForTerminal ? doesGuestOriginMatchLocal() : wantsActiveSshOrigin ? desktopState.guestOrigin === desktopState.activeSshHost?.origin : !desktopState.activeSshHost || doesGuestOriginMatchLocal();
+    const originMatchesDesired = wantsLocalForTerminal ? doesGuestOriginMatchLocal() : wantsActiveSshOrigin ? desktopState.guestOrigin === desktopState.activeSshHost?.origin : !desktopState.activeSshHost;
     if (usesGuest(page) && desktopState.guestReady && originMatchesDesired) {
       if (!document.body.hasAttribute("data-guest-visible")) {
         render();
@@ -9361,6 +9758,25 @@
         activeSessions.push({ ...hid ? { hostId: hid } : {}, sessionId: sid });
       }
     }
+    let shortcuts;
+    if (Array.isArray(rec.shortcuts)) {
+      shortcuts = [];
+      for (const item of rec.shortcuts) {
+        if (!item || typeof item !== "object") continue;
+        const b = item;
+        const action = typeof b.action === "string" ? b.action.trim() : "";
+        const key = typeof b.key === "string" ? b.key.trim() : "";
+        if (!action || !key) continue;
+        shortcuts.push({
+          action,
+          key,
+          cmd: Boolean(b.cmd),
+          ctrl: Boolean(b.ctrl),
+          alt: Boolean(b.alt),
+          shift: Boolean(b.shift)
+        });
+      }
+    }
     return {
       enabled: rec.enabled !== false,
       overlayBlocked: Boolean(rec.overlayBlocked),
@@ -9369,7 +9785,8 @@
       liveResizing: Boolean(rec.liveResizing),
       slots,
       ...activeSessionIds !== void 0 ? { activeSessionIds } : {},
-      ...activeSessions !== void 0 ? { activeSessions } : {}
+      ...activeSessions !== void 0 ? { activeSessions } : {},
+      ...shortcuts !== void 0 ? { shortcuts } : {}
     };
   }
   function flushSyncQueue() {
@@ -9426,7 +9843,8 @@
       liveResizing: Boolean(parsed.liveResizing),
       slots: translateSlotsToDesktopViewport(parsed.slots),
       ...parsed.activeSessionIds !== void 0 ? { activeSessionIds: parsed.activeSessionIds } : {},
-      ...parsed.activeSessions !== void 0 ? { activeSessions: parsed.activeSessions } : {}
+      ...parsed.activeSessions !== void 0 ? { activeSessions: parsed.activeSessions } : {},
+      ...parsed.shortcuts !== void 0 ? { shortcuts: parsed.shortcuts } : {}
     };
     dispatchSyncPayload(payload);
   }
@@ -9461,7 +9879,8 @@
       liveResizing: Boolean(lastGuestSync.liveResizing),
       slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
       ...lastGuestSync.activeSessionIds !== void 0 ? { activeSessionIds: lastGuestSync.activeSessionIds } : {},
-      ...lastGuestSync.activeSessions !== void 0 ? { activeSessions: lastGuestSync.activeSessions } : {}
+      ...lastGuestSync.activeSessions !== void 0 ? { activeSessions: lastGuestSync.activeSessions } : {},
+      ...lastGuestSync.shortcuts !== void 0 ? { shortcuts: lastGuestSync.shortcuts } : {}
     }, !overlayBlocked);
   }
   function handleGuestNativeTerminalFocus(slotId, opts = {}) {
@@ -9827,6 +10246,10 @@
     };
   }
   var guestLoadSeq = 0;
+  var pendingTerminalAttach = null;
+  function clearPendingTerminalAttach() {
+    pendingTerminalAttach = null;
+  }
   var visibilityState = {
     hostWindowVisible: !document.hidden,
     hostWindowFocused: typeof document.hasFocus === "function" ? document.hasFocus() : true
@@ -9837,6 +10260,9 @@
   }
   function loadGuest(url, destination, fromLaunch = false, sshMode = false) {
     if (!url || !guest) return;
+    if (destination !== "terminal") {
+      pendingTerminalAttach = null;
+    }
     clearGuestLoadTimer();
     guestLoadSeq += 1;
     const target = new URL(url);
@@ -9999,17 +10425,11 @@
     } else if (!wasVisible) {
       window.vmMonitor?.setVisible(isLegacyVm() && desktopState.verified && desktopState.running && !desktopState.stopping && getCurrentPage() === "tools");
       syncHostEgressPoll();
-      if (desktopState.activeSshHost) {
-        if (desktopState.activeSshHost.disconnected) {
-          resumeSshAutoReconnectOnVisible();
-        } else {
-          void pollSshTunnelHealthOnce();
-          startSshHealthPoll();
-        }
-      } else if (hasAnyConnectedSshTunnel()) {
-        void pollSshTunnelHealthOnce();
+      if (hasAnyConnectedSshTunnel()) {
+        void probeAllSshTunnelsOnce();
         startSshHealthPoll();
       }
+      resumeSshAutoReconnectOnVisible();
       if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
       if (getCurrentPage() === "remote" && isHostCatRelayOnline() && remoteAccessState.localBridge?.bound && !remoteAccessState.localBridge.private_bridge_paused) {
         scheduleHostRemoteConnectPoll(effectiveFocused ? 300 : 12e3);
@@ -10155,7 +10575,17 @@
           hidden: !isHostVisible(),
           blurred: isHostVisible() && !isHostFocused()
         });
-        if (usesGuest(getCurrentPage()) && message.page !== getCurrentPage()) sendToGuest({ type: "page", page: getCurrentPage() });
+        if (usesGuest(getCurrentPage()) && message.page !== getCurrentPage()) {
+          sendToGuest({ type: "page", page: getCurrentPage() });
+        } else if (getCurrentPage() === "terminal" && pendingTerminalAttach) {
+          const pending = pendingTerminalAttach;
+          pendingTerminalAttach = null;
+          sendToGuest({
+            type: "attach-session",
+            session: pending.session,
+            ...pending.hostId ? { hostId: pending.hostId } : {}
+          });
+        }
         const dockingActive = getDockingState() === "active";
         const moving = !dockingActive && desktopState.handingOff && desktopState.allowArrivalMotion && !document.hidden && document.hasFocus() && getCurrentPage() === "overview" && Boolean(message.arrival) && animateWorkspaceArrival(message.arrival);
         desktopState.allowArrivalMotion = false;
@@ -10431,6 +10861,15 @@
       } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === "page-ready" && message.page === getCurrentPage()) {
         render();
         syncHostNativeTerminalOverlayState();
+        if (message.page === "terminal" && pendingTerminalAttach) {
+          const pending = pendingTerminalAttach;
+          pendingTerminalAttach = null;
+          sendToGuest({
+            type: "attach-session",
+            session: pending.session,
+            ...pending.hostId ? { hostId: pending.hostId } : {}
+          });
+        }
         const flushedShortcut = flushPendingGuestShortcut(getCurrentPage());
         if (message.focus) {
           const targetPage = getCurrentPage();
@@ -10457,6 +10896,20 @@
             clearReturnPath();
           }
           if (message.traceReturn) popReturnPathIfMatches(destination.id);
+          const wantsLocalForTerminal = destination.id === "terminal" && desktopState.targetMode === "local_host";
+          const wantsActiveSshOrigin = !wantsLocalForTerminal && Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
+          const originMatchesDesired = wantsLocalForTerminal ? isGuestOnLocalOrigin() : wantsActiveSshOrigin ? desktopState.guestOrigin === desktopState.activeSshHost?.origin : !desktopState.activeSshHost;
+          if (!originMatchesDesired) {
+            if (destination.id === "terminal" && message.session && typeof message.session === "object") {
+              const sourceHostId = desktopState.activeSshHost?.host_id || void 0;
+              pendingTerminalAttach = {
+                session: message.session,
+                hostId: sourceHostId
+              };
+            }
+            void openPage(destination.id, false);
+            return;
+          }
           setCurrentPage(destination.id);
           savePage();
           renderNavigation();

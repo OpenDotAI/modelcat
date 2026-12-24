@@ -1183,3 +1183,138 @@ fn terminal_file_download_endpoint_streams_binaries_sanitizes_headers_and_enforc
             });
     });
 }
+
+#[test]
+fn classify_preview_file_covers_extended_languages_basenames_and_utf8_sniff_fallback() {
+    use crate::control::terminal_files::{classify_preview_file, is_sniffed_text_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    // Direct unit checks for extended code extensions & special basenames aligned with highlight.ts
+    for path_str in [
+        "metal_terminal_view.m",
+        "renderer.mm",
+        "Program.cs",
+        "main.tf",
+        "vars.hcl",
+        "tsconfig.jsonc",
+        "index.mts",
+        "config.cts",
+        "build.mk",
+        "app.properties",
+        "schema.graphql",
+        "query.gql",
+        "service.proto",
+        "App.vue",
+        "Card.svelte",
+        "theme.less",
+        "prompt.fish",
+        "stubs.pyi",
+        "build.gradle.kts",
+        "header.hh",
+        "impl.cxx",
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        "Dockerfile.prod",
+        "Makefile.local",
+        ".gitignore",
+        ".editorconfig",
+        ".npmrc",
+    ] {
+        let (kind, _) = classify_preview_file(std::path::Path::new(path_str), false);
+        assert_eq!(kind, "text", "expected {path_str} to classify as text");
+    }
+
+    assert_eq!(classify_preview_file(std::path::Path::new("guide.mdx"), false).0, "markdown");
+    assert_eq!(classify_preview_file(std::path::Path::new("README.markdown"), false).0, "markdown");
+    assert_eq!(classify_preview_file(std::path::Path::new("unknown.custom"), false).0, "binary");
+
+    // Unit checks for 8 KiB byte sniffing helper
+    assert!(is_sniffed_text_bytes(b"hello world\nkey = \"value\"\n"));
+    assert!(is_sniffed_text_bytes("中文配置 = 42\n🚀 ok\n".as_bytes()));
+    assert!(!is_sniffed_text_bytes(&[0u8, 1, 2, 3, 255]));
+    assert!(!is_sniffed_text_bytes(b"hello\x00world"));
+    assert!(!is_sniffed_text_bytes(&[1u8, 2, 3, 4, 5, 6, 7]));
+    // 1-3 byte non-NUL binary buffers must NEVER be trimmed to "" and misclassified as text
+    assert!(!is_sniffed_text_bytes(&[0xFF]));
+    assert!(!is_sniffed_text_bytes(&[0xFF, 0xFE]));
+    assert!(!is_sniffed_text_bytes(&[0xFF, 0xFE, 0xFD]));
+    assert!(!is_sniffed_text_bytes(&[0xE4, 0xB8]));
+    assert!(!is_sniffed_text_bytes(b"abc\xFF"));
+    // Valid multi-byte UTF-8 CJK text split right at the 8 KiB probe boundary MUST classify as text
+    let cjk_full = "中文配置".repeat(1024);
+    assert!(cjk_full.len() > 8192);
+    assert!(is_sniffed_text_bytes(&cjk_full.as_bytes()[..8192]));
+
+    // End-to-end HTTP checks on /api/terminal/file-content
+    crate::testenv::with_temp_data_dir("terminal-file-classify-sniff", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = App::open_for_mode(false).await.unwrap();
+            let r = router(Arc::clone(&app));
+            let workdir = std::env::temp_dir().join(format!(
+                "modelcat-classify-fixture-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&workdir).unwrap();
+
+            std::fs::write(workdir.join("view.m"), "@implementation View\n@end\n").unwrap();
+            std::fs::write(workdir.join("infra.tf"), "resource \"null_resource\" \"a\" {}\n").unwrap();
+            std::fs::write(workdir.join("settings.jsonc"), "// comment\n{ \"ok\": true }\n").unwrap();
+            std::fs::write(workdir.join(".env.example"), "API_KEY=replace-me\n").unwrap();
+            std::fs::write(workdir.join("Dockerfile.prod"), "FROM scratch\nCOPY app /app\n").unwrap();
+            std::fs::write(workdir.join("notes.custom"), "custom utf-8 text 内容 = 123\n").unwrap();
+            std::fs::write(workdir.join("data.custombin"), [0x7f, b'E', b'L', b'F', 0x00, 0x02, 0xff]).unwrap();
+            std::fs::write(workdir.join("tiny.rawbin"), [0xFF, 0xFE, 0xFD]).unwrap();
+            std::fs::write(workdir.join("cjk8k.custom"), "中文配置".repeat(1024)).unwrap();
+
+            let enc_dir = percent_encode_header_value(&workdir.to_string_lossy());
+
+            for (fname, expected_kind, expected_lang) in [
+                ("view.m", "text", None),
+                ("infra.tf", "text", None),
+                ("settings.jsonc", "text", None),
+                (".env.example", "text", None),
+                ("Dockerfile.prod", "text", None),
+                ("notes.custom", "text", Some("text")),
+                ("data.custombin", "binary", None),
+                ("tiny.rawbin", "binary", None),
+                ("cjk8k.custom", "text", Some("text")),
+            ] {
+                let resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!(
+                                "/api/terminal/file-content?path={}&cwd={enc_dir}",
+                                percent_encode_header_value(fname)
+                            ))
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "status for {fname}");
+                let val: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp.into_body(), 65_536)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(val["kind"], expected_kind, "kind for {fname}");
+                if let Some(lang) = expected_lang {
+                    assert_eq!(val["lang"], lang, "lang for {fname}");
+                }
+                if expected_kind == "text" {
+                    assert!(val["content"].is_string(), "content string for {fname}");
+                } else {
+                    assert!(val["content"].is_null(), "binary content null for {fname}");
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&workdir);
+        });
+    });
+}

@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "modelcat"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

@@ -238,18 +238,20 @@ export function agentStatePriority(state: TerminalAgentState): number {
 
 export function formatProxyBadge(
     s: TerminalSession,
-    _compact = false
+    _compact = false,
+    opts?: { isRemoteHost?: boolean }
 ): { text: string; mode: 'proxy' | 'direct'; title: string } {
+    const directLabel = opts?.isRemoteHost ? '远端直连' : '本机直连';
     if (s.proxy_enabled) {
         const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : '';
-        const text = region ? `${region} 分流` : '固定出口';
-        const title = '当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为本机直连并重启';
+        const text = region ? `${region} 固定出口` : '固定出口';
+        const title = `当前会话已开启固定出口（AI 与研发白名单域名走固定出口），点击可切换为${directLabel}并重启`;
         return { text, mode: 'proxy', title };
     }
     return {
-        text: '本机直连',
+        text: directLabel,
         mode: 'direct',
-        title: '当前会话为本机直连，点击可切换为代理分流并重启',
+        title: `当前会话为${directLabel}，点击可切换为固定出口并重启`,
     };
 }
 

@@ -37,9 +37,10 @@ use channel_node::native_terminal::ffi::{
     modelcat_metal_view_dismiss_paste_peek, modelcat_metal_view_focus,
     modelcat_metal_view_get_grid_size, modelcat_metal_view_set_font_size,
     modelcat_metal_view_set_frame, modelcat_metal_view_set_search_open,
-    modelcat_metal_view_set_show_fps, modelcat_metal_view_set_theme,
-    modelcat_metal_view_show_paste_peek, modelcat_metal_view_trigger_paste,
-    modelcat_metal_view_unfocus, modelcat_metal_window_content_height,
+    modelcat_metal_view_set_shortcuts, modelcat_metal_view_set_show_fps,
+    modelcat_metal_view_set_theme, modelcat_metal_view_show_paste_peek,
+    modelcat_metal_view_trigger_paste, modelcat_metal_view_unfocus,
+    modelcat_metal_window_content_height, NativeShortcutBindingFfi,
 };
 #[cfg(target_os = "macos")]
 use slot::SlotCleanupGuard;
@@ -125,6 +126,176 @@ impl NativeTerminalSlotRect {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeShortcutBinding {
+    pub action: String,
+    pub key: String,
+    #[serde(default)]
+    pub cmd: bool,
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub shift: bool,
+}
+
+pub(super) fn normalize_native_shortcut_key(raw: &str) -> Option<String> {
+    if raw == " " {
+        return Some("Space".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for named in [
+        "Enter",
+        "Space",
+        "Tab",
+        "Backspace",
+        "Delete",
+        "Escape",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+    ] {
+        if trimmed.eq_ignore_ascii_case(named) {
+            return Some(named.to_string());
+        }
+    }
+    if (trimmed.len() == 2 || trimmed.len() == 3)
+        && trimmed.as_bytes()[0].eq_ignore_ascii_case(&b'f')
+    {
+        if let Ok(num) = trimmed[1..].parse::<u8>() {
+            if (1..=12).contains(&num) {
+                return Some(format!("F{num}"));
+            }
+        }
+    }
+    if trimmed.len() == 1 {
+        let ch = trimmed.chars().next()?;
+        let unshifted = match ch {
+            '{' => '[',
+            '}' => ']',
+            '|' => '\\',
+            '?' => '/',
+            '<' => ',',
+            '>' => '.',
+            ':' => ';',
+            '"' => '\'',
+            '_' => '-',
+            '+' => '=',
+            '~' => '`',
+            '!' => '1',
+            '@' => '2',
+            '#' => '3',
+            '$' => '4',
+            '%' => '5',
+            '^' => '6',
+            '&' => '7',
+            '*' => '8',
+            '(' => '9',
+            ')' => '0',
+            other => other,
+        }
+        .to_ascii_lowercase();
+        if matches!(
+            unshifted,
+            'a'..='z'
+                | '0'..='9'
+                | '['
+                | ']'
+                | '\\'
+                | '/'
+                | ','
+                | '.'
+                | ';'
+                | '\''
+                | '-'
+                | '='
+                | '`'
+        ) {
+            return Some(unshifted.to_string());
+        }
+    }
+    None
+}
+
+pub(super) fn normalize_native_shortcut_bindings(
+    raw: &[NativeShortcutBinding],
+) -> Vec<NativeShortcutBinding> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut seen_actions = std::collections::HashSet::new();
+    let mut seen_combos = std::collections::HashSet::new();
+
+    for item in raw {
+        let action = item.action.trim();
+        if action.is_empty() || action.len() > 64 {
+            continue;
+        }
+        let Some(key) = normalize_native_shortcut_key(&item.key) else {
+            continue;
+        };
+        // Never allow unmodified keys, plain Ctrl+<key> terminal signals, or bare Option+<key>.
+        if !item.cmd && !item.ctrl && !item.alt {
+            continue;
+        }
+        if item.ctrl && !item.cmd && !item.alt && !item.shift {
+            continue;
+        }
+        if item.alt && !item.cmd && !item.ctrl && !item.shift {
+            continue;
+        }
+        let combo = (item.cmd, item.ctrl, item.alt, item.shift, key.clone());
+        if !seen_actions.insert(action.to_string()) || !seen_combos.insert(combo) {
+            continue;
+        }
+        out.push(NativeShortcutBinding {
+            action: action.to_string(),
+            key,
+            cmd: item.cmd,
+            ctrl: item.ctrl,
+            alt: item.alt,
+            shift: item.shift,
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn apply_shortcuts_to_metal_view(
+    view_ptr: *mut std::ffi::c_void,
+    bindings: &[NativeShortcutBinding],
+) {
+    if view_ptr.is_null() {
+        return;
+    }
+    if bindings.is_empty() {
+        modelcat_metal_view_set_shortcuts(view_ptr, std::ptr::null(), 0);
+        return;
+    }
+    let ffi_bindings: Vec<NativeShortcutBindingFfi> = bindings
+        .iter()
+        .map(|b| NativeShortcutBindingFfi {
+            action_utf8: b.action.as_bytes().as_ptr(),
+            action_len: b.action.len(),
+            key_utf8: b.key.as_bytes().as_ptr(),
+            key_len: b.key.len(),
+            cmd: u8::from(b.cmd),
+            ctrl: u8::from(b.ctrl),
+            alt: u8::from(b.alt),
+            shift: u8::from(b.shift),
+        })
+        .collect();
+    modelcat_metal_view_set_shortcuts(view_ptr, ffi_bindings.as_ptr(), ffi_bindings.len());
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTerminalLayoutSync {
@@ -147,6 +318,8 @@ pub struct NativeTerminalLayoutSync {
     pub active_session_ids: Option<Vec<String>>,
     #[serde(default)]
     pub active_sessions: Option<Vec<NativeActiveSessionRef>>,
+    #[serde(default)]
+    pub shortcuts: Option<Vec<NativeShortcutBinding>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -186,6 +359,8 @@ pub struct NativeTerminalManager {
     /// Warm session pool keyed by composite `(host_id, session_id)` so Local and SSH hosts
     /// coexist cleanly and switching tabs hides/shows live Metal views instantaneously.
     slots: Mutex<HashMap<SlotPoolKey, Arc<NativeSlot>>>,
+    /// Latest user-customized keyboard shortcuts synced from WebUI (`ShortcutsConfig`).
+    shortcuts: Mutex<Option<Vec<NativeShortcutBinding>>>,
     activity_seq: AtomicU64,
     last_sync_seq: AtomicU64,
     sync_lock: tokio::sync::Mutex<()>,
@@ -194,6 +369,27 @@ pub struct NativeTerminalManager {
 impl NativeTerminalManager {
     fn next_activity_seq(&self) -> u64 {
         self.activity_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(super) fn update_shortcuts(
+        &self,
+        incoming: Option<&[NativeShortcutBinding]>,
+    ) -> (Option<Vec<NativeShortcutBinding>>, bool) {
+        let mut guard = self.shortcuts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(raw) = incoming else {
+            return (guard.clone(), false);
+        };
+        let normalized = normalize_native_shortcut_bindings(raw);
+        let next = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+        if *guard == next {
+            return (guard.clone(), false);
+        }
+        *guard = next.clone();
+        (next, true)
     }
 
     /// Guards `host_native_terminal_sync_layout` against out-of-order IPC arrival.
@@ -355,6 +551,7 @@ async fn create_slot_on_macos(
     effective_visible: bool,
     activity_seq: u64,
     show_fps_hud: bool,
+    shortcuts: Option<Vec<NativeShortcutBinding>>,
 ) -> Result<Arc<NativeSlot>, String> {
     let grid = TerminalGrid::new(80, 24, theme);
     let (ws_tx_placeholder, mut pending_rx) =
@@ -466,6 +663,9 @@ async fn create_slot_on_macos(
                 false,
             );
             modelcat_metal_view_set_show_fps(view_ptr, show_fps_hud);
+            if let Some(ref bindings) = shortcuts {
+                apply_shortcuts_to_metal_view(view_ptr, bindings);
+            }
             modelcat_metal_view_get_grid_size(view_ptr, &mut cols, &mut rows);
         }
 
@@ -586,6 +786,9 @@ pub(super) async fn host_native_terminal_sync_layout(
 
     #[cfg(target_os = "macos")]
     {
+        let (active_shortcuts, shortcuts_changed) =
+            manager.update_shortcuts(payload.shortcuts.as_deref());
+
         let parsed_active_keys: Option<Vec<SlotPoolKey>> =
             if let Some(ref refs) = payload.active_sessions {
                 Some(
@@ -783,6 +986,7 @@ pub(super) async fn host_native_terminal_sync_layout(
                 effective_visible,
                 seq,
                 payload.show_fps_hud,
+                active_shortcuts.clone(),
             )
             .await?;
             let mut map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -810,11 +1014,24 @@ pub(super) async fn host_native_terminal_sync_layout(
                 .collect()
         };
 
-        // 3. Apply background hides and active layout, theme, font size, visibility & focus atomically on main thread.
-        if !to_hide.is_empty() || !updates.is_empty() {
+        // If shortcuts changed, push the updated table to all existing pooled views (including warm hidden ones).
+        let shortcuts_push_slots: Vec<Arc<NativeSlot>> = if shortcuts_changed {
+            let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
+
+        // 3. Apply background hides, shortcut updates, and active layout, theme, font size, visibility & focus atomically on main thread.
+        if !to_hide.is_empty() || !updates.is_empty() || !shortcuts_push_slots.is_empty() {
             let overlay_blocked = payload.overlay_blocked;
             let show_fps_hud = payload.show_fps_hud;
             let live_resizing = payload.live_resizing;
+            let shortcuts_for_main = if shortcuts_changed {
+                active_shortcuts.clone()
+            } else {
+                None
+            };
             let app_for_main = app.clone();
             let (tx_done, rx_done) = tokio::sync::oneshot::channel::<()>();
             app.run_on_main_thread(move || {
@@ -823,6 +1040,27 @@ pub(super) async fn host_native_terminal_sync_layout(
                     .and_then(|w| w.ns_window().ok())
                     .map(|ptr| unsafe { modelcat_metal_window_content_height(ptr) })
                     .unwrap_or(0.0);
+
+                if shortcuts_changed {
+                    let bindings_slice = shortcuts_for_main.as_deref().unwrap_or(&[]);
+                    for slot in shortcuts_push_slots {
+                        if slot.destroyed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let view_ptr = {
+                            let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.view_ptr
+                        };
+                        if view_ptr != 0 {
+                            unsafe {
+                                apply_shortcuts_to_metal_view(
+                                    view_ptr as *mut std::ffi::c_void,
+                                    bindings_slice,
+                                );
+                            }
+                        }
+                    }
+                }
 
                 for slot in to_hide {
                     if slot.destroyed.load(Ordering::Acquire) {

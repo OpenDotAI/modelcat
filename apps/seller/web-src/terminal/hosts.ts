@@ -3,6 +3,36 @@ import type { TerminalContext, TerminalHostInfo } from './types';
 export const LOCAL_HOST_ID = 'local';
 const SSH_TAB_KEY_PREFIX = 'ssh:';
 const CONNECT_SSH_HOST_TIMEOUT_MS = 135_000;
+const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const CJK_RE = /[\u2e80-\u9fff\uf900-\ufaff]/;
+
+export function formatCompactHostLabel(raw: string): string {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed || trimmed === '本机') return '本机';
+    if (/\s/.test(trimmed) || CJK_RE.test(trimmed)) {
+        return trimmed;
+    }
+    const atIdx = trimmed.indexOf('@');
+    let hostPart = atIdx > 0 && atIdx < trimmed.length - 1
+        ? trimmed.slice(atIdx + 1)
+        : trimmed;
+    const bracketedIpv6 = /^\[([^\]]+)\](?::\d+)?$/.exec(hostPart);
+    if (bracketedIpv6) {
+        hostPart = bracketedIpv6[1];
+    } else if (/^[^:]+:\d+$/.test(hostPart)) {
+        hostPart = hostPart.slice(0, hostPart.lastIndexOf(':'));
+    }
+    if (hostPart.includes(':') || IPV4_RE.test(hostPart)) {
+        return hostPart;
+    }
+    if (hostPart.includes('.')) {
+        const firstLabel = hostPart.split('.')[0]?.trim();
+        if (firstLabel) {
+            return firstLabel;
+        }
+    }
+    return hostPart || trimmed;
+}
 
 export function normalizeHostId(raw: unknown): string {
     if (typeof raw !== 'string') return LOCAL_HOST_ID;
@@ -97,6 +127,22 @@ export function registerHostsController(ctx: TerminalContext): void {
         const found = getHostById(normalized);
         if (found?.label) return found.label;
         return normalized === LOCAL_HOST_ID ? '本机' : normalized;
+    }
+
+    function getCompactHostLabel(hostId: string): string {
+        return formatCompactHostLabel(getHostLabel(hostId));
+    }
+
+    function getHostBadgeTitle(hostId: string): string {
+        const normalized = normalizeHostId(hostId);
+        if (normalized === LOCAL_HOST_ID) return '本机';
+        const found = getHostById(normalized);
+        const fullLabel = getHostLabel(normalized);
+        const target = found?.sshTarget?.trim();
+        if (target && target !== fullLabel) {
+            return `${fullLabel} (${target})`;
+        }
+        return fullLabel;
     }
 
     function shouldShowHostBadge(hostId?: string | null): boolean {
@@ -268,6 +314,9 @@ export function registerHostsController(ctx: TerminalContext): void {
             const label = typeof rec.label === 'string' && rec.label.trim()
                 ? rec.label.trim()
                 : (kind === 'local' ? '本机' : id);
+            const disconnectReason = rec.disconnectReason === 'explicit' || rec.disconnectReason === 'dropped'
+                ? rec.disconnectReason
+                : undefined;
             normalizedHosts.push({
                 id,
                 label,
@@ -276,6 +325,7 @@ export function registerHostsController(ctx: TerminalContext): void {
                 connected: Boolean(rec.connected),
                 connecting: Boolean(rec.connecting),
                 error: typeof rec.error === 'string' && rec.error.trim() ? rec.error.trim() : undefined,
+                ...(disconnectReason ? { disconnectReason } : {}),
             });
         }
 
@@ -289,8 +339,18 @@ export function registerHostsController(ctx: TerminalContext): void {
         }
 
         const prevConnectedSet = new Set(state.hosts.filter(h => h.connected).map(h => h.id));
+        const prevDroppedSet = new Set(
+            state.hosts
+                .filter(h => h.kind === 'ssh' && !h.connected && h.disconnectReason === 'dropped')
+                .map(h => h.id)
+        );
         const prevIdsSet = new Set(state.hosts.map(h => h.id));
         const nextConnectedSet = new Set(normalizedHosts.filter(h => h.connected).map(h => h.id));
+        const nextDroppedSet = new Set(
+            normalizedHosts
+                .filter(h => h.kind === 'ssh' && !h.connected && h.disconnectReason === 'dropped')
+                .map(h => h.id)
+        );
 
         const prevSidebarHostId = state.activeSidebarHostId;
         const prevSelectedTargetHostId = state.selectedTargetHostId;
@@ -310,11 +370,51 @@ export function registerHostsController(ctx: TerminalContext): void {
         }
         const selectedTargetHostChanged = state.selectedTargetHostId !== prevSelectedTargetHostId;
 
+        const hostById = new Map<string, TerminalHostInfo>();
+        for (const h of normalizedHosts) hostById.set(h.id, h);
+
+        let anyTabHostStateChanged = false;
+        for (const tab of state.tabs.values()) {
+            if (tab.hostId === LOCAL_HOST_ID) continue;
+            const host = hostById.get(tab.hostId);
+            if (host && host.connected) {
+                if (tab.hostDisconnected) {
+                    tab.hostDisconnected = false;
+                    tab.disconnected = false;
+                    tab.reconnectAttempts = 0;
+                    anyTabHostStateChanged = true;
+                }
+                actions.syncTabHostDisconnectNotice?.(tab);
+            } else if (host && !host.connected && host.disconnectReason === 'dropped') {
+                if (!tab.hostDisconnected) {
+                    tab.hostDisconnected = true;
+                    anyTabHostStateChanged = true;
+                }
+                actions.suspendTabWs?.(tab);
+                actions.syncTabHostDisconnectNotice?.(tab);
+            } else {
+                if (tab.hostDisconnected) {
+                    tab.hostDisconnected = false;
+                    anyTabHostStateChanged = true;
+                }
+                actions.syncTabHostDisconnectNotice?.(tab);
+            }
+        }
+
         let topologyChanged = prevConnectedSet.size !== nextConnectedSet.size
-            || prevIdsSet.size !== normalizedHosts.length;
+            || prevIdsSet.size !== normalizedHosts.length
+            || prevDroppedSet.size !== nextDroppedSet.size;
         if (!topologyChanged) {
             for (const id of nextConnectedSet) {
                 if (!prevConnectedSet.has(id)) {
+                    topologyChanged = true;
+                    break;
+                }
+            }
+        }
+        if (!topologyChanged) {
+            for (const id of nextDroppedSet) {
+                if (!prevDroppedSet.has(id)) {
                     topologyChanged = true;
                     break;
                 }
@@ -335,6 +435,11 @@ export function registerHostsController(ctx: TerminalContext): void {
         }
         if (state.jumpPaletteOpen) {
             actions.renderJumpPaletteList?.(false);
+        }
+
+        if (anyTabHostStateChanged || topologyChanged) {
+            actions.syncTabStreams?.();
+            actions.scheduleNativeLayoutSync?.({ immediate: true, force: true });
         }
 
         if (topologyChanged && state.api && !state.remoteMode) {
@@ -382,6 +487,8 @@ export function registerHostsController(ctx: TerminalContext): void {
     actions.isMultiHostAvailable = isMultiHostAvailable;
     actions.getHostById = getHostById;
     actions.getHostLabel = getHostLabel;
+    actions.getCompactHostLabel = getCompactHostLabel;
+    actions.getHostBadgeTitle = getHostBadgeTitle;
     actions.shouldShowHostBadge = shouldShowHostBadge;
     actions.getSelectedTargetHostId = getSelectedTargetHostId;
     actions.setSelectedTargetHostId = setSelectedTargetHostId;

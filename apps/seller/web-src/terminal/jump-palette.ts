@@ -20,16 +20,57 @@ import {
 
 export function registerJumpPalette(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
+    const originalToastParent = dom.attentionToastEl?.parentNode ?? null;
+    const originalToastNextSibling = dom.attentionToastEl?.nextSibling ?? null;
+
+    function syncAttentionToastPlacement(): void {
+        const toastEl = dom.attentionToastEl;
+        if (!toastEl) return;
+        const insertTarget =
+            dom.workspaceBodyEl && dom.workspaceBodyEl.parentElement === dom.root
+                ? dom.workspaceBodyEl
+                : (dom.stageEl.parentElement === dom.root ? dom.stageEl : null);
+        const shouldDockNative = Boolean(
+            state.isPageVisible
+            && actions.isNativeRendererActive?.()
+            && insertTarget
+        );
+        const wasDocked = toastEl.dataset.docked === 'native-bar';
+        if (shouldDockNative && insertTarget) {
+            if (toastEl.parentNode !== dom.root || toastEl.nextSibling !== insertTarget) {
+                dom.root.insertBefore(toastEl, insertTarget);
+            }
+            toastEl.dataset.docked = 'native-bar';
+            if (!toastEl.hidden && !wasDocked) {
+                actions.scheduleNativeLayoutSync?.({ immediate: true });
+            }
+        } else {
+            if (originalToastParent && originalToastParent.isConnected && toastEl.parentNode !== originalToastParent) {
+                const refNode = originalToastNextSibling && originalToastNextSibling.parentNode === originalToastParent
+                    ? originalToastNextSibling
+                    : null;
+                originalToastParent.insertBefore(toastEl, refNode);
+            }
+            delete toastEl.dataset.docked;
+            if (!toastEl.hidden && wasDocked) {
+                actions.scheduleNativeLayoutSync?.({ immediate: true });
+            }
+        }
+    }
 
     function hideAttentionToast(): void {
         window.clearTimeout(state.attentionToastTimer);
         state.attentionToastTimer = 0;
         state.attentionToastSessionId = null;
         if (dom.attentionToastEl) {
+            const wasVisibleDocked = !dom.attentionToastEl.hidden && dom.attentionToastEl.dataset.docked === 'native-bar';
             dom.attentionToastEl.hidden = true;
             dom.attentionToastEl.replaceChildren();
             delete dom.attentionToastEl.dataset.tone;
             delete dom.attentionToastEl.dataset.sessionId;
+            if (wasVisibleDocked) {
+                actions.scheduleNativeLayoutSync?.({ immediate: true });
+            }
         }
     }
 
@@ -78,8 +119,8 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                                     ...latest.session,
                                     ...res.session,
                                     id: latest.id,
-                                    hostId: latest.hostId,
-                                    remoteSessionId: latest.remoteSessionId,
+                                    host_id: latest.hostId,
+                                    remote_session_id: latest.remoteSessionId,
                                 };
                             }
                         }
@@ -173,14 +214,15 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         dot.dataset.agentState = kind;
         dot.setAttribute('aria-hidden', 'true');
 
-        const hostId = normalizeHostId(session.hostId ?? state.tabs.get(session.id)?.hostId);
+        const hostId = normalizeHostId(session.host_id ?? state.tabs.get(session.id)?.hostId);
         const showHost = actions.shouldShowHostBadge(hostId);
         let hostBadge: HTMLSpanElement | null = null;
         if (showHost) {
             hostBadge = document.createElement('span');
             hostBadge.className = 'term-host-badge term-toast-host-badge';
             hostBadge.dataset.hostKind = hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
-            hostBadge.textContent = actions.getHostLabel(hostId);
+            hostBadge.textContent = actions.getCompactHostLabel(hostId);
+            hostBadge.title = actions.getHostBadgeTitle(hostId);
         }
 
         const toolSpan = document.createElement('span');
@@ -236,7 +278,11 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         });
 
         dom.attentionToastEl.replaceChildren(mainBtn, dismissBtn);
+        syncAttentionToastPlacement();
         dom.attentionToastEl.hidden = false;
+        if (dom.attentionToastEl.dataset.docked === 'native-bar') {
+            actions.scheduleNativeLayoutSync?.({ immediate: true });
+        }
 
         const durationMs = kind === 'blocked' ? 12000 : 8000;
         state.attentionToastTimer = window.setTimeout(() => {
@@ -332,10 +378,12 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                 return false;
             }
             if (tokens.length === 0) return true;
-            const proxy = formatProxyBadge(session, true).text;
-            const hostId = normalizeHostId(session.hostId ?? state.tabs.get(id)?.hostId);
+            const hostId = normalizeHostId(session.host_id ?? state.tabs.get(id)?.hostId);
+            const proxy = formatProxyBadge(session, true, { isRemoteHost: hostId !== LOCAL_HOST_ID }).text;
             const haystack = [
                 actions.getHostLabel(hostId),
+                actions.getCompactHostLabel(hostId),
+                actions.getHostById(hostId)?.sshTarget || '',
                 hostId,
                 toolBadgeText(session.tool_kind),
                 session.tool_kind || '',
@@ -459,14 +507,15 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                 dot.dataset.agentState = entry.state;
                 dot.setAttribute('aria-hidden', 'true');
 
-                const hostId = normalizeHostId(s.hostId ?? state.tabs.get(entry.id)?.hostId);
+                const hostId = normalizeHostId(s.host_id ?? state.tabs.get(entry.id)?.hostId);
                 const showHost = actions.shouldShowHostBadge(hostId);
                 let hostBadge: HTMLSpanElement | null = null;
                 if (showHost) {
                     hostBadge = document.createElement('span');
                     hostBadge.className = 'term-host-badge term-jp-host-badge';
                     hostBadge.dataset.hostKind = hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
-                    hostBadge.textContent = actions.getHostLabel(hostId);
+                    hostBadge.textContent = actions.getCompactHostLabel(hostId);
+                    hostBadge.title = actions.getHostBadgeTitle(hostId);
                 }
 
                 const toolEl = document.createElement('span');
@@ -489,7 +538,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                     badgesWrap.append(statePill);
                 }
 
-                const egressInfo = formatProxyBadge(s, true);
+                const egressInfo = formatProxyBadge(s, true, { isRemoteHost: hostId !== LOCAL_HOST_ID });
                 const egressTag = document.createElement('span');
                 egressTag.className = 'term-jp-egress';
                 egressTag.dataset.mode = egressInfo.mode;
@@ -673,6 +722,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         }
     });
 
+    actions.syncAttentionToastPlacement = syncAttentionToastPlacement;
     actions.hideAttentionToast = hideAttentionToast;
     actions.dismissAttentionToastIfDisplayed = dismissAttentionToastIfDisplayed;
     actions.showAttentionToast = showAttentionToast;

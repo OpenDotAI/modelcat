@@ -42,9 +42,6 @@ import { registerTrialPicker } from './trial-picker';
 import { registerTrial } from './trial';
 import { registerClientConnect } from './client-connect';
 
-declare const embedded: boolean | undefined;
-declare const inDesktop: boolean | undefined;
-
 function createDrawer(
   dialog: HTMLDialogElement,
   closeButton: HTMLButtonElement,
@@ -267,6 +264,8 @@ export function initConnections(): void {
     refresh: undefined,
     signature: '',
     wizardTrigger: undefined,
+    configuredEmbedded: undefined,
+    configuredInDesktop: undefined,
     openCatRelaySettingsCb: null,
     onCatRelayConfigChangedCb: null,
 
@@ -366,8 +365,20 @@ export function initConnections(): void {
     return Promise.resolve(state.refresh?.());
   }
 
-  const isEmbeddedDesktop = (): boolean => typeof embedded !== 'undefined' && Boolean(embedded);
-  const isInDesktop = (): boolean => typeof inDesktop !== 'undefined' && Boolean(inDesktop);
+  const isInDesktop = (): boolean => {
+    if (typeof state.configuredInDesktop === 'boolean') return state.configuredInDesktop;
+    const params = new URLSearchParams(location.search);
+    return params.get('desktop') === '1' || document.body.classList.contains('desktop');
+  };
+  const isEmbeddedDesktop = (): boolean => {
+    if (typeof state.configuredEmbedded === 'boolean') return state.configuredEmbedded;
+    const params = new URLSearchParams(location.search);
+    const desktopFlag =
+      params.get('desktop') === '1' || document.body.classList.contains('desktop');
+    const embeddedFlag =
+      params.get('embedded') === '1' || document.body.classList.contains('embedded');
+    return desktopFlag && embeddedFlag && window.parent !== window;
+  };
   const settingsPageName = (): string => '「设置」';
 
   function isWindowAwake(): boolean {
@@ -568,6 +579,10 @@ export function initConnections(): void {
     ): void {
       state.api = call;
       state.refresh = update;
+      state.configuredEmbedded =
+        typeof opts?.embedded === 'boolean' ? opts.embedded : undefined;
+      state.configuredInDesktop =
+        typeof opts?.inDesktop === 'boolean' ? opts.inDesktop : undefined;
       state.openCatRelaySettingsCb =
         typeof opts?.openCatRelaySettings === 'function'
           ? (opts.openCatRelaySettings as OpenCatRelaySettingsHandler)

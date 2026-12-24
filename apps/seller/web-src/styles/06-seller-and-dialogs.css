@@ -396,14 +396,17 @@
 .account-panel .login-options { border-top:1px solid var(--border); padding-top:.75rem; }
 .account-panel #account-status { margin:.75rem 0 0; }
 #appearance { grid-template-columns:repeat(3, minmax(0, 1fr)); margin:0; min-width:0; }
-#appearance span {
+#native-terminal-renderer { grid-template-columns:repeat(2, minmax(0, 1fr)); margin:0; min-width:0; }
+#appearance span,
+#native-terminal-renderer span {
     padding: .3rem .8rem;
     border: 1px solid transparent;
     border-radius: 5px;
     color: var(--muted);
     transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
-#appearance input:checked + span {
+#appearance input:checked + span,
+#native-terminal-renderer input:checked + span {
     background: var(--surface);
     color: var(--ink);
     font-weight: 600;

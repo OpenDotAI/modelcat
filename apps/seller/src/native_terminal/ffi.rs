@@ -83,6 +83,19 @@ pub struct NativeTerminalFrame {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NativeShortcutBindingFfi {
+    pub action_utf8: *const u8,
+    pub action_len: usize,
+    pub key_utf8: *const u8,
+    pub key_len: usize,
+    pub cmd: u8,
+    pub ctrl: u8,
+    pub alt: u8,
+    pub shift: u8,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NativeTerminalCallbacks {
     pub on_text_input: Option<extern "C" fn(ctx: *mut c_void, utf8: *const u8, len: usize)>,
@@ -225,6 +238,12 @@ extern "C" {
     pub fn modelcat_metal_view_set_search_open(view_ptr: *mut c_void, open: bool);
 
     pub fn modelcat_metal_view_set_show_fps(view_ptr: *mut c_void, show: bool);
+
+    pub fn modelcat_metal_view_set_shortcuts(
+        view_ptr: *mut c_void,
+        bindings: *const NativeShortcutBindingFfi,
+        count: usize,
+    );
 
     pub fn modelcat_metal_view_get_grid_size(
         view_ptr: *mut c_void,

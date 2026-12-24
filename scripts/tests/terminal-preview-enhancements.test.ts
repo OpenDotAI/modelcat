@@ -294,7 +294,7 @@ const SAMPLE_FILES: Record<
     path: '/Users/dev/project/README.md',
     name: 'README.md',
     kind: 'markdown',
-    size: 360,
+    size: 560,
     truncated: false,
     content: [
       '# ModelCat Preview',
@@ -304,11 +304,25 @@ const SAMPLE_FILES: Record<
       '| `hostId` | **string** | 128 |',
       '| `port` | number | 19701 |',
       '',
+      '| ColumnA | ColumnB | ColumnC | ColumnD | ColumnE | ColumnF |',
+      '| --- | --- | --- | --- | --- | --- |',
+      '| very-long-cell-value-alpha-001 | very-long-cell-value-beta-002 | very-long-cell-value-gamma-003 | very-long-cell-value-delta-004 | very-long-cell-value-epsilon-005 | very-long-cell-value-zeta-006 |',
+      '',
       '```rust',
       'fn main() {',
       '    println!("ready");',
       '}',
       '```',
+      '',
+      '``` go',
+      'func run() string {',
+      '    return "ok"',
+      '}',
+      '```',
+      '',
+      '~~~c#',
+      'public class App { string name = "cat"; }',
+      '~~~',
     ].join('\n'),
   },
 };
@@ -1432,7 +1446,7 @@ describe('Terminal Preview Enhancements E2E (Syntax Highlighting, Find, Fullscre
       assert.equal(tableCheck.hasInlineCode, true);
       assert.equal(tableCheck.hasBold, true);
 
-      // Narrow drawer to 360px and open data.json -> verify 全屏 button is NOT clipped!
+      // Narrow drawer to 360px and open data.json -> verify compact JSON subbar fits in <= 2 rows & 全屏 is NOT clipped!
       await guestFrame.evaluate(() => {
         const drawer = document.getElementById('term-preview-drawer');
         if (drawer) drawer.style.setProperty('--term-preview-width', '360px');
@@ -1445,11 +1459,19 @@ describe('Terminal Preview Enhancements E2E (Syntax Highlighting, Find, Fullscre
         const fsBtn = document.querySelector<HTMLButtonElement>('button[data-preview-action="file-fullscreen"]')!;
         const fsRect = fsBtn.getBoundingClientRect();
         const filenameRect = document.getElementById('term-preview-filename')!.getBoundingClientRect();
+        const subbar = document.getElementById('term-preview-subbar')!;
+        const actionBtns = Array.from(subbar.querySelectorAll<HTMLButtonElement>('#term-preview-mode-actions button'));
+        const actionLabels = actionBtns.map((b) => (b.textContent || '').trim());
+        const actionRows = new Set(actionBtns.map((b) => Math.round(b.getBoundingClientRect().top / 8)));
+        const subbarHeight = subbar.getBoundingClientRect().height;
         return {
           drawerRight: drawerRect.right,
           fsRight: fsRect.right,
           fsWidth: fsRect.width,
           filenameWidth: filenameRect.width,
+          actionLabels,
+          actionRowCount: actionRows.size,
+          subbarHeight,
         };
       });
       assert.ok(jsonLayout.fsWidth > 20, '全屏 button must be visible');
@@ -1461,6 +1483,70 @@ describe('Terminal Preview Enhancements E2E (Syntax Highlighting, Find, Fullscre
         jsonLayout.filenameWidth >= 100,
         `filename should have generous breathing room at 360px, got ${jsonLayout.filenameWidth}px`,
       );
+      assert.ok(jsonLayout.actionLabels.includes('展开'), `expected compact 展开 label, got ${JSON.stringify(jsonLayout.actionLabels)}`);
+      assert.ok(jsonLayout.actionLabels.includes('折叠'), `expected compact 折叠 label, got ${JSON.stringify(jsonLayout.actionLabels)}`);
+      assert.ok(jsonLayout.actionLabels.includes('复制 JSON'), `expected compact 复制 JSON label, got ${JSON.stringify(jsonLayout.actionLabels)}`);
+      assert.ok(
+        jsonLayout.actionRowCount <= 1,
+        `all JSON action controls should fit on 1 action row (<=2 total subbar rows) at 360px, got ${jsonLayout.actionRowCount} action rows (height=${jsonLayout.subbarHeight}px)`,
+      );
+
+      // Verify Markdown fenced code blocks (including ` ``` go` & `~~~c#`) render syntax highlight spans + wide table scrolls
+      await guestFrame.click('#term-preview-back');
+      await openWorkspaceFileInGuest(guestFrame, 'README.md');
+      const mdCheck = await guestFrame.evaluate(() => {
+        const blocks = Array.from(document.querySelectorAll<HTMLElement>('#term-preview-content .term-md-code-block'));
+        const blockStats = blocks.map((b) => ({
+          lang: (b.querySelector('.term-md-code-lang')?.textContent || '').trim(),
+          kwCount: b.querySelectorAll('.tok-kw').length,
+          strCount: b.querySelectorAll('.tok-str').length,
+        }));
+        const wraps = Array.from(document.querySelectorAll<HTMLElement>('#term-preview-content .term-md-table-wrap'));
+        const wideWrap = wraps[1];
+        const wideStyle = wideWrap ? getComputedStyle(wideWrap) : null;
+        return {
+          blockStats,
+          wideScrollable: wideWrap ? wideWrap.scrollWidth > wideWrap.clientWidth : false,
+          wideOverflowX: wideStyle?.overflowX || '',
+          wideBgAttachment: wideStyle?.backgroundAttachment || '',
+        };
+      });
+      assert.equal(mdCheck.blockStats.length, 3, `expected 3 fenced blocks, got ${JSON.stringify(mdCheck.blockStats)}`);
+      for (const b of mdCheck.blockStats) {
+        assert.ok(b.kwCount > 0, `expected .tok-kw in markdown fenced block (${b.lang})`);
+        assert.ok(b.strCount > 0, `expected .tok-str in markdown fenced block (${b.lang})`);
+      }
+      assert.equal(mdCheck.wideScrollable, true, 'wide GFM table must overflow horizontally inside .term-md-table-wrap');
+      assert.equal(mdCheck.wideOverflowX, 'auto');
+      assert.ok(mdCheck.wideBgAttachment.includes('local') && mdCheck.wideBgAttachment.includes('scroll'));
+
+      // Verify active Find match inside .tok-cmt muted comment has explicit high-contrast text color (#1c1917) in Dark & Light
+      await guestFrame.click('#term-preview-back');
+      await openWorkspaceFileInGuest(guestFrame, 'main.go');
+      await guestFrame.click('#term-preview-mode-actions button[data-preview-action="find"]');
+      await guestFrame.fill('.term-preview-find-input', 'beta');
+      await guestFrame.waitForFunction(() => Boolean(document.querySelector('mark.term-find-hit.is-current')));
+      const darkFindColors = await guestFrame.evaluate(() => {
+        const hit = document.querySelector<HTMLElement>('mark.term-find-hit.is-current')!;
+        const cs = getComputedStyle(hit);
+        return {
+          insideComment: Boolean(hit.closest('.tok-cmt')),
+          color: cs.color,
+          bg: cs.backgroundColor,
+        };
+      });
+      assert.equal(darkFindColors.insideComment, true, 'expected match inside .tok-cmt');
+      assert.equal(darkFindColors.color, 'rgb(28, 25, 23)', `dark active find match must force #1c1917 contrast color, got ${darkFindColors.color}`);
+
+      await guestFrame.evaluate(() => {
+        document.documentElement.setAttribute('data-theme', 'light');
+      });
+      const lightFindColors = await guestFrame.evaluate(() => {
+        const hit = document.querySelector<HTMLElement>('mark.term-find-hit.is-current')!;
+        const cs = getComputedStyle(hit);
+        return { color: cs.color, bg: cs.backgroundColor };
+      });
+      assert.equal(lightFindColors.color, 'rgb(28, 25, 23)', `light active find match must force #1c1917 contrast color, got ${lightFindColors.color}`);
 
       assert.deepEqual(pageErrors, []);
     } finally {

@@ -67,7 +67,12 @@ const MIME_TYPES: Record<string, string> = {
 function resolvePlaywrightBrowser(): { browserType: PlaywrightBrowserType | null; skipReason?: string } {
   const require = createRequire(import.meta.url);
   let mod: PlaywrightModule | null = null;
-  for (const id of ['playwright', 'playwright-core']) {
+  const candidates: string[] = [];
+  if (process.env.PLAYWRIGHT_MODULE_PATH) {
+    candidates.push(process.env.PLAYWRIGHT_MODULE_PATH);
+  }
+  candidates.push('playwright', 'playwright-core');
+  for (const id of candidates) {
     try {
       mod = require(id) as PlaywrightModule;
       break;
@@ -205,6 +210,30 @@ window.__sshSessions = [
     rows: 30,
   },
 ];
+window.__tailscaleSessions = [
+  {
+    id: 'ts-s1',
+    title: 'agy',
+    tool_kind: 'agy',
+    cwd: '/Users/creek',
+    status: 'running',
+    agent_state: 'idle',
+    cols: 100,
+    rows: 30,
+  },
+];
+window.__ipSessions = [
+  {
+    id: 'ip-s1',
+    title: 'zsh',
+    tool_kind: 'shell',
+    cwd: '/home/ubuntu/app',
+    status: 'running',
+    agent_state: 'idle',
+    cols: 100,
+    rows: 30,
+  },
+];
 
 const mockApi = async (url, body) => {
   window.__apiCalls.push({ method: body !== undefined ? 'POST' : 'GET', url });
@@ -213,6 +242,12 @@ const mockApi = async (url, body) => {
   }
   if (url === '/api/ssh-proxy/host-macmini/api/terminal/sessions' && body === undefined) {
     return { sessions: window.__sshSessions };
+  }
+  if (url === '/api/ssh-proxy/host-tailscale/api/terminal/sessions' && body === undefined) {
+    return { sessions: window.__tailscaleSessions };
+  }
+  if (url === '/api/ssh-proxy/host-ip/api/terminal/sessions' && body === undefined) {
+    return { sessions: window.__ipSessions };
   }
   if (url === '/api/terminal/sessions' && body !== undefined) {
     const created = {
@@ -601,6 +636,181 @@ describe('unified multi-host terminal: mixed tabs, cross-host split panes & host
       await guestFrame.evaluate(() => {
         document.documentElement.dataset.theme = 'light';
       });
+
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+      await context.close();
+    }
+  });
+
+  it('compacts long Tailscale/FQDN host badges cleanly with inline-block ellipsis, full tooltips, quiet info bar prefix, and remote direct egress copy', async (t) => {
+    if (!resolved.browserType) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+    const context = await browser!.newContext({ viewport: { width: 1360, height: 840 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+
+    try {
+      await page.goto(`http://127.0.0.1:${port}/harness.html`, { waitUntil: 'load' });
+      const guestFrame = page.frames().find((f) => f.url().includes('/guest.html'));
+      assert.ok(guestFrame, 'expected guest iframe');
+
+      await page.evaluate(() => {
+        (window as unknown as { __sendToGuest: (m: Record<string, unknown>) => void }).__sendToGuest({
+          type: 'modelcat:hosts-updated',
+          activeHostId: 'local',
+          hosts: [
+            { id: 'local', label: '本机', kind: 'local', connected: true },
+            {
+              id: 'host-tailscale',
+              label: 'creek@creek.taild7b423.ts.net',
+              kind: 'ssh',
+              sshTarget: 'creek@creek.taild7b423.ts.net',
+              connected: true,
+            },
+            { id: 'host-macmini', label: 'Mac Mini', kind: 'ssh', sshTarget: 'macmini', connected: true },
+            {
+              id: 'host-ip',
+              label: 'ubuntu@10.0.0.5',
+              kind: 'ssh',
+              sshTarget: 'ubuntu@10.0.0.5',
+              connected: true,
+            },
+          ],
+        });
+      });
+
+      await guestFrame.waitForFunction(
+        () => document.querySelectorAll('.term-tab').length === 4,
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+
+      const tabBadgeInfo = await guestFrame.evaluate(() => {
+        return Array.from(document.querySelectorAll('.term-tab')).map((tab) => {
+          const badge = tab.querySelector('.term-tab-host-badge') as HTMLElement | null;
+          const style = badge ? getComputedStyle(badge) : null;
+          return {
+            hostId: (tab as HTMLElement).dataset.hostId,
+            text: badge?.textContent?.trim(),
+            title: badge?.title,
+            kind: badge?.dataset.hostKind,
+            display: style?.display,
+            textOverflow: style?.textOverflow,
+            overflowX: style?.overflowX,
+            borderTopWidth: style?.borderTopWidth,
+          };
+        });
+      });
+
+      assert.deepEqual(
+        tabBadgeInfo.map((b) => [b.hostId, b.text, b.title, b.kind]),
+        [
+          ['local', '本机', '本机', 'local'],
+          ['host-tailscale', 'creek', 'creek@creek.taild7b423.ts.net', 'ssh'],
+          ['host-macmini', 'Mac Mini', 'Mac Mini (macmini)', 'ssh'],
+          ['host-ip', '10.0.0.5', 'ubuntu@10.0.0.5', 'ssh'],
+        ],
+      );
+      for (const b of tabBadgeInfo) {
+        assert.ok(
+          b.display === 'block' || b.display === 'inline-block',
+          `tab host badge must use non-flex blockified inline-block for ellipsis (got ${b.display}): ${b.hostId}`,
+        );
+        assert.equal(b.textOverflow, 'ellipsis');
+        assert.equal(b.overflowX, 'hidden');
+        assert.equal(b.borderTopWidth, '0px', 'host micro-tag must have no harsh border');
+      }
+
+      // Local active tab: Info Bar shows 本机 + 本机直连 with transparent quiet prefix
+      const localInfoBar = await guestFrame.evaluate(() => {
+        const hostEl = document.getElementById('term-info-host-badge') as HTMLElement | null;
+        const proxyEl = document.getElementById('term-info-proxy-badge') as HTMLElement | null;
+        const style = hostEl ? getComputedStyle(hostEl) : null;
+        return {
+          hostText: hostEl?.textContent?.trim(),
+          hostTitle: hostEl?.title,
+          hostBg: style?.backgroundColor,
+          hostBorder: style?.borderTopWidth,
+          proxyText: proxyEl?.textContent?.trim(),
+        };
+      });
+      assert.equal(localInfoBar.hostText, '本机');
+      assert.equal(localInfoBar.hostTitle, '本机');
+      assert.equal(localInfoBar.hostBg, 'rgba(0, 0, 0, 0)');
+      assert.equal(localInfoBar.hostBorder, '0px');
+      assert.equal(localInfoBar.proxyText, '本机直连');
+
+      // Switch to Tailscale SSH tab -> Info Bar must show quiet `creek` prefix (with full title) & `远端直连` (NOT `本机直连`)
+      await guestFrame.click('.term-tab[data-host-id="host-tailscale"] .term-tab-main');
+      await guestFrame.waitForFunction(
+        () => document.getElementById('term-info-host-badge')?.textContent?.trim() === 'creek',
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      const sshInfoBarLight = await guestFrame.evaluate(() => {
+        const hostEl = document.getElementById('term-info-host-badge') as HTMLElement | null;
+        const proxyEl = document.getElementById('term-info-proxy-badge') as HTMLElement | null;
+        const style = hostEl ? getComputedStyle(hostEl) : null;
+        return {
+          hostText: hostEl?.textContent?.trim(),
+          hostTitle: hostEl?.title,
+          hostBg: style?.backgroundColor,
+          hostBorder: style?.borderTopWidth,
+          proxyText: proxyEl?.textContent?.trim(),
+          proxyTitle: proxyEl?.title,
+        };
+      });
+      assert.equal(sshInfoBarLight.hostText, 'creek');
+      assert.equal(sshInfoBarLight.hostTitle, 'creek@creek.taild7b423.ts.net');
+      assert.equal(sshInfoBarLight.hostBg, 'rgba(0, 0, 0, 0)');
+      assert.equal(sshInfoBarLight.hostBorder, '0px');
+      assert.equal(sshInfoBarLight.proxyText, '远端直连');
+      assert.ok(sshInfoBarLight.proxyTitle?.includes('远端直连'));
+      assert.ok(!sshInfoBarLight.proxyTitle?.includes('本机直连'));
+
+      // Dark theme must keep Info Bar host prefix completely borderless & transparent!
+      const sshInfoBarDark = await guestFrame.evaluate(() => {
+        document.documentElement.dataset.theme = 'dark';
+        const hostEl = document.getElementById('term-info-host-badge') as HTMLElement | null;
+        const style = hostEl ? getComputedStyle(hostEl) : null;
+        return {
+          hostBg: style?.backgroundColor,
+          hostBorder: style?.borderTopWidth,
+        };
+      });
+      assert.equal(sshInfoBarDark.hostBg, 'rgba(0, 0, 0, 0)', 'dark mode info bar host prefix must stay transparent');
+      assert.equal(sshInfoBarDark.hostBorder, '0px');
+
+      // Switch to 1x2 split and verify SSH slot proxy badge also shows 远端直连
+      await guestFrame.click('#term-layout-btn');
+      await guestFrame.click('[data-layout-preset="1x2"]');
+      await guestFrame.waitForFunction(
+        () => document.querySelectorAll('.term-slot').length === 2,
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+      const slot0Info = await guestFrame.evaluate(() => {
+        const slot0 = document.querySelector('.term-slot[data-slot-index="0"]');
+        const badge = slot0?.querySelector('.term-slot-host-badge') as HTMLElement | null;
+        const proxy = slot0?.querySelector('.term-slot-proxy') as HTMLElement | null;
+        return {
+          hostText: badge?.textContent?.trim(),
+          hostTitle: badge?.title,
+          proxyText: proxy?.textContent?.trim(),
+        };
+      });
+      assert.equal(slot0Info.hostText, 'creek');
+      assert.equal(slot0Info.hostTitle, 'creek@creek.taild7b423.ts.net');
+      assert.equal(slot0Info.proxyText, '远端直连');
 
       assert.deepEqual(errors, []);
     } finally {

@@ -101,7 +101,7 @@ export function registerDrawerForm(ctx: ConnectionsContext): void {
       view === 'oauth' ? pickerOauth : view === 'api_key' ? pickerApiKey : pickerLevel1;
     const focusEl =
       (focusSelector && activePanel?.querySelector<HTMLElement>(focusSelector)) ||
-      activePanel?.querySelector<HTMLElement>('.connection-type-card');
+      wizardTitle;
     actions.focusDrawerField(focusEl ?? null);
   }
 

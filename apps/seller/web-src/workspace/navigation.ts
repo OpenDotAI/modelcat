@@ -157,6 +157,9 @@ export function showPage(
         });
     }
     if (tab === 'overview') {
+        if (workspaceState.nodeSnapshot) {
+            window.modelcatVisuals?.renderCharts(workspaceState.nodeSnapshot);
+        }
         void refreshTraffic();
         if (workspaceState.token) void refreshOverviewCatStatus(false);
     }

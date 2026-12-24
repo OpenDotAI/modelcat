@@ -399,13 +399,15 @@ export function renderEmptySlotAttachOptions(
         pill.className = 'quiet-button term-slot-attach-pill';
         pill.dataset.slotAttachSession = sid;
         const showHost = actions.shouldShowHostBadge(t.hostId);
-        const hostLabel = showHost ? actions.getHostLabel(t.hostId) : '';
-        pill.title = `移入此窗格：${hostLabel ? `[${hostLabel}] ` : ''}${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
+        const fullHostLabel = showHost ? actions.getHostLabel(t.hostId) : '';
+        const compactHostLabel = showHost ? actions.getCompactHostLabel(t.hostId) : '';
+        pill.title = `移入此窗格：${fullHostLabel ? `[${fullHostLabel}] ` : ''}${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
         if (showHost) {
             const hostBadge = document.createElement('span');
             hostBadge.className = 'term-host-badge term-slot-attach-host';
             hostBadge.dataset.hostKind = t.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
-            hostBadge.textContent = hostLabel;
+            hostBadge.textContent = compactHostLabel;
+            hostBadge.title = actions.getHostBadgeTitle(t.hostId);
             pill.append(hostBadge);
         }
         const toolSpan = document.createElement('span');
@@ -515,19 +517,32 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
             node.slotEl.dataset.status = statusAttr;
             node.slotEl.dataset.agentState = agentState;
             node.slotEl.dataset.hostId = tab.hostId;
+            if (tab.hostDisconnected) {
+                node.slotEl.dataset.hostDisconnected = 'true';
+            } else {
+                delete node.slotEl.dataset.hostDisconnected;
+            }
             node.headEl.dataset.agentState = agentState;
-            node.dotEl.title = agentStateLabel(agentState);
+            node.dotEl.title = tab.hostDisconnected
+                ? `${actions.getHostLabel(tab.hostId)} 连接已断开`
+                : agentStateLabel(agentState);
 
             const showHostBadge = actions.shouldShowHostBadge(tab.hostId);
             const hostLabel = showHostBadge ? actions.getHostLabel(tab.hostId) : '';
+            const compactHostLabel = showHostBadge ? actions.getCompactHostLabel(tab.hostId) : '';
+            const hostBadgeTitle = showHostBadge ? actions.getHostBadgeTitle(tab.hostId) : '';
             if (showHostBadge) {
                 node.hostBadgeEl.hidden = false;
                 node.hostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
-                if (node.hostBadgeEl.textContent !== hostLabel) {
-                    node.hostBadgeEl.textContent = hostLabel;
+                if (node.hostBadgeEl.textContent !== compactHostLabel) {
+                    node.hostBadgeEl.textContent = compactHostLabel;
+                }
+                if (node.hostBadgeEl.title !== hostBadgeTitle) {
+                    node.hostBadgeEl.title = hostBadgeTitle;
                 }
             } else {
                 node.hostBadgeEl.hidden = true;
+                node.hostBadgeEl.title = '';
                 delete node.hostBadgeEl.dataset.hostKind;
             }
 
@@ -571,7 +586,7 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
             const tooltip = tooltipLines.join('\n');
             if (node.metaEl.title !== tooltip) node.metaEl.title = tooltip;
 
-            const badge = formatProxyBadge(s, true);
+            const badge = formatProxyBadge(s, true, { isRemoteHost: tab.hostId !== LOCAL_HOST_ID });
             node.proxyEl.hidden = false;
             if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
             node.proxyEl.dataset.mode = badge.mode;
@@ -595,9 +610,11 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
             node.slotEl.dataset.status = 'empty';
             delete node.slotEl.dataset.agentState;
             delete node.slotEl.dataset.hostId;
+            delete node.slotEl.dataset.hostDisconnected;
             delete node.headEl.dataset.agentState;
             node.dotEl.title = '';
             node.hostBadgeEl.hidden = true;
+            node.hostBadgeEl.title = '';
             delete node.hostBadgeEl.dataset.hostKind;
             node.statePillEl.hidden = true;
             delete node.statePillEl.dataset.agentState;

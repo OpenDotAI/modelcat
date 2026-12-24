@@ -187,6 +187,17 @@ pub(super) async fn ssh_hosts_list(
 }
 
 #[tauri::command]
+pub(super) async fn ssh_host_probe_all(
+    window: tauri::WebviewWindow,
+    ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
+) -> std::result::Result<SshHostsListResponse, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口管理 SSH 主机".into());
+    }
+    Ok(ssh_tunnel.probe_all_tunnels().await)
+}
+
+#[tauri::command]
 pub(super) async fn ssh_host_save(
     window: tauri::WebviewWindow,
     ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,

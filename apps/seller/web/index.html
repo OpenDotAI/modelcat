@@ -790,7 +790,7 @@ window.modelcatApiUrl = (path) => {
             </div>
             <div class="egress-scope-row">
                 <div class="egress-scope-meta">
-                    <label class="settings-row-label" for="cat-egress-terminal-default">内置终端默认开启代理分流</label>
+                    <label class="settings-row-label" for="cat-egress-terminal-default">内置终端默认开启固定出口</label>
                     <small id="cat-egress-terminal-default-hint" class="field-hint">仅对新开的终端生效，不影响已在运行的会话；仅 AI 与研发白名单域名走固定出口，国内与公司内网自动直连</small>
                 </div>
                 <input id="cat-egress-terminal-default" type="checkbox" switch role="switch" aria-describedby="cat-egress-terminal-default-hint">
@@ -1219,7 +1219,7 @@ window.modelcatApiUrl = (path) => {
     <p id="term-status-banner" class="term-status-banner" role="status" hidden></p>
     <div id="term-infobar" class="term-infobar" hidden>
         <div class="term-info-meta">
-            <span id="term-info-host-badge" class="term-host-badge term-info-host-badge" hidden></span>
+            <span id="term-info-host-group" class="term-info-host-group" hidden><span id="term-info-host-badge" class="term-host-badge term-info-host-badge" hidden></span><span class="term-info-host-sep" aria-hidden="true">:</span></span>
             <span id="term-info-state-pill" class="term-state-pill" hidden></span>
             <code id="term-info-cwd" class="term-info-cwd">—</code>
             <button type="button" id="term-info-proxy-badge" class="term-info-pill term-info-proxy" data-mode="direct" aria-haspopup="dialog" aria-expanded="false" aria-controls="term-proxy-popover" title="点击切换当前会话代理模式">本机直连</button>
@@ -1376,7 +1376,6 @@ window.modelcatApiUrl = (path) => {
                         <div class="term-ql-rdir-foot">
                             <span id="term-ql-rdir-count" class="term-ql-rdir-count"></span>
                             <div class="term-ql-rdir-foot-actions">
-                                <button type="button" id="term-ql-rdir-cancel" class="quiet-button term-ql-rdir-cancel">取消</button>
                                 <button type="button" id="term-ql-rdir-select" class="primary term-ql-rdir-select" disabled>选择当前目录</button>
                             </div>
                         </div>
@@ -1605,7 +1604,7 @@ window.modelcatApiUrl = (path) => {
 
 <!-- Request Detail Slide-Over Drawer -->
 <dialog id="request-detail" class="app-drawer" aria-labelledby="request-detail-title">
-    <header><h2 id="request-detail-title" tabindex="-1" class="section-title" data-icon="activity">请求详情</h2><button id="detail-close" aria-label="关闭请求详情">关闭</button></header>
+    <header><h2 id="request-detail-title" tabindex="-1" class="section-title" data-icon="activity">请求详情</h2><button id="detail-close" class="quiet-button" type="button" aria-label="关闭请求详情">关闭</button></header>
     <h3 id="detail-model"></h3><p id="detail-route"></p>
     <section id="detail-diagnosis" aria-labelledby="detail-diagnosis-title" hidden>
         <h4 id="detail-diagnosis-title">请求路由</h4>

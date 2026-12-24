@@ -19,6 +19,7 @@ import {
     triggerCatAutoRefreshIfActive,
 } from './polling';
 import { embedded, workspaceState } from './state';
+import type { TerminalSessionSummary } from '../types';
 import type { CatEgressProfile } from './types';
 
 interface HostRestoreOrigin {
@@ -46,6 +47,8 @@ interface HostBridgeMessage {
     page?: string;
     restore?: HostRestoreOrigin | null;
     kind?: string;
+    session?: TerminalSessionSummary | null;
+    hostId?: string | null;
 }
 
 const ALLOWED_HOST_ORIGINS = [
@@ -315,6 +318,15 @@ export function initHostBridge(): void {
                     '*'
                 );
             }
+        } else if (message?.type === 'attach-session' && message.session && typeof message.session === 'object') {
+            const hostId = typeof message.hostId === 'string' && message.hostId.trim()
+                ? message.hostId.trim()
+                : undefined;
+            window.modelcatTerminal?.attachSession?.(
+                message.session,
+                null,
+                hostId ? { hostId } : undefined
+            );
         }
     });
 

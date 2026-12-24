@@ -20,6 +20,36 @@ import {
 
 export function registerTabBar(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
+    let tabOverflowRaf = 0;
+
+    function updateTabListOverflow(): void {
+        const el = dom.tabListEl;
+        if (!el) return;
+        const overflowLeft = el.scrollLeft > 2;
+        const overflowRight = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+        if (overflowLeft) el.dataset.overflowLeft = 'true';
+        else delete el.dataset.overflowLeft;
+        if (overflowRight) el.dataset.overflowRight = 'true';
+        else delete el.dataset.overflowRight;
+    }
+
+    function scheduleTabListOverflowSync(): void {
+        if (tabOverflowRaf) return;
+        tabOverflowRaf = requestAnimationFrame(() => {
+            tabOverflowRaf = 0;
+            updateTabListOverflow();
+        });
+    }
+
+    if (dom.tabListEl) {
+        dom.tabListEl.addEventListener('scroll', updateTabListOverflow, { passive: true });
+        if (typeof ResizeObserver !== 'undefined') {
+            const tabListResizeObserver = new ResizeObserver(() => {
+                updateTabListOverflow();
+            });
+            tabListResizeObserver.observe(dom.tabListEl);
+        }
+    }
 
     function scrollActiveTabIntoView(): void {
         if (!state.activeWorkspaceId || !dom.tabListEl || !state.isPageVisible) return;
@@ -27,6 +57,7 @@ export function registerTabBar(ctx: TerminalContext): void {
             `.term-tab[data-workspace-id="${CSS.escape(state.activeWorkspaceId)}"]`
         );
         activeTabEl?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+        scheduleTabListOverflowSync();
     }
 
     function selectSession(id: string | null, focusTerm = true): void {
@@ -174,6 +205,7 @@ export function registerTabBar(ctx: TerminalContext): void {
                 ?? null;
 
             const hasUnread = occupied.some(e => e.tab.unread && (!isActive || !actions.isTabDisplayed(e.sid)));
+            const hasDisconnectedHost = occupied.some(e => e.tab.hostDisconnected);
             const isAllExited = occupied.length > 0 && bestAgentState === 'exited';
             const statusAttr = isAllExited ? 'exited' : (hasUnread ? 'unread' : 'running');
 
@@ -219,13 +251,19 @@ export function registerTabBar(ctx: TerminalContext): void {
             }
             const showHostBadge = occupied.some(e => actions.shouldShowHostBadge(e.tab.hostId));
             let hostBadgeText = '';
+            let hostBadgeTitle = '';
             let hostBadgeKind: 'local' | 'ssh' | 'mixed' = 'local';
             if (showHostBadge) {
                 if (distinctHostIds.size > 1) {
                     hostBadgeText = '多主机';
                     hostBadgeKind = 'mixed';
+                    const hostList = Array.from(distinctHostIds)
+                        .map(id => actions.getHostBadgeTitle(id))
+                        .join(', ');
+                    hostBadgeTitle = `多主机：${hostList}`;
                 } else if (focusedEntry) {
-                    hostBadgeText = actions.getHostLabel(focusedEntry.tab.hostId);
+                    hostBadgeText = actions.getCompactHostLabel(focusedEntry.tab.hostId);
+                    hostBadgeTitle = actions.getHostBadgeTitle(focusedEntry.tab.hostId);
                     hostBadgeKind = focusedEntry.tab.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
                 }
             }
@@ -390,6 +428,11 @@ export function registerTabBar(ctx: TerminalContext): void {
             item.dataset.multipane = String(isWsMulti);
             item.dataset.status = statusAttr;
             item.dataset.agentState = bestAgentState;
+            if (hasDisconnectedHost) {
+                item.dataset.hostDisconnected = 'true';
+            } else {
+                delete item.dataset.hostDisconnected;
+            }
             if (focusedEntry) {
                 item.dataset.sessionId = focusedEntry.sid;
                 item.dataset.hostId = focusedEntry.tab.hostId;
@@ -416,8 +459,12 @@ export function registerTabBar(ctx: TerminalContext): void {
                     if (hostBadgeSpan.textContent !== hostBadgeText) {
                         hostBadgeSpan.textContent = hostBadgeText;
                     }
+                    if (hostBadgeSpan.title !== hostBadgeTitle) {
+                        hostBadgeSpan.title = hostBadgeTitle;
+                    }
                 } else {
                     hostBadgeSpan.hidden = true;
+                    hostBadgeSpan.title = '';
                     delete hostBadgeSpan.dataset.hostKind;
                 }
             }
@@ -479,6 +526,8 @@ export function registerTabBar(ctx: TerminalContext): void {
             }
             prevNode = item;
         }
+        updateTabListOverflow();
+        scheduleTabListOverflowSync();
     }
 
     function renderInfoBar(): void {
@@ -494,20 +543,44 @@ export function registerTabBar(ctx: TerminalContext): void {
             dom.infoStatePillEl.textContent = '';
             delete dom.infoStatePillEl.dataset.agentState;
         }
+        if (dom.infoBarEl) {
+            if (tab.hostDisconnected) {
+                dom.infoBarEl.dataset.hostDisconnected = 'true';
+            } else {
+                delete dom.infoBarEl.dataset.hostDisconnected;
+            }
+        }
         if (dom.infoHostBadgeEl) {
             const showBadge = actions.shouldShowHostBadge(tab.hostId);
+            const hostGroupEl = dom.infoHostGroupEl
+                || (dom.infoHostBadgeEl.parentElement?.classList.contains('term-info-host-group')
+                    ? dom.infoHostBadgeEl.parentElement
+                    : null);
             if (showBadge) {
-                const label = actions.getHostLabel(tab.hostId);
+                const label = actions.getCompactHostLabel(tab.hostId);
+                const badgeTitle = actions.getHostBadgeTitle(tab.hostId);
+                if (hostGroupEl) hostGroupEl.hidden = false;
                 dom.infoHostBadgeEl.hidden = false;
                 dom.infoHostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
                 dom.infoHostBadgeEl.dataset.hostId = tab.hostId;
+                if (tab.hostDisconnected) {
+                    dom.infoHostBadgeEl.dataset.hostDisconnected = 'true';
+                } else {
+                    delete dom.infoHostBadgeEl.dataset.hostDisconnected;
+                }
                 if (dom.infoHostBadgeEl.textContent !== label) {
                     dom.infoHostBadgeEl.textContent = label;
                 }
+                if (dom.infoHostBadgeEl.title !== badgeTitle) {
+                    dom.infoHostBadgeEl.title = badgeTitle;
+                }
             } else {
+                if (hostGroupEl) hostGroupEl.hidden = true;
                 dom.infoHostBadgeEl.hidden = true;
+                dom.infoHostBadgeEl.title = '';
                 delete dom.infoHostBadgeEl.dataset.hostKind;
                 delete dom.infoHostBadgeEl.dataset.hostId;
+                delete dom.infoHostBadgeEl.dataset.hostDisconnected;
             }
         }
         if (dom.infoCwdEl) {
@@ -515,7 +588,7 @@ export function registerTabBar(ctx: TerminalContext): void {
             dom.infoCwdEl.title = s.cwd || '';
         }
         if (dom.infoProxyBadgeEl) {
-            const badge = formatProxyBadge(s, false);
+            const badge = formatProxyBadge(s, false, { isRemoteHost: tab.hostId !== LOCAL_HOST_ID });
             dom.infoProxyBadgeEl.textContent = badge.text;
             dom.infoProxyBadgeEl.dataset.mode = badge.mode;
             dom.infoProxyBadgeEl.title = badge.title;
@@ -746,7 +819,7 @@ export function registerTabBar(ctx: TerminalContext): void {
 
             const label = document.createElement('span');
             label.className = 'term-layout-option-label term-new-shell-option-label';
-            label.textContent = host.label;
+            label.textContent = actions.getCompactHostLabel(host.id);
 
             const status = document.createElement('span');
             status.className = 'term-layout-option-dim term-new-shell-option-status';

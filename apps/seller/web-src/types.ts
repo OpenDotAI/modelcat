@@ -230,6 +230,8 @@ export interface ModelcatHistory {
 }
 
 export interface ConnectionsCallbacks {
+  embedded?: boolean;
+  inDesktop?: boolean;
   openCatRelaySettings?: (section?: string) => void;
   onCatRelayConfigChanged?: (detail?: { kind?: string } | null) => void;
 }

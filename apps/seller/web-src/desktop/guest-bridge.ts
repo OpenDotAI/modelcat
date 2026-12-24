@@ -63,6 +63,7 @@ import {
     onSshInvoluntaryDisconnect,
     pauseSshAutoReconnectForHidden,
     pollSshTunnelHealthOnce,
+    probeAllSshTunnelsOnce,
     renderSshHostUi,
     resumeSshAutoReconnectOnVisible,
     sendHostsUpdatedToGuest,
@@ -192,6 +193,11 @@ function sanitizeUntrustedNativeTerminalSyncPayload(rawPayload: unknown): unknow
 }
 
 let guestLoadSeq = 0;
+let pendingTerminalAttach: { session: Record<string, unknown>; hostId?: string } | null = null;
+
+export function clearPendingTerminalAttach(): void {
+    pendingTerminalAttach = null;
+}
 
 export const visibilityState = {
     hostWindowVisible: !document.hidden,
@@ -205,6 +211,9 @@ export function clearGuestLoadTimer(): void {
 
 export function loadGuest(url: string, destination: string, fromLaunch = false, sshMode = false): void {
     if (!url || !guest) return;
+    if (destination !== 'terminal') {
+        pendingTerminalAttach = null;
+    }
     clearGuestLoadTimer();
     guestLoadSeq += 1;
     const target = new URL(url);
@@ -390,17 +399,11 @@ export function applyHostVisibilityChange(): void {
     } else if (!wasVisible) {
         window.vmMonitor?.setVisible(isLegacyVm() && desktopState.verified && desktopState.running && !desktopState.stopping && getCurrentPage() === 'tools');
         syncHostEgressPoll();
-        if (desktopState.activeSshHost) {
-            if (desktopState.activeSshHost.disconnected) {
-                resumeSshAutoReconnectOnVisible();
-            } else {
-                void pollSshTunnelHealthOnce();
-                startSshHealthPoll();
-            }
-        } else if (hasAnyConnectedSshTunnel()) {
-            void pollSshTunnelHealthOnce();
+        if (hasAnyConnectedSshTunnel()) {
+            void probeAllSshTunnelsOnce();
             startSshHealthPoll();
         }
+        resumeSshAutoReconnectOnVisible();
         if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
         if (
             getCurrentPage() === 'remote'
@@ -566,7 +569,17 @@ export function initGuestBridge(): void {
                 hidden: !isHostVisible(),
                 blurred: isHostVisible() && !isHostFocused(),
             });
-            if (usesGuest(getCurrentPage()) && message.page !== getCurrentPage()) sendToGuest({ type: 'page', page: getCurrentPage() });
+            if (usesGuest(getCurrentPage()) && message.page !== getCurrentPage()) {
+                sendToGuest({ type: 'page', page: getCurrentPage() });
+            } else if (getCurrentPage() === 'terminal' && pendingTerminalAttach) {
+                const pending = pendingTerminalAttach;
+                pendingTerminalAttach = null;
+                sendToGuest({
+                    type: 'attach-session',
+                    session: pending.session,
+                    ...(pending.hostId ? { hostId: pending.hostId } : {}),
+                });
+            }
             const dockingActive = getDockingState() === 'active';
             const moving = !dockingActive && desktopState.handingOff && desktopState.allowArrivalMotion && !document.hidden && document.hasFocus()
                 && getCurrentPage() === 'overview' && Boolean(message.arrival) && animateWorkspaceArrival(message.arrival as WorkspaceArrivalTarget);
@@ -871,6 +884,15 @@ export function initGuestBridge(): void {
         } else if (desktopState.guestReady && usesGuest(getCurrentPage()) && message?.type === 'page-ready' && message.page === getCurrentPage()) {
             render();
             syncHostNativeTerminalOverlayState();
+            if (message.page === 'terminal' && pendingTerminalAttach) {
+                const pending = pendingTerminalAttach;
+                pendingTerminalAttach = null;
+                sendToGuest({
+                    type: 'attach-session',
+                    session: pending.session,
+                    ...(pending.hostId ? { hostId: pending.hostId } : {}),
+                });
+            }
             const flushedShortcut = flushPendingGuestShortcut(getCurrentPage());
             if (message.focus) {
                 const targetPage = getCurrentPage();
@@ -897,6 +919,28 @@ export function initGuestBridge(): void {
                     clearReturnPath();
                 }
                 if (message.traceReturn) popReturnPathIfMatches(destination.id);
+
+                const wantsLocalForTerminal = destination.id === 'terminal' && desktopState.targetMode === 'local_host';
+                const wantsActiveSshOrigin = !wantsLocalForTerminal
+                    && Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
+                const originMatchesDesired = wantsLocalForTerminal
+                    ? isGuestOnLocalOrigin()
+                    : wantsActiveSshOrigin
+                        ? desktopState.guestOrigin === desktopState.activeSshHost?.origin
+                        : !desktopState.activeSshHost;
+
+                if (!originMatchesDesired) {
+                    if (destination.id === 'terminal' && message.session && typeof message.session === 'object') {
+                        const sourceHostId = desktopState.activeSshHost?.host_id || undefined;
+                        pendingTerminalAttach = {
+                            session: message.session as Record<string, unknown>,
+                            hostId: sourceHostId,
+                        };
+                    }
+                    void openPage(destination.id, false);
+                    return;
+                }
+
                 setCurrentPage(destination.id);
                 savePage();
                 renderNavigation();

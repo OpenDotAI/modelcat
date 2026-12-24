@@ -419,6 +419,7 @@ export interface TerminalHostInfo {
     connected: boolean;
     connecting?: boolean;
     error?: string;
+    disconnectReason?: 'explicit' | 'dropped';
 }
 
 export interface SshHostSaveInput {

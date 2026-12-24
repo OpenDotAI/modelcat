@@ -2,7 +2,7 @@ import { byId, guest, invoke, navigation, params, stage, status } from './dom';
 import { desktopState, isLegacyVm, resetDesktopViewportScroll, usesGuest } from './state';
 import { cancelDocking, prefersReducedMotion } from './docking';
 import { buildSshGuestUrl, buildTargetGuestUrl, setTargetModeEditorOpen, setTargetRemoteTokenVisible, syncTargetUi, updateConnectivity } from './host-target';
-import { clearGuestLoadTimer, focusGuestFrame, loadGuest, sendToGuest, skipWorkspaceArrival } from './guest-bridge';
+import { clearGuestLoadTimer, clearPendingTerminalAttach, focusGuestFrame, loadGuest, sendToGuest, skipWorkspaceArrival } from './guest-bridge';
 import { loadVmLimits, render } from './lifecycle';
 import { loadHostDownloadDir } from './downloads';
 import { loadHostExternalEditor } from './external-editor';
@@ -297,6 +297,7 @@ export async function openPage(
         clearHostEgressProxyWarmupTimer();
         stopHostEgressPoll();
     }
+    if (destination !== 'terminal') clearPendingTerminalAttach();
     if (destination !== 'overview') skipWorkspaceArrival();
     if (destination === 'settings' || destination === 'egress' || destination === 'remote') cancelDocking();
     if (desktopState.guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: 'workspace-hidden' });
@@ -317,7 +318,7 @@ export async function openPage(
         ? doesGuestOriginMatchLocal()
         : wantsActiveSshOrigin
             ? desktopState.guestOrigin === desktopState.activeSshHost?.origin
-            : (!desktopState.activeSshHost || doesGuestOriginMatchLocal());
+            : !desktopState.activeSshHost;
     if (usesGuest(page) && desktopState.guestReady && originMatchesDesired) {
         if (!document.body.hasAttribute('data-guest-visible')) {
             render();

@@ -611,6 +611,8 @@ export interface ConnectionsState {
   refresh: (() => Promise<void> | void) | undefined;
   signature: string;
   wizardTrigger: HTMLElement | null | undefined;
+  configuredEmbedded: boolean | undefined;
+  configuredInDesktop: boolean | undefined;
   openCatRelaySettingsCb: OpenCatRelaySettingsHandler | null;
   onCatRelayConfigChangedCb: CatRelayConfigChangedHandler | null;
 

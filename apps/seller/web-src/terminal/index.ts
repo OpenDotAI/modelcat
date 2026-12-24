@@ -97,6 +97,7 @@ export function initTerminal(): void {
         layoutMenuEl: byId('term-layout-menu'),
         filesBtn: byId<HTMLButtonElement>('term-files-btn'),
         infoBarEl: byId('term-infobar'),
+        infoHostGroupEl: byId<HTMLSpanElement>('term-info-host-group'),
         infoHostBadgeEl: byId<HTMLSpanElement>('term-info-host-badge'),
         infoStatePillEl: byId<HTMLSpanElement>('term-info-state-pill'),
         infoCwdEl: byId('term-info-cwd'),
@@ -136,7 +137,6 @@ export function initTerminal(): void {
         qlRemoteDirErrorEl: byId('term-ql-rdir-error'),
         qlRemoteDirListEl: byId('term-ql-rdir-list'),
         qlRemoteDirCountEl: byId('term-ql-rdir-count'),
-        qlRemoteDirCancelBtn: byId<HTMLButtonElement>('term-ql-rdir-cancel'),
         qlRemoteDirSelectBtn: byId<HTMLButtonElement>('term-ql-rdir-select'),
         qlRecentDirsEl: byId('term-ql-recent-dirs'),
         qlModelLabel: byId<HTMLLabelElement>('term-ql-model-label'),
@@ -704,6 +704,7 @@ export function initTerminal(): void {
     function setShortcutsConfig(rawConfig: unknown): void {
         state.shortcutsConfig = sanitizeShortcutsConfig(rawConfig, state.isMac);
         syncShortcutTooltips();
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
     }
 
     function handleShortcutAction(action: string, opts?: { tabIndex?: number; dir?: string }): void {
@@ -1186,6 +1187,8 @@ export function initTerminal(): void {
                 return tab ? tab.remoteSessionId : sessionId;
             },
             getHostLabel: (hostId: string) => actions.getHostLabel(hostId),
+            getCompactHostLabel: (hostId: string) => actions.getCompactHostLabel(hostId),
+            getHostBadgeTitle: (hostId: string) => actions.getHostBadgeTitle(hostId),
             isMultiHost: () => actions.isMultiHostAvailable(),
             apiPathForHost: (hostId: string, path: string) => apiPathForHost(hostId, path),
             focusSlotElement: (target: EventTarget | null) => {
@@ -1384,6 +1387,7 @@ export function initTerminal(): void {
             syncRemoteUi();
             if (state.remoteMode) return;
             actions.reconcileStageLayout();
+            actions.syncAttentionToastPlacement();
             actions.dismissAttentionToastIfDisplayed();
             actions.syncTabStreams();
             actions.scheduleNativeLayoutSync({ immediate: true, force: true });
@@ -1407,6 +1411,7 @@ export function initTerminal(): void {
             finishStuckTerminalSelection();
             cancelActiveSplitterDrag();
             state.isPageVisible = false;
+            actions.syncAttentionToastPlacement();
             state.previewController?.onWorkspaceHide();
             actions.scheduleNativeLayoutSync({ immediate: true });
             actions.syncWebFpsHud?.();

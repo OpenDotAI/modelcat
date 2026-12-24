@@ -350,7 +350,7 @@ export function renderCatEgressProfile(profile: CatEgressProfile | null): void {
         badge.textContent = '未连接';
         setCatEgressAlert('配置 CAT API Key 后自动启用固定出口', true, 'muted');
     } else {
-        if (titleEl) titleEl.textContent = '连接异常';
+        if (titleEl) titleEl.textContent = '固定出口';
         if (dotEl) dotEl.dataset.tone = 'error';
         badge.dataset.tone = 'error';
         badge.textContent = '连接异常';

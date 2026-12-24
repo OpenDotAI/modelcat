@@ -285,9 +285,10 @@ export async function refresh(): Promise<void> {
     reportWorkspaceReady(true);
     finishStandaloneDocking();
 
-    const usagePanelVisible =
-        workspaceState.currentPage === 'requests' && workspaceState.requestsView === 'usage';
-    if (usagePanelVisible) {
+    const chartsVisible =
+        workspaceState.currentPage === 'overview' ||
+        (workspaceState.currentPage === 'requests' && workspaceState.requestsView === 'usage');
+    if (chartsVisible) {
         window.modelcatVisuals?.renderCharts(s);
     }
     syncWarmupPlacement(s);

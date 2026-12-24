@@ -9,8 +9,8 @@ import type {
     TerminalSessionSummary,
 } from '../types';
 import { apiPathForHost, LOCAL_HOST_ID } from './hosts';
-import type { TerminalContext, TerminalSession } from './types';
-import { pathBasename } from './utils';
+import type { TerminalContext, TerminalProxyStatus, TerminalSession } from './types';
+import { isProxyStatusRunning, isProxyUnavailableError, pathBasename } from './utils';
 
 interface RemoteQlToolInfo {
     label: string;
@@ -471,8 +471,9 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         const cli = remote.cliStatus[remote.activeTool];
         const cliMissing = Boolean(cli && !cli.installed);
         const hostLabel = actions.getHostLabel(hostId);
+        const compactHostLabel = actions.getCompactHostLabel(hostId);
         const hostInfo = actions.getHostById(hostId);
-        const { pickerGroups, allItems } = buildRemotePickerGroups(remote, hostLabel);
+        const { pickerGroups, allItems } = buildRemotePickerGroups(remote, compactHostLabel);
         const rawSelectedModel = remote.selectedModelByTool[remote.activeTool] || '';
         const selectedModelObj = rawSelectedModel
             ? allItems.find(m => m.value === rawSelectedModel) || null
@@ -480,7 +481,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         const autoItem: QuickLaunchPickerItem = {
             value: '',
             displayName: '自动选择（远端推荐）',
-            sourceBadge: hostLabel,
+            sourceBadge: compactHostLabel,
             groupLabel: '',
             isAuto: true,
         };
@@ -514,7 +515,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
             errorEgressReason: '',
             selectedModel: selectedModelObj ? selectedModelObj.value : '',
             selectedModelDisplay: selectedModelObj ? selectedModelObj.displayName : '自动选择（远端推荐）',
-            selectedModelBadge: selectedModelObj ? selectedModelObj.sourceBadge : hostLabel,
+            selectedModelBadge: selectedModelObj ? selectedModelObj.sourceBadge : compactHostLabel,
             selectedModelBadgeTone: selectedModelObj?.badgeTone,
             selectedModelIsAuto: !selectedModelObj,
             selectedModelStale: false,
@@ -1348,6 +1349,10 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
             dom.qlSkipPermissionsToggle.disabled = qlState.launching;
         }
 
+        if (dom.qlOpenLauncherBtn) {
+            dom.qlOpenLauncherBtn.hidden = isRemoteTarget;
+            dom.qlOpenLauncherBtn.disabled = qlState.launching;
+        }
         if (dom.qlCancelBtn) {
             dom.qlCancelBtn.disabled = qlState.launching;
         }
@@ -1509,19 +1514,47 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
                 }
                 const est = actions.estimateSize(targetSlot ?? undefined);
                 const validatedModelId = buildRemoteQuickLaunchState(targetHostId).selectedModel || null;
-                const created = await state.api<TerminalSessionSummary>(
-                    apiPathForHost(targetHostId, '/api/terminal/sessions'),
-                    {
+                let useProxy = false;
+                if (state.terminalDefaultProxy) {
+                    try {
+                        const proxyStatus = await state.api<TerminalProxyStatus>(
+                            apiPathForHost(targetHostId, '/api/terminal/proxy-status')
+                        );
+                        useProxy = isProxyStatusRunning(proxyStatus);
+                    } catch {
+                        useProxy = false;
+                    }
+                }
+                const createEndpoint = apiPathForHost(targetHostId, '/api/terminal/sessions');
+                let created: TerminalSessionSummary;
+                try {
+                    created = await state.api<TerminalSessionSummary>(createEndpoint, {
                         tool: remote.activeTool,
                         cwd: dir,
                         model_id: validatedModelId,
                         cross_pool_auto: false,
-                        proxy_enabled: false,
+                        proxy_enabled: useProxy,
                         skip_permissions: remote.skipPermissions,
                         cols: est.cols,
                         rows: est.rows,
+                    });
+                } catch (proxyErr: unknown) {
+                    if (useProxy && isProxyUnavailableError(proxyErr)) {
+                        created = await state.api<TerminalSessionSummary>(createEndpoint, {
+                            tool: remote.activeTool,
+                            cwd: dir,
+                            model_id: validatedModelId,
+                            cross_pool_auto: false,
+                            proxy_enabled: false,
+                            skip_permissions: remote.skipPermissions,
+                            cols: est.cols,
+                            rows: est.rows,
+                        });
+                        state.notify('固定出口暂不可用，已使用远端直连打开终端');
+                    } else {
+                        throw proxyErr;
                     }
-                );
+                }
                 savePersistedRemoteDir(targetHostId, dir);
                 syncRemoteRecentDirs(remote);
                 const sessionPayload: TerminalSession = {
@@ -1712,9 +1745,6 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         void loadRemoteDir(rdir.currentDir || rdir.lastRequestedDir, { fallbackHome: false });
     });
     dom.qlRemoteDirCloseBtn?.addEventListener('click', () => {
-        closeQlRemoteDirPicker(true);
-    });
-    dom.qlRemoteDirCancelBtn?.addEventListener('click', () => {
         closeQlRemoteDirPicker(true);
     });
     dom.qlRemoteDirSelectBtn?.addEventListener('click', () => {

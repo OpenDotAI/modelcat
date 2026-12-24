@@ -65,16 +65,23 @@ struct ActiveTunnel {
     origin: String,
     token: String,
     web_assets_etag: Option<String>,
-    child: Child,
+    child: Option<Child>,
     stderr_buf: Arc<Mutex<String>>,
     disconnected: bool,
     last_error: Option<String>,
 }
 
 impl ActiveTunnel {
+    fn take_child_for_reap(&mut self) -> Option<Child> {
+        self.disconnected = true;
+        self.child.take()
+    }
+
     fn kill_and_reap(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         self.disconnected = true;
     }
 
@@ -89,9 +96,14 @@ impl ActiveTunnel {
         if self.disconnected {
             return false;
         }
-        match self.child.try_wait() {
+        let Some(child) = self.child.as_mut() else {
+            self.disconnected = true;
+            return false;
+        };
+        match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
+                self.child = None;
                 self.disconnected = true;
                 let stderr = self.stderr_snapshot();
                 self.last_error = Some(format_ssh_stderr_error(
@@ -529,6 +541,104 @@ impl SshTunnelManager {
             }
         }
         None
+    }
+
+    /// Run a fast parallel `/healthz` probe against ALL currently live tunnels (active AND background)
+    /// so dead/half-open tunnels (e.g. after macOS sleep/wake) are detected and marked disconnected
+    /// immediately instead of waiting for SSH `ServerAliveInterval` timeout.
+    pub async fn probe_all_tunnels(&self) -> SshHostsListResponse {
+        let targets: Vec<(u64, String, String)> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut any_died = false;
+            let mut live = Vec::new();
+            for tunnel in st.tunnels.values_mut() {
+                let was_live = !tunnel.disconnected;
+                if tunnel.poll_liveness() {
+                    live.push((
+                        tunnel.tunnel_gen,
+                        tunnel.host_id.clone(),
+                        tunnel.origin.clone(),
+                    ));
+                } else if was_live {
+                    any_died = true;
+                }
+            }
+            if any_died {
+                self.rebuild_allowed_origins(&st);
+            }
+            live
+        };
+
+        if targets.is_empty() {
+            return self.list_response();
+        }
+
+        let Ok(http) = shared_healthz_probe_client() else {
+            return self.list_response();
+        };
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (tunnel_gen, host_id, origin) in targets {
+            let client = http.clone();
+            join_set.spawn(async move {
+                let check = check_forwarded_healthz(&client, &origin).await;
+                (tunnel_gen, host_id, origin, check)
+            });
+        }
+
+        let mut probe_results = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(item) = joined {
+                probe_results.push(item);
+            }
+        }
+
+        let children_to_reap: Vec<Child> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut any_died = false;
+            let mut to_reap = Vec::new();
+            for (tunnel_gen, host_id, origin, check) in probe_results {
+                let Some(tunnel) = st.tunnels.get_mut(&host_id) else {
+                    continue;
+                };
+                if tunnel.tunnel_gen != tunnel_gen
+                    || tunnel.origin != origin
+                    || tunnel.disconnected
+                {
+                    continue;
+                }
+                match check {
+                    Some(ok) => {
+                        if let Some(etag) = ok.web_assets_etag {
+                            tunnel.web_assets_etag = Some(etag);
+                        }
+                    }
+                    None => {
+                        if let Some(child) = tunnel.take_child_for_reap() {
+                            to_reap.push(child);
+                        }
+                        tunnel.last_error = Some("SSH 隧道健康检查超时或已断开".to_string());
+                        any_died = true;
+                    }
+                }
+            }
+            if any_died {
+                self.rebuild_allowed_origins(&st);
+            }
+            to_reap
+        };
+
+        if !children_to_reap.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for mut child in children_to_reap {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            })
+            .await;
+        }
+
+        self.list_response()
     }
 
     pub fn list_response(&self) -> SshHostsListResponse {
@@ -988,7 +1098,7 @@ impl SshTunnelManager {
             origin,
             token: token.to_owned(),
             web_assets_etag: None,
-            child,
+            child: Some(child),
             stderr_buf: Arc::new(Mutex::new(String::new())),
             disconnected: false,
             last_error: None,
@@ -1052,7 +1162,7 @@ impl SshTunnelManager {
                 origin,
                 token: token.to_owned(),
                 web_assets_etag: None,
-                child,
+                child: Some(child),
                 stderr_buf: Arc::new(Mutex::new(String::new())),
                 disconnected: false,
                 last_error: None,
@@ -1259,7 +1369,7 @@ impl SshTunnelManager {
             origin: origin.clone(),
             token: probe.token.clone(),
             web_assets_etag: web_assets_etag.clone(),
-            child,
+            child: Some(child),
             stderr_buf,
             disconnected: false,
             last_error: None,

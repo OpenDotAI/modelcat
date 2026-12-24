@@ -121,6 +121,8 @@ export interface TerminalPreviewHost {
     getSessionHostId?: (sessionId: string | null) => string;
     getRemoteSessionId?: (sessionId: string | null) => string | null;
     getHostLabel?: (hostId: string) => string;
+    getCompactHostLabel?: (hostId: string) => string;
+    getHostBadgeTitle?: (hostId: string) => string;
     isMultiHost?: () => boolean;
     apiPathForHost?: (hostId: string, path: string) => string;
     focusSlotElement: (target: EventTarget | null) => void;

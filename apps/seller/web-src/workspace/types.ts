@@ -112,6 +112,7 @@ export interface TrafficSample {
 export interface TrafficData {
     samples: TrafficSample[];
     axisLimit?: number;
+    totals?: { rx: number; tx: number };
     [key: string]: unknown;
 }
 

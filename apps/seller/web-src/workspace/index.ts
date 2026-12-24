@@ -33,13 +33,15 @@ import {
 } from './overview';
 import { initPollingListeners, maskLocalKey, refresh } from './polling';
 import { initSettingsListeners } from './settings';
-import { embedded, inDesktop, workspaceState } from './state';
+import { embedded, inDesktop, isSshHost, workspaceState } from './state';
 import { initUpdaterListeners, loadSoftwareUpdateStatus } from './updater';
 
 function configureSiblingBundles(): void {
     window.modelcatFormatApiError = formatFriendlyApiError;
 
     window.modelcatConnections?.configure(api, refresh, {
+        embedded,
+        inDesktop,
         openCatRelaySettings,
         onCatRelayConfigChanged(detail = null) {
             const kind = detail?.kind || 'config';
@@ -107,6 +109,10 @@ function configureSiblingBundles(): void {
             if (addKind) window.modelcatConnections?.openAdd(addKind);
         },
         openEmbeddedTerminal(session) {
+            if (embedded && isSshHost) {
+                parent.postMessage({ type: 'page', page: 'terminal', session }, '*');
+                return;
+            }
             showPage('terminal', true);
             window.modelcatTerminal?.attachSession?.(session);
         },
