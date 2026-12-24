@@ -5866,14 +5866,14 @@
     const directLabel = opts?.isRemoteHost ? "远端直连" : "本机直连";
     if (s.proxy_enabled) {
       const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : "";
-      const text = region ? `${region} 分流` : "固定出口";
-      const title = `当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为${directLabel}并重启`;
+      const text = region ? `${region} 固定出口` : "固定出口";
+      const title = `当前会话已开启固定出口（AI 与研发白名单域名走固定出口），点击可切换为${directLabel}并重启`;
       return { text, mode: "proxy", title };
     }
     return {
       text: directLabel,
       mode: "direct",
-      title: `当前会话为${directLabel}，点击可切换为代理分流并重启`
+      title: `当前会话为${directLabel}，点击可切换为固定出口并重启`
     };
   }
   function isTerminalProtocolReport(chunk) {
@@ -11107,7 +11107,7 @@
       titleEl.className = "term-proxy-popover-title";
       if (s.proxy_enabled) {
         const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : "";
-        titleEl.textContent = region ? `当前会话：${region} 代理分流` : "当前会话：固定出口代理分流";
+        titleEl.textContent = region ? `当前会话：${region} 固定出口` : "当前会话：固定出口";
       } else {
         titleEl.textContent = `当前会话：${directLabel}`;
       }
@@ -11135,7 +11135,7 @@
         const switchBtn = document.createElement("button");
         switchBtn.type = "button";
         switchBtn.className = "primary term-proxy-popover-btn";
-        switchBtn.textContent = "切换为代理分流并重启";
+        switchBtn.textContent = "切换为固定出口并重启";
         switchBtn.disabled = true;
         actionsEl.append(hintEl, switchBtn);
       } else if (isProxyStatusAvailable(state.cachedProxyStatus)) {
@@ -11143,7 +11143,7 @@
         switchBtn.type = "button";
         switchBtn.className = "primary term-proxy-popover-btn";
         switchBtn.dataset.proxySwitchAction = "proxy";
-        switchBtn.textContent = "切换为代理分流并重启";
+        switchBtn.textContent = "切换为固定出口并重启";
         switchBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           closeProxyPopover(false);
@@ -14054,12 +14054,40 @@
   // terminal/tabbar.ts
   function registerTabBar(ctx) {
     const { dom, state, actions } = ctx;
+    let tabOverflowRaf = 0;
+    function updateTabListOverflow() {
+      const el = dom.tabListEl;
+      if (!el) return;
+      const overflowLeft = el.scrollLeft > 2;
+      const overflowRight = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+      if (overflowLeft) el.dataset.overflowLeft = "true";
+      else delete el.dataset.overflowLeft;
+      if (overflowRight) el.dataset.overflowRight = "true";
+      else delete el.dataset.overflowRight;
+    }
+    function scheduleTabListOverflowSync() {
+      if (tabOverflowRaf) return;
+      tabOverflowRaf = requestAnimationFrame(() => {
+        tabOverflowRaf = 0;
+        updateTabListOverflow();
+      });
+    }
+    if (dom.tabListEl) {
+      dom.tabListEl.addEventListener("scroll", updateTabListOverflow, { passive: true });
+      if (typeof ResizeObserver !== "undefined") {
+        const tabListResizeObserver = new ResizeObserver(() => {
+          updateTabListOverflow();
+        });
+        tabListResizeObserver.observe(dom.tabListEl);
+      }
+    }
     function scrollActiveTabIntoView() {
       if (!state.activeWorkspaceId || !dom.tabListEl || !state.isPageVisible) return;
       const activeTabEl = dom.tabListEl.querySelector(
         `.term-tab[data-workspace-id="${CSS.escape(state.activeWorkspaceId)}"]`
       );
       activeTabEl?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
+      scheduleTabListOverflowSync();
     }
     function selectSession(id, focusTerm = true) {
       if (state.activeWorkspaceId) {
@@ -14467,6 +14495,8 @@
         }
         prevNode = item;
       }
+      updateTabListOverflow();
+      scheduleTabListOverflowSync();
     }
     function renderInfoBar() {
       if (actions.isMultiPane()) return;
@@ -14704,7 +14734,7 @@
         dot.setAttribute("aria-hidden", "true");
         const label = document.createElement("span");
         label.className = "term-layout-option-label term-new-shell-option-label";
-        label.textContent = host.label;
+        label.textContent = actions.getCompactHostLabel(host.id);
         const status = document.createElement("span");
         status.className = "term-layout-option-dim term-new-shell-option-status";
         if (host.kind === "ssh") {

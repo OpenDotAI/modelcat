@@ -1,7 +1,7 @@
 import { api } from './api';
 import { $, getErrorMessage } from './dom';
 import { renderCatEgressProfile } from './egress';
-import { formatCatEgressRegionLabel } from './egress-format';
+import { formatCatEgressRegionLabel, sanitizeCatRegionText } from './egress-format';
 import { embedded, isRemoteTarget, workspaceState } from './state';
 import type { CatRelayRegionsResponse, StandaloneEgressProxyStatus } from './types';
 
@@ -38,7 +38,7 @@ export function resolveCatActiveStandardRegionLabel(): string {
     if (!chosen) return '';
     return (
         formatCatEgressRegionLabel(chosen.id) ||
-        String(chosen.label || chosen.id || '').toUpperCase()
+        sanitizeCatRegionText(String(chosen.label || chosen.id || '')).toUpperCase()
     );
 }
 
@@ -52,7 +52,10 @@ export function renderCatRelayRegionsPills(res: CatRelayRegionsResponse | null):
     const syncStandardTitle = () => {
         if (
             workspaceState.catEgressProfile?.mode === 'wss_relay' ||
-            workspaceState.catEgressProfile?.mode === 'standard'
+            workspaceState.catEgressProfile?.mode === 'standard' ||
+            workspaceState.catEgressProfile?.mode === 'anytls' ||
+            workspaceState.catEgressProfile?.mode === 'suspended' ||
+            workspaceState.catEgressProfile?.mode === 'offline'
         ) {
             renderCatEgressProfile(workspaceState.catEgressProfile);
         }
@@ -90,7 +93,7 @@ export function renderCatRelayRegionsPills(res: CatRelayRegionsResponse | null):
         const pill = document.createElement('span');
         pill.className = 'cat-region-pill' + (isDefault ? ' is-default' : '');
         const rawLabel =
-            formatCatEgressRegionLabel(region.id) || String(region.label || region.id || '');
+            formatCatEgressRegionLabel(region.id) || sanitizeCatRegionText(String(region.label || region.id || ''));
         pill.textContent = rawLabel.replace(
             /\(([a-z]{2,4})\)/g,
             (_, code: string) => '(' + code.toUpperCase() + ')'

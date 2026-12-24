@@ -110,7 +110,14 @@ pub(super) async fn traffic(State(app): State<Arc<App>>, Path(range): Path<Strin
     let now = crate::state::now();
     let samples = history.rates(now, window);
     let latest = history.latest(now);
-    Json(json!({"now": now, "samples": samples, "latest": latest})).into_response()
+    let (total_rx, total_tx) = history.totals();
+    Json(json!({
+        "now": now,
+        "samples": samples,
+        "latest": latest,
+        "totals": { "rx": total_rx, "tx": total_tx }
+    }))
+    .into_response()
 }
 
 pub(crate) fn claude_view(cfg: &Config) -> Value {

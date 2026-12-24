@@ -4743,7 +4743,7 @@
         window.modelcatVisuals?.setIcon(wizardTitle, "plus");
       }
       const activePanel = view === "oauth" ? pickerOauth : view === "api_key" ? pickerApiKey : pickerLevel1;
-      const focusEl = focusSelector && activePanel?.querySelector(focusSelector) || activePanel?.querySelector(".connection-type-card");
+      const focusEl = focusSelector && activePanel?.querySelector(focusSelector) || wizardTitle;
       actions.focusDrawerField(focusEl ?? null);
     }
     function renderDetectedModels() {

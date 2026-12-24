@@ -790,7 +790,7 @@ window.modelcatApiUrl = (path) => {
             </div>
             <div class="egress-scope-row">
                 <div class="egress-scope-meta">
-                    <label class="settings-row-label" for="cat-egress-terminal-default">内置终端默认开启代理分流</label>
+                    <label class="settings-row-label" for="cat-egress-terminal-default">内置终端默认开启固定出口</label>
                     <small id="cat-egress-terminal-default-hint" class="field-hint">仅对新开的终端生效，不影响已在运行的会话；仅 AI 与研发白名单域名走固定出口，国内与公司内网自动直连</small>
                 </div>
                 <input id="cat-egress-terminal-default" type="checkbox" switch role="switch" aria-describedby="cat-egress-terminal-default-hint">
@@ -1605,7 +1605,7 @@ window.modelcatApiUrl = (path) => {
 
 <!-- Request Detail Slide-Over Drawer -->
 <dialog id="request-detail" class="app-drawer" aria-labelledby="request-detail-title">
-    <header><h2 id="request-detail-title" tabindex="-1" class="section-title" data-icon="activity">请求详情</h2><button id="detail-close" aria-label="关闭请求详情">关闭</button></header>
+    <header><h2 id="request-detail-title" tabindex="-1" class="section-title" data-icon="activity">请求详情</h2><button id="detail-close" class="quiet-button" type="button" aria-label="关闭请求详情">关闭</button></header>
     <h3 id="detail-model"></h3><p id="detail-route"></p>
     <section id="detail-diagnosis" aria-labelledby="detail-diagnosis-title" hidden>
         <h4 id="detail-diagnosis-title">请求路由</h4>

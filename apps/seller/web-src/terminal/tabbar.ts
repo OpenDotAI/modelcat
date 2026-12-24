@@ -20,6 +20,36 @@ import {
 
 export function registerTabBar(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
+    let tabOverflowRaf = 0;
+
+    function updateTabListOverflow(): void {
+        const el = dom.tabListEl;
+        if (!el) return;
+        const overflowLeft = el.scrollLeft > 2;
+        const overflowRight = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+        if (overflowLeft) el.dataset.overflowLeft = 'true';
+        else delete el.dataset.overflowLeft;
+        if (overflowRight) el.dataset.overflowRight = 'true';
+        else delete el.dataset.overflowRight;
+    }
+
+    function scheduleTabListOverflowSync(): void {
+        if (tabOverflowRaf) return;
+        tabOverflowRaf = requestAnimationFrame(() => {
+            tabOverflowRaf = 0;
+            updateTabListOverflow();
+        });
+    }
+
+    if (dom.tabListEl) {
+        dom.tabListEl.addEventListener('scroll', updateTabListOverflow, { passive: true });
+        if (typeof ResizeObserver !== 'undefined') {
+            const tabListResizeObserver = new ResizeObserver(() => {
+                updateTabListOverflow();
+            });
+            tabListResizeObserver.observe(dom.tabListEl);
+        }
+    }
 
     function scrollActiveTabIntoView(): void {
         if (!state.activeWorkspaceId || !dom.tabListEl || !state.isPageVisible) return;
@@ -27,6 +57,7 @@ export function registerTabBar(ctx: TerminalContext): void {
             `.term-tab[data-workspace-id="${CSS.escape(state.activeWorkspaceId)}"]`
         );
         activeTabEl?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+        scheduleTabListOverflowSync();
     }
 
     function selectSession(id: string | null, focusTerm = true): void {
@@ -489,6 +520,8 @@ export function registerTabBar(ctx: TerminalContext): void {
             }
             prevNode = item;
         }
+        updateTabListOverflow();
+        scheduleTabListOverflowSync();
     }
 
     function renderInfoBar(): void {
@@ -761,7 +794,7 @@ export function registerTabBar(ctx: TerminalContext): void {
 
             const label = document.createElement('span');
             label.className = 'term-layout-option-label term-new-shell-option-label';
-            label.textContent = host.label;
+            label.textContent = actions.getCompactHostLabel(host.id);
 
             const status = document.createElement('span');
             status.className = 'term-layout-option-dim term-new-shell-option-status';

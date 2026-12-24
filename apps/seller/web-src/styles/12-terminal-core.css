@@ -320,6 +320,21 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     display: none;
 }
 
+.term-tab-list[data-overflow-right="true"] {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent 100%);
+}
+
+.term-tab-list[data-overflow-left="true"] {
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 18px, #000 100%);
+    mask-image: linear-gradient(to right, transparent 0%, #000 18px, #000 100%);
+}
+
+.term-tab-list[data-overflow-left="true"][data-overflow-right="true"] {
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 18px, #000 calc(100% - 24px), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0%, #000 18px, #000 calc(100% - 24px), transparent 100%);
+}
+
 .term-tab {
     position: relative;
     display: inline-flex;

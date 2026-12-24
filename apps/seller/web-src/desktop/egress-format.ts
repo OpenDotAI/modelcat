@@ -40,11 +40,111 @@ export const EGRESS_REGION_LABELS: Readonly<Record<string, string>> = {
     au: '澳大利亚 (AU)',
 };
 
-export function formatEgressRegionLabel(code: unknown): string {
+const EGRESS_COUNTRY_NAMES: Readonly<Record<string, string>> = {
+    kr: '韩国',
+    jp: '日本',
+    us: '美国',
+    sg: '新加坡',
+    my: '马来西亚',
+    hk: '香港',
+    tw: '台湾',
+    de: '德国',
+    eu: '欧洲',
+    uk: '英国',
+    gb: '英国',
+    nl: '荷兰',
+    fr: '法国',
+    ca: '加拿大',
+    au: '澳大利亚',
+};
+
+const EGRESS_CITY_NAMES: Readonly<Record<string, string>> = {
+    tokyo: '东京',
+    tyo: '东京',
+    osaka: '大阪',
+    osa: '大阪',
+    seoul: '首尔',
+    icn: '首尔',
+    sel: '首尔',
+    singapore: '新加坡',
+    sin: '新加坡',
+    hongkong: '香港',
+    hkg: '香港',
+    taipei: '台北',
+    tpe: '台北',
+    west: '美西',
+    east: '美东',
+    central: '美中',
+    losangeles: '洛杉矶',
+    lax: '洛杉矶',
+    sanjose: '圣何塞',
+    siliconvalley: '圣何塞',
+    sjc: '圣何塞',
+    seattle: '西雅图',
+    sea: '西雅图',
+    newyork: '纽约',
+    nyc: '纽约',
+    ashburn: '阿什本',
+    iad: '阿什本',
+    dallas: '达拉斯',
+    dfw: '达拉斯',
+    chicago: '芝加哥',
+    ord: '芝加哥',
+    frankfurt: '法兰克福',
+    fra: '法兰克福',
+    london: '伦敦',
+    lon: '伦敦',
+    lhr: '伦敦',
+    amsterdam: '阿姆斯特丹',
+    ams: '阿姆斯特丹',
+    paris: '巴黎',
+    par: '巴黎',
+    cdg: '巴黎',
+    kualalumpur: '吉隆坡',
+    kl: '吉隆坡',
+    kul: '吉隆坡',
+    toronto: '多伦多',
+    yyz: '多伦多',
+    vancouver: '温哥华',
+    yvr: '温哥华',
+    sydney: '悉尼',
+    syd: '悉尼',
+};
+
+function sanitizeRegionDisplayText(raw: string): string {
+    return raw
+        .replace(/\s*\u00b7\s*/g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+}
+
+export function formatEgressRegionLabel(
+    code: unknown,
+    regions?: readonly HostEgressRegion[] | null
+): string {
     const raw = String(code || '').trim();
     if (!raw) return '';
     const lower = raw.toLowerCase();
-    return EGRESS_REGION_LABELS[lower] || raw.toUpperCase();
+    if (Array.isArray(regions) && regions.length > 0) {
+        const matched = regions.find(r => String(r?.id || '').trim().toLowerCase() === lower);
+        if (matched) {
+            const pillLabel = formatRegionPillLabel(matched);
+            if (pillLabel) return pillLabel;
+        }
+    }
+    if (EGRESS_REGION_LABELS[lower]) {
+        return EGRESS_REGION_LABELS[lower];
+    }
+    const compound = lower.match(/^([a-z]{2})[-_](.+)$/);
+    if (compound) {
+        const country = EGRESS_COUNTRY_NAMES[compound[1]];
+        const citySlug = compound[2].replace(/[-_\s]+/g, '');
+        const city = EGRESS_CITY_NAMES[citySlug] || EGRESS_CITY_NAMES[compound[2]];
+        if (country && city) {
+            return country === city ? country : `${country} ${city}`;
+        }
+    }
+    return sanitizeRegionDisplayText(raw).toUpperCase();
 }
 
 export function formatRegionPillLabel(region: HostEgressRegion | null | undefined): string {
@@ -52,11 +152,14 @@ export function formatRegionPillLabel(region: HostEgressRegion | null | undefine
     if (id && EGRESS_REGION_LABELS[id.toLowerCase()]) {
         return EGRESS_REGION_LABELS[id.toLowerCase()];
     }
-    const label = String(region?.label || '').trim();
+    const label = sanitizeRegionDisplayText(String(region?.label || ''));
     if (label) {
         return label.replace(/\(([a-z]{2,4})\)/g, (_, code: string) => '(' + code.toUpperCase() + ')');
     }
-    return id ? id.toUpperCase() : '';
+    if (id) {
+        return formatEgressRegionLabel(id);
+    }
+    return '';
 }
 
 export function resolveEgressTierBadgeBase(tier: unknown): string {

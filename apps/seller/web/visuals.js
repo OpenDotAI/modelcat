@@ -730,15 +730,32 @@
       }
       return buckets;
     }
+    function trimTrailingZeroCliff(samples, nowAt, seconds, tokens, step) {
+      if (samples.length < 2) return [...samples];
+      const last = samples[samples.length - 1];
+      const prev = samples[samples.length - 2];
+      const lastIsZero = last.rx === 0 && last.tx === 0 && (last.requests ?? 0) === 0;
+      const prevHasTraffic = prev.rx > 0 || prev.tx > 0;
+      if (!lastIsZero || !prevHasTraffic) return [...samples];
+      if (tokens) {
+        const isIncompleteBucket = typeof step === "number" && step > 0 ? last.end - last.start < step : true;
+        return isIncompleteBucket ? samples.slice(0, -1) : [...samples];
+      }
+      const nearNow = nowAt - last.start <= Math.max(30, seconds * 0.08);
+      const shortTail = last.end - last.start <= Math.max(20, seconds * 0.06);
+      return nearNow && shortTail ? samples.slice(0, -1) : [...samples];
+    }
     function gatewayTraffic(data, range = "5m", errorText = "", tokens = false) {
       const chart = document.getElementById("traffic");
       if (!chart) return;
       const safeRange = range === "5m" || range === "1h" || range === "24h" ? range : "5m";
       const trafficData = data && typeof data === "object" ? data : null;
       const [windowSeconds, label] = trafficRanges[safeRange];
-      const samples = tokens && trafficData ? tokenBuckets(trafficData) : trafficData?.samples || [];
+      const rawSamples = tokens && trafficData ? tokenBuckets(trafficData) : trafficData?.samples || [];
       const cutoff = tokens && trafficData ? trafficData.start ?? 0 : (trafficData?.now || 0) - windowSeconds;
-      const seconds = Math.max(1, (trafficData?.now ?? cutoff + windowSeconds) - cutoff);
+      const nowAt = trafficData?.now ?? cutoff + windowSeconds;
+      const seconds = Math.max(1, nowAt - cutoff);
+      const samples = trimTrailingZeroCliff(rawSamples, nowAt, seconds, tokens, trafficData?.step);
       const peak = samples.reduce((max, sample) => Math.max(max, sample.rx, sample.tx), 0);
       const scale = trafficData?.axisLimit ?? Math.max(1, Math.ceil(peak));
       const format = tokens ? (value) => number.format(value) : (value) => bytes(Math.round(value)) + "/s";
@@ -747,10 +764,38 @@
       if (tokenTotalsEl) tokenTotalsEl.hidden = !tokens;
       const tableEl = chart.querySelector("table");
       if (tableEl) tableEl.hidden = tokens;
+      if (!tokens && trafficData) {
+        const gwIn = document.getElementById("total-gw-in");
+        const gwOut = document.getElementById("total-gw-out");
+        const apiRx = trafficData.totals?.rx;
+        const apiTx = trafficData.totals?.tx;
+        if (typeof apiRx === "number" && Number.isFinite(apiRx)) {
+          if (gwIn) gwIn.textContent = bytes(Math.max(0, Math.round(apiRx)));
+        } else if (gwIn && (gwIn.textContent === "—" || gwIn.textContent === "0 B") && rawSamples.length > 0) {
+          const integralRx = rawSamples.reduce(
+            (sum, s) => sum + Math.max(0, s.rx * Math.max(0, s.end - s.start)),
+            0
+          );
+          if (integralRx > 0 || gwIn.textContent === "—") {
+            gwIn.textContent = bytes(Math.round(integralRx));
+          }
+        }
+        if (typeof apiTx === "number" && Number.isFinite(apiTx)) {
+          if (gwOut) gwOut.textContent = bytes(Math.max(0, Math.round(apiTx)));
+        } else if (gwOut && (gwOut.textContent === "—" || gwOut.textContent === "0 B") && rawSamples.length > 0) {
+          const integralTx = rawSamples.reduce(
+            (sum, s) => sum + Math.max(0, s.tx * Math.max(0, s.end - s.start)),
+            0
+          );
+          if (integralTx > 0 || gwOut.textContent === "—") {
+            gwOut.textContent = bytes(Math.round(integralTx));
+          }
+        }
+      }
       for (const cell of chart.querySelectorAll("[data-total]")) {
         const key = cell.dataset.total;
         if (!key) continue;
-        const totalValue = tokens ? samples.reduce((sum, sample) => sum + (sample[key] ?? 0), 0) : 0;
+        const totalValue = tokens ? rawSamples.reduce((sum, sample) => sum + (sample[key] ?? 0), 0) : 0;
         totals[key] = totalValue;
         cell.textContent = trafficData ? number.format(totalValue) : "—";
       }

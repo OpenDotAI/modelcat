@@ -56,6 +56,10 @@
     border-color: var(--accent);
     background: color-mix(in srgb, var(--selected) 55%, var(--surface));
 }
+.connection-type-card:focus:not(:focus-visible) {
+    outline: none;
+    box-shadow: none;
+}
 .connection-type-icon {
     flex: none;
     display: grid;

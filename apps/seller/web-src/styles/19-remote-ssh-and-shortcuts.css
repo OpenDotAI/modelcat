@@ -326,8 +326,8 @@
     top: calc(100% + 6px);
     left: 0;
     z-index: 60;
-    min-width: 232px;
-    max-width: 280px;
+    min-width: min(312px, calc(100vw - 24px));
+    max-width: min(320px, calc(100vw - 24px));
     padding: 5px;
     border-radius: 10px;
     border: 1px solid var(--border);

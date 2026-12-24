@@ -77,8 +77,8 @@ export function registerProxyPopover(ctx: TerminalContext): void {
         if (s.proxy_enabled) {
             const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : '';
             titleEl.textContent = region
-                ? `当前会话：${region} 代理分流`
-                : '当前会话：固定出口代理分流';
+                ? `当前会话：${region} 固定出口`
+                : '当前会话：固定出口';
         } else {
             titleEl.textContent = `当前会话：${directLabel}`;
         }
@@ -109,7 +109,7 @@ export function registerProxyPopover(ctx: TerminalContext): void {
             const switchBtn = document.createElement('button');
             switchBtn.type = 'button';
             switchBtn.className = 'primary term-proxy-popover-btn';
-            switchBtn.textContent = '切换为代理分流并重启';
+            switchBtn.textContent = '切换为固定出口并重启';
             switchBtn.disabled = true;
             actionsEl.append(hintEl, switchBtn);
         } else if (isProxyStatusAvailable(state.cachedProxyStatus)) {
@@ -117,7 +117,7 @@ export function registerProxyPopover(ctx: TerminalContext): void {
             switchBtn.type = 'button';
             switchBtn.className = 'primary term-proxy-popover-btn';
             switchBtn.dataset.proxySwitchAction = 'proxy';
-            switchBtn.textContent = '切换为代理分流并重启';
+            switchBtn.textContent = '切换为固定出口并重启';
             switchBtn.addEventListener('click', ev => {
                 ev.stopPropagation();
                 closeProxyPopover(false);

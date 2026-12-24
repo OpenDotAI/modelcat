@@ -584,10 +584,19 @@
     box-sizing: border-box;
     font-size: 13px;
 }
-.runtime-toggle-btn {
+.runtime-toggle-btn,
+.workspace-main #settings #download-dir-choose,
+.workspace-main #settings #download-dir-reset,
+.workspace-main #settings #external-editor-custom-save {
     background: var(--surface);
     border-color: var(--border);
     padding: 0 11px;
+}
+.workspace-main #settings #download-dir-choose:hover:not(:disabled),
+.workspace-main #settings #download-dir-reset:hover:not(:disabled),
+.workspace-main #settings #external-editor-custom-save:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--control-border);
 }
 .settings-advanced-summary {
     padding: 14px 20px;

@@ -17,6 +17,10 @@
   function numVal(value) {
     return typeof value === "number" && Number.isFinite(value) ? value : void 0;
   }
+  function formatTokenCount(value) {
+    const n = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : NaN;
+    return Number.isFinite(n) ? Number(n).toLocaleString("en-US") : null;
+  }
   (() => {
     function el(id) {
       return document.getElementById(id);
@@ -296,6 +300,7 @@
         }
       }
       const httpStatus = typeof r.http_status === "number" || typeof r.http_status === "string" ? r.http_status : null;
+      const cacheTokens = numVal(r.cache_tokens) ?? numVal(r.cached_tokens) ?? numVal(r.cache_read_tokens);
       const fields = [
         ["状态", "activity", requestStatus(r)],
         ["时间", "clock", r.at ? when(r) : null],
@@ -303,9 +308,10 @@
         ["HTTP", "gateway", httpStatus],
         ["失败环节", "network", FAILURE_LABELS[failureAt]],
         ["错误类型", "info", state(r) === "失败" ? r.status ?? null : null],
-        ["输入 Token", "down", r.input_tokens],
-        ["输出 Token", "up", r.output_tokens],
-        ["缓存 Token", "models", numVal(r.cache_tokens)],
+        ["输入 Token", "down", formatTokenCount(r.input_tokens)],
+        ["输出 Token", "up", formatTokenCount(r.output_tokens)],
+        ["缓存 Token", "models", formatTokenCount(cacheTokens)],
+        ["总计 Token", "models", formatTokenCount(r.total_tokens)],
         ["服务地址", "link", endpoint],
         ["请求 ID", "tag", r.id, "request-id"]
       ];
