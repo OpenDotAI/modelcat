@@ -20,16 +20,57 @@ import {
 
 export function registerJumpPalette(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
+    const originalToastParent = dom.attentionToastEl?.parentNode ?? null;
+    const originalToastNextSibling = dom.attentionToastEl?.nextSibling ?? null;
+
+    function syncAttentionToastPlacement(): void {
+        const toastEl = dom.attentionToastEl;
+        if (!toastEl) return;
+        const insertTarget =
+            dom.workspaceBodyEl && dom.workspaceBodyEl.parentElement === dom.root
+                ? dom.workspaceBodyEl
+                : (dom.stageEl.parentElement === dom.root ? dom.stageEl : null);
+        const shouldDockNative = Boolean(
+            state.isPageVisible
+            && actions.isNativeRendererActive?.()
+            && insertTarget
+        );
+        const wasDocked = toastEl.dataset.docked === 'native-bar';
+        if (shouldDockNative && insertTarget) {
+            if (toastEl.parentNode !== dom.root || toastEl.nextSibling !== insertTarget) {
+                dom.root.insertBefore(toastEl, insertTarget);
+            }
+            toastEl.dataset.docked = 'native-bar';
+            if (!toastEl.hidden && !wasDocked) {
+                actions.scheduleNativeLayoutSync?.({ immediate: true });
+            }
+        } else {
+            if (originalToastParent && originalToastParent.isConnected && toastEl.parentNode !== originalToastParent) {
+                const refNode = originalToastNextSibling && originalToastNextSibling.parentNode === originalToastParent
+                    ? originalToastNextSibling
+                    : null;
+                originalToastParent.insertBefore(toastEl, refNode);
+            }
+            delete toastEl.dataset.docked;
+            if (!toastEl.hidden && wasDocked) {
+                actions.scheduleNativeLayoutSync?.({ immediate: true });
+            }
+        }
+    }
 
     function hideAttentionToast(): void {
         window.clearTimeout(state.attentionToastTimer);
         state.attentionToastTimer = 0;
         state.attentionToastSessionId = null;
         if (dom.attentionToastEl) {
+            const wasVisibleDocked = !dom.attentionToastEl.hidden && dom.attentionToastEl.dataset.docked === 'native-bar';
             dom.attentionToastEl.hidden = true;
             dom.attentionToastEl.replaceChildren();
             delete dom.attentionToastEl.dataset.tone;
             delete dom.attentionToastEl.dataset.sessionId;
+            if (wasVisibleDocked) {
+                actions.scheduleNativeLayoutSync?.({ immediate: true });
+            }
         }
     }
 
@@ -237,7 +278,11 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         });
 
         dom.attentionToastEl.replaceChildren(mainBtn, dismissBtn);
+        syncAttentionToastPlacement();
         dom.attentionToastEl.hidden = false;
+        if (dom.attentionToastEl.dataset.docked === 'native-bar') {
+            actions.scheduleNativeLayoutSync?.({ immediate: true });
+        }
 
         const durationMs = kind === 'blocked' ? 12000 : 8000;
         state.attentionToastTimer = window.setTimeout(() => {
@@ -677,6 +722,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         }
     });
 
+    actions.syncAttentionToastPlacement = syncAttentionToastPlacement;
     actions.hideAttentionToast = hideAttentionToast;
     actions.dismissAttentionToastIfDisplayed = dismissAttentionToastIfDisplayed;
     actions.showAttentionToast = showAttentionToast;

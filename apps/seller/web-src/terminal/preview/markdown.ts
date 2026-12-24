@@ -155,13 +155,21 @@ export function renderSafeMarkdown(
             continue;
         }
 
-        // Fenced code block
-        const fenceMatch = trimmed.match(/^```([A-Za-z0-9_+-]*)/);
+        // Fenced code block (supports ``` or ~~~, optional space before lang, c++/c#/objective-c/info strings)
+        const fenceMatch = trimmed.match(/^(`{3,}|~{3,})\s*([^\s`~]*)/);
         if (fenceMatch) {
-            const lang = fenceMatch[1] || '';
+            const fenceChar = fenceMatch[1][0];
+            const fenceLen = fenceMatch[1].length;
+            const lang = fenceMatch[2] || '';
             const codeLines: string[] = [];
             i += 1;
-            while (i < lines.length && !lines[i].trim().startsWith('```')) {
+            while (i < lines.length) {
+                const closeTrimmed = lines[i].trim();
+                let run = 0;
+                while (run < closeTrimmed.length && closeTrimmed[run] === fenceChar) run += 1;
+                if (run >= fenceLen && run === closeTrimmed.length) {
+                    break;
+                }
                 codeLines.push(lines[i]);
                 i += 1;
             }

@@ -694,7 +694,7 @@ export function renderJsonRichPreview(
         ctx.contentEl.replaceChildren();
         ctx.setContentMode(null);
 
-        const copyFormattedBtn = createModeButton('复制格式化', '复制格式化后的 JSON 内容');
+        const copyFormattedBtn = createModeButton('复制 JSON', '复制格式化后的 JSON 内容');
         copyFormattedBtn.addEventListener('click', () => {
             const formatted = buildPrettyJsonForCopy(
                 kind,
@@ -708,7 +708,7 @@ export function renderJsonRichPreview(
                     copyFormattedBtn.textContent = '已复制';
                     copyTimer = window.setTimeout(() => {
                         if (copyFormattedBtn.isConnected) {
-                            copyFormattedBtn.textContent = '复制格式化';
+                            copyFormattedBtn.textContent = '复制 JSON';
                         }
                     }, 1600);
                     ctx.notify('已复制格式化 JSON');
@@ -830,8 +830,8 @@ export function renderJsonRichPreview(
                 treeEl.append(frag);
             }
 
-            const expandAllBtn = createModeButton('展开全部', '展开所有折叠节点');
-            const collapseAllBtn = createModeButton('折叠全部', '折叠所有可折叠节点');
+            const expandAllBtn = createModeButton('展开', '展开所有折叠节点');
+            const collapseAllBtn = createModeButton('折叠', '折叠所有可折叠节点');
 
             const hasCollapsible = budget.controllers.length > 0;
             expandAllBtn.disabled = !hasCollapsible;

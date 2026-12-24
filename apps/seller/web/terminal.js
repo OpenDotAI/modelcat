@@ -2177,18 +2177,26 @@
     kotlin: LANG_SPECS.kotlin,
     objc: LANG_SPECS.objc,
     "objective-c": LANG_SPECS.objc,
+    objectivec: LANG_SPECS.objc,
+    "obj-c": LANG_SPECS.objc,
     "c++": { id: "cpp", label: "C++", grammar: "cpp" },
     csharp: LANG_SPECS.csharp,
     "c#": LANG_SPECS.csharp,
     ruby: LANG_SPECS.ruby,
     shell: LANG_SPECS.shell,
     shellscript: LANG_SPECS.shell,
+    "shell-session": LANG_SPECS.shell,
+    console: LANG_SPECS.shell,
+    terminal: LANG_SPECS.shell,
     dockerfile: LANG_SPECS.dockerfile,
     docker: LANG_SPECS.dockerfile,
     makefile: LANG_SPECS.makefile,
     make: LANG_SPECS.makefile,
     protobuf: LANG_SPECS.proto,
-    terraform: { id: "terraform", label: "Terraform", grammar: "hcl" }
+    terraform: { id: "terraform", label: "Terraform", grammar: "hcl" },
+    json5: { id: "jsonc", label: "JSON", grammar: "json" },
+    dotenv: { id: "env", label: "Env", grammar: "ini" },
+    sass: { id: "scss", label: "SCSS", grammar: "css" }
   };
   var BASENAME_TO_SPEC = {
     dockerfile: LANG_SPECS.dockerfile,
@@ -3576,11 +3584,12 @@
     };
   }
   function renderHighlightedMarkdownCode(codeEl, source, langHint) {
-    const language = detectCodeLanguage(null, langHint);
+    const language = detectCodeLanguage(langHint, langHint);
     if (!language || source.length > MAX_HIGHLIGHT_BYTES) {
       codeEl.textContent = source;
       return;
     }
+    codeEl.dataset.lang = language.id;
     const normalized = source.replace(/\r\n?/g, "\n");
     const lines = normalized.split("\n");
     if (lines.length > MAX_HIGHLIGHT_LINES) {
@@ -3741,12 +3750,20 @@
         i += 1;
         continue;
       }
-      const fenceMatch = trimmed.match(/^```([A-Za-z0-9_+-]*)/);
+      const fenceMatch = trimmed.match(/^(`{3,}|~{3,})\s*([^\s`~]*)/);
       if (fenceMatch) {
-        const lang = fenceMatch[1] || "";
+        const fenceChar = fenceMatch[1][0];
+        const fenceLen = fenceMatch[1].length;
+        const lang = fenceMatch[2] || "";
         const codeLines = [];
         i += 1;
-        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        while (i < lines.length) {
+          const closeTrimmed = lines[i].trim();
+          let run = 0;
+          while (run < closeTrimmed.length && closeTrimmed[run] === fenceChar) run += 1;
+          if (run >= fenceLen && run === closeTrimmed.length) {
+            break;
+          }
           codeLines.push(lines[i]);
           i += 1;
         }
@@ -4386,7 +4403,7 @@
       ctx.modeActionsEl.replaceChildren();
       ctx.contentEl.replaceChildren();
       ctx.setContentMode(null);
-      const copyFormattedBtn = createModeButton("复制格式化", "复制格式化后的 JSON 内容");
+      const copyFormattedBtn = createModeButton("复制 JSON", "复制格式化后的 JSON 内容");
       copyFormattedBtn.addEventListener("click", () => {
         const formatted = buildPrettyJsonForCopy(
           kind,
@@ -4400,7 +4417,7 @@
             copyFormattedBtn.textContent = "已复制";
             copyTimer = window.setTimeout(() => {
               if (copyFormattedBtn.isConnected) {
-                copyFormattedBtn.textContent = "复制格式化";
+                copyFormattedBtn.textContent = "复制 JSON";
               }
             }, 1600);
             ctx.notify("已复制格式化 JSON");
@@ -4503,8 +4520,8 @@
           }
           treeEl.append(frag);
         }
-        const expandAllBtn = createModeButton("展开全部", "展开所有折叠节点");
-        const collapseAllBtn = createModeButton("折叠全部", "折叠所有可折叠节点");
+        const expandAllBtn = createModeButton("展开", "展开所有折叠节点");
+        const collapseAllBtn = createModeButton("折叠", "折叠所有可折叠节点");
         const hasCollapsible = budget.controllers.length > 0;
         expandAllBtn.disabled = !hasCollapsible;
         collapseAllBtn.disabled = !hasCollapsible;
@@ -10644,6 +10661,24 @@
       }
       return refs;
     }
+    function collectNativeShortcutBindings() {
+      const bindings = [];
+      const cfg = state.shortcutsConfig?.bindings;
+      if (!cfg) return bindings;
+      for (const action of SHORTCUT_ACTION_IDS) {
+        const b = cfg[action];
+        if (!b || typeof b.key !== "string" || !b.key.trim()) continue;
+        bindings.push({
+          action,
+          key: b.key.trim(),
+          cmd: state.isMac ? Boolean(b.mod) : false,
+          ctrl: state.isMac ? Boolean(b.ctrl) : Boolean(b.mod || b.ctrl),
+          alt: Boolean(b.alt),
+          shift: Boolean(b.shift)
+        });
+      }
+      return bindings;
+    }
     function flushNativeLayoutSync(force = false) {
       if (!isNativeRendererActive()) return;
       const overlayBlocked = isNativeOverlayBlocked();
@@ -10658,7 +10693,8 @@
         liveResizing,
         slots: collectVisibleNativeSlots(),
         activeSessionIds: [...state.sessionsOrder],
-        activeSessions: collectActiveNativeSessions()
+        activeSessions: collectActiveNativeSessions(),
+        shortcuts: collectNativeShortcutBindings()
       };
       const key = JSON.stringify(payload);
       if (!force && key === lastSentSyncKey) return;
@@ -10761,6 +10797,7 @@
       } else {
         delete dom.stageEl.dataset.nativeRenderer;
       }
+      actions.syncAttentionToastPlacement?.();
       actions.renderLayoutMenuState?.();
       actions.syncWebFpsHud?.();
       if (nextActive === nativeActive) {
@@ -17353,15 +17390,48 @@
   // terminal/jump-palette.ts
   function registerJumpPalette(ctx) {
     const { dom, state, actions } = ctx;
+    const originalToastParent = dom.attentionToastEl?.parentNode ?? null;
+    const originalToastNextSibling = dom.attentionToastEl?.nextSibling ?? null;
+    function syncAttentionToastPlacement() {
+      const toastEl = dom.attentionToastEl;
+      if (!toastEl) return;
+      const insertTarget = dom.workspaceBodyEl && dom.workspaceBodyEl.parentElement === dom.root ? dom.workspaceBodyEl : dom.stageEl.parentElement === dom.root ? dom.stageEl : null;
+      const shouldDockNative = Boolean(
+        state.isPageVisible && actions.isNativeRendererActive?.() && insertTarget
+      );
+      const wasDocked = toastEl.dataset.docked === "native-bar";
+      if (shouldDockNative && insertTarget) {
+        if (toastEl.parentNode !== dom.root || toastEl.nextSibling !== insertTarget) {
+          dom.root.insertBefore(toastEl, insertTarget);
+        }
+        toastEl.dataset.docked = "native-bar";
+        if (!toastEl.hidden && !wasDocked) {
+          actions.scheduleNativeLayoutSync?.({ immediate: true });
+        }
+      } else {
+        if (originalToastParent && originalToastParent.isConnected && toastEl.parentNode !== originalToastParent) {
+          const refNode = originalToastNextSibling && originalToastNextSibling.parentNode === originalToastParent ? originalToastNextSibling : null;
+          originalToastParent.insertBefore(toastEl, refNode);
+        }
+        delete toastEl.dataset.docked;
+        if (!toastEl.hidden && wasDocked) {
+          actions.scheduleNativeLayoutSync?.({ immediate: true });
+        }
+      }
+    }
     function hideAttentionToast() {
       window.clearTimeout(state.attentionToastTimer);
       state.attentionToastTimer = 0;
       state.attentionToastSessionId = null;
       if (dom.attentionToastEl) {
+        const wasVisibleDocked = !dom.attentionToastEl.hidden && dom.attentionToastEl.dataset.docked === "native-bar";
         dom.attentionToastEl.hidden = true;
         dom.attentionToastEl.replaceChildren();
         delete dom.attentionToastEl.dataset.tone;
         delete dom.attentionToastEl.dataset.sessionId;
+        if (wasVisibleDocked) {
+          actions.scheduleNativeLayoutSync?.({ immediate: true });
+        }
       }
     }
     function dismissAttentionToastIfDisplayed() {
@@ -17540,7 +17610,11 @@
         }
       });
       dom.attentionToastEl.replaceChildren(mainBtn, dismissBtn);
+      syncAttentionToastPlacement();
       dom.attentionToastEl.hidden = false;
+      if (dom.attentionToastEl.dataset.docked === "native-bar") {
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
+      }
       const durationMs = kind === "blocked" ? 12e3 : 8e3;
       state.attentionToastTimer = window.setTimeout(() => {
         if (state.attentionToastSessionId === session.id) {
@@ -17915,6 +17989,7 @@
         closeJumpPalette(true);
       }
     });
+    actions.syncAttentionToastPlacement = syncAttentionToastPlacement;
     actions.hideAttentionToast = hideAttentionToast;
     actions.dismissAttentionToastIfDisplayed = dismissAttentionToastIfDisplayed;
     actions.showAttentionToast = showAttentionToast;
@@ -19508,6 +19583,7 @@
     function setShortcutsConfig(rawConfig) {
       state.shortcutsConfig = sanitizeShortcutsConfig(rawConfig, state.isMac);
       syncShortcutTooltips();
+      actions.scheduleNativeLayoutSync?.({ immediate: true });
     }
     function handleShortcutAction(action, opts) {
       if (document.querySelector("dialog[open]")) return;
@@ -20067,6 +20143,7 @@
         syncRemoteUi();
         if (state.remoteMode) return;
         actions.reconcileStageLayout();
+        actions.syncAttentionToastPlacement();
         actions.dismissAttentionToastIfDisplayed();
         actions.syncTabStreams();
         actions.scheduleNativeLayoutSync({ immediate: true, force: true });
@@ -20090,6 +20167,7 @@
         finishStuckTerminalSelection();
         cancelActiveSplitterDrag();
         state.isPageVisible = false;
+        actions.syncAttentionToastPlacement();
         state.previewController?.onWorkspaceHide();
         actions.scheduleNativeLayoutSync({ immediate: true });
         actions.syncWebFpsHud?.();

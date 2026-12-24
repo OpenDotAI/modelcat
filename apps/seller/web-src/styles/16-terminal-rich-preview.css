@@ -825,13 +825,62 @@
     cursor: pointer;
 }
 
+/* Compact JSON / Rich Preview Subbar: keep action buttons balanced in <= 2 rows at 360px-420px drawer widths */
+.term-preview-subbar {
+    gap: 4px 6px;
+    padding: 4px 8px;
+}
+
+.term-preview-mode-actions {
+    gap: 3px;
+}
+
+.workspace-main .terminal-workspace .term-preview-mode-btn {
+    padding: 0 5.5px;
+    font-size: 11px;
+}
+
+.workspace-main .terminal-workspace .term-preview-mode-seg {
+    padding: 0 6px;
+    font-size: 11px;
+}
+
 .term-md-table-wrap {
+    position: relative;
     margin: 10px 0 12px;
     max-width: 100%;
     overflow-x: auto;
     border: 1px solid var(--divider);
     border-radius: 7px;
-    background: var(--surface);
+    background-color: var(--surface);
+    background-image:
+        linear-gradient(to right, var(--surface) 30%, transparent),
+        linear-gradient(to left, var(--surface) 30%, transparent),
+        radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--ink) 18%, transparent), transparent),
+        radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--ink) 18%, transparent), transparent);
+    background-position: left center, right center, left center, right center;
+    background-repeat: no-repeat;
+    background-size: 22px 100%, 22px 100%, 10px 100%, 10px 100%;
+    background-attachment: local, local, scroll, scroll;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--ink) 24%, transparent) transparent;
+}
+
+.term-md-table-wrap::-webkit-scrollbar {
+    height: 6px;
+}
+
+.term-md-table-wrap::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.term-md-table-wrap::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--ink) 22%, transparent);
+    border-radius: 999px;
+}
+
+.term-md-table-wrap::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--ink) 36%, transparent);
 }
 
 .term-md-table {
@@ -1179,34 +1228,39 @@
 }
 
 mark.term-find-hit {
-    background: rgba(230, 179, 54, 0.36);
-    color: inherit;
+    background: rgba(235, 192, 68, 0.42);
+    color: var(--ink);
     border-radius: 2px;
     padding: 0;
 }
 
 mark.term-find-hit.is-current {
-    background: rgba(224, 122, 34, 0.56);
-    box-shadow: 0 0 0 1px rgba(186, 86, 12, 0.55);
+    background: #f7b948;
+    color: #1c1917 !important;
+    box-shadow: 0 0 0 1px rgba(180, 83, 9, 0.65);
 }
 
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) mark.term-find-hit {
-        background: rgba(228, 188, 114, 0.28);
+        background: rgba(232, 188, 96, 0.30);
+        color: var(--ink);
     }
     :root:not([data-theme="light"]) mark.term-find-hit.is-current {
-        background: rgba(232, 146, 72, 0.58);
-        box-shadow: 0 0 0 1px rgba(245, 176, 108, 0.72);
+        background: #f2a649;
+        color: #1c1917 !important;
+        box-shadow: 0 0 0 1px rgba(251, 191, 114, 0.85);
     }
 }
 
 :root[data-theme="dark"] mark.term-find-hit {
-    background: rgba(228, 188, 114, 0.28);
+    background: rgba(232, 188, 96, 0.30);
+    color: var(--ink);
 }
 
 :root[data-theme="dark"] mark.term-find-hit.is-current {
-    background: rgba(232, 146, 72, 0.58);
-    box-shadow: 0 0 0 1px rgba(245, 176, 108, 0.72);
+    background: #f2a649;
+    color: #1c1917 !important;
+    box-shadow: 0 0 0 1px rgba(251, 191, 114, 0.85);
 }
 
 /* Fullscreen File Preview Overlay (#term-file-fullscreen) */

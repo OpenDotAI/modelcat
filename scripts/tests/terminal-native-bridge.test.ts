@@ -78,6 +78,15 @@ interface NativeSlotRect {
   focused: boolean;
 }
 
+interface NativeShortcutBinding {
+  action: string;
+  key: string;
+  cmd: boolean;
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+}
+
 interface NativeSyncPayload {
   enabled: boolean;
   overlayBlocked: boolean;
@@ -86,6 +95,7 @@ interface NativeSyncPayload {
   theme: 'dark' | 'light';
   fontSize: number;
   slots: NativeSlotRect[];
+  shortcuts?: NativeShortcutBinding[];
 }
 
 interface RecordedParentMessage {
@@ -122,6 +132,7 @@ interface GuestHarnessWindow extends Window {
     setNativeRendererPreference?: (pref: 'native' | 'web', opts?: { notifyHost?: boolean }) => void;
     handleNativeTerminalEvent?: (event: unknown) => void;
     handleShortcutAction?: (action: string, opts?: { tabIndex?: number; dir?: string }) => void;
+    setShortcutsConfig?: (config: unknown) => void;
     openJumpPalette?: () => void;
   };
 }
@@ -1500,6 +1511,31 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
         `expected strictly increasing seq values, got: ${JSON.stringify(seqCheck)}`,
       );
 
+      // Verify desktop host forwards custom shortcuts in host_native_terminal_sync_layout
+      await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        m.syncCalls.length = 0;
+      });
+      await localFrame.evaluate(() => {
+        window.parent.postMessage({
+          type: 'native-terminal-sync',
+          payload: {
+            enabled: true,
+            overlayBlocked: false,
+            theme: 'dark',
+            fontSize: 13,
+            slots: [{ slotId: 'slot-0', sessionId: 'sess-local', x: 10, y: 10, width: 400, height: 300, focused: true, visible: true }],
+            shortcuts: [
+              { action: 'jump_palette', key: 'j', cmd: true, ctrl: false, alt: false, shift: false },
+            ],
+          },
+        }, '*');
+      });
+      await page.waitForFunction(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        return m.syncCalls.some((c) => Array.isArray(c.shortcuts) && c.shortcuts.some((b) => b.action === 'jump_palette' && b.key === 'j'));
+      });
+
       // Toggle to web in Desktop Settings -> detaches native terminals & notifies guest!
       await page.click('#native-terminal-renderer input[value="web"]');
       const afterSettingsToggle = await page.evaluate(() => {
@@ -1517,6 +1553,209 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
         return msgs.some((m) => m.type === 'native-terminal-renderer' && m.renderer === 'web');
       });
       assert.equal(guestSawRendererChange, true);
+
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('docks #term-attention-toast cleanly above #term-stage in Native Metal mode and syncs custom shortcutsConfig', async (t) => {
+    if (!browser) {
+      t.skip(resolved.skipReason || 'playwright unavailable');
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+
+    try {
+      await page.goto(`http://127.0.0.1:${port}/__test/embedded-wrapper.html`, { waitUntil: 'load' });
+      const guestFrame = page.frames().find((f) => f.url().includes('/__test/terminal-native.html'));
+      assert.ok(guestFrame, 'expected guest terminal iframe');
+
+      await guestFrame.evaluate(async () => {
+        const w = window as GuestHarnessWindow;
+        const ws = document.getElementById('terminal-workspace');
+        if (ws) ws.hidden = false;
+        w.__testSessions = [
+          {
+            id: 'sess-active',
+            title: 'Shell',
+            status: 'running',
+            tool_kind: 'shell',
+            cwd: '/Users/dev/active',
+            agent_state: 'idle',
+            last_line: '$ ready',
+            created_at: Date.now() - 1000,
+          },
+          {
+            id: 'sess-bg',
+            title: 'Antigravity',
+            status: 'running',
+            tool_kind: 'agy',
+            cwd: '/Users/dev/bg-repo',
+            agent_state: 'working',
+            last_line: 'Running tests...',
+            created_at: Date.now(),
+          },
+        ];
+        w.modelcatTerminal!.configure(async (url: string) => {
+          if (url === '/api/terminal/sessions') {
+            return { sessions: w.__testSessions!.map((s) => ({ ...s })) };
+          }
+          if (url.endsWith('/ack')) return { ok: true };
+          return { ok: true };
+        });
+        w.modelcatTerminal!.onShow();
+        await w.modelcatTerminal!.sync();
+      });
+
+      // Enable Native Metal renderer via host capability handshake
+      await page.evaluate(() => {
+        const w = window as ParentWrapperWindow;
+        w.__parentMessages = [];
+        w.__sendToGuest?.({
+          type: 'native-terminal-capability',
+          supported: true,
+          renderer: 'native',
+        });
+      });
+
+      await guestFrame.waitForFunction(() => Boolean((window as GuestHarnessWindow).modelcatTerminal?.isNativeRendererActive?.()));
+
+      // Verify custom shortcutsConfig is synced immediately inside native-terminal-sync!
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__parentMessages = [];
+      });
+      await guestFrame.evaluate(() => {
+        const w = window as GuestHarnessWindow;
+        w.modelcatTerminal?.setShortcutsConfig?.({
+          version: 1,
+          newTabAction: 'shell',
+          bindings: {
+            new_terminal_tab: { mod: true, ctrl: false, alt: false, shift: false, key: 't' },
+            quick_launch: { mod: true, ctrl: false, alt: false, shift: true, key: 'n' },
+            jump_palette: { mod: true, ctrl: false, alt: false, shift: false, key: 'j' },
+            clear_terminal: { mod: true, ctrl: false, alt: false, shift: false, key: 'k' },
+            toggle_zoom: { mod: true, ctrl: false, alt: false, shift: true, key: 'Enter' },
+            split_right: { mod: true, ctrl: false, alt: false, shift: true, key: 's' },
+            split_down: { mod: true, ctrl: false, alt: false, shift: true, key: 'd' },
+            zoom_in: { mod: true, ctrl: false, alt: false, shift: false, key: '=' },
+            zoom_out: { mod: true, ctrl: false, alt: false, shift: false, key: '-' },
+            zoom_reset: { mod: true, ctrl: false, alt: false, shift: false, key: '0' },
+            prev_tab: { mod: true, ctrl: false, alt: false, shift: true, key: '[' },
+            next_tab: { mod: true, ctrl: false, alt: false, shift: true, key: ']' },
+          },
+        });
+      });
+
+      await page.waitForFunction(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages || [];
+        return msgs.some(
+          (m) =>
+            m.type === 'native-terminal-sync'
+            && Array.isArray(m.payload?.shortcuts)
+            && m.payload.shortcuts.some((b) => b.action === 'jump_palette' && b.key === 'j' && b.cmd === true),
+        );
+      });
+
+      const syncedShortcuts = await page.evaluate(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages || [];
+        const lastSync = [...msgs].reverse().find((m) => m.type === 'native-terminal-sync');
+        return lastSync?.payload?.shortcuts || [];
+      });
+      const jpBinding = syncedShortcuts.find((b) => b.action === 'jump_palette');
+      const splitRightBinding = syncedShortcuts.find((b) => b.action === 'split_right');
+      assert.deepEqual(jpBinding, { action: 'jump_palette', key: 'j', cmd: true, ctrl: false, alt: false, shift: false });
+      assert.deepEqual(splitRightBinding, { action: 'split_right', key: 's', cmd: true, ctrl: false, alt: false, shift: true });
+
+      // Transition background session to blocked -> #term-attention-toast appears docked ABOVE #term-stage (zero overlap!)
+      await guestFrame.evaluate(async () => {
+        const w = window as GuestHarnessWindow;
+        w.__testSessions![1] = {
+          ...w.__testSessions![1],
+          agent_state: 'blocked',
+          last_line: 'Allow running rm -rf build/? [y/N]',
+        };
+        await w.modelcatTerminal!.sync(true);
+      });
+
+      await guestFrame.waitForFunction(() => {
+        const el = document.getElementById('term-attention-toast');
+        return Boolean(el && !el.hidden);
+      });
+
+      const nativeToastGeom = await guestFrame.evaluate(() => {
+        const toast = document.getElementById('term-attention-toast')!;
+        const stage = document.getElementById('term-stage')!;
+        const toastRect = toast.getBoundingClientRect();
+        const stageRect = stage.getBoundingClientRect();
+        return {
+          docked: toast.dataset.docked || '',
+          tone: toast.dataset.tone || '',
+          toastTop: toastRect.top,
+          toastBottom: toastRect.bottom,
+          toastHeight: toastRect.height,
+          stageTop: stageRect.top,
+          stageHeight: stageRect.height,
+        };
+      });
+      assert.equal(nativeToastGeom.docked, 'native-bar', 'toast must dock in native-bar mode when Metal is active');
+      assert.equal(nativeToastGeom.tone, 'blocked');
+      assert.ok(nativeToastGeom.toastHeight >= 24 && nativeToastGeom.toastHeight <= 40, `expected slim banner height, got ${nativeToastGeom.toastHeight}`);
+      assert.ok(
+        nativeToastGeom.toastBottom <= nativeToastGeom.stageTop + 1,
+        `#term-attention-toast must NOT overlap #term-stage in Native Metal mode (toastBottom=${nativeToastGeom.toastBottom} > stageTop=${nativeToastGeom.stageTop})`,
+      );
+
+      // Verify latest native-terminal-sync did NOT blank Metal (overlayBlocked remains false) and shifted slot y below toast
+      const syncWithToast = await page.evaluate(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages || [];
+        const lastSync = [...msgs].reverse().find((m) => m.type === 'native-terminal-sync');
+        return {
+          overlayBlocked: lastSync?.payload?.overlayBlocked,
+          slotY: lastSync?.payload?.slots?.[0]?.y,
+        };
+      });
+      assert.equal(syncWithToast.overlayBlocked, false, 'docked attention toast must NOT block/blank Native Metal');
+      assert.ok(
+        typeof syncWithToast.slotY === 'number' && syncWithToast.slotY >= nativeToastGeom.toastBottom - 1,
+        `Metal slot y (${syncWithToast.slotY}) must sit below docked toast bottom (${nativeToastGeom.toastBottom})`,
+      );
+
+      // Click docked attention toast -> jumps directly to sess-bg and hides toast
+      await guestFrame.click('#term-attention-toast .term-toast-main');
+      await guestFrame.waitForFunction(() => {
+        const toast = document.getElementById('term-attention-toast');
+        const activeTab = document.querySelector<HTMLElement>('.term-tab[data-active="true"]');
+        return Boolean(toast?.hidden && activeTab?.textContent?.includes('Antigravity'));
+      });
+
+      // Switch to Web renderer and verify toast undocks cleanly back to floating mode
+      await guestFrame.evaluate(async () => {
+        const w = window as GuestHarnessWindow;
+        w.modelcatTerminal?.setNativeRendererPreference?.('web', { notifyHost: false });
+        w.__testSessions![0] = {
+          ...w.__testSessions![0],
+          agent_state: 'blocked',
+          last_line: 'Confirm deployment to staging? [y/N]',
+        };
+        await w.modelcatTerminal!.sync(true);
+      });
+      await guestFrame.waitForFunction(() => {
+        const el = document.getElementById('term-attention-toast');
+        return Boolean(el && !el.hidden);
+      });
+      const webToastDocked = await guestFrame.evaluate(() => {
+        return document.getElementById('term-attention-toast')?.dataset.docked || '';
+      });
+      assert.equal(webToastDocked, '', 'Web renderer must keep bottom-right floating toast (not native-bar)');
 
       assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
     } finally {

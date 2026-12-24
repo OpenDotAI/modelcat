@@ -25,6 +25,15 @@ export interface NativeActiveSessionRef {
     sessionId: string;
 }
 
+export interface NativeShortcutBinding {
+    action: string;
+    key: string;
+    cmd: boolean;
+    ctrl: boolean;
+    alt: boolean;
+    shift: boolean;
+}
+
 export interface NativeTerminalSyncPayload {
     enabled: boolean;
     overlayBlocked: boolean;
@@ -38,6 +47,7 @@ export interface NativeTerminalSyncPayload {
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
     activeSessions?: NativeActiveSessionRef[];
+    shortcuts?: NativeShortcutBinding[];
 }
 
 export interface GuestNativeTerminalSyncData {
@@ -49,6 +59,7 @@ export interface GuestNativeTerminalSyncData {
     slots: NativeTerminalSlotRect[];
     activeSessionIds?: string[];
     activeSessions?: NativeActiveSessionRef[];
+    shortcuts?: NativeShortcutBinding[];
 }
 
 const NATIVE_RENDERER_STORAGE_KEY = 'modelcat_terminal_renderer_v1';
@@ -273,6 +284,25 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
             activeSessions.push({ ...(hid ? { hostId: hid } : {}), sessionId: sid });
         }
     }
+    let shortcuts: NativeShortcutBinding[] | undefined;
+    if (Array.isArray(rec.shortcuts)) {
+        shortcuts = [];
+        for (const item of rec.shortcuts) {
+            if (!item || typeof item !== 'object') continue;
+            const b = item as Record<string, unknown>;
+            const action = typeof b.action === 'string' ? b.action.trim() : '';
+            const key = typeof b.key === 'string' ? b.key.trim() : '';
+            if (!action || !key) continue;
+            shortcuts.push({
+                action,
+                key,
+                cmd: Boolean(b.cmd),
+                ctrl: Boolean(b.ctrl),
+                alt: Boolean(b.alt),
+                shift: Boolean(b.shift),
+            });
+        }
+    }
     return {
         enabled: rec.enabled !== false,
         overlayBlocked: Boolean(rec.overlayBlocked),
@@ -282,6 +312,7 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
         slots,
         ...(activeSessionIds !== undefined ? { activeSessionIds } : {}),
         ...(activeSessions !== undefined ? { activeSessions } : {}),
+        ...(shortcuts !== undefined ? { shortcuts } : {}),
     };
 }
 
@@ -346,6 +377,7 @@ export function handleGuestNativeTerminalSync(rawPayload: unknown): void {
         slots: translateSlotsToDesktopViewport(parsed.slots),
         ...(parsed.activeSessionIds !== undefined ? { activeSessionIds: parsed.activeSessionIds } : {}),
         ...(parsed.activeSessions !== undefined ? { activeSessions: parsed.activeSessions } : {}),
+        ...(parsed.shortcuts !== undefined ? { shortcuts: parsed.shortcuts } : {}),
     };
     dispatchSyncPayload(payload);
 }
@@ -382,6 +414,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         slots: translateSlotsToDesktopViewport(lastGuestSync.slots),
         ...(lastGuestSync.activeSessionIds !== undefined ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}),
         ...(lastGuestSync.activeSessions !== undefined ? { activeSessions: lastGuestSync.activeSessions } : {}),
+        ...(lastGuestSync.shortcuts !== undefined ? { shortcuts: lastGuestSync.shortcuts } : {}),
     }, !overlayBlocked);
 }
 

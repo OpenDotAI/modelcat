@@ -18,6 +18,7 @@ const TERMINAL_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 pub(super) const TERMINAL_DOWNLOAD_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const TERMINAL_DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 pub(super) const TERMINAL_TEXT_MAX_BYTES: usize = 512 * 1024;
+const TERMINAL_TEXT_SNIFF_BYTES: usize = 8 * 1024;
 
 #[derive(serde::Deserialize, Default)]
 pub(super) struct TerminalFilesQuery {
@@ -238,7 +239,7 @@ pub(super) fn open_regular_preview_file_nofollow(
     Ok((file, meta))
 }
 
-fn classify_preview_file(path: &std::path::Path, is_dir: bool) -> (&'static str, String) {
+pub(super) fn classify_preview_file(path: &std::path::Path, is_dir: bool) -> (&'static str, String) {
     if is_dir {
         return ("dir", String::new());
     }
@@ -247,31 +248,99 @@ fn classify_preview_file(path: &std::path::Path, is_dir: bool) -> (&'static str,
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico"
+    ) {
+        return ("image", ext);
+    }
+
+    if matches!(ext.as_str(), "md" | "mdx" | "markdown") {
+        return ("markdown", ext);
+    }
+
+    // Known text basenames and prefix patterns (must run before extension match so
+    // `.env.example`, `Dockerfile.prod`, `Makefile.local`, etc. are never missed).
+    if matches!(
+        fname.as_str(),
+        "readme"
+            | "license"
+            | "changelog"
+            | "makefile"
+            | "gnumakefile"
+            | "dockerfile"
+            | "justfile"
+            | "gemfile"
+            | "procfile"
+            | ".gitignore"
+            | ".dockerignore"
+            | ".editorconfig"
+            | ".npmrc"
+            | ".env"
+            | ".env.example"
+            | ".env.sample"
+            | ".env.template"
+            | ".bashrc"
+            | ".bash_profile"
+            | ".zshrc"
+            | ".zprofile"
+            | ".zshenv"
+            | ".profile"
+    ) || fname.starts_with("dockerfile.")
+        || fname.starts_with("makefile.")
+    {
+        return ("text", ext);
+    }
+
     let kind = match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico" => "image",
-        "md" | "mdx" => "markdown",
-        "txt" | "log" | "json" | "jsonl" | "yaml" | "yml" | "toml" | "rs" | "ts" | "tsx"
-        | "js" | "jsx" | "mjs" | "cjs" | "go" | "py" | "sh" | "bash" | "zsh" | "fish" | "css"
-        | "scss" | "less" | "html" | "htm" | "csv" | "tsv" | "diff" | "patch" | "xml" | "sql"
-        | "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "kt" | "swift" | "rb" | "php" | "lua"
-        | "ini" | "cfg" | "conf" | "env" | "lock" | "proto" | "graphql" | "gql" | "vue"
-        | "svelte" | "astro" | "gitignore" | "dockerignore" | "editorconfig" => "text",
-        "" => {
-            let fname = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            match fname.as_str() {
-                "readme" | "license" | "changelog" | "makefile" | "dockerfile" | "justfile"
-                | "gemfile" | "procfile" | ".gitignore" | ".env" | ".env.example"
-                | ".editorconfig" | ".zshrc" | ".bashrc" | ".profile" => "text",
-                _ => "binary",
-            }
-        }
+        "txt" | "log" | "json" | "jsonc" | "jsonl" | "yaml" | "yml" | "toml" | "rs" | "ts"
+        | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "go" | "py" | "pyi" | "sh"
+        | "bash" | "zsh" | "fish" | "css" | "scss" | "less" | "html" | "htm" | "csv" | "tsv"
+        | "diff" | "patch" | "xml" | "sql" | "c" | "h" | "hh" | "cc" | "cpp" | "cxx" | "hpp"
+        | "m" | "mm" | "cs" | "java" | "kt" | "kts" | "swift" | "rb" | "php" | "lua" | "ini"
+        | "cfg" | "conf" | "properties" | "env" | "lock" | "proto" | "graphql" | "gql" | "vue"
+        | "svelte" | "astro" | "mk" | "tf" | "hcl" | "gitignore" | "dockerignore"
+        | "editorconfig" => "text",
         _ => "binary",
     };
     (kind, ext)
+}
+
+pub(super) fn is_sniffed_text_bytes(sample: &[u8]) -> bool {
+    if sample.is_empty() {
+        return true;
+    }
+    if sample.contains(&0u8) {
+        return false;
+    }
+    let slice = truncate_utf8_boundary(sample);
+    if let Ok(text) = std::str::from_utf8(slice) {
+        let mut total = 0usize;
+        let mut bad_ctrl = 0usize;
+        for ch in text.chars() {
+            total += 1;
+            let code = ch as u32;
+            if code < 0x20 && !matches!(ch, '\t' | '\n' | '\r' | '\x0c' | '\x1b') {
+                bad_ctrl += 1;
+            }
+        }
+        return total == 0 || (bad_ctrl * 50) <= total;
+    }
+    // Fallback for mostly printable ASCII/UTF-8 text with occasional non-UTF8 bytes:
+    // require >= 95% printable ASCII or valid UTF-8 continuation/lead bytes and zero NULs.
+    let mut printable = 0usize;
+    for &b in slice {
+        if matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b | 0x20..=0x7e) {
+            printable += 1;
+        }
+    }
+    (printable * 100) >= (slice.len() * 95)
 }
 
 fn image_mime_for_ext(ext: &str) -> &'static str {
@@ -788,6 +857,48 @@ pub(super) async fn terminal_file_content(
                     "truncated": truncated,
                     "content": content,
                 })));
+            }
+
+            // Unknown extension fallback: for small non-image files (<= 512 KiB), sniff up to
+            // the first 8 KiB for NUL bytes / UTF-8 text instead of prematurely rejecting as binary.
+            if size <= TERMINAL_TEXT_MAX_BYTES as u64 {
+                use std::io::Read;
+                let mut probe = Vec::with_capacity(size.min(TERMINAL_TEXT_SNIFF_BYTES as u64) as usize);
+                let mut reader = file;
+                reader
+                    .by_ref()
+                    .take(TERMINAL_TEXT_SNIFF_BYTES as u64)
+                    .read_to_end(&mut probe)
+                    .map_err(|err| (StatusCode::BAD_REQUEST, format!("读取文件失败：{err}")))?;
+                if is_sniffed_text_bytes(&probe) {
+                    let remaining_cap = (TERMINAL_TEXT_MAX_BYTES + 1).saturating_sub(probe.len());
+                    if remaining_cap > 0 {
+                        reader
+                            .take(remaining_cap as u64)
+                            .read_to_end(&mut probe)
+                            .map_err(|err| (StatusCode::BAD_REQUEST, format!("读取文件失败：{err}")))?;
+                    }
+                    let truncated = probe.len() > TERMINAL_TEXT_MAX_BYTES
+                        || size > TERMINAL_TEXT_MAX_BYTES as u64;
+                    if probe.len() > TERMINAL_TEXT_MAX_BYTES {
+                        probe.truncate(TERMINAL_TEXT_MAX_BYTES);
+                    }
+                    let valid_slice = if truncated {
+                        truncate_utf8_boundary(&probe)
+                    } else {
+                        &probe[..]
+                    };
+                    let content = String::from_utf8_lossy(valid_slice).into_owned();
+                    return Ok(PreviewFilePayload::Json(json!({
+                        "path": canonical_path,
+                        "name": name,
+                        "kind": "text",
+                        "lang": "text",
+                        "size": size,
+                        "truncated": truncated,
+                        "content": content,
+                    })));
+                }
             }
 
             Ok(PreviewFilePayload::Json(json!({

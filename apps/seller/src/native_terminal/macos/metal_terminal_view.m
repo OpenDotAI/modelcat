@@ -24,6 +24,130 @@ static const CGFloat kSplitterPassThroughPt = 4.0;
 
 @end
 
+@interface MCShortcutBinding : NSObject
+@property (nonatomic, copy) NSString *action;
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic, assign) BOOL cmd;
+@property (nonatomic, assign) BOOL ctrl;
+@property (nonatomic, assign) BOOL alt;
+@property (nonatomic, assign) BOOL shift;
+@end
+
+@implementation MCShortcutBinding
+@end
+
+static NSString *canonicalShortcutKeyFromEvent(NSEvent *event) {
+    switch (event.keyCode) {
+        // Letters (US ANSI physical keyCodes so Shift/Option/IME layouts stay consistent)
+        case 0:  return @"a";
+        case 11: return @"b";
+        case 8:  return @"c";
+        case 2:  return @"d";
+        case 14: return @"e";
+        case 3:  return @"f";
+        case 5:  return @"g";
+        case 4:  return @"h";
+        case 34: return @"i";
+        case 38: return @"j";
+        case 40: return @"k";
+        case 37: return @"l";
+        case 46: return @"m";
+        case 45: return @"n";
+        case 31: return @"o";
+        case 35: return @"p";
+        case 12: return @"q";
+        case 15: return @"r";
+        case 1:  return @"s";
+        case 17: return @"t";
+        case 32: return @"u";
+        case 9:  return @"v";
+        case 13: return @"w";
+        case 7:  return @"x";
+        case 16: return @"y";
+        case 6:  return @"z";
+        // Digits & Numpad equivalents
+        case 29: case 82: return @"0";
+        case 18: return @"1";
+        case 19: return @"2";
+        case 20: return @"3";
+        case 21: return @"4";
+        case 23: return @"5";
+        case 22: return @"6";
+        case 26: return @"7";
+        case 28: return @"8";
+        case 25: return @"9";
+        // Punctuation
+        case 33: return @"[";
+        case 30: return @"]";
+        case 42: return @"\\";
+        case 44: return @"/";
+        case 43: return @",";
+        case 47: return @".";
+        case 41: return @";";
+        case 39: return @"'";
+        case 27: case 78: return @"-";
+        case 24: case 69: return @"=";
+        case 50: return @"`";
+        // Named keys
+        case 36: case 76: return @"Enter";
+        case 49: return @"Space";
+        case 48: return @"Tab";
+        case 51: return @"Backspace";
+        case 117: return @"Delete";
+        case 53: return @"Escape";
+        case 126: return @"ArrowUp";
+        case 125: return @"ArrowDown";
+        case 123: return @"ArrowLeft";
+        case 124: return @"ArrowRight";
+        case 115: return @"Home";
+        case 119: return @"End";
+        case 116: return @"PageUp";
+        case 121: return @"PageDown";
+        case 122: return @"F1";
+        case 120: return @"F2";
+        case 99:  return @"F3";
+        case 118: return @"F4";
+        case 96:  return @"F5";
+        case 97:  return @"F6";
+        case 98:  return @"F7";
+        case 100: return @"F8";
+        case 101: return @"F9";
+        case 109: return @"F10";
+        case 103: return @"F11";
+        case 111: return @"F12";
+        default: break;
+    }
+
+    NSString *chars = event.charactersIgnoringModifiers;
+    if (chars.length == 0) return nil;
+    unichar ch = [chars characterAtIndex:0];
+    switch (ch) {
+        case '{': return @"[";
+        case '}': return @"]";
+        case '|': return @"\\";
+        case '?': return @"/";
+        case '<': return @",";
+        case '>': return @".";
+        case ':': return @";";
+        case '"': return @"'";
+        case '_': return @"-";
+        case '+': return @"=";
+        case '~': return @"`";
+        case ' ': return @"Space";
+        case '\r': case '\n': return @"Enter";
+        case '\t': return @"Tab";
+        default: break;
+    }
+    if (ch >= 'A' && ch <= 'Z') {
+        unichar lower = (unichar)(ch - 'A' + 'a');
+        return [NSString stringWithCharacters:&lower length:1];
+    }
+    if (ch < 128 && ch > 32) {
+        return [NSString stringWithCharacters:&ch length:1];
+    }
+    return nil;
+}
+
 static uint8_t modifiersFromEventFlags(NSEventModifierFlags flags) {
     uint8_t mods = 0;
     if (flags & NSEventModifierFlagShift)   mods |= MC_MOD_SHIFT;
@@ -126,6 +250,10 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     NSUInteger _fpsWriteIndex;
     NSUInteger _fpsCount;
     double _lastRenderMs;
+
+    // User-synced custom keyboard shortcuts table
+    NSArray<MCShortcutBinding *> *_customShortcuts;
+    BOOL _hasCustomShortcuts;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect
@@ -146,6 +274,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
                      isDark:(BOOL)isDark;
 - (void)dismissPastePeekNotify:(BOOL)notify;
 - (void)setShowFpsHud:(BOOL)show;
+- (void)updateCustomShortcuts:(const ModelCatShortcutBinding *)bindings count:(size_t)count;
 - (void)syncFpsHudVisibility;
 - (void)syncLayerBackgroundColor;
 - (void)setLiveResizing:(BOOL)liveResizing;
@@ -1013,26 +1142,158 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     _callbacks.on_shortcut(_ctx, (const uint8_t *)data.bytes, data.length);
 }
 
+- (void)updateCustomShortcuts:(const ModelCatShortcutBinding *)bindings count:(size_t)count {
+    if (_destroyed) return;
+    if (!bindings || count == 0) {
+        _customShortcuts = nil;
+        _hasCustomShortcuts = NO;
+        return;
+    }
+    NSMutableArray<MCShortcutBinding *> *parsed = [NSMutableArray arrayWithCapacity:count];
+    for (size_t i = 0; i < count; i++) {
+        const ModelCatShortcutBinding *entry = &bindings[i];
+        if (!entry->action_utf8 || entry->action_len == 0 || !entry->key_utf8 || entry->key_len == 0) {
+            continue;
+        }
+        NSString *action = [[NSString alloc] initWithBytes:entry->action_utf8
+                                                    length:entry->action_len
+                                                  encoding:NSUTF8StringEncoding];
+        NSString *key = [[NSString alloc] initWithBytes:entry->key_utf8
+                                                 length:entry->key_len
+                                               encoding:NSUTF8StringEncoding];
+        if (action.length == 0 || key.length == 0) continue;
+        MCShortcutBinding *b = [[MCShortcutBinding alloc] init];
+        b.action = action;
+        b.key = key;
+        b.cmd = entry->cmd != 0;
+        b.ctrl = entry->ctrl != 0;
+        b.alt = entry->alt != 0;
+        b.shift = entry->shift != 0;
+        [parsed addObject:b];
+    }
+    _customShortcuts = [parsed copy];
+    _hasCustomShortcuts = (_customShortcuts.count > 0);
+}
+
+- (NSString *)matchCustomShortcutForKey:(NSString *)canonicalKey
+                                    cmd:(BOOL)hasCmd
+                                   ctrl:(BOOL)hasCtrl
+                                    alt:(BOOL)hasAlt
+                                  shift:(BOOL)hasShift {
+    if (!_hasCustomShortcuts || _customShortcuts.count == 0 || canonicalKey.length == 0) {
+        return nil;
+    }
+    for (MCShortcutBinding *b in _customShortcuts) {
+        if (b.cmd == hasCmd && b.ctrl == hasCtrl && b.alt == hasAlt && b.shift == hasShift &&
+            [b.key isEqualToString:canonicalKey]) {
+            return b.action;
+        }
+    }
+    // Allow shifted '+' (e.g. Cmd+Shift+=) to also match bindings on '=' without Shift.
+    if (hasShift && [canonicalKey isEqualToString:@"="]) {
+        for (MCShortcutBinding *b in _customShortcuts) {
+            if (!b.shift && b.cmd == hasCmd && b.ctrl == hasCtrl && b.alt == hasAlt &&
+                [b.key isEqualToString:@"="]) {
+                return b.action;
+            }
+        }
+    }
+    return nil;
+}
+
 - (BOOL)handleCommandShortcut:(NSEvent *)event {
     NSEventModifierFlags flags = event.modifierFlags &
         (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
-    if ((flags & NSEventModifierFlagCommand) == 0) {
+    BOOL hasCmd = (flags & NSEventModifierFlagCommand) != 0;
+    BOOL hasShift = (flags & NSEventModifierFlagShift) != 0;
+    BOOL hasAlt = (flags & NSEventModifierFlagOption) != 0;
+    BOOL hasCtrl = (flags & NSEventModifierFlagControl) != 0;
+
+    // Never intercept unmodified typing or plain terminal control keys (Ctrl+C, Ctrl+D, Ctrl+R, etc.).
+    if (!hasCmd && !hasCtrl && !hasAlt) {
+        return NO;
+    }
+    if (hasCtrl && !hasCmd && !hasAlt && !hasShift) {
+        return NO;
+    }
+    // Without Command, only consider explicitly synced custom bindings (and never bare Option+<key> punctuation).
+    if (!hasCmd && (!_hasCustomShortcuts || (hasAlt && !hasCtrl && !hasShift))) {
         return NO;
     }
 
+    NSString *canonicalKey = canonicalShortcutKeyFromEvent(event);
     NSString *chars = event.charactersIgnoringModifiers.lowercaseString ?: @"";
     unsigned short kc = event.keyCode;
 
-    // Never intercept Cmd+Q (handled by desktop quit confirmation).
-    if (flags == NSEventModifierFlagCommand && ([chars isEqualToString:@"q"] || kc == 12)) {
-        return NO;
+    // Never intercept macOS system Cmd+Q / Cmd+, / Cmd+H / Cmd+M.
+    if (flags == NSEventModifierFlagCommand) {
+        if ([canonicalKey isEqualToString:@"q"] || [chars isEqualToString:@"q"] || kc == 12) {
+            return NO;
+        }
+        if ([canonicalKey isEqualToString:@","] || [canonicalKey isEqualToString:@"h"] || [canonicalKey isEqualToString:@"m"] ||
+            [chars isEqualToString:@","] || [chars isEqualToString:@"h"] || [chars isEqualToString:@"m"]) {
+            return NO;
+        }
     }
-    // Never intercept Cmd+, (Preferences) or Cmd+H / Cmd+M (macOS system).
-    if (flags == NSEventModifierFlagCommand && ([chars isEqualToString:@","] || [chars isEqualToString:@"h"] || [chars isEqualToString:@"m"])) {
+
+    // Built-in macOS copy/paste/close/tab-number/pane-direction shortcuts (always preserved).
+    if (flags == NSEventModifierFlagCommand) {
+        if ([canonicalKey isEqualToString:@"c"] || [chars isEqualToString:@"c"]) {
+            [self discardMarkedTextIfNeeded];
+            if (_callbacks.on_copy_request) _callbacks.on_copy_request(_ctx);
+            return YES;
+        }
+        if ([canonicalKey isEqualToString:@"v"] || [chars isEqualToString:@"v"]) {
+            [self discardMarkedTextIfNeeded];
+            [self performSmartPaste];
+            return YES;
+        }
+        if ([canonicalKey isEqualToString:@"w"] || [chars isEqualToString:@"w"]) {
+            [self emitShortcut:@"close_tab"];
+            return YES;
+        }
+        if (canonicalKey.length == 1) {
+            unichar digit = [canonicalKey characterAtIndex:0];
+            if (digit >= '1' && digit <= '9') {
+                [self emitShortcut:[NSString stringWithFormat:@"tab_number:%c", (char)digit]];
+                return YES;
+            }
+        }
+    }
+
+    if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagOption)) {
+        if (kc == 123) { [self emitShortcut:@"pane_dir:left"]; return YES; }
+        if (kc == 124) { [self emitShortcut:@"pane_dir:right"]; return YES; }
+        if (kc == 126) { [self emitShortcut:@"pane_dir:up"]; return YES; }
+        if (kc == 125) { [self emitShortcut:@"pane_dir:down"]; return YES; }
+    }
+
+    // User-synced customizable shortcuts (overrides defaults & Cmd+F / Cmd+Alt+F if explicitly bound).
+    if (_hasCustomShortcuts) {
+        NSString *matched = [self matchCustomShortcutForKey:canonicalKey
+                                                        cmd:hasCmd
+                                                       ctrl:hasCtrl
+                                                        alt:hasAlt
+                                                      shift:hasShift];
+        if (matched.length > 0) {
+            [self emitShortcut:matched];
+            return YES;
+        }
+        // Built-in search & FPS HUD shortcuts when not overridden by custom bindings.
+        if (flags == NSEventModifierFlagCommand && ([canonicalKey isEqualToString:@"f"] || [chars isEqualToString:@"f"])) {
+            [self discardMarkedTextIfNeeded];
+            [self setSearchBarOpen:YES];
+            return YES;
+        }
+        if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagOption) &&
+            (kc == 3 || [canonicalKey isEqualToString:@"f"] || [chars isEqualToString:@"f"])) {
+            [self emitShortcut:@"toggle_fps_hud"];
+            return YES;
+        }
         return NO;
     }
 
-    // Cmd+Shift shortcuts -> toggle_zoom, quick_launch, split_down, prev_tab, next_tab
+    // Legacy fallback defaults (used only before the WebUI syncs ShortcutsConfig).
     if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift)) {
         if (kc == 36 || kc == 76) {
             [self emitShortcut:@"toggle_zoom"];
@@ -1056,28 +1317,12 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         }
     }
 
-    // Cmd+Option+Arrows -> pane navigation, Cmd+Option+F -> toggle FPS HUD
     if (flags == (NSEventModifierFlagCommand | NSEventModifierFlagOption)) {
         if (kc == 3 || [chars isEqualToString:@"f"]) { [self emitShortcut:@"toggle_fps_hud"]; return YES; }
-        if (kc == 123) { [self emitShortcut:@"pane_dir:left"]; return YES; }
-        if (kc == 124) { [self emitShortcut:@"pane_dir:right"]; return YES; }
-        if (kc == 126) { [self emitShortcut:@"pane_dir:up"]; return YES; }
-        if (kc == 125) { [self emitShortcut:@"pane_dir:down"]; return YES; }
     }
 
-    // Pure Cmd shortcuts (or Cmd+Shift+= for zoom_in on US keyboards)
     if (flags == NSEventModifierFlagCommand ||
         (flags == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && ([chars isEqualToString:@"+"] || [chars isEqualToString:@"="]))) {
-        if ([chars isEqualToString:@"c"]) {
-            [self discardMarkedTextIfNeeded];
-            if (_callbacks.on_copy_request) _callbacks.on_copy_request(_ctx);
-            return YES;
-        }
-        if ([chars isEqualToString:@"v"]) {
-            [self discardMarkedTextIfNeeded];
-            [self performSmartPaste];
-            return YES;
-        }
         if ([chars isEqualToString:@"f"]) {
             [self discardMarkedTextIfNeeded];
             [self setSearchBarOpen:YES];
@@ -1095,10 +1340,6 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
             [self emitShortcut:@"new_terminal_tab"];
             return YES;
         }
-        if ([chars isEqualToString:@"w"]) {
-            [self emitShortcut:@"close_tab"];
-            return YES;
-        }
         if ([chars isEqualToString:@"p"]) {
             [self emitShortcut:@"jump_palette"];
             return YES;
@@ -1114,13 +1355,6 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         if ([chars isEqualToString:@"0"]) {
             [self emitShortcut:@"zoom_reset"];
             return YES;
-        }
-        if (chars.length == 1) {
-            unichar digit = [chars characterAtIndex:0];
-            if (digit >= '1' && digit <= '9') {
-                [self emitShortcut:[NSString stringWithFormat:@"tab_number:%c", (char)digit]];
-                return YES;
-            }
         }
     }
 
@@ -2034,6 +2268,18 @@ void modelcat_metal_view_set_show_fps(void *view_ptr, bool show) {
     @autoreleasepool {
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
         [view setShowFpsHud:(show ? YES : NO)];
+    }
+}
+
+void modelcat_metal_view_set_shortcuts(
+    void *view_ptr,
+    const ModelCatShortcutBinding *bindings,
+    size_t count
+) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view updateCustomShortcuts:bindings count:count];
     }
 }
 
