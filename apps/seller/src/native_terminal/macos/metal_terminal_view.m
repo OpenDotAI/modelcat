@@ -613,7 +613,6 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 - (BOOL)resignFirstResponder {
     BOOL ok = [super resignFirstResponder];
     if (ok) {
-        _consumedLinkClick = NO;
         if (_markedText.length > 0) {
             [_markedText setString:@""];
             _markedSelectedRange = NSMakeRange(NSNotFound, 0);

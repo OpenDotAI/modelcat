@@ -7550,6 +7550,7 @@
       const nativeActive = Boolean(host.isNativeRendererActive?.());
       const shouldSyncNativeImmediately = nativeActive && visibilityChanged && !opts?.immediateCleanup;
       const shouldReflowOnNextFrame = !nativeActive && visibilityChanged && !opts?.immediateCleanup;
+      const prevStageWidth = shouldSyncNativeImmediately ? host.stageEl.getBoundingClientRect().width : 0;
       if (shouldSyncNativeImmediately) {
         cancelPendingGeometrySync();
       } else if (shouldReflowOnNextFrame) {
@@ -7588,8 +7589,9 @@
       host.workspaceBodyEl.dataset.previewOpen = String(visible);
       syncToggleButton();
       if (shouldSyncNativeImmediately) {
+        const nextStageWidth = host.stageEl.getBoundingClientRect().width;
         host.onDrawerGeometryChange(true, pinBottom);
-        return host.isPageVisible() && host.hasSessions() && !host.isRemoteMode();
+        return Math.abs(nextStageWidth - prevStageWidth) >= 1 && host.isPageVisible() && host.hasSessions() && !host.isRemoteMode();
       }
       if (shouldReflowOnNextFrame) {
         if (geometryRaf) {
