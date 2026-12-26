@@ -261,6 +261,8 @@ extern "C" {
         count: usize,
     );
 
+    pub fn modelcat_metal_view_set_overlay_dimmed(view_ptr: *mut c_void, dimmed: bool);
+
     pub fn modelcat_metal_view_get_grid_size(
         view_ptr: *mut c_void,
         out_cols: *mut u32,

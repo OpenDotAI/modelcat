@@ -9865,6 +9865,7 @@
     return {
       enabled: rec.enabled !== false,
       overlayBlocked: Boolean(rec.overlayBlocked),
+      overlayDimmed: Boolean(rec.overlayDimmed),
       suspendFocus: Boolean(rec.suspendFocus),
       ...overlayCutouts !== void 0 ? { overlayCutouts } : {},
       theme,
@@ -9919,10 +9920,12 @@
     if (!nativeTerminalSupported) return;
     const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
     const overlayBlocked = computeHostOverlayBlocked(parsed.overlayBlocked);
+    const overlayDimmed = !overlayBlocked && Boolean(parsed.overlayDimmed);
     const overlayCutouts = overlayBlocked ? [] : translateAndMergeOverlayCutouts(parsed.overlayCutouts);
     const payload = {
       enabled: parsed.enabled && hostRendererPref === "native",
       overlayBlocked,
+      overlayDimmed,
       suspendFocus: Boolean(parsed.suspendFocus),
       overlayCutouts,
       controlBaseUrl,
@@ -9947,6 +9950,7 @@
       dispatchSyncPayload({
         enabled: hostRendererPref === "native",
         overlayBlocked: true,
+        overlayDimmed: false,
         overlayCutouts: [],
         controlBaseUrl: controlBaseUrl2,
         controlToken: controlToken2,
@@ -9960,9 +9964,11 @@
     }
     const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
     const overlayCutouts = overlayBlocked ? [] : translateAndMergeOverlayCutouts(lastGuestSync.overlayCutouts);
+    const overlayDimmed = !overlayBlocked && Boolean(lastGuestSync.overlayDimmed);
     dispatchSyncPayload({
       enabled: lastGuestSync.enabled && hostRendererPref === "native",
       overlayBlocked,
+      overlayDimmed,
       suspendFocus: Boolean(lastGuestSync.suspendFocus),
       overlayCutouts,
       controlBaseUrl,
@@ -9975,12 +9981,12 @@
       ...lastGuestSync.activeSessionIds !== void 0 ? { activeSessionIds: lastGuestSync.activeSessionIds } : {},
       ...lastGuestSync.activeSessions !== void 0 ? { activeSessions: lastGuestSync.activeSessions } : {},
       ...lastGuestSync.shortcuts !== void 0 ? { shortcuts: lastGuestSync.shortcuts } : {}
-    }, !overlayBlocked && overlayCutouts.length === 0 && !lastGuestSync.suspendFocus);
+    }, !overlayBlocked && !overlayDimmed && overlayCutouts.length === 0 && !lastGuestSync.suspendFocus);
   }
   function handleGuestNativeTerminalFocus(slotId, opts = {}) {
     if (!nativeTerminalSupported || !slotId) return;
     if (computeHostOverlayBlocked(false)) return;
-    if (lastGuestSync?.suspendFocus) return;
+    if (lastGuestSync?.suspendFocus || lastGuestSync?.overlayDimmed) return;
     if (translateAndMergeOverlayCutouts(lastGuestSync?.overlayCutouts).length > 0) return;
     void invoke("host_native_terminal_focus", {
       slotId,

@@ -11011,6 +11011,8 @@
   }
   function registerNativeBridge(ctx) {
     const { dom, state, actions } = ctx;
+    const qlCardEl = dom.qlOverlayEl?.querySelector(".term-ql-card") ?? null;
+    const jpCardEl = dom.jumpPaletteEl?.querySelector(".term-jp-card") ?? null;
     let nativeSupported = false;
     let rendererPref = readStoredRendererPref();
     let nativeActive = false;
@@ -11062,10 +11064,25 @@
       if (width < 4 || height < 4) return null;
       return { x, y, width, height, radius: 12 };
     }
-    function hasUnmeasuredFloatingMenu() {
+    function measureModalCutout(el, radius = 12) {
+      if (!el || el.hidden) return null;
+      const rect = el.getBoundingClientRect();
+      if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width < 4 || rect.height < 4) {
+        return null;
+      }
+      const x = Math.max(0, Math.floor(rect.left));
+      const y = Math.max(0, Math.floor(rect.top));
+      const width = Math.max(0, Math.ceil(rect.right) - x);
+      const height = Math.max(0, Math.ceil(rect.bottom) - y);
+      if (width < 4 || height < 4) return null;
+      return { x, y, width, height, radius };
+    }
+    function hasUnmeasuredFloatingOverlay() {
       if (state.layoutMenuOpen && !measureFloatingCutout(dom.layoutMenuEl)) return true;
       if (state.newShellMenuOpen && !measureFloatingCutout(dom.newShellMenuEl)) return true;
       if (state.proxyPopoverOpen && !measureFloatingCutout(dom.proxyPopoverEl)) return true;
+      if (state.quickLaunchOpen && !measureModalCutout(qlCardEl, 12)) return true;
+      if (state.jumpPaletteOpen && !measureModalCutout(jpCardEl, 12)) return true;
       return false;
     }
     function collectOverlayCutouts() {
@@ -11082,11 +11099,23 @@
         const c = measureFloatingCutout(dom.proxyPopoverEl);
         if (c) cutouts.push(c);
       }
+      if (state.quickLaunchOpen) {
+        const card = measureModalCutout(qlCardEl, 12);
+        if (card) cutouts.push(card);
+        if (dom.qlModelPanel && !dom.qlModelPanel.hidden) {
+          const panel = measureModalCutout(dom.qlModelPanel, 10);
+          if (panel) cutouts.push(panel);
+        }
+      }
+      if (state.jumpPaletteOpen) {
+        const card = measureModalCutout(jpCardEl, 12);
+        if (card) cutouts.push(card);
+      }
       return cutouts;
     }
     function isNativeOverlayBlocked() {
       return Boolean(
-        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || state.quickLaunchOpen || state.jumpPaletteOpen || hasUnmeasuredFloatingMenu() || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
+        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || hasUnmeasuredFloatingOverlay() || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
       );
     }
     function collectVisibleNativeSlots() {
@@ -11160,6 +11189,7 @@
       if (!isNativeRendererActive()) return;
       actions.ensureInlineRenameAlive?.();
       const overlayBlocked = isNativeOverlayBlocked();
+      const overlayDimmed = !overlayBlocked && (state.quickLaunchOpen || state.jumpPaletteOpen);
       const overlayCutouts = overlayBlocked ? [] : collectOverlayCutouts();
       const liveResizing = Boolean(
         dom.workspaceBodyEl?.dataset.previewResizing === "true" || dom.stageEl.dataset.resizing === "true"
@@ -11167,6 +11197,7 @@
       const payload = {
         enabled: true,
         overlayBlocked,
+        overlayDimmed,
         suspendFocus: Boolean(state.inlineRenameActive),
         overlayCutouts,
         theme: isDarkThemeActive() ? "dark" : "light",
@@ -11209,7 +11240,7 @@
     }
     function focusNativeSlot(slotIdx) {
       actions.ensureInlineRenameAlive?.();
-      if (!isNativeRendererActive() || isNativeOverlayBlocked() || state.inlineRenameActive || collectOverlayCutouts().length > 0) return;
+      if (!isNativeRendererActive() || isNativeOverlayBlocked() || state.inlineRenameActive || state.quickLaunchOpen || state.jumpPaletteOpen || collectOverlayCutouts().length > 0) return;
       if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
       const sid = state.slotSessionIds[slotIdx];
       const tab = sid ? state.tabs.get(sid) : null;
@@ -11276,8 +11307,12 @@
       const nextActive = isNativeRendererActive();
       if (nextActive) {
         dom.stageEl.dataset.nativeRenderer = "true";
+        dom.root.dataset.nativeRenderer = "true";
+        if (document.body) document.body.dataset.nativeTerminal = "true";
       } else {
         delete dom.stageEl.dataset.nativeRenderer;
+        delete dom.root.dataset.nativeRenderer;
+        if (document.body) delete document.body.dataset.nativeTerminal;
       }
       actions.syncAttentionToastPlacement?.();
       actions.renderLayoutMenuState?.();
@@ -11523,6 +11558,9 @@
       if (dom.layoutMenuEl) slotResizeObserver.observe(dom.layoutMenuEl);
       if (dom.newShellMenuEl) slotResizeObserver.observe(dom.newShellMenuEl);
       if (dom.proxyPopoverEl) slotResizeObserver.observe(dom.proxyPopoverEl);
+      if (qlCardEl) slotResizeObserver.observe(qlCardEl);
+      if (dom.qlModelPanel) slotResizeObserver.observe(dom.qlModelPanel);
+      if (jpCardEl) slotResizeObserver.observe(jpCardEl);
     }
     if (typeof MutationObserver === "function") {
       const lightboxEl = document.getElementById("term-image-lightbox");
@@ -17190,6 +17228,9 @@
       rdir.lastRequestedDir = "";
       if (dom.qlRemoteDirFilterInput) dom.qlRemoteDirFilterInput.value = "";
       renderRemoteDirPicker();
+      if (wasOpen && state.quickLaunchOpen) {
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
+      }
       if (wasOpen && restoreFocus && dom.qlChooseDirBtn && !dom.qlChooseDirBtn.disabled) {
         dom.qlChooseDirBtn.focus({ preventScroll: true });
       }
@@ -17289,6 +17330,7 @@
       if (!hostInfo?.connected) {
         rdir.connecting = true;
         renderRemoteDirPicker();
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
         const connected = await actions.ensureHostConnected(hostId);
         if (seq !== rdir.seq || !rdir.open || rdir.hostId !== hostId) return;
         rdir.connecting = false;
@@ -17306,6 +17348,9 @@
       }
       const initialDir = remote.projectDir.trim() || remote.homeDir || "";
       await loadRemoteDir(initialDir, { fallbackHome: true });
+      if (state.quickLaunchOpen) {
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
+      }
     }
     function selectCurrentRemoteDir() {
       if (!rdir.open || !rdir.hostId || rdir.loading || rdir.connecting || !rdir.currentDir) return;
@@ -17360,6 +17405,9 @@
       const chromeHeight = 64;
       const maxHeight = Math.max(96, Math.min(320, availableSpace - chromeHeight));
       dom.qlModelResults.style.maxHeight = maxHeight + "px";
+      if (state.quickLaunchOpen) {
+        actions.scheduleNativeLayoutSync?.();
+      }
     }
     function closeQlModelPicker(restoreFocus = false) {
       if (!dom.qlModelPanel || !dom.qlModelTrigger || !dom.qlModelResults || !dom.qlModelSearch) return;
@@ -17370,6 +17418,9 @@
       dom.qlModelTrigger.setAttribute("aria-expanded", "false");
       dom.qlModelSearch.removeAttribute("aria-activedescendant");
       state.qlModelActiveIndex = -1;
+      if (wasOpen && state.quickLaunchOpen) {
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
+      }
       if (wasOpen && restoreFocus && !dom.qlModelTrigger.disabled) {
         dom.qlModelTrigger.focus({ preventScroll: true });
       }
@@ -17490,6 +17541,7 @@
       dom.qlModelPanel.hidden = false;
       dom.qlModelTrigger.setAttribute("aria-expanded", "true");
       refreshQlModelPicker(true);
+      actions.scheduleNativeLayoutSync?.({ immediate: true });
       dom.qlModelSearch.focus({ preventScroll: true });
     }
     function selectQlModelValue(value) {
@@ -17739,11 +17791,10 @@
       if (state.jumpPaletteOpen) {
         actions.closeJumpPalette(false);
       }
-      state.quickLaunchOpen = true;
-      actions.scheduleNativeLayoutSync({ immediate: true });
-      state.qlLastRecentSig = "";
       closeQlModelPicker(false);
       closeQlRemoteDirPicker(false);
+      state.quickLaunchOpen = true;
+      state.qlLastRecentSig = "";
       state.qlUnsubscribe?.();
       state.qlUnsubscribe = window.modelcatLauncher.subscribeQuickLaunch(() => {
         if (!isRemoteTargetHost()) {
@@ -17756,6 +17807,7 @@
       }
       renderQuickLaunch();
       dom.qlOverlayEl.hidden = false;
+      actions.scheduleNativeLayoutSync({ immediate: true });
       requestAnimationFrame(() => {
         if (!state.quickLaunchOpen) return;
         if (dom.qlDirInput && !dom.qlDirInput.value.trim()) {
@@ -17769,9 +17821,9 @@
     }
     function closeQuickLaunch(restoreFocus = false) {
       if (!state.quickLaunchOpen) return;
+      state.quickLaunchOpen = false;
       closeQlModelPicker(false);
       closeQlRemoteDirPicker(false);
-      state.quickLaunchOpen = false;
       state.quickLaunchTargetSlotIndex = null;
       state.quickLaunchNewWorkspace = false;
       state.qlUnsubscribe?.();
@@ -18553,6 +18605,7 @@
         frag.append(emptyMsg);
         dom.jumpListEl.replaceChildren(frag);
         setJumpActiveIndex(-1, false);
+        actions.scheduleNativeLayoutSync?.();
         return;
       }
       let addedActionDivider = false;
@@ -18666,6 +18719,7 @@
       dom.jumpListEl.replaceChildren(frag);
       const targetIndex = preservedIndex >= 0 ? preservedIndex : 0;
       setJumpActiveIndex(targetIndex, resetActive);
+      actions.scheduleNativeLayoutSync?.();
     }
     function openJumpPalette(triggerEl = null) {
       if (state.remoteMode || !dom.jumpPaletteEl) return;
@@ -18676,7 +18730,6 @@
       }
       state.jumpTriggerEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       state.jumpPaletteOpen = true;
-      actions.scheduleNativeLayoutSync({ immediate: true });
       state.jumpFilter = "all";
       state.jumpActiveIndex = 0;
       if (dom.jumpInputEl) {
@@ -18685,6 +18738,7 @@
       dom.jumpPaletteEl.hidden = false;
       dom.jumpBtn?.setAttribute("aria-expanded", "true");
       renderJumpPaletteList(true);
+      actions.scheduleNativeLayoutSync({ immediate: true });
       dom.jumpInputEl?.focus({ preventScroll: true });
       void actions.syncSessionsFromServer(true);
       requestAnimationFrame(() => {

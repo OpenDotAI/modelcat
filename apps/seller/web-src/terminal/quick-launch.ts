@@ -772,6 +772,9 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         rdir.lastRequestedDir = '';
         if (dom.qlRemoteDirFilterInput) dom.qlRemoteDirFilterInput.value = '';
         renderRemoteDirPicker();
+        if (wasOpen && state.quickLaunchOpen) {
+            actions.scheduleNativeLayoutSync?.({ immediate: true });
+        }
         if (wasOpen && restoreFocus && dom.qlChooseDirBtn && !dom.qlChooseDirBtn.disabled) {
             dom.qlChooseDirBtn.focus({ preventScroll: true });
         }
@@ -884,6 +887,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         if (!hostInfo?.connected) {
             rdir.connecting = true;
             renderRemoteDirPicker();
+            actions.scheduleNativeLayoutSync?.({ immediate: true });
             const connected = await actions.ensureHostConnected(hostId);
             if (seq !== rdir.seq || !rdir.open || rdir.hostId !== hostId) return;
             rdir.connecting = false;
@@ -902,6 +906,9 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
 
         const initialDir = remote.projectDir.trim() || remote.homeDir || '';
         await loadRemoteDir(initialDir, { fallbackHome: true });
+        if (state.quickLaunchOpen) {
+            actions.scheduleNativeLayoutSync?.({ immediate: true });
+        }
     }
 
     function selectCurrentRemoteDir(): void {
@@ -963,6 +970,9 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         const chromeHeight = 64;
         const maxHeight = Math.max(96, Math.min(320, availableSpace - chromeHeight));
         dom.qlModelResults.style.maxHeight = maxHeight + 'px';
+        if (state.quickLaunchOpen) {
+            actions.scheduleNativeLayoutSync?.();
+        }
     }
 
     function closeQlModelPicker(restoreFocus = false): void {
@@ -974,6 +984,9 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         dom.qlModelTrigger.setAttribute('aria-expanded', 'false');
         dom.qlModelSearch.removeAttribute('aria-activedescendant');
         state.qlModelActiveIndex = -1;
+        if (wasOpen && state.quickLaunchOpen) {
+            actions.scheduleNativeLayoutSync?.({ immediate: true });
+        }
         if (wasOpen && restoreFocus && !dom.qlModelTrigger.disabled) {
             dom.qlModelTrigger.focus({ preventScroll: true });
         }
@@ -1119,6 +1132,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         dom.qlModelPanel.hidden = false;
         dom.qlModelTrigger.setAttribute('aria-expanded', 'true');
         refreshQlModelPicker(true);
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
         dom.qlModelSearch.focus({ preventScroll: true });
     }
 
@@ -1412,11 +1426,10 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         if (state.jumpPaletteOpen) {
             actions.closeJumpPalette(false);
         }
-        state.quickLaunchOpen = true;
-        actions.scheduleNativeLayoutSync({ immediate: true });
-        state.qlLastRecentSig = '';
         closeQlModelPicker(false);
         closeQlRemoteDirPicker(false);
+        state.quickLaunchOpen = true;
+        state.qlLastRecentSig = '';
 
         state.qlUnsubscribe?.();
         state.qlUnsubscribe = window.modelcatLauncher.subscribeQuickLaunch(() => {
@@ -1430,6 +1443,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         }
         renderQuickLaunch();
         dom.qlOverlayEl.hidden = false;
+        actions.scheduleNativeLayoutSync({ immediate: true });
 
         requestAnimationFrame(() => {
             if (!state.quickLaunchOpen) return;
@@ -1445,9 +1459,9 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
 
     function closeQuickLaunch(restoreFocus = false): void {
         if (!state.quickLaunchOpen) return;
+        state.quickLaunchOpen = false;
         closeQlModelPicker(false);
         closeQlRemoteDirPicker(false);
-        state.quickLaunchOpen = false;
         state.quickLaunchTargetSlotIndex = null;
         state.quickLaunchNewWorkspace = false;
         state.qlUnsubscribe?.();

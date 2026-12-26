@@ -1280,11 +1280,13 @@ fn layout_sync_deserializes_overlay_cutouts_with_defaults() {
     }))
     .expect("deserialize layout sync without overlayCutouts");
     assert!(omitted.overlay_cutouts.is_empty());
+    assert!(!omitted.overlay_dimmed, "overlayDimmed must default to false");
     assert!(!omitted.suspend_focus);
 
     let explicit: NativeTerminalLayoutSync = serde_json::from_value(json!({
         "enabled": true,
         "overlayBlocked": false,
+        "overlayDimmed": true,
         "suspendFocus": true,
         "overlayCutouts": [
             { "x": 12.5, "y": 48.0, "width": 260.0, "height": 180.0, "radius": 12.0 },
@@ -1295,6 +1297,7 @@ fn layout_sync_deserializes_overlay_cutouts_with_defaults() {
         "slots": []
     }))
     .expect("deserialize layout sync with overlayCutouts");
+    assert!(explicit.overlay_dimmed, "overlayDimmed=true must deserialize to true");
     assert!(explicit.suspend_focus);
     assert_eq!(
         explicit.overlay_cutouts,
@@ -1314,6 +1317,57 @@ fn layout_sync_deserializes_overlay_cutouts_with_defaults() {
                 radius: 0.0,
             },
         ]
+    );
+}
+
+#[test]
+fn modal_overlay_dimmed_objc_and_host_contracts() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let header = std::fs::read_to_string(
+        manifest_dir.join("src/native_terminal/macos/metal_terminal_bridge.h"),
+    )
+    .expect("read metal_terminal_bridge.h");
+    assert!(
+        header.contains("void modelcat_metal_view_set_overlay_dimmed(void *view_ptr, bool dimmed);"),
+        "C FFI header must declare modelcat_metal_view_set_overlay_dimmed"
+    );
+
+    let objc = std::fs::read_to_string(
+        manifest_dir.join("src/native_terminal/macos/metal_terminal_view.m"),
+    )
+    .expect("read metal_terminal_view.m");
+    assert!(objc.contains("BOOL _overlayDimmed;"));
+    assert!(objc.contains("CALayer *_backdropDimLayer;"));
+    assert!(objc.contains("_backdropDimLayer.zPosition = 1000.0;"));
+    assert!(objc.contains("void modelcat_metal_view_set_overlay_dimmed(void *view_ptr, bool dimmed)"));
+
+    let hit_test_start = objc.find("- (NSView *)hitTest:(NSPoint)point").expect("hitTest:");
+    let hit_test_end = objc.find("- (BOOL)acceptsFirstResponder").expect("acceptsFirstResponder");
+    let hit_test_body = &objc[hit_test_start..hit_test_end];
+    assert!(
+        hit_test_body.contains("_overlayDimmed"),
+        "hitTest: must return nil when _overlayDimmed is YES"
+    );
+
+    let cursor_start = objc.find("- (void)cursorUpdate:(NSEvent *)event").expect("cursorUpdate:");
+    let mouse_down_start = objc.find("- (void)mouseDown:(NSEvent *)event").expect("mouseDown:");
+    let pointer_body = &objc[cursor_start..mouse_down_start];
+    assert!(
+        pointer_body.matches("_overlayDimmed").count() >= 3,
+        "cursorUpdate:, mouseEntered:, and mouseMoved: must all bail when _overlayDimmed is YES"
+    );
+
+    let mod_rs =
+        std::fs::read_to_string(manifest_dir.join("src/desktop/native_terminal/mod.rs"))
+            .expect("read desktop/native_terminal/mod.rs");
+    assert!(
+        mod_rs.contains("let block_focus = has_floating_overlay || suspend_focus || overlay_dimmed;"),
+        "desktop host must block Metal focus while overlay_dimmed is active"
+    );
+    assert!(
+        mod_rs.matches("modelcat_metal_view_set_overlay_dimmed(").count() >= 4,
+        "desktop host must wire modelcat_metal_view_set_overlay_dimmed in hide_all, create_slot, to_hide, and updates"
     );
 }
 

@@ -139,6 +139,7 @@ export interface NativeTerminalCutoutRect {
 export interface NativeTerminalSyncPayload {
     enabled: boolean;
     overlayBlocked: boolean;
+    overlayDimmed?: boolean;
     suspendFocus?: boolean;
     overlayCutouts?: NativeTerminalCutoutRect[];
     theme: 'dark' | 'light';

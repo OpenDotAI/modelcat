@@ -10375,6 +10375,11 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     background: rgba(0, 0, 0, 0.44);
 }
 
+body[data-native-terminal="true"] .term-ql-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
 .term-ql-card {
     position: relative;
     z-index: 1;
@@ -11184,6 +11189,22 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 
 :root[data-theme="dark"] .term-jp-backdrop {
     background: rgba(0, 0, 0, 0.48);
+}
+
+body[data-native-terminal="true"] .term-jp-backdrop {
+    background: rgba(20, 20, 18, 0.22);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) body[data-native-terminal="true"] .term-jp-backdrop {
+        background: rgba(0, 0, 0, 0.44);
+    }
+}
+
+:root[data-theme="dark"] body[data-native-terminal="true"] .term-jp-backdrop {
+    background: rgba(0, 0, 0, 0.44);
 }
 
 .term-jp-card {

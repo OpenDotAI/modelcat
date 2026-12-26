@@ -110,6 +110,8 @@ function hasOpenPopoverElement(): boolean {
 
 export function registerNativeBridge(ctx: TerminalContext): void {
     const { dom, state, actions } = ctx;
+    const qlCardEl = dom.qlOverlayEl?.querySelector<HTMLElement>('.term-ql-card') ?? null;
+    const jpCardEl = dom.jumpPaletteEl?.querySelector<HTMLElement>('.term-jp-card') ?? null;
 
     let nativeSupported = false;
     let rendererPref: TerminalRendererPreference = readStoredRendererPref();
@@ -170,10 +172,26 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         return { x, y, width, height, radius: 12 };
     }
 
-    function hasUnmeasuredFloatingMenu(): boolean {
+    function measureModalCutout(el: HTMLElement | null, radius = 12): NativeTerminalCutoutRect | null {
+        if (!el || el.hidden) return null;
+        const rect = el.getBoundingClientRect();
+        if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width < 4 || rect.height < 4) {
+            return null;
+        }
+        const x = Math.max(0, Math.floor(rect.left));
+        const y = Math.max(0, Math.floor(rect.top));
+        const width = Math.max(0, Math.ceil(rect.right) - x);
+        const height = Math.max(0, Math.ceil(rect.bottom) - y);
+        if (width < 4 || height < 4) return null;
+        return { x, y, width, height, radius };
+    }
+
+    function hasUnmeasuredFloatingOverlay(): boolean {
         if (state.layoutMenuOpen && !measureFloatingCutout(dom.layoutMenuEl)) return true;
         if (state.newShellMenuOpen && !measureFloatingCutout(dom.newShellMenuEl)) return true;
         if (state.proxyPopoverOpen && !measureFloatingCutout(dom.proxyPopoverEl)) return true;
+        if (state.quickLaunchOpen && !measureModalCutout(qlCardEl, 12)) return true;
+        if (state.jumpPaletteOpen && !measureModalCutout(jpCardEl, 12)) return true;
         return false;
     }
 
@@ -191,6 +209,18 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             const c = measureFloatingCutout(dom.proxyPopoverEl);
             if (c) cutouts.push(c);
         }
+        if (state.quickLaunchOpen) {
+            const card = measureModalCutout(qlCardEl, 12);
+            if (card) cutouts.push(card);
+            if (dom.qlModelPanel && !dom.qlModelPanel.hidden) {
+                const panel = measureModalCutout(dom.qlModelPanel, 10);
+                if (panel) cutouts.push(panel);
+            }
+        }
+        if (state.jumpPaletteOpen) {
+            const card = measureModalCutout(jpCardEl, 12);
+            if (card) cutouts.push(card);
+        }
         return cutouts;
     }
 
@@ -200,9 +230,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             || document.hidden
             || document.documentElement.dataset.windowHidden === 'true'
             || state.remoteMode
-            || state.quickLaunchOpen
-            || state.jumpPaletteOpen
-            || hasUnmeasuredFloatingMenu()
+            || hasUnmeasuredFloatingOverlay()
             || state.previewController?.isLightboxOpen()
             || state.previewController?.isFullscreenOpen?.()
             || document.querySelector('dialog[open]')
@@ -288,6 +316,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         if (!isNativeRendererActive()) return;
         actions.ensureInlineRenameAlive?.();
         const overlayBlocked = isNativeOverlayBlocked();
+        const overlayDimmed = !overlayBlocked && (state.quickLaunchOpen || state.jumpPaletteOpen);
         const overlayCutouts = overlayBlocked ? [] : collectOverlayCutouts();
         const liveResizing = Boolean(
             dom.workspaceBodyEl?.dataset.previewResizing === 'true'
@@ -296,6 +325,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         const payload: NativeTerminalSyncPayload = {
             enabled: true,
             overlayBlocked,
+            overlayDimmed,
             suspendFocus: Boolean(state.inlineRenameActive),
             overlayCutouts,
             theme: isDarkThemeActive() ? 'dark' : 'light',
@@ -340,7 +370,14 @@ export function registerNativeBridge(ctx: TerminalContext): void {
 
     function focusNativeSlot(slotIdx: number): void {
         actions.ensureInlineRenameAlive?.();
-        if (!isNativeRendererActive() || isNativeOverlayBlocked() || state.inlineRenameActive || collectOverlayCutouts().length > 0) return;
+        if (
+            !isNativeRendererActive()
+            || isNativeOverlayBlocked()
+            || state.inlineRenameActive
+            || state.quickLaunchOpen
+            || state.jumpPaletteOpen
+            || collectOverlayCutouts().length > 0
+        ) return;
         if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
         const sid = state.slotSessionIds[slotIdx];
         const tab = sid ? state.tabs.get(sid) : null;
@@ -411,8 +448,12 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         const nextActive = isNativeRendererActive();
         if (nextActive) {
             dom.stageEl.dataset.nativeRenderer = 'true';
+            dom.root.dataset.nativeRenderer = 'true';
+            if (document.body) document.body.dataset.nativeTerminal = 'true';
         } else {
             delete dom.stageEl.dataset.nativeRenderer;
+            delete dom.root.dataset.nativeRenderer;
+            if (document.body) delete document.body.dataset.nativeTerminal;
         }
         actions.syncAttentionToastPlacement?.();
         actions.renderLayoutMenuState?.();
@@ -696,6 +737,9 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         if (dom.layoutMenuEl) slotResizeObserver.observe(dom.layoutMenuEl);
         if (dom.newShellMenuEl) slotResizeObserver.observe(dom.newShellMenuEl);
         if (dom.proxyPopoverEl) slotResizeObserver.observe(dom.proxyPopoverEl);
+        if (qlCardEl) slotResizeObserver.observe(qlCardEl);
+        if (dom.qlModelPanel) slotResizeObserver.observe(dom.qlModelPanel);
+        if (jpCardEl) slotResizeObserver.observe(jpCardEl);
     }
 
     if (typeof MutationObserver === 'function') {

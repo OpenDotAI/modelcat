@@ -225,6 +225,8 @@ void modelcat_metal_view_set_cutouts(
     size_t count
 );
 
+void modelcat_metal_view_set_overlay_dimmed(void *view_ptr, bool dimmed);
+
 void modelcat_metal_view_get_grid_size(void *view_ptr, uint32_t *out_cols, uint32_t *out_rows);
 
 void modelcat_metal_view_trigger_paste(void *view_ptr);

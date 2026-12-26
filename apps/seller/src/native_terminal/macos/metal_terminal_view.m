@@ -299,10 +299,14 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     NSArray<MCShortcutBinding *> *_customShortcuts;
     BOOL _hasCustomShortcuts;
 
-    // Local CAShapeLayer cutouts for floating WKWebView menus/popovers
+    // Local CAShapeLayer cutouts for floating WKWebView menus/popovers & modal cards
     NSArray<NSValue *> *_cutoutRects;
     NSArray<NSNumber *> *_cutoutRadii;
     CAShapeLayer *_cutoutMaskLayer;
+
+    // Native CoreAnimation modal backdrop scrim (keeps live Metal terminal smoothly dimmed behind modals)
+    BOOL _overlayDimmed;
+    CALayer *_backdropDimLayer;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect
@@ -326,6 +330,8 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 - (void)updateCustomShortcuts:(const ModelCatShortcutBinding *)bindings count:(size_t)count;
 - (void)setCutoutRects:(const ModelCatCutoutRect *)rects count:(size_t)count;
 - (void)syncCutoutMaskLayer;
+- (void)setOverlayDimmed:(BOOL)dimmed;
+- (void)syncBackdropDimLayer;
 - (void)syncFpsHudVisibility;
 - (void)syncLayerBackgroundColor;
 - (void)setLiveResizing:(BOOL)liveResizing;
@@ -582,8 +588,55 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         || localPoint.y > b.size.height - kSplitterPassThroughPt;
 }
 
+- (void)syncBackdropDimLayer {
+    CALayer *layer = self.layer;
+    if (!layer) return;
+    if (!_overlayDimmed && !_backdropDimLayer) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (_overlayDimmed) {
+        if (!_backdropDimLayer) {
+            _backdropDimLayer = [CALayer layer];
+            _backdropDimLayer.zPosition = 1000.0;
+            [layer addSublayer:_backdropDimLayer];
+        }
+        _backdropDimLayer.frame = self.bounds;
+        _backdropDimLayer.hidden = NO;
+        _backdropDimLayer.backgroundColor = _isDark
+            ? [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.44].CGColor
+            : [NSColor colorWithSRGBRed:(20.0 / 255.0) green:(20.0 / 255.0) blue:(18.0 / 255.0) alpha:0.22].CGColor;
+    } else if (_backdropDimLayer) {
+        _backdropDimLayer.hidden = YES;
+    }
+    [CATransaction commit];
+}
+
+- (void)setOverlayDimmed:(BOOL)dimmed {
+    if (_destroyed) return;
+    BOOL next = dimmed ? YES : NO;
+    if (next) {
+        [self dismissPastePeekNotify:YES];
+        [self clearLinkHoverIfNeeded];
+        [self restoreWebViewFocusIfNeeded];
+    }
+    if (_overlayDimmed != next) {
+        _overlayDimmed = next;
+        [self syncBackdropDimLayer];
+        if (next) {
+            [[NSCursor arrowCursor] set];
+        } else if (self.window) {
+            [self.window invalidateCursorRectsForView:self];
+        }
+    } else if (next && _backdropDimLayer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _backdropDimLayer.frame = self.bounds;
+        [CATransaction commit];
+    }
+}
+
 - (NSView *)hitTest:(NSPoint)point {
-    if (_destroyed || self.hidden || _liveResizing) {
+    if (_destroyed || self.hidden || _liveResizing || _overlayDimmed) {
         return nil;
     }
     if (self.superview != nil) {
@@ -599,7 +652,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 }
 
 - (BOOL)acceptsFirstResponder {
-    return !_destroyed && !self.hidden;
+    return !_destroyed && !self.hidden && !_overlayDimmed;
 }
 
 - (BOOL)becomeFirstResponder {
@@ -634,7 +687,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 }
 
 - (void)focusAppropriateResponder {
-    if (_destroyed || self.hidden || !self.window) return;
+    if (_destroyed || self.hidden || _overlayDimmed || !self.window) return;
     NSResponder *fr = self.window.firstResponder;
     if (_searchVisible && _searchBar && !_searchBar.hidden && _searchField) {
         if (fr == _searchField || fr == _searchField.currentEditor) {
@@ -691,6 +744,9 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     _cutoutMaskLayer = nil;
     _cutoutRects = nil;
     _cutoutRadii = nil;
+    [_backdropDimLayer removeFromSuperlayer];
+    _backdropDimLayer = nil;
+    _overlayDimmed = NO;
     if (_trackingArea) {
         [self removeTrackingArea:_trackingArea];
         _trackingArea = nil;
@@ -1226,6 +1282,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     if (_cutoutRects.count > 0) {
         [self syncCutoutMaskLayer];
     }
+    [self syncBackdropDimLayer];
     [CATransaction commit];
     _suppressLayoutRender = prev;
 }
@@ -1236,6 +1293,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     if (_cutoutRects.count > 0) {
         [self syncCutoutMaskLayer];
     }
+    [self syncBackdropDimLayer];
     if (_suppressLayoutRender) {
         return;
     }
@@ -1283,6 +1341,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     _bgRGBA = bgRGBA;
     [self syncLayerBackgroundColor];
     [self updateHUDAppearance];
+    [self syncBackdropDimLayer];
     if (_hasFrame) {
         _frame.is_dark = isDark ? 1 : 0;
         _frame.bg_rgba = bgRGBA;
@@ -1321,6 +1380,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     if ((_frame.is_dark != 0) != _isDark) {
         _isDark = (_frame.is_dark != 0);
         [self updateHUDAppearance];
+        [self syncBackdropDimLayer];
     }
     [self updateScrollPillFromFrame];
     [self updateSearchCountFromFrame];
@@ -1699,7 +1759,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
 - (void)flagsChanged:(NSEvent *)event {
     [super flagsChanged:event];
-    if (_destroyed || self.hidden || !self.window) return;
+    if (_destroyed || self.hidden || _overlayDimmed || !self.window) return;
     NSPoint winPt = self.window.mouseLocationOutsideOfEventStream;
     NSView *contentView = self.window.contentView;
     NSPoint superPt = (contentView && contentView.superview)
@@ -1955,7 +2015,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 }
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    if (_destroyed || self.hidden) return NSDragOperationNone;
+    if (_destroyed || self.hidden || _overlayDimmed) return NSDragOperationNone;
     NSPasteboard *pb = [sender draggingPasteboard];
     if ([pb canReadObjectForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]
         || [pb dataForType:NSPasteboardTypePNG] != nil
@@ -1966,7 +2026,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    if (_destroyed || self.hidden) return NO;
+    if (_destroyed || self.hidden || _overlayDimmed) return NO;
     if (self.window && self.window.firstResponder != self) {
         [self.window makeFirstResponder:self];
     }
@@ -2197,7 +2257,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 }
 
 - (void)cursorUpdate:(NSEvent *)event {
-    if (_destroyed || self.hidden || _liveResizing) {
+    if (_destroyed || self.hidden || _liveResizing || _overlayDimmed) {
         [super cursorUpdate:event];
         return;
     }
@@ -2211,7 +2271,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 
 - (void)mouseEntered:(NSEvent *)event {
     [super mouseEntered:event];
-    if (_destroyed || self.hidden || _liveResizing) return;
+    if (_destroyed || self.hidden || _liveResizing || _overlayDimmed) return;
     NSPoint pt = NSZeroPoint;
     if (![self isEventTargetingSelfCanvas:event localPoint:&pt]) {
         [self clearLinkHoverIfNeeded];
@@ -2230,7 +2290,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 }
 
 - (void)mouseMoved:(NSEvent *)event {
-    if (_destroyed || self.hidden || _liveResizing) return;
+    if (_destroyed || self.hidden || _liveResizing || _overlayDimmed) return;
     NSPoint pt = NSZeroPoint;
     if (![self isEventTargetingSelfCanvas:event localPoint:&pt]) {
         [self clearLinkHoverIfNeeded];
@@ -2522,6 +2582,7 @@ void modelcat_metal_view_set_frame(
         BOOL shouldHide = !visible || w <= 1.0 || h <= 1.0;
         if (shouldHide) {
             [view setLiveResizing:NO];
+            [view setOverlayDimmed:NO];
             [view dismissPastePeekNotify:NO];
             if (!view.hidden) {
                 [view restoreWebViewFocusIfNeeded];
@@ -2629,6 +2690,14 @@ void modelcat_metal_view_set_cutouts(
     @autoreleasepool {
         ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
         [view setCutoutRects:rects count:count];
+    }
+}
+
+void modelcat_metal_view_set_overlay_dimmed(void *view_ptr, bool dimmed) {
+    if (![NSThread isMainThread] || !view_ptr) return;
+    @autoreleasepool {
+        ModelCatMetalTerminalView *view = (__bridge ModelCatMetalTerminalView *)view_ptr;
+        [view setOverlayDimmed:(dimmed ? YES : NO)];
     }
 }
 
