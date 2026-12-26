@@ -5854,9 +5854,14 @@
   var backgroundConnectInFlight = /* @__PURE__ */ new Map();
   var explicitlyDisconnectedHostIds = /* @__PURE__ */ new Set();
   var droppedHostIds = /* @__PURE__ */ new Set();
+  var disconnectingHostIds = /* @__PURE__ */ new Set();
+  var deletingHostIds = /* @__PURE__ */ new Set();
+  var hasLoadedSshHostsRoster = false;
+  var sshHostsListEpoch = 0;
   var SSH_AUTOCONNECT_STORAGE_KEY = "modelcat.ssh.autoconnect.v1";
   var SSH_AUTOCONNECT_MAX_HOSTS = 16;
   var hasTriggeredStartupSshReconnect = false;
+  var startupOnlineRetryBound = false;
   function loadPersistedSshAutoConnectIds() {
     try {
       const raw = localStorage.getItem(SSH_AUTOCONNECT_STORAGE_KEY);
@@ -5918,9 +5923,26 @@
   }
   function triggerStartupSshAutoReconnect() {
     if (hasTriggeredStartupSshReconnect) return;
-    hasTriggeredStartupSshReconnect = true;
     const persistedIds = loadPersistedSshAutoConnectIds();
-    if (persistedIds.length === 0) return;
+    if (persistedIds.length === 0) {
+      hasTriggeredStartupSshReconnect = true;
+      return;
+    }
+    if (!isNavigatorOnline()) {
+      if (!startupOnlineRetryBound) {
+        startupOnlineRetryBound = true;
+        window.addEventListener(
+          "online",
+          () => {
+            startupOnlineRetryBound = false;
+            triggerStartupSshAutoReconnect();
+          },
+          { once: true }
+        );
+      }
+      return;
+    }
+    hasTriggeredStartupSshReconnect = true;
     for (const id of persistedIds) {
       const host = desktopState.sshHosts.find((h) => h.id === id);
       if (!host) continue;
@@ -6363,7 +6385,8 @@
     sendToGuest({
       type: "modelcat:hosts-updated",
       hosts: payload.hosts,
-      activeHostId: payload.activeHostId
+      activeHostId: payload.activeHostId,
+      hostsLoaded: hasLoadedSshHostsRoster
     });
   }
   function stopSshHealthPoll() {
@@ -6384,6 +6407,7 @@
   }
   function applySshHostsList(res) {
     if (!res) return;
+    hasLoadedSshHostsRoster = true;
     const prevConnectedIds = /* @__PURE__ */ new Set();
     for (const prev of desktopState.sshHosts) {
       if (prev.connected) prevConnectedIds.add(prev.id);
@@ -6408,13 +6432,16 @@
     }
     for (const h of desktopState.sshHosts) {
       if (h.connected) {
+        if (disconnectingHostIds.has(h.id) || deletingHostIds.has(h.id)) {
+          continue;
+        }
         if (!explicitlyDisconnectedHostIds.has(h.id)) {
           rememberSshAutoConnectHost(h.id);
         }
         explicitlyDisconnectedHostIds.delete(h.id);
         droppedHostIds.delete(h.id);
         cancelBackgroundSshReconnect(h.id);
-      } else if (prevConnectedIds.has(h.id) && !explicitlyDisconnectedHostIds.has(h.id)) {
+      } else if (prevConnectedIds.has(h.id) && !explicitlyDisconnectedHostIds.has(h.id) && !disconnectingHostIds.has(h.id) && !deletingHostIds.has(h.id)) {
         droppedHostIds.add(h.id);
         if (desktopState.activeSshHost?.host_id !== h.id) {
           scheduleBackgroundSshReconnect(h.id, { resetAttempts: true });
@@ -6507,16 +6534,34 @@
     sendHostsUpdatedToGuest();
   }
   async function refreshSshHosts() {
-    if (!window.__TAURI__?.core?.invoke) return null;
+    if (!window.__TAURI__?.core?.invoke) {
+      if (!hasLoadedSshHostsRoster) {
+        hasLoadedSshHostsRoster = true;
+        sendHostsUpdatedToGuest();
+      }
+      return null;
+    }
+    const reqEpoch = sshHostsListEpoch;
+    let applied = false;
     try {
       const res = await invoke("ssh_hosts_list");
+      if (reqEpoch !== sshHostsListEpoch) {
+        return null;
+      }
       applySshHostsList(res);
+      applied = true;
       if (res && Array.isArray(res.hosts)) {
         triggerStartupSshAutoReconnect();
       }
       return res;
     } catch {
       return null;
+    } finally {
+      const wasLoaded = hasLoadedSshHostsRoster;
+      hasLoadedSshHostsRoster = true;
+      if (!wasLoaded && !applied) {
+        sendHostsUpdatedToGuest();
+      }
     }
   }
   async function pollSshTunnelHealthOnce() {
@@ -6524,9 +6569,11 @@
       return;
     }
     sshHealthCheckInFlight = true;
+    const reqEpoch = sshHostsListEpoch;
     try {
       const probeAssets = Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
       const res = await invoke("ssh_hosts_list", { probeAssets });
+      if (reqEpoch !== sshHostsListEpoch) return;
       applySshHostsList(res);
     } catch {
     } finally {
@@ -6538,6 +6585,7 @@
       return;
     }
     sshHealthCheckInFlight = true;
+    const reqEpoch = sshHostsListEpoch;
     try {
       let res = null;
       try {
@@ -6545,10 +6593,12 @@
       } catch {
         res = null;
       }
+      if (reqEpoch !== sshHostsListEpoch) return;
       if (!res || !Array.isArray(res.hosts)) {
         const probeAssets = Boolean(desktopState.activeSshHost && !desktopState.activeSshHost.disconnected);
         res = await invoke("ssh_hosts_list", { probeAssets });
       }
+      if (reqEpoch !== sshHostsListEpoch) return;
       applySshHostsList(res);
     } catch {
     } finally {
@@ -7057,23 +7107,26 @@
     runPromise = (async () => {
       try {
         await invoke("ssh_host_connect", { id, activateSidebar: false });
-        const staleOrRevoked = gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id);
+        const staleOrRevoked = gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || disconnectingHostIds.has(id) || deletingHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id);
         if (staleOrRevoked) {
-          const ownedByForeground = !explicitlyDisconnectedHostIds.has(id) && desktopState.sshHosts.some((h) => h.id === id) && (desktopState.activeSshHost?.host_id === id || connectingHostIds.has(id));
-          if (!ownedByForeground) {
+          const currentInFlight = backgroundConnectInFlight.get(id);
+          const ownedByOtherBg = Boolean(currentInFlight && currentInFlight !== runPromise);
+          const ownedByOther = !explicitlyDisconnectedHostIds.has(id) && !disconnectingHostIds.has(id) && !deletingHostIds.has(id) && desktopState.sshHosts.some((h) => h.id === id) && (desktopState.activeSshHost?.host_id === id || connectingHostIds.has(id) || ownedByOtherBg || backgroundConnectingHostIds.has(id) && gen !== backgroundConnectGen.get(id) || desktopState.sshHosts.some((h) => h.id === id && Boolean(h.connected)));
+          if (!ownedByOther) {
             void invoke("ssh_host_disconnect", { id }).catch(() => {
             });
           }
+          return { ok: false };
+        }
+        const list = await invoke("ssh_hosts_list");
+        if (gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || disconnectingHostIds.has(id) || deletingHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id)) {
           return { ok: false };
         }
         rememberSshAutoConnectHost(id);
         explicitlyDisconnectedHostIds.delete(id);
         droppedHostIds.delete(id);
         cancelBackgroundSshReconnect(id);
-        const list = await invoke("ssh_hosts_list");
-        if (gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id)) {
-          return { ok: false };
-        }
+        sshHostsListEpoch += 1;
         applySshHostsList(list);
         if (isHostVisible()) {
           startSshHealthPoll();
@@ -7097,67 +7150,74 @@
   }
   async function disconnectSshHost(id) {
     if (sshSwitchToLocalInFlight || !id) return;
-    clearPendingTerminalAttach();
-    bumpBackgroundConnectGen(id);
-    backgroundConnectInFlight.delete(id);
-    forgetSshAutoConnectHost(id);
-    explicitlyDisconnectedHostIds.add(id);
-    droppedHostIds.delete(id);
-    cancelBackgroundSshReconnect(id);
-    if (pendingSwitchHost?.id === id || backgroundConnectingHostIds.has(id)) {
-      await cancelSshConnect(id);
-    }
-    const wasActiveSidebar = desktopState.activeSshHost?.host_id === id;
-    const hostedOnThisSsh = Boolean(
-      wasActiveSidebar && desktopState.activeSshHost && desktopState.guestOrigin === desktopState.activeSshHost.origin
-    );
-    if (wasActiveSidebar) {
-      cancelSshAutoReconnect();
-    }
-    closeSshHostMenu();
-    renderSshHostUi();
+    sshHostsListEpoch += 1;
+    disconnectingHostIds.add(id);
     try {
-      const list = await invoke("ssh_host_disconnect", { id });
-      if (wasActiveSidebar) {
-        desktopState.activeSshHost = null;
+      clearPendingTerminalAttach();
+      bumpBackgroundConnectGen(id);
+      backgroundConnectInFlight.delete(id);
+      forgetSshAutoConnectHost(id);
+      explicitlyDisconnectedHostIds.add(id);
+      droppedHostIds.delete(id);
+      cancelBackgroundSshReconnect(id);
+      if (pendingSwitchHost?.id === id || backgroundConnectingHostIds.has(id)) {
+        await cancelSshConnect(id);
       }
-      applySshHostsList(list);
-      if (wasActiveSidebar && hostedOnThisSsh) {
-        clearGuestLoadTimer();
-        detachAllNativeTerminals();
-        desktopState.guestReady = false;
-        desktopState.guestOrigin = "";
-        guest?.removeAttribute("src");
-        resetHostNodeCaches();
-        if (desktopState.targetMode === "local_host") {
-          const started = await invoke("host_start_local");
-          desktopState.targetInfo = started;
-          syncTargetUi(started);
-          desktopState.verified = true;
-          desktopState.ready = true;
-          desktopState.running = true;
-          desktopState.bootFailed = false;
-          desktopState.runtimeHealth = { vm_running: true, node_running: true };
-          render();
-          if (usesGuest(getCurrentPage())) {
-            beginDocking("stage", "切回本机");
-            loadGuest(buildTargetGuestUrl(started), getCurrentPage(), false, false);
+      const wasActiveSidebar = desktopState.activeSshHost?.host_id === id;
+      const hostedOnThisSsh = Boolean(
+        wasActiveSidebar && desktopState.activeSshHost && desktopState.guestOrigin === desktopState.activeSshHost.origin
+      );
+      if (wasActiveSidebar) {
+        cancelSshAutoReconnect();
+      }
+      closeSshHostMenu();
+      renderSshHostUi();
+      try {
+        const list = await invoke("ssh_host_disconnect", { id });
+        if (wasActiveSidebar) {
+          desktopState.activeSshHost = null;
+        }
+        sshHostsListEpoch += 1;
+        applySshHostsList(list);
+        if (wasActiveSidebar && hostedOnThisSsh) {
+          clearGuestLoadTimer();
+          detachAllNativeTerminals();
+          desktopState.guestReady = false;
+          desktopState.guestOrigin = "";
+          guest?.removeAttribute("src");
+          resetHostNodeCaches();
+          if (desktopState.targetMode === "local_host") {
+            const started = await invoke("host_start_local");
+            desktopState.targetInfo = started;
+            syncTargetUi(started);
+            desktopState.verified = true;
+            desktopState.ready = true;
+            desktopState.running = true;
+            desktopState.bootFailed = false;
+            desktopState.runtimeHealth = { vm_running: true, node_running: true };
+            render();
+            if (usesGuest(getCurrentPage())) {
+              beginDocking("stage", "切回本机");
+              loadGuest(buildTargetGuestUrl(started), getCurrentPage(), false, false);
+            }
+          } else {
+            render();
           }
-        } else {
+        } else if (wasActiveSidebar) {
+          resetHostNodeCaches();
           render();
         }
-      } else if (wasActiveSidebar) {
-        resetHostNodeCaches();
-        render();
+      } catch (error) {
+        const targetHost = desktopState.sshHosts.find((h) => h.id === id);
+        desktopState.sshSwitchError = {
+          hostId: id,
+          hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
+          message: "断开失败：" + String(error)
+        };
       }
-    } catch (error) {
-      const targetHost = desktopState.sshHosts.find((h) => h.id === id);
-      desktopState.sshSwitchError = {
-        hostId: id,
-        hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
-        message: "断开失败：" + String(error)
-      };
     } finally {
+      disconnectingHostIds.delete(id);
+      sshHostsListEpoch += 1;
       if (hasAnyConnectedSshTunnel() && isHostVisible()) {
         startSshHealthPoll();
       } else {
@@ -7226,6 +7286,7 @@
     const targetHostMeta = desktopState.sshHosts.find((h) => h.id === id);
     const targetName = targetHostMeta?.name || targetHostMeta?.ssh_target || id;
     const mySeq = ++sshConnectSeq;
+    sshHostsListEpoch += 1;
     sshConnectInFlight = true;
     pendingSwitchHost = { id, name: targetName, seq: mySeq };
     connectingHostIds.add(id);
@@ -7236,6 +7297,7 @@
     renderSshHostUi();
     sendHostsUpdatedToGuest();
     let scheduleAfterFailure = false;
+    let shouldRefreshAfter = false;
     try {
       const res = await invoke("ssh_host_connect", { id, activateSidebar: true });
       if (mySeq !== sshConnectSeq) {
@@ -7280,7 +7342,7 @@
         if (status) status.textContent = "";
         render();
         sendHostsUpdatedToGuest();
-        void refreshSshHosts();
+        shouldRefreshAfter = true;
         return true;
       }
       clearGuestLoadTimer();
@@ -7316,13 +7378,13 @@
         beginDocking("stage", "打开终端");
         render();
         loadGuest(buildTargetGuestUrl(started), "terminal", false, false);
-        void refreshSshHosts();
+        shouldRefreshAfter = true;
         return true;
       }
       beginDocking("stage", "连接 " + res.name);
       render();
       loadGuest(buildSshGuestUrl(desktopState.activeSshHost), getCurrentPage(), false, true);
-      void refreshSshHosts();
+      shouldRefreshAfter = true;
       return true;
     } catch (error) {
       if (mySeq !== sshConnectSeq) {
@@ -7359,6 +7421,7 @@
       return false;
     } finally {
       connectingHostIds.delete(id);
+      sshHostsListEpoch += 1;
       if (mySeq === sshConnectSeq) {
         sshConnectInFlight = false;
         pendingSwitchHost = null;
@@ -7380,6 +7443,9 @@
         renderSshHostUi();
         if (desktopState.sshMenuOpen) renderSshHostMenu();
         sendHostsUpdatedToGuest();
+        if (shouldRefreshAfter) {
+          void refreshSshHosts();
+        }
       }
     }
   }
@@ -7420,6 +7486,8 @@
     renderSshHostUi();
     try {
       if (shouldDisconnect) {
+        sshHostsListEpoch += 1;
+        disconnectingHostIds.add(activeId);
         forgetSshAutoConnectHost(activeId);
         explicitlyDisconnectedHostIds.add(activeId);
         droppedHostIds.delete(activeId);
@@ -7429,6 +7497,9 @@
           desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : desktopState.sshHosts;
           desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
         } catch {
+        } finally {
+          disconnectingHostIds.delete(activeId);
+          sshHostsListEpoch += 1;
         }
       } else {
         try {
@@ -7517,41 +7588,47 @@
   }
   async function deleteSshHost(id) {
     if (sshSwitchToLocalInFlight) return;
-    bumpBackgroundConnectGen(id);
-    backgroundConnectInFlight.delete(id);
-    forgetSshAutoConnectHost(id);
-    explicitlyDisconnectedHostIds.add(id);
-    droppedHostIds.delete(id);
-    cancelBackgroundSshReconnect(id);
-    if (pendingSwitchHost?.id === id || backgroundConnectingHostIds.has(id)) {
-      await cancelSshConnect(id);
-    }
-    const wasActive = desktopState.activeSshHost?.host_id === id;
-    if (wasActive) {
-      cancelSshAutoReconnect();
-    }
-    if (desktopState.sshSwitchError?.hostId === id) {
-      desktopState.sshSwitchError = null;
-    }
-    renderSshHostUi();
-    if (desktopState.sshMenuOpen) renderSshHostMenu();
+    sshHostsListEpoch += 1;
+    deletingHostIds.add(id);
     let shouldSwitchLocal = false;
     try {
-      const list = await invoke("ssh_host_delete", { id });
-      desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : [];
-      desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
-      if (wasActive) {
-        closeSshHostMenu();
-        shouldSwitchLocal = true;
+      bumpBackgroundConnectGen(id);
+      backgroundConnectInFlight.delete(id);
+      forgetSshAutoConnectHost(id);
+      explicitlyDisconnectedHostIds.add(id);
+      droppedHostIds.delete(id);
+      cancelBackgroundSshReconnect(id);
+      if (pendingSwitchHost?.id === id || backgroundConnectingHostIds.has(id)) {
+        await cancelSshConnect(id);
       }
-    } catch (error) {
-      const targetHost = desktopState.sshHosts.find((h) => h.id === id);
-      desktopState.sshSwitchError = {
-        hostId: id,
-        hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
-        message: "删除失败：" + String(error)
-      };
+      const wasActive = desktopState.activeSshHost?.host_id === id;
+      if (wasActive) {
+        cancelSshAutoReconnect();
+      }
+      if (desktopState.sshSwitchError?.hostId === id) {
+        desktopState.sshSwitchError = null;
+      }
+      renderSshHostUi();
+      if (desktopState.sshMenuOpen) renderSshHostMenu();
+      try {
+        const list = await invoke("ssh_host_delete", { id });
+        desktopState.sshHosts = Array.isArray(list?.hosts) ? list.hosts : [];
+        desktopState.sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : desktopState.sshAliases;
+        if (wasActive) {
+          closeSshHostMenu();
+          shouldSwitchLocal = true;
+        }
+      } catch (error) {
+        const targetHost = desktopState.sshHosts.find((h) => h.id === id);
+        desktopState.sshSwitchError = {
+          hostId: id,
+          hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
+          message: "删除失败：" + String(error)
+        };
+      }
     } finally {
+      deletingHostIds.delete(id);
+      sshHostsListEpoch += 1;
       renderSshHostUi();
       if (desktopState.sshMenuOpen) renderSshHostMenu();
       sendHostsUpdatedToGuest();

@@ -218,6 +218,10 @@ export function registerSessions(ctx: TerminalContext): void {
                 }
             }
             if (fromPoll && !structuralChanged && !metadataChanged) {
+                state.hasSyncedFromServer = true;
+                if (state.isPageVisible && !state.hasAttemptedAutoRestore && !state.restoringSnapshot) {
+                    actions.maybeAutoRestoreWorkspaceSnapshot?.();
+                }
                 return;
             }
             const seen = new Set<string>();
@@ -266,6 +270,7 @@ export function registerSessions(ctx: TerminalContext): void {
             state.hasSeededInitialAgentStates = true;
 
             if (fromPoll && !structuralChanged && state.workspaces.length > 0) {
+                state.hasSyncedFromServer = true;
                 actions.renderTabBar();
                 actions.renderSlotHeaders();
                 actions.renderInfoBar();
@@ -275,6 +280,9 @@ export function registerSessions(ctx: TerminalContext): void {
                 }
                 if (toastCandidate) {
                     actions.showAttentionToast(toastCandidate.session, toastCandidate.kind);
+                }
+                if (state.isPageVisible && !state.hasAttemptedAutoRestore && !state.restoringSnapshot) {
+                    actions.maybeAutoRestoreWorkspaceSnapshot?.();
                 }
                 return;
             }
@@ -384,10 +392,13 @@ export function registerSessions(ctx: TerminalContext): void {
 
     function setCreatingShellUi(busy: boolean): void {
         state.creatingShell = busy;
-        if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || busy;
-        if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = state.remoteMode || busy;
+        const disabled = state.remoteMode || busy || state.restoringSnapshot;
+        if (dom.newShellBtn) dom.newShellBtn.disabled = disabled;
+        if (dom.quickLaunchBtn) dom.quickLaunchBtn.disabled = state.remoteMode || state.restoringSnapshot;
+        if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = disabled;
         for (const node of state.slotNodes) {
-            node.emptyNewBtn.disabled = state.remoteMode || busy;
+            node.emptyNewBtn.disabled = disabled;
+            node.emptyLauncherBtn.disabled = state.remoteMode || state.restoringSnapshot;
         }
     }
 
@@ -395,7 +406,7 @@ export function registerSessions(ctx: TerminalContext): void {
         targetSlotIndex?: number,
         opts: { newWorkspace?: boolean; hostId?: string } = {}
     ): Promise<void> {
-        if (!state.api || state.creatingShell || state.remoteMode) return;
+        if (!state.api || state.creatingShell || state.remoteMode || state.restoringSnapshot) return;
         const explicitSlot = opts.newWorkspace ? undefined : targetSlotIndex;
         if (opts.newWorkspace) {
             state.pendingTargetSlotIndex = null;

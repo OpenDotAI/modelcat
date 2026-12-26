@@ -628,6 +628,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         if (state.remoteMode || !dom.jumpPaletteEl) return;
         actions.closeLayoutMenu(false);
         actions.closeNewShellMenu?.(false);
+        actions.closeProxyPopover?.(false);
         if (state.quickLaunchOpen) {
             actions.closeQuickLaunch(false);
         }

@@ -9340,7 +9340,7 @@
         );
       });
     }
-    function setHostsRoster(rawHosts, rawActiveHostId) {
+    function setHostsRoster(rawHosts, rawActiveHostId, hostsLoaded) {
       const incoming = Array.isArray(rawHosts) ? rawHosts : [];
       const normalizedHosts = [];
       const seen = /* @__PURE__ */ new Set();
@@ -9453,11 +9453,24 @@
       if (state.jumpPaletteOpen) {
         actions.renderJumpPaletteList?.(false);
       }
+      const hasAnySshHost = normalizedHosts.some((h) => h.kind === "ssh");
+      const isAuthoritative = hostsLoaded === true || hostsLoaded === void 0 && hasAnySshHost;
+      const becameAuthoritative = isAuthoritative && !state.hasReceivedAuthoritativeHostsRoster;
+      if (becameAuthoritative) {
+        state.hasReceivedAuthoritativeHostsRoster = true;
+        if (state.rosterWaitTimer) {
+          window.clearTimeout(state.rosterWaitTimer);
+          state.rosterWaitTimer = 0;
+        }
+      }
       if (anyTabHostStateChanged || topologyChanged) {
         actions.syncTabStreams?.();
         actions.scheduleNativeLayoutSync?.({ immediate: true, force: true });
       }
-      if (topologyChanged && state.api && !state.remoteMode) {
+      if (becameAuthoritative) {
+        actions.maybeAutoRestoreWorkspaceSnapshot?.();
+      }
+      if (topologyChanged && state.api && !state.remoteMode && !state.restoringSnapshot) {
         void actions.syncSessionsFromServer?.(false);
       }
     }
@@ -9473,7 +9486,11 @@
       const msg = event.data;
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "modelcat:hosts-updated") {
-        setHostsRoster(msg.hosts, msg.activeHostId);
+        setHostsRoster(
+          msg.hosts,
+          msg.activeHostId,
+          typeof msg.hostsLoaded === "boolean" ? msg.hostsLoaded : void 0
+        );
       } else if (msg.type === "modelcat:connect-ssh-host:result") {
         const reqId = msg.requestId !== void 0 && msg.requestId !== null ? String(msg.requestId) : "";
         const pending = reqId ? pendingHostConnects.get(reqId) : void 0;
@@ -14970,11 +14987,21 @@
           dom.emptyStatusEl.textContent = nextStatus;
         }
       }
+      if (dom.quickLaunchBtn) {
+        dom.quickLaunchBtn.disabled = state.remoteMode || restoring;
+      }
+      if (dom.newShellBtn) {
+        dom.newShellBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+      }
       if (dom.emptyLauncherBtn) {
         dom.emptyLauncherBtn.disabled = state.remoteMode || restoring;
       }
       if (dom.emptyNewShellBtn) {
         dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+      }
+      for (const node of state.slotNodes) {
+        node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+        node.emptyLauncherBtn.disabled = state.remoteMode || restoring;
       }
       if (dom.emptyRestoreBtn) {
         const restorableCount = !restoring && !state.remoteMode && !hasSessions ? actions.countRestorableSnapshotSessions?.() ?? 0 : 0;
@@ -15740,7 +15767,7 @@
         btn.dataset.hostKind = host.kind;
         btn.dataset.connected = String(host.connected);
         btn.dataset.connecting = String(Boolean(host.connecting));
-        btn.disabled = state.remoteMode || Boolean(host.connecting);
+        btn.disabled = state.remoteMode || state.restoringSnapshot || Boolean(host.connecting);
         const dot = document.createElement("span");
         dot.className = "term-host-picker-dot term-new-shell-dot";
         dot.dataset.tone = host.connecting ? "connecting" : host.connected ? "online" : "idle";
@@ -15775,7 +15802,7 @@
       qlBtn.className = "term-layout-option term-new-shell-ql-action";
       qlBtn.setAttribute("role", "menuitem");
       qlBtn.dataset.action = "quick-launch";
-      qlBtn.disabled = state.remoteMode;
+      qlBtn.disabled = state.remoteMode || state.restoringSnapshot;
       qlBtn.innerHTML = `<span class="term-layout-option-icon" aria-hidden="true">${SLOT_ICONS.play}</span><span class="term-layout-option-label">启动 AI 工具…</span>`;
       qlBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -17809,6 +17836,7 @@
       return firstEmpty >= 0 ? firstEmpty : null;
     }
     function openQuickLaunch(targetSlotIndex = null, triggerEl = null, opts = {}) {
+      if (state.restoringSnapshot) return;
       const newWorkspace = Boolean(opts.newWorkspace);
       if (state.remoteMode || !dom.qlOverlayEl || !window.modelcatLauncher?.getQuickLaunchState) {
         if (!newWorkspace && typeof targetSlotIndex === "number") {
@@ -17821,6 +17849,7 @@
       }
       actions.closeLayoutMenu(false);
       actions.closeNewShellMenu?.(false);
+      actions.closeProxyPopover?.(false);
       const validSlot = !newWorkspace && typeof targetSlotIndex === "number" && actions.isMultiPane() && targetSlotIndex >= 0 && targetSlotIndex < actions.slotCount() ? targetSlotIndex : null;
       state.quickLaunchNewWorkspace = newWorkspace;
       state.quickLaunchTargetSlotIndex = validSlot;
@@ -18762,6 +18791,7 @@
       if (state.remoteMode || !dom.jumpPaletteEl) return;
       actions.closeLayoutMenu(false);
       actions.closeNewShellMenu?.(false);
+      actions.closeProxyPopover?.(false);
       if (state.quickLaunchOpen) {
         actions.closeQuickLaunch(false);
       }
@@ -19047,6 +19077,10 @@
           }
         }
         if (fromPoll && !structuralChanged && !metadataChanged) {
+          state.hasSyncedFromServer = true;
+          if (state.isPageVisible && !state.hasAttemptedAutoRestore && !state.restoringSnapshot) {
+            actions.maybeAutoRestoreWorkspaceSnapshot?.();
+          }
           return;
         }
         const seen = /* @__PURE__ */ new Set();
@@ -19081,6 +19115,7 @@
         }
         state.hasSeededInitialAgentStates = true;
         if (fromPoll && !structuralChanged && state.workspaces.length > 0) {
+          state.hasSyncedFromServer = true;
           actions.renderTabBar();
           actions.renderSlotHeaders();
           actions.renderInfoBar();
@@ -19090,6 +19125,9 @@
           }
           if (toastCandidate) {
             actions.showAttentionToast(toastCandidate.session, toastCandidate.kind);
+          }
+          if (state.isPageVisible && !state.hasAttemptedAutoRestore && !state.restoringSnapshot) {
+            actions.maybeAutoRestoreWorkspaceSnapshot?.();
           }
           return;
         }
@@ -19174,14 +19212,17 @@
     }
     function setCreatingShellUi(busy) {
       state.creatingShell = busy;
-      if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || busy;
-      if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = state.remoteMode || busy;
+      const disabled = state.remoteMode || busy || state.restoringSnapshot;
+      if (dom.newShellBtn) dom.newShellBtn.disabled = disabled;
+      if (dom.quickLaunchBtn) dom.quickLaunchBtn.disabled = state.remoteMode || state.restoringSnapshot;
+      if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = disabled;
       for (const node of state.slotNodes) {
-        node.emptyNewBtn.disabled = state.remoteMode || busy;
+        node.emptyNewBtn.disabled = disabled;
+        node.emptyLauncherBtn.disabled = state.remoteMode || state.restoringSnapshot;
       }
     }
     async function createShellSession(targetSlotIndex, opts = {}) {
-      if (!state.api || state.creatingShell || state.remoteMode) return;
+      if (!state.api || state.creatingShell || state.remoteMode || state.restoringSnapshot) return;
       const explicitSlot = opts.newWorkspace ? void 0 : targetSlotIndex;
       if (opts.newWorkspace) {
         state.pendingTargetSlotIndex = null;
@@ -19924,8 +19965,66 @@
     }
     return false;
   }
+  function snapshotHasRemoteSession(snapshot) {
+    for (const ws of snapshot.workspaces) {
+      for (const slot of ws.slots) {
+        if (slot && normalizeHostId(slot.hostId) !== LOCAL_HOST_ID) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function canonicalSpecTabKey(spec) {
+    if (!spec.sessionId) return "";
+    const hostId = normalizeHostId(spec.hostId);
+    const parsed = parseTabKey(spec.sessionId);
+    return makeTabKey(hostId, parsed.sessionId);
+  }
   function registerSnapshotController(ctx) {
     const { state, actions } = ctx;
+    function specMatchesLiveTabKey(spec, liveKey) {
+      if (!liveKey || !spec.sessionId) return false;
+      if (liveKey === spec.sessionId) return true;
+      const canonical = canonicalSpecTabKey(spec);
+      return Boolean(canonical && liveKey === canonical);
+    }
+    function snapshotNeedsReconciliation(snapshot) {
+      if (snapshotHasLocalSession(snapshot)) {
+        return true;
+      }
+      for (const ws of snapshot.workspaces) {
+        for (const slot of ws.slots) {
+          if (!slot) continue;
+          if (!slot.sessionId) return true;
+          const canonical = canonicalSpecTabKey(slot);
+          if (!state.tabs.has(slot.sessionId) && (!canonical || !state.tabs.has(canonical))) {
+            return true;
+          }
+        }
+        const def = LAYOUT_PRESET_MAP[ws.layoutPreset] || LAYOUT_PRESET_MAP["1x1"];
+        if (def.cols * def.rows > 1) {
+          const matched = state.workspaces.some((liveWs) => {
+            if (liveWs.layoutPreset !== ws.layoutPreset) return false;
+            if (liveWs.slotSessionIds.length !== ws.slots.length) return false;
+            for (let i = 0; i < ws.slots.length; i++) {
+              const spec = ws.slots[i];
+              const liveSid = liveWs.slotSessionIds[i] ?? null;
+              if (!spec) {
+                if (liveSid) return false;
+              } else if (!specMatchesLiveTabKey(spec, liveSid)) {
+                return false;
+              }
+            }
+            return true;
+          });
+          if (!matched) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
     function loadWorkspaceSnapshot() {
       try {
         const raw = localStorage.getItem(STORAGE_SNAPSHOT_KEY);
@@ -20034,6 +20133,12 @@
       if (state.remoteMode || state.restoringSnapshot || state.sessionsOrder.length === 0) {
         return;
       }
+      if (!state.hasReceivedAuthoritativeHostsRoster) {
+        const existing = loadWorkspaceSnapshot();
+        if (existing && snapshotHasRemoteSession(existing)) {
+          return;
+        }
+      }
       if (!state.hasAttemptedAutoRestore) {
         const allLiveAreRemote = state.sessionsOrder.every((sid) => {
           const tab = state.tabs.get(sid);
@@ -20041,7 +20146,7 @@
         });
         if (allLiveAreRemote) {
           const existing = loadWorkspaceSnapshot();
-          if (existing && snapshotHasLocalSession(existing)) {
+          if (existing && snapshotNeedsReconciliation(existing)) {
             return;
           }
         }
@@ -20130,6 +20235,18 @@
         state.hasAttemptedAutoRestore = true;
         return;
       }
+      if (snapshotHasRemoteSession(snapshot) && !state.hasReceivedAuthoritativeHostsRoster) {
+        if (!state.rosterWaitTimer) {
+          state.rosterWaitTimer = window.setTimeout(() => {
+            state.rosterWaitTimer = 0;
+            if (!state.hasReceivedAuthoritativeHostsRoster) {
+              state.hasReceivedAuthoritativeHostsRoster = true;
+              maybeAutoRestoreWorkspaceSnapshot();
+            }
+          }, 1500);
+        }
+        return;
+      }
       if (state.sessionsOrder.length === 0) {
         void restoreWorkspaceSnapshot({ auto: true });
         return;
@@ -20138,7 +20255,7 @@
         const tab = state.tabs.get(sid);
         return Boolean(tab && tab.hostId !== LOCAL_HOST_ID);
       });
-      if (allLiveAreRemote && snapshotHasLocalSession(snapshot)) {
+      if (allLiveAreRemote && snapshotNeedsReconciliation(snapshot)) {
         void restoreWorkspaceSnapshot({ auto: true });
         return;
       }
@@ -20147,6 +20264,10 @@
     async function restoreWorkspaceSnapshot(opts = {}) {
       if (!state.api || state.remoteMode || state.restoringSnapshot) return;
       const isAuto = Boolean(opts.auto);
+      if (state.rosterWaitTimer) {
+        window.clearTimeout(state.rosterWaitTimer);
+        state.rosterWaitTimer = 0;
+      }
       const snapshot = loadWorkspaceSnapshot();
       if (!snapshot) {
         if (isAuto) state.hasAttemptedAutoRestore = true;
@@ -20283,20 +20404,6 @@
         return createSessionFromSpec(LOCAL_HOST_ID, spec, baseSize.cols, baseSize.rows);
       }
       try {
-        if (state.activeWorkspaceId) {
-          actions.syncActiveWorkspaceFromState();
-        }
-        const priorWorkspaces = state.workspaces.map((ws) => ({
-          ...ws,
-          slotSessionIds: [...ws.slotSessionIds],
-          collapsedSlots: [...ws.collapsedSlots],
-          colWeights: [...ws.colWeights],
-          rowWeights: [...ws.rowWeights]
-        }));
-        const priorLiveSessionIds = [...state.sessionsOrder].filter((sid) => {
-          const tab = state.tabs.get(sid);
-          return Boolean(tab && !tab.disposed);
-        });
         const reconstructed = [];
         let targetActiveWsId = null;
         const assignedIds = /* @__PURE__ */ new Set();
@@ -20365,8 +20472,22 @@
           persistSessionCustomNames(state.sessionCustomNames);
         }
         if (reconstructed.length > 0) {
+          if (state.activeWorkspaceId) {
+            actions.syncActiveWorkspaceFromState();
+          }
+          const liveWorkspaces = state.workspaces.map((ws) => ({
+            ...ws,
+            slotSessionIds: [...ws.slotSessionIds],
+            collapsedSlots: [...ws.collapsedSlots],
+            colWeights: [...ws.colWeights],
+            rowWeights: [...ws.rowWeights]
+          }));
+          const liveSessionIds = [...state.sessionsOrder].filter((sid) => {
+            const tab = state.tabs.get(sid);
+            return Boolean(tab && !tab.disposed);
+          });
           const finalWorkspaces = [...reconstructed];
-          for (const prevWs of priorWorkspaces) {
+          for (const prevWs of liveWorkspaces) {
             const remainingSlots = prevWs.slotSessionIds.map((sid) => sid && state.tabs.has(sid) && !assignedIds.has(sid) ? sid : null);
             const remainingIds = remainingSlots.filter((sid) => Boolean(sid));
             if (remainingIds.length === 0) continue;
@@ -20382,7 +20503,7 @@
               finalWorkspaces.push(preservedWs);
             }
           }
-          for (const sid of priorLiveSessionIds) {
+          for (const sid of liveSessionIds) {
             if (!assignedIds.has(sid) && state.tabs.has(sid)) {
               finalWorkspaces.push(actions.createWorkspaceTab(sid));
               assignedIds.add(sid);
@@ -20546,9 +20667,11 @@
       qlSubmitBtn: byId("term-ql-submit")
     };
     const isMac = isMacPlatform();
+    const isSshHost = new URLSearchParams(location.search).get("ssh") === "1";
+    const isEmbeddedFrame = window.self !== window.top;
     const state = {
       isMac,
-      isSshHost: new URLSearchParams(location.search).get("ssh") === "1",
+      isSshHost,
       hosts: [
         {
           id: LOCAL_HOST_ID,
@@ -20641,7 +20764,9 @@
       sessionCustomNames: loadSessionCustomNames(),
       inlineRenameActive: false,
       restoringSnapshot: false,
-      hasAttemptedAutoRestore: false
+      hasAttemptedAutoRestore: false,
+      hasReceivedAuthoritativeHostsRoster: !isEmbeddedFrame || isSshHost,
+      rosterWaitTimer: 0
     };
     const actions = {};
     const ctx = { dom, state, actions };
@@ -21563,14 +21688,14 @@
     }
     function syncRemoteUi() {
       if (dom.jumpBtn) dom.jumpBtn.disabled = state.remoteMode;
-      if (dom.quickLaunchBtn) dom.quickLaunchBtn.disabled = state.remoteMode;
-      if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || state.creatingShell;
+      if (dom.quickLaunchBtn) dom.quickLaunchBtn.disabled = state.remoteMode || state.restoringSnapshot;
+      if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || state.creatingShell || state.restoringSnapshot;
       if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell || state.restoringSnapshot;
       if (dom.emptyLauncherBtn) dom.emptyLauncherBtn.disabled = state.remoteMode || state.restoringSnapshot;
       if (dom.filesBtn) dom.filesBtn.disabled = state.remoteMode;
       for (const node of state.slotNodes) {
-        node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell;
-        node.emptyLauncherBtn.disabled = state.remoteMode;
+        node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell || state.restoringSnapshot;
+        node.emptyLauncherBtn.disabled = state.remoteMode || state.restoringSnapshot;
       }
       actions.renderEmptyState();
       state.previewController?.syncRemoteMode(state.remoteMode);
@@ -21606,8 +21731,8 @@
         actions.syncPolling();
         actions.syncTabStreams();
       },
-      setHostsRoster(hosts, activeHostId) {
-        actions.setHostsRoster(hosts, activeHostId);
+      setHostsRoster(hosts, activeHostId, hostsLoaded) {
+        actions.setHostsRoster(hosts, activeHostId, hostsLoaded);
       },
       attachSession: actions.attachSession,
       closeTopOpenGuestDialog: actions.closeTopOpenGuestDialog,
@@ -21672,6 +21797,9 @@
           requestAnimationFrame(() => {
             actions.fitVisibleTabs(true, true);
           });
+        }
+        if (state.hasSyncedFromServer && !state.hasAttemptedAutoRestore && !state.restoringSnapshot) {
+          actions.maybeAutoRestoreWorkspaceSnapshot?.();
         }
         void actions.syncSessionsFromServer().then(() => {
           if (state.isPageVisible && state.activeSessionId && !state.quickLaunchOpen && !state.jumpPaletteOpen) {

@@ -1402,6 +1402,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         triggerEl: HTMLElement | null = null,
         opts: { newWorkspace?: boolean } = {}
     ): void {
+        if (state.restoringSnapshot) return;
         const newWorkspace = Boolean(opts.newWorkspace);
         if (state.remoteMode || !dom.qlOverlayEl || !window.modelcatLauncher?.getQuickLaunchState) {
             if (!newWorkspace && typeof targetSlotIndex === 'number') {
@@ -1414,6 +1415,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         }
         actions.closeLayoutMenu(false);
         actions.closeNewShellMenu?.(false);
+        actions.closeProxyPopover?.(false);
         const validSlot = !newWorkspace
             && typeof targetSlotIndex === 'number'
             && actions.isMultiPane()

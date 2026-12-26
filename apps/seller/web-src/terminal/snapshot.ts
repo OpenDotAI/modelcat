@@ -91,8 +91,70 @@ function snapshotHasLocalSession(snapshot: PersistedWorkspaceSnapshot): boolean 
     return false;
 }
 
+function snapshotHasRemoteSession(snapshot: PersistedWorkspaceSnapshot): boolean {
+    for (const ws of snapshot.workspaces) {
+        for (const slot of ws.slots) {
+            if (slot && normalizeHostId(slot.hostId) !== LOCAL_HOST_ID) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function canonicalSpecTabKey(spec: PersistedSessionSpec): string {
+    if (!spec.sessionId) return '';
+    const hostId = normalizeHostId(spec.hostId);
+    const parsed = parseTabKey(spec.sessionId);
+    return makeTabKey(hostId, parsed.sessionId);
+}
+
 export function registerSnapshotController(ctx: TerminalContext): void {
     const { state, actions } = ctx;
+
+    function specMatchesLiveTabKey(spec: PersistedSessionSpec, liveKey: string | null | undefined): boolean {
+        if (!liveKey || !spec.sessionId) return false;
+        if (liveKey === spec.sessionId) return true;
+        const canonical = canonicalSpecTabKey(spec);
+        return Boolean(canonical && liveKey === canonical);
+    }
+
+    function snapshotNeedsReconciliation(snapshot: PersistedWorkspaceSnapshot): boolean {
+        if (snapshotHasLocalSession(snapshot)) {
+            return true;
+        }
+        for (const ws of snapshot.workspaces) {
+            for (const slot of ws.slots) {
+                if (!slot) continue;
+                if (!slot.sessionId) return true;
+                const canonical = canonicalSpecTabKey(slot);
+                if (!state.tabs.has(slot.sessionId) && (!canonical || !state.tabs.has(canonical))) {
+                    return true;
+                }
+            }
+            const def = LAYOUT_PRESET_MAP[ws.layoutPreset] || LAYOUT_PRESET_MAP['1x1'];
+            if (def.cols * def.rows > 1) {
+                const matched = state.workspaces.some(liveWs => {
+                    if (liveWs.layoutPreset !== ws.layoutPreset) return false;
+                    if (liveWs.slotSessionIds.length !== ws.slots.length) return false;
+                    for (let i = 0; i < ws.slots.length; i++) {
+                        const spec = ws.slots[i];
+                        const liveSid = liveWs.slotSessionIds[i] ?? null;
+                        if (!spec) {
+                            if (liveSid) return false;
+                        } else if (!specMatchesLiveTabKey(spec, liveSid)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+                if (!matched) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     function loadWorkspaceSnapshot(): PersistedWorkspaceSnapshot | null {
         try {
@@ -233,9 +295,17 @@ export function registerSnapshotController(ctx: TerminalContext): void {
         if (state.remoteMode || state.restoringSnapshot || state.sessionsOrder.length === 0) {
             return;
         }
-        // Before initial auto-restore has run (e.g. Desktop SSH auto-reconnected while Terminal
-        // page is still hidden on startup), never overwrite a snapshot that still contains local
-        // sessions waiting to be restored!
+        // Before the Desktop shell delivers the authoritative SSH hosts roster on cold boot,
+        // never clobber an existing snapshot containing remote SSH sessions.
+        if (!state.hasReceivedAuthoritativeHostsRoster) {
+            const existing = loadWorkspaceSnapshot();
+            if (existing && snapshotHasRemoteSession(existing)) {
+                return;
+            }
+        }
+        // Before initial auto-restore has run (e.g. one Desktop SSH host auto-reconnected while
+        // Terminal page is still hidden on startup), never overwrite a snapshot that still needs
+        // local sessions, missing remote sessions, or split layouts reconciled!
         if (!state.hasAttemptedAutoRestore) {
             const allLiveAreRemote = state.sessionsOrder.every(sid => {
                 const tab = state.tabs.get(sid);
@@ -243,7 +313,7 @@ export function registerSnapshotController(ctx: TerminalContext): void {
             });
             if (allLiveAreRemote) {
                 const existing = loadWorkspaceSnapshot();
-                if (existing && snapshotHasLocalSession(existing)) {
+                if (existing && snapshotNeedsReconciliation(existing)) {
                     return;
                 }
             }
@@ -360,31 +430,51 @@ export function registerSnapshotController(ctx: TerminalContext): void {
             return;
         }
 
+        // Wait for the authoritative SSH hosts roster from Desktop before auto-restoring any
+        // snapshot that references remote SSH sessions, with a 1500ms fallback for standalone harnesses.
+        if (snapshotHasRemoteSession(snapshot) && !state.hasReceivedAuthoritativeHostsRoster) {
+            if (!state.rosterWaitTimer) {
+                state.rosterWaitTimer = window.setTimeout(() => {
+                    state.rosterWaitTimer = 0;
+                    if (!state.hasReceivedAuthoritativeHostsRoster) {
+                        state.hasReceivedAuthoritativeHostsRoster = true;
+                        maybeAutoRestoreWorkspaceSnapshot();
+                    }
+                }, 1500);
+            }
+            return;
+        }
+
         if (state.sessionsOrder.length === 0) {
             void restoreWorkspaceSnapshot({ auto: true });
             return;
         }
 
-        // If every currently live session belongs to a remote SSH host (e.g. Desktop SSH
-        // auto-reconnected before the user opened Terminal) while the snapshot also contained
-        // local sessions that exited across app restart, restore the missing local sessions
-        // and place live remote sessions back into their saved workspace slots without duplicates.
+        // If every currently live session belongs to a remote SSH host (e.g. one or more Desktop
+        // SSH hosts auto-reconnected before the user opened Terminal) while the snapshot still has
+        // missing local sessions, missing remote sessions, or unmatched split layouts, reconcile
+        // them cleanly while reusing all already-live remote sessions without duplicates.
         const allLiveAreRemote = state.sessionsOrder.every(sid => {
             const tab = state.tabs.get(sid);
             return Boolean(tab && tab.hostId !== LOCAL_HOST_ID);
         });
-        if (allLiveAreRemote && snapshotHasLocalSession(snapshot)) {
+        if (allLiveAreRemote && snapshotNeedsReconciliation(snapshot)) {
             void restoreWorkspaceSnapshot({ auto: true });
             return;
         }
 
-        // Local sessions are already alive (e.g. WebUI reload while backend stayed up): leave untouched.
+        // Local sessions are already alive (e.g. WebUI reload while backend stayed up) or all
+        // remote sessions and split layouts already match: leave untouched.
         state.hasAttemptedAutoRestore = true;
     }
 
     async function restoreWorkspaceSnapshot(opts: { auto?: boolean } = {}): Promise<void> {
         if (!state.api || state.remoteMode || state.restoringSnapshot) return;
         const isAuto = Boolean(opts.auto);
+        if (state.rosterWaitTimer) {
+            window.clearTimeout(state.rosterWaitTimer);
+            state.rosterWaitTimer = 0;
+        }
         const snapshot = loadWorkspaceSnapshot();
         if (!snapshot) {
             if (isAuto) state.hasAttemptedAutoRestore = true;
@@ -536,22 +626,6 @@ export function registerSnapshotController(ctx: TerminalContext): void {
         }
 
         try {
-            // Preserve a copy of any existing live workspaces/tabs so unrelated live sessions are never dropped.
-            if (state.activeWorkspaceId) {
-                actions.syncActiveWorkspaceFromState();
-            }
-            const priorWorkspaces = state.workspaces.map(ws => ({
-                ...ws,
-                slotSessionIds: [...ws.slotSessionIds],
-                collapsedSlots: [...ws.collapsedSlots],
-                colWeights: [...ws.colWeights],
-                rowWeights: [...ws.rowWeights],
-            }));
-            const priorLiveSessionIds = [...state.sessionsOrder].filter(sid => {
-                const tab = state.tabs.get(sid);
-                return Boolean(tab && !tab.disposed);
-            });
-
             const reconstructed: WorkspaceTab[] = [];
             let targetActiveWsId: string | null = null;
             const assignedIds = new Set<string>();
@@ -631,9 +705,26 @@ export function registerSnapshotController(ctx: TerminalContext): void {
             }
 
             if (reconstructed.length > 0) {
+                // Re-read live workspaces/sessions AFTER the async restore loop so any externally
+                // attached session arriving mid-restore is preserved cleanly and never dropped.
+                if (state.activeWorkspaceId) {
+                    actions.syncActiveWorkspaceFromState();
+                }
+                const liveWorkspaces = state.workspaces.map(ws => ({
+                    ...ws,
+                    slotSessionIds: [...ws.slotSessionIds],
+                    collapsedSlots: [...ws.collapsedSlots],
+                    colWeights: [...ws.colWeights],
+                    rowWeights: [...ws.rowWeights],
+                }));
+                const liveSessionIds = [...state.sessionsOrder].filter(sid => {
+                    const tab = state.tabs.get(sid);
+                    return Boolean(tab && !tab.disposed);
+                });
+
                 // Keep any unrelated live workspaces/sessions intact after reconstructed workspaces.
                 const finalWorkspaces: WorkspaceTab[] = [...reconstructed];
-                for (const prevWs of priorWorkspaces) {
+                for (const prevWs of liveWorkspaces) {
                     const remainingSlots = prevWs.slotSessionIds.map(sid => (
                         sid && state.tabs.has(sid) && !assignedIds.has(sid) ? sid : null
                     ));
@@ -651,7 +742,7 @@ export function registerSnapshotController(ctx: TerminalContext): void {
                         finalWorkspaces.push(preservedWs);
                     }
                 }
-                for (const sid of priorLiveSessionIds) {
+                for (const sid of liveSessionIds) {
                     if (!assignedIds.has(sid) && state.tabs.has(sid)) {
                         finalWorkspaces.push(actions.createWorkspaceTab(sid));
                         assignedIds.add(sid);

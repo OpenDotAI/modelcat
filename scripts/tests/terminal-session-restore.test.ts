@@ -1417,4 +1417,507 @@ describe('terminal session restore, SSH startup auto-reconnect & remote QL copy 
       await context.close();
     }
   });
+
+  it('defers auto-restore on embedded cold boot until authoritative modelcat:hosts-updated (hostsLoaded: true) arrives', async (t) => {
+    if (!browser) {
+      t.skip(resolved.skipReason || 'Playwright unavailable');
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    try {
+      const seedPage = await context.newPage();
+      await seedPage.goto(`http://127.0.0.1:${port}/guest.html?desktop=1&embedded=1`, { waitUntil: 'domcontentloaded' });
+      await seedPage.evaluate(() => {
+        localStorage.setItem(
+          'modelcat.terminal.snapshot.v1',
+          JSON.stringify({
+            version: 1,
+            savedAt: Date.now(),
+            activeWorkspaceIndex: 0,
+            workspaces: [
+              {
+                customName: '冷启动双屏',
+                layoutPreset: '1x2',
+                focusedSlotIndex: 0,
+                zoomedSlotIndex: null,
+                collapsedSlots: [],
+                colWeights: [0.55, 0.45],
+                rowWeights: [1],
+                slots: [
+                  {
+                    sessionId: 'cold-local-agy',
+                    hostId: 'local',
+                    toolKind: 'agy',
+                    cwd: '/Users/dev/app',
+                    modelId: null,
+                    crossPoolAuto: false,
+                    pinnedCanonicalId: null,
+                    skipPermissions: false,
+                    proxyEnabled: false,
+                    customName: '本机冷启',
+                  },
+                  {
+                    sessionId: 'ssh:host-creek:cold-remote-live',
+                    hostId: 'host-creek',
+                    toolKind: 'codex',
+                    cwd: '/Users/creek/svc',
+                    modelId: null,
+                    crossPoolAuto: false,
+                    pinnedCanonicalId: null,
+                    skipPermissions: false,
+                    proxyEnabled: false,
+                    customName: '远端冷启',
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+      });
+      await seedPage.close();
+
+      const run = await openTerminalHarness(context);
+      await run.frame.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__localSessions = [];
+        w.__remoteSessionsByHost = {
+          'host-creek': [
+            {
+              id: 'cold-remote-live',
+              title: 'codex',
+              tool_kind: 'codex',
+              cwd: '/Users/creek/svc',
+              proxy_enabled: false,
+              status: 'running',
+              agent_state: 'idle',
+              cols: 100,
+              rows: 30,
+            },
+          ],
+        };
+        const term = (window as unknown as {
+          modelcatTerminal: {
+            configure: (api: unknown, toast: unknown) => void;
+            onShow: () => void;
+          };
+        }).modelcatTerminal;
+        term.configure(w.__mockApi, w.__toast);
+        term.onShow();
+      });
+
+      // Desktop sends an initial non-authoritative hosts-updated before ssh_hosts_list resolves.
+      await run.page.evaluate(() => {
+        (window as unknown as { __sendToGuest: (msg: unknown) => void }).__sendToGuest({
+          type: 'modelcat:hosts-updated',
+          hosts: [{ id: 'local', label: '本机', kind: 'local', connected: true }],
+          activeHostId: 'local',
+          hostsLoaded: false,
+        });
+      });
+
+      await new Promise((r) => setTimeout(r, 180));
+
+      const beforeAuthoritative = await run.frame.evaluate(() => {
+        const w = window as unknown as { __apiCalls: Array<{ method: string; url: string }> };
+        const snap = JSON.parse(localStorage.getItem('modelcat.terminal.snapshot.v1') || 'null');
+        return {
+          posts: w.__apiCalls.filter((c) => c.method === 'POST'),
+          tabCount: document.querySelectorAll('#term-tab-list .term-tab').length,
+          snapSlotCount: snap?.workspaces?.[0]?.slots?.filter(Boolean).length ?? 0,
+        };
+      });
+      assert.equal(beforeAuthoritative.posts.length, 0, 'should defer auto-restore until authoritative roster arrives');
+      assert.equal(beforeAuthoritative.tabCount, 0);
+      assert.equal(beforeAuthoritative.snapSlotCount, 2, 'must not clobber SSH specs while waiting for roster');
+
+      // Now Desktop finishes refreshSshHosts() and sends hostsLoaded: true with host-creek!
+      await run.page.evaluate(() => {
+        (window as unknown as { __sendToGuest: (msg: unknown) => void }).__sendToGuest({
+          type: 'modelcat:hosts-updated',
+          hosts: [
+            { id: 'local', label: '本机', kind: 'local', connected: true },
+            { id: 'host-creek', label: 'Creek', kind: 'ssh', sshTarget: 'creek', connected: false },
+          ],
+          activeHostId: 'local',
+          hostsLoaded: true,
+        });
+      });
+
+      await run.frame.waitForFunction(() => {
+        const tab = document.querySelector<HTMLElement>('#term-tab-list .term-tab');
+        const slots = document.querySelectorAll('#term-stage .term-slot');
+        return Boolean(tab && tab.dataset.multipane === 'true' && slots.length === 2);
+      }, undefined, { timeout: 5000 });
+
+      const afterAuthoritative = await run.frame.evaluate(() => {
+        const w = window as unknown as { __apiCalls: Array<{ method: string; url: string; body?: Record<string, unknown> }> };
+        const slot0 = document.querySelector<HTMLElement>('#term-stage .term-slot[data-slot-index="0"] .term-slot-title')?.textContent?.trim() || '';
+        const slot1 = document.querySelector<HTMLElement>('#term-stage .term-slot[data-slot-index="1"] .term-slot-title')?.textContent?.trim() || '';
+        return {
+          slotTitles: [slot0, slot1],
+          posts: w.__apiCalls.filter((c) => c.method === 'POST'),
+        };
+      });
+      assert.equal(run.errors.length, 0, `unexpected errors: ${run.errors.join('; ')}`);
+      assert.ok(afterAuthoritative.slotTitles[0].includes('本机冷启'));
+      assert.ok(afterAuthoritative.slotTitles[1].includes('远端冷启'));
+      // 1 local POST (agy), 0 remote POST (live remote session reused!)
+      const sessionPosts = afterAuthoritative.posts.filter((p) => p.url.endsWith('/api/terminal/sessions'));
+      assert.equal(sessionPosts.length, 1);
+      assert.equal(sessionPosts[0].url, '/api/terminal/sessions');
+      await run.page.close();
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('protects and reconciles remote-only multi-host snapshot when Host A reconnects before Host B and before Terminal is shown', async (t) => {
+    if (!browser) {
+      t.skip(resolved.skipReason || 'Playwright unavailable');
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    try {
+      const seedPage = await context.newPage();
+      await seedPage.goto(`http://127.0.0.1:${port}/guest.html?desktop=1&embedded=1`, { waitUntil: 'domcontentloaded' });
+      await seedPage.evaluate(() => {
+        localStorage.setItem(
+          'modelcat.terminal.snapshot.v1',
+          JSON.stringify({
+            version: 1,
+            savedAt: Date.now(),
+            activeWorkspaceIndex: 0,
+            workspaces: [
+              {
+                customName: '双远端集群',
+                layoutPreset: '1x2',
+                focusedSlotIndex: 0,
+                zoomedSlotIndex: null,
+                collapsedSlots: [],
+                colWeights: [0.5, 0.5],
+                rowWeights: [1],
+                slots: [
+                  {
+                    sessionId: 'ssh:host-a:remote-a-1',
+                    hostId: 'host-a',
+                    toolKind: 'agy',
+                    cwd: '/srv/a',
+                    modelId: null,
+                    crossPoolAuto: false,
+                    pinnedCanonicalId: null,
+                    skipPermissions: false,
+                    proxyEnabled: false,
+                    customName: '节点A',
+                  },
+                  {
+                    sessionId: 'ssh:host-b:remote-b-1',
+                    hostId: 'host-b',
+                    toolKind: 'codex',
+                    cwd: '/srv/b',
+                    modelId: null,
+                    crossPoolAuto: false,
+                    pinnedCanonicalId: null,
+                    skipPermissions: false,
+                    proxyEnabled: false,
+                    customName: '节点B',
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+      });
+      await seedPage.close();
+
+      const run = await openTerminalHarness(context);
+      await run.page.evaluate(() => {
+        (window as unknown as { __connectBehavior: Record<string, string> }).__connectBehavior = {
+          'host-a': 'ok',
+          'host-b': 'ok',
+        };
+      });
+
+      await run.frame.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__localSessions = [];
+        w.__remoteSessionsByHost = {
+          'host-a': [
+            {
+              id: 'remote-a-1',
+              title: 'agy',
+              tool_kind: 'agy',
+              cwd: '/srv/a',
+              proxy_enabled: false,
+              status: 'running',
+              agent_state: 'idle',
+              cols: 100,
+              rows: 30,
+            },
+          ],
+          'host-b': [
+            {
+              id: 'remote-b-1',
+              title: 'codex',
+              tool_kind: 'codex',
+              cwd: '/srv/b',
+              proxy_enabled: false,
+              status: 'running',
+              agent_state: 'working',
+              cols: 100,
+              rows: 30,
+            },
+          ],
+        };
+        const term = (window as unknown as {
+          modelcatTerminal: {
+            setHostsRoster: (hosts: unknown[], active?: string, loaded?: boolean) => void;
+            configure: (api: unknown, toast: unknown) => void;
+          };
+        }).modelcatTerminal;
+        // Host A connected first while Host B is still disconnected and Terminal is hidden!
+        term.setHostsRoster(
+          [
+            { id: 'local', label: '本机', kind: 'local', connected: true },
+            { id: 'host-a', label: 'Host A', kind: 'ssh', sshTarget: 'host-a', connected: true },
+            { id: 'host-b', label: 'Host B', kind: 'ssh', sshTarget: 'host-b', connected: false },
+          ],
+          'local',
+          true,
+        );
+        term.configure(w.__mockApi, w.__toast);
+      });
+
+      // Wait for hidden background sync of Host A to complete and verify snapshot was NOT clobbered!
+      await new Promise((r) => setTimeout(r, 180));
+      const snapWhileHidden = await run.frame.evaluate(() =>
+        JSON.parse(localStorage.getItem('modelcat.terminal.snapshot.v1') || 'null'),
+      );
+      assert.equal(snapWhileHidden?.workspaces?.length, 1);
+      assert.equal(snapWhileHidden?.workspaces?.[0]?.layoutPreset, '1x2');
+      assert.equal(snapWhileHidden?.workspaces?.[0]?.slots?.[1]?.hostId, 'host-b');
+
+      // Now open Terminal -> should reconcile Host B and restore 1x2 split reusing BOTH live sessions!
+      await run.frame.evaluate(() => {
+        (window as unknown as { modelcatTerminal: { onShow: () => void } }).modelcatTerminal.onShow();
+      });
+
+      await run.frame.waitForFunction(() => {
+        const tab = document.querySelector<HTMLElement>('#term-tab-list .term-tab');
+        const slots = document.querySelectorAll('#term-stage .term-slot');
+        return Boolean(tab && tab.dataset.multipane === 'true' && slots.length === 2);
+      }, undefined, { timeout: 5000 });
+
+      const summary = await run.frame.evaluate(() => {
+        const w = window as unknown as { __apiCalls: Array<{ method: string; url: string }> };
+        const tabTitle = document.querySelector<HTMLElement>('#term-tab-list .term-tab .term-tab-title')?.textContent?.trim() || '';
+        const slot0 = document.querySelector<HTMLElement>('#term-stage .term-slot[data-slot-index="0"] .term-slot-title')?.textContent?.trim() || '';
+        const slot1 = document.querySelector<HTMLElement>('#term-stage .term-slot[data-slot-index="1"] .term-slot-title')?.textContent?.trim() || '';
+        return {
+          tabTitle,
+          slotTitles: [slot0, slot1],
+          sessionPosts: w.__apiCalls.filter((c) => c.method === 'POST' && c.url.endsWith('/api/terminal/sessions')),
+        };
+      });
+      assert.equal(run.errors.length, 0, `unexpected errors: ${run.errors.join('; ')}`);
+      assert.equal(summary.tabTitle, '双远端集群');
+      assert.ok(summary.slotTitles[0].includes('节点A'));
+      assert.ok(summary.slotTitles[1].includes('节点B'));
+      assert.equal(summary.sessionPosts.length, 0, 'both live remote sessions should be reused without duplicate POSTs');
+      await run.page.close();
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('ignores stale in-flight ssh_hosts_list returning connected: true while disconnectSshHost is in flight', async (t) => {
+    if (!browser) {
+      t.skip(resolved.skipReason || 'Playwright unavailable');
+      return;
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
+    try {
+      const origin = `http://127.0.0.1:${port}`;
+      const page = await context.newPage();
+      const errors: string[] = [];
+      page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+      });
+
+      await page.addInitScript(({ baseOrigin }: { baseOrigin: string }) => {
+        localStorage.setItem('modelcat.ssh.autoconnect.v1', JSON.stringify(['host-macmini']));
+        const state = {
+          hosts: [
+            {
+              id: 'host-macmini',
+              name: 'Mac Mini',
+              ssh_target: 'macmini',
+              ssh_port: 22,
+              remote_port: 19701,
+              connect_timeout_secs: 20,
+              has_saved_token: true,
+              connected: true,
+              local_port: 29701 as number | null,
+              active_origin: baseOrigin as string | null,
+            },
+          ],
+          activeHostId: null as string | null,
+          invokes: [] as Array<{ cmd: string; args: Record<string, unknown> }>,
+          deferNextList: false,
+          deferNextDisconnect: false,
+          releaseStaleList: null as null | (() => void),
+          releaseDisconnect: null as null | (() => void),
+        };
+        (window as unknown as Record<string, unknown>).__raceState = state;
+
+        const listPayload = (connectedOverride?: boolean) => ({
+          hosts: state.hosts.map((h) => ({
+            ...h,
+            ...(connectedOverride !== undefined ? { connected: connectedOverride } : {}),
+          })),
+          ssh_aliases: ['macmini'],
+          active_host_id: state.activeHostId,
+          connected: false,
+          error: null,
+        });
+
+        (window as unknown as Record<string, unknown>).__TAURI__ = {
+          core: {
+            invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+              state.invokes.push({ cmd, args });
+              switch (cmd) {
+                case 'appearance_get':
+                  return { mode: 'system', effective: 'light' };
+                case 'download_dir_get':
+                  return { path: '/tmp', is_default: true };
+                case 'external_editor_get':
+                  return { selected: 'auto', candidates: [] };
+                case 'menu_bar_state_get':
+                  return { enabled: true };
+                case 'native_terminal_capability':
+                  return { supported: false, renderer: 'web', show_fps_hud: false };
+                case 'host_target_get':
+                case 'host_start_local':
+                  return { mode: 'local_host', active_url: baseOrigin, api_token: 'tok-local', healthy: true };
+                case 'ssh_hosts_list':
+                case 'ssh_host_probe_all': {
+                  if (state.deferNextList) {
+                    state.deferNextList = false;
+                    const stalePayload = listPayload(true);
+                    return await new Promise((resolve) => {
+                      state.releaseStaleList = () => resolve(stalePayload);
+                    });
+                  }
+                  return listPayload();
+                }
+                case 'ssh_host_disconnect': {
+                  const id = String(args.id || '');
+                  const finish = () => {
+                    const h = state.hosts.find((x) => x.id === id);
+                    if (h) {
+                      h.connected = false;
+                      h.local_port = null;
+                      h.active_origin = null;
+                    }
+                    return listPayload();
+                  };
+                  if (state.deferNextDisconnect) {
+                    state.deferNextDisconnect = false;
+                    return await new Promise((resolve) => {
+                      state.releaseDisconnect = () => resolve(finish());
+                    });
+                  }
+                  return finish();
+                }
+                case 'ssh_host_connect':
+                  return {
+                    host_id: 'host-macmini',
+                    name: 'Mac Mini',
+                    ssh_target: 'macmini',
+                    origin: baseOrigin,
+                    token: 'tok-ssh',
+                    remote_port: 19701,
+                    local_port: 29701,
+                  };
+                case 'host_cat_relay_config_get':
+                  return { configured: false };
+                case 'host_workspace_config_get':
+                  return {};
+                case 'host_update_status_get':
+                  return { current_version: '0.3.7', update_available: false };
+                default:
+                  return {};
+              }
+            },
+          },
+          event: { listen: async () => () => {} },
+        };
+      }, { baseOrigin: origin });
+
+      await page.goto(`${origin}/vm.html`, { waitUntil: 'load' });
+      await page.waitForFunction(() => {
+        const st = (window as unknown as { __raceState: { invokes: Array<{ cmd: string }> } }).__raceState;
+        return st.invokes.some((i) => i.cmd === 'ssh_hosts_list');
+      }, undefined, { timeout: 5000 });
+
+      // Arm stale ssh_hosts_list AND deferred disconnect, then open menu (triggers refreshSshHosts)
+      // and click Disconnect so both are in flight concurrently!
+      await page.evaluate(() => {
+        const st = (window as unknown as {
+          __raceState: { deferNextList: boolean; deferNextDisconnect: boolean };
+        }).__raceState;
+        st.deferNextList = true;
+        st.deferNextDisconnect = true;
+      });
+      await page.click('#sidebar-host-switcher');
+      await page.click('[data-disconnect-ssh-host="host-macmini"]');
+
+      await page.waitForFunction(() => {
+        const st = (window as unknown as {
+          __raceState: { releaseStaleList: unknown; releaseDisconnect: unknown };
+        }).__raceState;
+        return Boolean(st.releaseStaleList && st.releaseDisconnect);
+      }, undefined, { timeout: 5000 });
+
+      // Resolve the STALE connected:true list FIRST while disconnect is still in flight!
+      await page.evaluate(() => {
+        const st = (window as unknown as { __raceState: { releaseStaleList: (() => void) | null } }).__raceState;
+        st.releaseStaleList?.();
+      });
+      await new Promise((r) => setTimeout(r, 80));
+
+      // Now resolve disconnect!
+      await page.evaluate(() => {
+        const st = (window as unknown as { __raceState: { releaseDisconnect: (() => void) | null } }).__raceState;
+        st.releaseDisconnect?.();
+      });
+      await new Promise((r) => setTimeout(r, 150));
+
+      const afterRace = await page.evaluate(() => {
+        const st = (window as unknown as {
+          __raceState: { invokes: Array<{ cmd: string; args: Record<string, unknown> }> };
+        }).__raceState;
+        const autoConnect = JSON.parse(localStorage.getItem('modelcat.ssh.autoconnect.v1') || '[]');
+        return {
+          autoConnect,
+          connectCalls: st.invokes.filter((i) => i.cmd === 'ssh_host_connect'),
+          disconnectCalls: st.invokes.filter((i) => i.cmd === 'ssh_host_disconnect' && i.args.id === 'host-macmini'),
+        };
+      });
+
+      assert.equal(errors.length, 0, `unexpected errors: ${errors.join('; ')}`);
+      assert.equal(afterRace.disconnectCalls.length, 1);
+      assert.equal(afterRace.connectCalls.length, 0, 'stale list must never trigger auto-reconnect after explicit disconnect');
+      assert.ok(
+        !afterRace.autoConnect.includes('host-macmini'),
+        `stale list must not re-add host-macmini to autoconnect: ${JSON.stringify(afterRace.autoConnect)}`,
+      );
+      await page.close();
+    } finally {
+      await context.close();
+    }
+  });
 });

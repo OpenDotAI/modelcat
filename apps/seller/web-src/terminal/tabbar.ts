@@ -128,11 +128,21 @@ export function registerTabBar(ctx: TerminalContext): void {
                 dom.emptyStatusEl.textContent = nextStatus;
             }
         }
+        if (dom.quickLaunchBtn) {
+            dom.quickLaunchBtn.disabled = state.remoteMode || restoring;
+        }
+        if (dom.newShellBtn) {
+            dom.newShellBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+        }
         if (dom.emptyLauncherBtn) {
             dom.emptyLauncherBtn.disabled = state.remoteMode || restoring;
         }
         if (dom.emptyNewShellBtn) {
             dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+        }
+        for (const node of state.slotNodes) {
+            node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+            node.emptyLauncherBtn.disabled = state.remoteMode || restoring;
         }
         if (dom.emptyRestoreBtn) {
             const restorableCount = !restoring && !state.remoteMode && !hasSessions
@@ -991,7 +1001,7 @@ export function registerTabBar(ctx: TerminalContext): void {
             btn.dataset.hostKind = host.kind;
             btn.dataset.connected = String(host.connected);
             btn.dataset.connecting = String(Boolean(host.connecting));
-            btn.disabled = state.remoteMode || Boolean(host.connecting);
+            btn.disabled = state.remoteMode || state.restoringSnapshot || Boolean(host.connecting);
 
             const dot = document.createElement('span');
             dot.className = 'term-host-picker-dot term-new-shell-dot';
@@ -1050,7 +1060,7 @@ export function registerTabBar(ctx: TerminalContext): void {
         qlBtn.className = 'term-layout-option term-new-shell-ql-action';
         qlBtn.setAttribute('role', 'menuitem');
         qlBtn.dataset.action = 'quick-launch';
-        qlBtn.disabled = state.remoteMode;
+        qlBtn.disabled = state.remoteMode || state.restoringSnapshot;
         qlBtn.innerHTML =
             `<span class="term-layout-option-icon" aria-hidden="true">${SLOT_ICONS.play}</span>` +
             `<span class="term-layout-option-label">启动 AI 工具…</span>`;

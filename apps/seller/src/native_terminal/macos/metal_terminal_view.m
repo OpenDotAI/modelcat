@@ -26,12 +26,14 @@ static const CGFloat kSplitterPassThroughPt = 4.0;
 
 @interface MCHudOverlayView : NSVisualEffectView
 @property (nonatomic, weak) NSView *ibeamSubview;
+@property (nonatomic, assign) BOOL suppressCursorRects;
 @end
 
 @implementation MCHudOverlayView
 
 - (void)resetCursorRects {
     [super resetCursorRects];
+    if (self.suppressCursorRects) return;
     NSRect b = self.bounds;
     if (NSIsEmptyRect(b)) return;
     NSView *field = self.ibeamSubview;
@@ -621,7 +623,13 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     }
     if (_overlayDimmed != next) {
         _overlayDimmed = next;
+        _scrollPill.suppressCursorRects = next;
+        _searchBar.suppressCursorRects = next;
         [self syncBackdropDimLayer];
+        if (self.window) {
+            if (_scrollPill) [self.window invalidateCursorRectsForView:_scrollPill];
+            if (_searchBar) [self.window invalidateCursorRectsForView:_searchBar];
+        }
         if (next) {
             [[NSCursor arrowCursor] set];
         } else if (self.window) {
@@ -2283,8 +2291,9 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 
 - (void)mouseExited:(NSEvent *)event {
     [super mouseExited:event];
+    if (_destroyed || self.hidden || _overlayDimmed) return;
     [self clearLinkHoverIfNeeded];
-    if (!_liveResizing) {
+    if (!_liveResizing && !_overlayDimmed) {
         [[NSCursor arrowCursor] set];
     }
 }

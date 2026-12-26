@@ -687,6 +687,8 @@ export interface TerminalState {
     inlineRenameActive: boolean;
     restoringSnapshot: boolean;
     hasAttemptedAutoRestore: boolean;
+    hasReceivedAuthoritativeHostsRoster: boolean;
+    rosterWaitTimer: number;
 }
 
 export interface TerminalActions {
@@ -821,7 +823,7 @@ export interface TerminalActions {
     setSelectedTargetHostId: (hostId: string) => void;
     renderHostPickers: () => void;
     ensureHostConnected: (hostId: string) => Promise<{ ok: boolean; error?: string }>;
-    setHostsRoster: (hosts: unknown, activeHostId?: unknown) => void;
+    setHostsRoster: (hosts: unknown, activeHostId?: unknown, hostsLoaded?: boolean) => void;
 
     // Quick launch
     onQuickLaunchHostChanged?: () => void;
