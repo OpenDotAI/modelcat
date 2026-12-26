@@ -27,7 +27,7 @@ use super::types::{
 };
 #[cfg(unix)]
 use super::types::{kill, SIGKILL, SIGTERM};
-use super::vt_screen::VtScreen;
+use super::vt_screen::{sanitize_meaningful_osc_title, VtScreen};
 
 pub const REDRAW_NUDGE_DELAY: Duration = Duration::from_millis(60);
 const REDRAW_NUDGE_COOLDOWN: Duration = Duration::from_secs(2);
@@ -253,6 +253,14 @@ impl TerminalSession {
     }
 
     pub(crate) fn summary_at(&self, now: DateTime<Utc>) -> TerminalSessionSummary {
+        // Lock `vt_screen` strictly before `meta` (and drop it immediately) to preserve the
+        // acyclic `vt_screen -> meta` lock ordering.
+        let osc_title = {
+            let vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
+            vt.osc_title()
+                .as_deref()
+                .and_then(|raw| sanitize_meaningful_osc_title(raw, self.tool_kind, &self.cwd))
+        };
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         let (status, exit_code) = match meta.status {
             TerminalStatus::Running => ("running".to_owned(), None),
@@ -262,6 +270,7 @@ impl TerminalSession {
         TerminalSessionSummary {
             id: self.id.clone(),
             title: self.title.clone(),
+            osc_title,
             tool_kind: self.tool_kind,
             cwd: self.cwd.clone(),
             model_id: self.model_id.clone(),

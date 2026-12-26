@@ -9865,6 +9865,7 @@
     return {
       enabled: rec.enabled !== false,
       overlayBlocked: Boolean(rec.overlayBlocked),
+      suspendFocus: Boolean(rec.suspendFocus),
       ...overlayCutouts !== void 0 ? { overlayCutouts } : {},
       theme,
       fontSize,
@@ -9922,6 +9923,7 @@
     const payload = {
       enabled: parsed.enabled && hostRendererPref === "native",
       overlayBlocked,
+      suspendFocus: Boolean(parsed.suspendFocus),
       overlayCutouts,
       controlBaseUrl,
       controlToken,
@@ -9961,6 +9963,7 @@
     dispatchSyncPayload({
       enabled: lastGuestSync.enabled && hostRendererPref === "native",
       overlayBlocked,
+      suspendFocus: Boolean(lastGuestSync.suspendFocus),
       overlayCutouts,
       controlBaseUrl,
       controlToken,
@@ -9972,11 +9975,12 @@
       ...lastGuestSync.activeSessionIds !== void 0 ? { activeSessionIds: lastGuestSync.activeSessionIds } : {},
       ...lastGuestSync.activeSessions !== void 0 ? { activeSessions: lastGuestSync.activeSessions } : {},
       ...lastGuestSync.shortcuts !== void 0 ? { shortcuts: lastGuestSync.shortcuts } : {}
-    }, !overlayBlocked && overlayCutouts.length === 0);
+    }, !overlayBlocked && overlayCutouts.length === 0 && !lastGuestSync.suspendFocus);
   }
   function handleGuestNativeTerminalFocus(slotId, opts = {}) {
     if (!nativeTerminalSupported || !slotId) return;
     if (computeHostOverlayBlocked(false)) return;
+    if (lastGuestSync?.suspendFocus) return;
     if (translateAndMergeOverlayCutouts(lastGuestSync?.overlayCutouts).length > 0) return;
     void invoke("host_native_terminal_focus", {
       slotId,

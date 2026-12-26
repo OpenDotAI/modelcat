@@ -99,6 +99,8 @@ fn default_agent_state() -> String {
 pub struct TerminalSessionSummary {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub osc_title: Option<String>,
     pub tool_kind: TerminalToolKind,
     pub cwd: String,
     pub model_id: Option<String>,

@@ -1120,7 +1120,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         _trackingArea = nil;
     }
     NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
-        NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
+        NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
     _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
     [self addTrackingArea:_trackingArea];
 }
@@ -2091,6 +2091,28 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
     }
 }
 
+- (void)ensureActiveTerminalCursor {
+    NSCursor *desiredCursor = _hoveringLink ? [NSCursor pointingHandCursor] : [NSCursor IBeamCursor];
+    if ([NSCursor currentCursor] != desiredCursor) {
+        [desiredCursor set];
+    }
+}
+
+- (void)cursorUpdate:(NSEvent *)event {
+    if (_destroyed || self.hidden || _liveResizing) {
+        [super cursorUpdate:event];
+        return;
+    }
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!NSPointInRect(pt, self.bounds) ||
+        [self isPointInCutoutRect:pt] ||
+        [self isPointInSplitterPassThroughMargin:pt]) {
+        [super cursorUpdate:event];
+        return;
+    }
+    [self ensureActiveTerminalCursor];
+}
+
 - (void)mouseEntered:(NSEvent *)event {
     [super mouseEntered:event];
     if (_destroyed || self.hidden || _liveResizing) return;
@@ -2099,9 +2121,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
         return;
     }
     [self updateHoverAtPoint:pt flags:event.modifierFlags];
-    if (!_hoveringLink) {
-        [[NSCursor IBeamCursor] set];
-    }
+    [self ensureActiveTerminalCursor];
 }
 
 - (void)mouseExited:(NSEvent *)event {
@@ -2130,6 +2150,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
         return;
     }
     [self updateHoverAtPoint:pt flags:event.modifierFlags];
+    [self ensureActiveTerminalCursor];
     if (_callbacks.on_mouse_event) {
         uint32_t col = 0, row = 0;
         uint8_t sideRight = 0;

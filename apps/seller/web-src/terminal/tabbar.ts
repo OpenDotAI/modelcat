@@ -13,9 +13,7 @@ import {
     agentStatePriority,
     effectiveAgentState,
     formatProxyBadge,
-    pathBasename,
     presetGridSvg,
-    toolBadgeText,
 } from './utils';
 
 export function registerTabBar(ctx: TerminalContext): void {
@@ -163,6 +161,7 @@ export function registerTabBar(ctx: TerminalContext): void {
         }
 
         let prevNode: HTMLElement | null = null;
+        const duplicateOrdinals = actions.computeLiveDuplicateOrdinals();
         for (const ws of state.workspaces) {
             const wsId = ws.id;
             const def = LAYOUT_PRESET_MAP[ws.layoutPreset] || LAYOUT_PRESET_MAP['1x1'];
@@ -237,13 +236,87 @@ export function registerTabBar(ctx: TerminalContext): void {
                 }
             }
 
-            let titleTool = '新工作区';
-            let titleDir = '';
-            if (focusedEntry) {
-                titleTool = toolBadgeText(focusedEntry.tab.session.tool_kind);
-                titleDir = pathBasename(focusedEntry.tab.session.cwd);
+            type TabTitleRender =
+                | { kind: 'single'; source: 'custom' | 'osc' | 'default'; primary: string; secondary: string; ordinal: string; key: string; plain: string }
+                | { kind: 'pair'; left: string; right: string; key: string; plain: string };
+
+            let tabTitle: TabTitleRender;
+            if (!isWsMulti) {
+                if (focusedEntry) {
+                    const resolved = actions.resolveSessionDisplayTitle(focusedEntry.sid, duplicateOrdinals);
+                    tabTitle = {
+                        kind: 'single',
+                        source: resolved.source,
+                        primary: resolved.primary,
+                        secondary: resolved.secondary,
+                        ordinal: resolved.ordinal,
+                        key: `single\u0000${resolved.source}\u0000${resolved.primary}\u0000${resolved.secondary}\u0000${resolved.ordinal}`,
+                        plain: resolved.fullText,
+                    };
+                } else {
+                    tabTitle = {
+                        kind: 'single',
+                        source: 'default',
+                        primary: '新工作区',
+                        secondary: '',
+                        ordinal: '',
+                        key: 'single\u0000default\u0000新工作区\u0000\u0000',
+                        plain: '新工作区',
+                    };
+                }
+            } else if (ws.customName) {
+                tabTitle = {
+                    kind: 'single',
+                    source: 'custom',
+                    primary: ws.customName,
+                    secondary: '',
+                    ordinal: '',
+                    key: `ws-custom\u0000${ws.customName}`,
+                    plain: ws.customName,
+                };
+            } else {
+                const resolvedByEntry = occupied.map(e => ({
+                    entry: e,
+                    resolved: actions.resolveSessionDisplayTitle(e.sid, duplicateOrdinals),
+                }));
+                if (
+                    resolvedByEntry.length === 2
+                    && resolvedByEntry[0].resolved.compact
+                    && resolvedByEntry[1].resolved.compact
+                    && resolvedByEntry[0].resolved.compact !== resolvedByEntry[1].resolved.compact
+                ) {
+                    const left = resolvedByEntry[0].resolved.compact;
+                    const right = resolvedByEntry[1].resolved.compact;
+                    tabTitle = {
+                        kind: 'pair',
+                        left,
+                        right,
+                        key: `pair\u0000${left}\u0000${right}`,
+                        plain: `${left} / ${right}`,
+                    };
+                } else if (focusedEntry) {
+                    const resolved = actions.resolveSessionDisplayTitle(focusedEntry.sid, duplicateOrdinals);
+                    tabTitle = {
+                        kind: 'single',
+                        source: resolved.source,
+                        primary: resolved.primary,
+                        secondary: resolved.secondary,
+                        ordinal: '',
+                        key: `multi-focus\u0000${resolved.source}\u0000${resolved.primary}\u0000${resolved.secondary}`,
+                        plain: resolved.secondary ? `${resolved.primary} ${resolved.secondary}` : resolved.primary,
+                    };
+                } else {
+                    tabTitle = {
+                        kind: 'single',
+                        source: 'default',
+                        primary: '新工作区',
+                        secondary: '',
+                        ordinal: '',
+                        key: 'single\u0000default\u0000新工作区\u0000\u0000',
+                        plain: '新工作区',
+                    };
+                }
             }
-            const titleKey = titleDir ? `${titleTool}\u0000${titleDir}` : titleTool;
 
             const distinctHostIds = new Set<string>();
             for (const entry of occupied) {
@@ -271,19 +344,23 @@ export function registerTabBar(ctx: TerminalContext): void {
             const tooltipParts: string[] = [];
             if (!isWsMulti && focusedEntry) {
                 const s = focusedEntry.tab.session;
+                const resolved = actions.resolveSessionDisplayTitle(focusedEntry.sid, duplicateOrdinals);
                 const hostPrefix = showHostBadge ? `[${actions.getHostLabel(focusedEntry.tab.hostId)}] ` : '';
-                tooltipParts.push(`${hostPrefix}${s.title || titleTool} (${agentStateLabel(bestAgentState)})`);
-                if (s.cwd) tooltipParts.push(s.cwd);
+                tooltipParts.push(`${hostPrefix}${resolved.fullText} (${agentStateLabel(bestAgentState)})`);
+                if (s.cwd && !resolved.fullText.includes(s.cwd)) tooltipParts.push(s.cwd);
                 if (s.last_line) tooltipParts.push(s.last_line);
+                tooltipParts.push('双击标题可重命名会话');
             } else if (isWsMulti) {
-                tooltipParts.push(`${wsSlotCount} 栏工作区 (${occupied.length}/${wsSlotCount})`);
+                const wsHeader = ws.customName
+                    ? `${ws.customName} — ${wsSlotCount} 栏工作区 (${occupied.length}/${wsSlotCount})`
+                    : `${wsSlotCount} 栏工作区 (${occupied.length}/${wsSlotCount})`;
+                tooltipParts.push(wsHeader);
                 for (const entry of occupied) {
-                    const s = entry.tab.session;
-                    const tName = toolBadgeText(s.tool_kind);
-                    const dName = pathBasename(s.cwd);
+                    const resolved = actions.resolveSessionDisplayTitle(entry.sid, duplicateOrdinals);
                     const hostPrefix = showHostBadge ? `[${actions.getHostLabel(entry.tab.hostId)}] ` : '';
-                    tooltipParts.push(`${hostPrefix}${tName} ${dName} (${agentStateLabel(entry.agentState)})`);
+                    tooltipParts.push(`${hostPrefix}${resolved.fullText} (${agentStateLabel(entry.agentState)})`);
                 }
+                tooltipParts.push('双击标题可重命名工作区');
             } else {
                 tooltipParts.push('新工作区');
             }
@@ -312,6 +389,50 @@ export function registerTabBar(ctx: TerminalContext): void {
 
                 const titleSpan = document.createElement('span');
                 titleSpan.className = 'term-tab-title';
+                titleSpan.addEventListener('dblclick', (ev: MouseEvent) => {
+                    ev.stopPropagation();
+                    ev.preventDefault();
+                    const liveWs = state.workspaces.find(w => w.id === wsId);
+                    if (!liveWs) return;
+                    const liveDef = LAYOUT_PRESET_MAP[liveWs.layoutPreset] || LAYOUT_PRESET_MAP['1x1'];
+                    const liveMulti = liveDef.cols * liveDef.rows > 1;
+                    const liveCloseBtn = item!.querySelector<HTMLButtonElement>('.term-tab-close');
+                    if (!liveMulti) {
+                        const sid = liveWs.slotSessionIds[0] ?? null;
+                        if (!sid || !state.tabs.has(sid)) return;
+                        const resolved = actions.resolveSessionDisplayTitle(sid);
+                        actions.beginInlineRename({
+                            hiddenTargetEl: mainBtn,
+                            draggableAncestorEl: item!,
+                            mountParentEl: item!,
+                            insertBeforeEl: liveCloseBtn,
+                            wrapClassName: 'term-tab-rename-wrap',
+                            withLeadingDot: true,
+                            initialValue: actions.getSessionCustomName(sid) ?? '',
+                            placeholder: resolved.primary,
+                            ariaLabel: '重命名会话',
+                            onCommit: nextName => {
+                                actions.setSessionCustomName(sid, nextName);
+                            },
+                        });
+                    } else {
+                        const currentTitle = titleSpan.textContent?.trim() || `${liveDef.cols * liveDef.rows} 栏工作区`;
+                        actions.beginInlineRename({
+                            hiddenTargetEl: mainBtn,
+                            draggableAncestorEl: item!,
+                            mountParentEl: item!,
+                            insertBeforeEl: liveCloseBtn,
+                            wrapClassName: 'term-tab-rename-wrap',
+                            withLeadingDot: true,
+                            initialValue: liveWs.customName ?? '',
+                            placeholder: currentTitle,
+                            ariaLabel: '重命名工作区',
+                            onCommit: nextName => {
+                                actions.setWorkspaceCustomName(wsId, nextName);
+                            },
+                        });
+                    }
+                });
 
                 const splitBadge = document.createElement('span');
                 splitBadge.className = 'term-tab-split-badge';
@@ -493,25 +614,46 @@ export function registerTabBar(ctx: TerminalContext): void {
                 mainBtn.tabIndex = isActive ? 0 : -1;
                 if (mainBtn.title !== tooltip) mainBtn.title = tooltip;
             }
-            if (titleSpan && titleSpan.dataset.titleKey !== titleKey) {
-                titleSpan.dataset.titleKey = titleKey;
-                const toolEl = document.createElement('span');
-                toolEl.className = 'term-tab-tool';
-                toolEl.textContent = titleTool;
-                if (titleDir) {
-                    const dirEl = document.createElement('span');
-                    dirEl.className = 'term-tab-dir';
-                    dirEl.textContent = titleDir;
-                    titleSpan.replaceChildren(toolEl, dirEl);
+            if (titleSpan && titleSpan.dataset.titleKey !== tabTitle.key) {
+                titleSpan.dataset.titleKey = tabTitle.key;
+                if (tabTitle.kind === 'pair') {
+                    titleSpan.dataset.titleSource = 'pair';
+                    const leftEl = document.createElement('span');
+                    leftEl.className = 'term-tab-pair-item';
+                    leftEl.textContent = tabTitle.left;
+                    const sepEl = document.createElement('span');
+                    sepEl.className = 'term-tab-pair-sep';
+                    sepEl.textContent = ' / ';
+                    const rightEl = document.createElement('span');
+                    rightEl.className = 'term-tab-pair-item';
+                    rightEl.textContent = tabTitle.right;
+                    titleSpan.replaceChildren(leftEl, sepEl, rightEl);
                 } else {
-                    titleSpan.replaceChildren(toolEl);
+                    titleSpan.dataset.titleSource = tabTitle.source;
+                    const primaryEl = document.createElement('span');
+                    primaryEl.className = 'term-tab-tool';
+                    primaryEl.textContent = tabTitle.primary;
+                    const children: Node[] = [primaryEl];
+                    if (tabTitle.secondary) {
+                        const secEl = document.createElement('span');
+                        secEl.className = 'term-tab-dir';
+                        secEl.textContent = tabTitle.secondary;
+                        children.push(secEl);
+                    }
+                    if (tabTitle.ordinal) {
+                        const ordEl = document.createElement('span');
+                        ordEl.className = 'term-title-ordinal';
+                        ordEl.textContent = tabTitle.ordinal;
+                        children.push(ordEl);
+                    }
+                    titleSpan.replaceChildren(...children);
                 }
             }
             if (closeTabBtn) {
                 const closeTitle = isWsMulti ? '关闭工作区' : '关闭会话';
                 const closeLabel = isWsMulti
                     ? `关闭工作区（${wsSlotCount} 栏）`
-                    : `关闭 ${focusedEntry?.tab.session.title || titleTool}`;
+                    : `关闭 ${tabTitle.plain}`;
                 if (closeTabBtn.title !== closeTitle) closeTabBtn.title = closeTitle;
                 if (closeTabBtn.getAttribute('aria-label') !== closeLabel) {
                     closeTabBtn.setAttribute('aria-label', closeLabel);

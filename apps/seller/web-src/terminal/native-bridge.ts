@@ -295,6 +295,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         const payload: NativeTerminalSyncPayload = {
             enabled: true,
             overlayBlocked,
+            suspendFocus: Boolean(state.inlineRenameActive),
             overlayCutouts,
             theme: isDarkThemeActive() ? 'dark' : 'light',
             fontSize: state.currentTermFontSize,
@@ -337,7 +338,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
     }
 
     function focusNativeSlot(slotIdx: number): void {
-        if (!isNativeRendererActive() || isNativeOverlayBlocked() || collectOverlayCutouts().length > 0) return;
+        if (!isNativeRendererActive() || isNativeOverlayBlocked() || state.inlineRenameActive || collectOverlayCutouts().length > 0) return;
         if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
         const sid = state.slotSessionIds[slotIdx];
         const tab = sid ? state.tabs.get(sid) : null;

@@ -58,6 +58,7 @@ import { registerTabBar } from './tabbar';
 import { registerQuickLaunch } from './quick-launch';
 import { registerJumpPalette } from './jump-palette';
 import { registerSessions } from './sessions';
+import { loadSessionCustomNames, registerTitlesController } from './titles';
 
 export function initTerminal(): void {
     const byId = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
@@ -250,6 +251,8 @@ export function initTerminal(): void {
         proxyPopoverLoading: false,
         cachedProxyStatus: null,
         lastAppliedDark: null,
+        sessionCustomNames: loadSessionCustomNames(),
+        inlineRenameActive: false,
     };
 
     const actions = {} as TerminalActions;
@@ -482,7 +485,7 @@ export function initTerminal(): void {
     }
 
     function focusTerminalEntry(tab: TabEntry | null | undefined): void {
-        if (!tab || tab.disposed || !state.isPageVisible) return;
+        if (!tab || tab.disposed || !state.isPageVisible || state.inlineRenameActive) return;
         if (actions.isNativeRendererActive?.()) {
             const slotIdx = state.slotSessionIds.indexOf(tab.id);
             if (slotIdx >= 0) {
@@ -772,6 +775,7 @@ export function initTerminal(): void {
 
     // --- Register all domain controllers ---
     registerHostsController(ctx);
+    registerTitlesController(ctx);
     registerNativeBridge(ctx);
     registerFpsHud(ctx);
     registerGeometry(ctx);
@@ -1453,6 +1457,7 @@ export function initTerminal(): void {
             actions.closeProxyPopover(false);
             actions.closeNewShellMenu(false);
             actions.closeLayoutMenu(false);
+            actions.cancelInlineRename(false);
             const activeTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
             const activeEl = document.activeElement;
             if (activeEl instanceof HTMLElement && root.contains(activeEl)) {

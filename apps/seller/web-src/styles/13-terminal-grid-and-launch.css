@@ -517,6 +517,10 @@
     opacity: .65;
 }
 
+.term-slot-head[data-renaming="true"] {
+    cursor: default;
+}
+
 .term-slot-title {
     display: inline-flex;
     align-items: baseline;
@@ -525,12 +529,33 @@
     overflow: hidden;
     font-size: 11.5px;
     line-height: 1.2;
+    padding: 1px 4px;
+    margin: 0 -4px;
+    border-radius: 4px;
+    transition: background-color 110ms ease;
+}
+
+.term-slot[data-empty="false"] .term-slot-title {
+    cursor: text;
+}
+
+.term-slot[data-empty="false"] .term-slot-title:hover {
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
 }
 
 .term-slot-tool {
     flex: none;
     font-weight: 580;
     color: var(--ink);
+}
+
+.term-slot-title[data-title-source="custom"] .term-slot-tool,
+.term-slot-title[data-title-source="osc"] .term-slot-tool {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .term-slot[data-focused="false"] .term-slot-tool {
@@ -546,8 +571,32 @@
     font-weight: 450;
 }
 
-.workspace-main .terminal-workspace button.term-slot-proxy,
-.term-slot-proxy {
+.term-slot-title[data-title-source="custom"] .term-slot-dir,
+.term-slot-title[data-title-source="osc"] .term-slot-dir {
+    flex: 0 100 auto;
+    font-size: 11px;
+}
+
+@container (max-width: 240px) {
+    .term-slot-title[data-title-source="custom"] .term-slot-dir,
+    .term-slot-title[data-title-source="osc"] .term-slot-dir {
+        display: none;
+    }
+}
+
+.term-slot-meta .term-inline-rename {
+    flex: 1 1 100px;
+    width: auto;
+    min-width: 60px;
+    max-width: 200px;
+    height: 19px;
+    min-height: 19px;
+    font-size: 11.5px;
+    line-height: 17px;
+}
+
+.workspace-main .terminal-workspace button.term-slot-proxy[data-mode="proxy"],
+.term-slot-proxy[data-mode="proxy"] {
     display: inline-flex;
     align-items: center;
     flex: none;
@@ -558,26 +607,12 @@
     font-size: 10.5px;
     font-weight: 540;
     line-height: 1;
-    border: 1px solid var(--divider);
-    background: var(--surface);
-    color: var(--muted);
+    border: 1px solid color-mix(in srgb, var(--signal) 36%, var(--border));
+    background: color-mix(in srgb, var(--signal) 9%, var(--surface));
+    color: var(--signal);
     white-space: nowrap;
     cursor: pointer;
     transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.workspace-main .terminal-workspace button.term-slot-proxy:hover:not(:disabled),
-.workspace-main .terminal-workspace button.term-slot-proxy[aria-expanded="true"] {
-    border-color: var(--border);
-    background: var(--hover);
-    color: var(--ink);
-}
-
-.workspace-main .terminal-workspace button.term-slot-proxy[data-mode="proxy"],
-.term-slot-proxy[data-mode="proxy"] {
-    color: var(--signal);
-    border-color: color-mix(in srgb, var(--signal) 36%, var(--border));
-    background: color-mix(in srgb, var(--signal) 9%, var(--surface));
 }
 
 .workspace-main .terminal-workspace button.term-slot-proxy[data-mode="proxy"]:hover:not(:disabled),
@@ -587,10 +622,27 @@
     color: var(--signal);
 }
 
-@container (max-width: 240px) {
-    .term-slot-proxy {
-        display: none;
-    }
+.workspace-main .terminal-workspace button.term-slot-proxy[data-mode="direct"],
+.term-slot-proxy[data-mode="direct"] {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 20px;
+    height: 20px;
+    min-height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--ink-tertiary);
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+
+.workspace-main .terminal-workspace button.term-slot-proxy[data-mode="direct"]:hover:not(:disabled),
+.workspace-main .terminal-workspace button.term-slot-proxy[data-mode="direct"][aria-expanded="true"] {
+    color: var(--ink);
+    background: var(--hover);
 }
 
 .term-slot-actions {
@@ -726,7 +778,6 @@
     background: var(--brand);
 }
 
-.term-slot[data-agent-state="idle"] .term-slot-rail-dot,
 .term-slot[data-status="exited"] .term-slot-rail-dot {
     background: var(--ink-tertiary);
 }

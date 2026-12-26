@@ -1,5 +1,6 @@
 import type { XtermTerminal } from '../types';
 import { apiPathForHost } from './hosts';
+import { sanitizeCustomName } from './titles';
 import {
     LAYOUT_PRESET_MAP,
     MIN_COL_WEIGHT,
@@ -308,8 +309,11 @@ export function registerGeometry(ctx: TerminalContext): void {
         }
         if (collapsedSet.size >= count) collapsedSet.clear();
 
+        const customName = sanitizeCustomName(rec.customName);
+
         return {
             id,
+            ...(customName ? { customName } : {}),
             layoutPreset: preset,
             slotSessionIds,
             focusedSlotIndex,
@@ -394,6 +398,7 @@ export function registerGeometry(ctx: TerminalContext): void {
                 activeWorkspaceId: state.activeWorkspaceId,
                 workspaces: state.workspaces.map(ws => ({
                     id: ws.id,
+                    ...(ws.customName ? { customName: ws.customName } : {}),
                     layoutPreset: ws.layoutPreset,
                     slotSessionIds: [...ws.slotSessionIds],
                     focusedSlotIndex: ws.focusedSlotIndex,

@@ -271,6 +271,7 @@ export interface ModelcatConnections {
 export interface TerminalSessionSummary {
   id: string;
   title?: string;
+  osc_title?: string | null;
   tool?: string;
   tool_kind?: string;
   cwd?: string;

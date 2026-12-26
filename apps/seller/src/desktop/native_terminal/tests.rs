@@ -1280,10 +1280,12 @@ fn layout_sync_deserializes_overlay_cutouts_with_defaults() {
     }))
     .expect("deserialize layout sync without overlayCutouts");
     assert!(omitted.overlay_cutouts.is_empty());
+    assert!(!omitted.suspend_focus);
 
     let explicit: NativeTerminalLayoutSync = serde_json::from_value(json!({
         "enabled": true,
         "overlayBlocked": false,
+        "suspendFocus": true,
         "overlayCutouts": [
             { "x": 12.5, "y": 48.0, "width": 260.0, "height": 180.0, "radius": 12.0 },
             { "x": 400.0, "y": 60.0, "width": 180.0, "height": 90.0 }
@@ -1293,6 +1295,7 @@ fn layout_sync_deserializes_overlay_cutouts_with_defaults() {
         "slots": []
     }))
     .expect("deserialize layout sync with overlayCutouts");
+    assert!(explicit.suspend_focus);
     assert_eq!(
         explicit.overlay_cutouts,
         vec![

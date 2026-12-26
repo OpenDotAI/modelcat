@@ -1,7 +1,8 @@
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -16,6 +17,7 @@ use super::artifacts::{
 use super::mode_state::TerminalModeState;
 use super::state_detect::{clean_screen_line_untruncated, is_blocked_prompt};
 use super::stream_align::{StreamBoundaryState, StreamBoundaryTracker};
+use super::types::TerminalToolKind;
 
 /// Number of scrollback history rows retained on the server-side VT engine.
 pub const SERVER_VT_SCROLLBACK_LINES: usize = 4000;
@@ -118,6 +120,178 @@ pub(super) struct VtFeedOutcome {
     pub(super) kitty_keyboard_active: bool,
 }
 
+const OSC_RAW_TITLE_MAX_CHARS: usize = 120;
+const OSC_MEANINGFUL_TITLE_MAX_CHARS: usize = 64;
+
+/// Lightweight event listener for server-side `alacritty_terminal::Term` capturing OSC 0/2
+/// window titles without allocating or holding unnecessary state.
+#[derive(Clone, Default)]
+pub(crate) struct VtEventListener {
+    osc_title: Arc<Mutex<Option<String>>>,
+}
+
+impl VtEventListener {
+    fn current_title(&self) -> Option<String> {
+        self.osc_title
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl EventListener for VtEventListener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::Title(title) => {
+                let cleaned: String = title
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(OSC_RAW_TITLE_MAX_CHARS)
+                    .collect();
+                let mut guard = self.osc_title.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                };
+            }
+            Event::ResetTitle => {
+                let mut guard = self.osc_title.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_leading_osc_status_symbol(c: char) -> bool {
+    c.is_whitespace()
+        || ('\u{2800}'..='\u{28FF}').contains(&c)
+        || matches!(
+            c,
+            '✳' | '✽' | '✶' | '✢' | '✦' | '•' | '●' | '◐' | '◓' | '◑' | '◒' | '-' | '*' | '›' | '❯'
+        )
+}
+
+fn looks_like_user_host_title(s: &str) -> bool {
+    let Some((left, right)) = s.split_once('@') else {
+        return false;
+    };
+    if left.is_empty() || right.is_empty() || left.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if !right.chars().any(char::is_whitespace) {
+        return true;
+    }
+    right
+        .split_whitespace()
+        .next()
+        .is_some_and(|token| token.contains(':'))
+}
+
+fn shorten_home_prefix(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("/Users/")
+        .or_else(|| trimmed.strip_prefix("/home/"))?;
+    match rest.split_once('/') {
+        Some((_, tail)) if !tail.is_empty() => Some(format!("~/{tail}")),
+        _ => Some("~".to_owned()),
+    }
+}
+
+fn path_basename(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/";
+    }
+    trimmed.rsplit('/').next().unwrap_or(trimmed)
+}
+
+/// Sanitize a raw OSC 0/2 terminal title into a calm, distinguishing session label.
+///
+/// Strips TUI spinner glyphs (e.g. Claude Code's `✳` / Braille spinners) so tab titles
+/// never jitter on animation frames, and rejects generic boilerplate (`user@host`, shell/tool
+/// names, raw `cwd`, `~`, or `basename(cwd)`).
+pub(crate) fn sanitize_meaningful_osc_title(
+    raw: &str,
+    tool_kind: TerminalToolKind,
+    cwd: &str,
+) -> Option<String> {
+    let no_ctrl: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let stripped = no_ctrl
+        .trim()
+        .trim_start_matches(is_leading_osc_status_symbol)
+        .trim();
+
+    if stripped.chars().count() < 2 {
+        return None;
+    }
+
+    if looks_like_user_host_title(stripped) {
+        return None;
+    }
+
+    let lower = stripped.to_ascii_lowercase();
+    const GENERIC_TITLES: &[&str] = &[
+        "zsh",
+        "bash",
+        "sh",
+        "fish",
+        "nu",
+        "pwsh",
+        "antigravity",
+        "agy",
+        "claude",
+        "claude code",
+        "codex",
+        "terminal",
+        "modelcat",
+    ];
+    if GENERIC_TITLES.contains(&lower.as_str())
+        || lower == tool_kind.as_str()
+        || lower == tool_kind.display_name().to_ascii_lowercase()
+    {
+        return None;
+    }
+
+    let cleaned_path = stripped.trim_end_matches('/');
+    let cwd_trimmed = cwd.trim().trim_end_matches('/');
+    if stripped == "~" || stripped == "/" {
+        return None;
+    }
+    if !cwd_trimmed.is_empty() {
+        if cleaned_path == cwd_trimmed {
+            return None;
+        }
+        if let Some(short_cwd) = shorten_home_prefix(cwd_trimmed) {
+            if cleaned_path == short_cwd.trim_end_matches('/') {
+                return None;
+            }
+        }
+        let base = path_basename(cwd_trimmed);
+        if !base.is_empty()
+            && base != "/"
+            && (cleaned_path == base || cleaned_path.eq_ignore_ascii_case(base))
+        {
+            return None;
+        }
+    }
+
+    let capped: String = stripped
+        .chars()
+        .take(OSC_MEANINGFUL_TITLE_MAX_CHARS)
+        .collect();
+    let final_title = capped.trim_end().to_owned();
+    if final_title.chars().count() < 2 {
+        return None;
+    }
+    Some(final_title)
+}
+
 /// Headless server-side VT100/xterm terminal emulator backed by `alacritty_terminal::Term`.
 ///
 /// Maintains the true 2D screen grid + scrollback history in lockstep with PTY resizes so:
@@ -126,7 +300,8 @@ pub(super) struct VtFeedOutcome {
 /// 2. Agent state detection inspects the actual rendered screen rows instead of brittle raw
 ///    escape fragments.
 pub(crate) struct VtScreen {
-    term: Term<VoidListener>,
+    term: Term<VtEventListener>,
+    listener: VtEventListener,
     processor: Processor,
     modes: TerminalModeState,
     output_tracker: PtyOutputTracker,
@@ -150,8 +325,10 @@ impl VtScreen {
             cols: cols as usize,
             rows: rows as usize,
         };
+        let listener = VtEventListener::default();
         Self {
-            term: Term::new(config, &dims, VoidListener),
+            term: Term::new(config, &dims, listener.clone()),
+            listener,
             processor: Processor::new(),
             modes: TerminalModeState::default(),
             output_tracker: PtyOutputTracker::default(),
@@ -160,6 +337,10 @@ impl VtScreen {
             rows,
             has_received_output: false,
         }
+    }
+
+    pub(crate) fn osc_title(&self) -> Option<String> {
+        self.listener.current_title()
     }
 
     pub(crate) fn stream_boundary_state(&self) -> StreamBoundaryState {
@@ -278,7 +459,7 @@ impl VtScreen {
     }
 
     #[cfg(test)]
-    pub(crate) fn term(&self) -> &Term<VoidListener> {
+    pub(crate) fn term(&self) -> &Term<VtEventListener> {
         &self.term
     }
 

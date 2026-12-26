@@ -421,6 +421,8 @@ pub struct NativeTerminalLayoutSync {
     pub enabled: bool,
     pub overlay_blocked: bool,
     #[serde(default)]
+    pub suspend_focus: bool,
+    #[serde(default)]
     pub overlay_cutouts: Vec<NativeTerminalCutoutRect>,
     #[serde(default)]
     pub control_base_url: Option<String>,
@@ -1114,7 +1116,9 @@ pub(super) async fn host_native_terminal_sync_layout(
         } else {
             sanitize_overlay_cutouts(&payload.overlay_cutouts)
         };
+        let suspend_focus = payload.suspend_focus;
         let has_floating_overlay = !sanitized_cutouts.is_empty();
+        let block_focus = has_floating_overlay || suspend_focus;
 
         for rect in plan.create_slots {
             let key = rect.pool_key();
@@ -1137,7 +1141,7 @@ pub(super) async fn host_native_terminal_sync_layout(
                 payload.show_fps_hud,
                 active_shortcuts.clone(),
                 sanitized_cutouts.clone(),
-                has_floating_overlay,
+                block_focus,
             )
             .await?;
             let mut map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -1261,7 +1265,7 @@ pub(super) async fn host_native_terminal_sync_layout(
                         guard.focused = item.rect.focused
                             && item.effective_visible
                             && !overlay_blocked
-                            && !has_floating_overlay;
+                            && !block_focus;
                         guard.show_fps_hud = show_fps_hud;
                         if tc {
                             guard.grid.set_theme(theme);
@@ -1331,13 +1335,13 @@ pub(super) async fn host_native_terminal_sync_layout(
                                 show_fps_hud,
                             );
                         }
-                        if overlay_blocked || !item.effective_visible || has_floating_overlay {
+                        if overlay_blocked || !item.effective_visible || block_focus {
                             modelcat_metal_view_unfocus(view_ptr as *mut std::ffi::c_void);
                         } else if !live_resizing && item.rect.focused {
                             // Never steal First Responder from WKWebView during live splitter/drawer
-                            // drag or while a floating popover/menu is open: making the Metal NSView
-                            // first responder fires `window.blur` in WKWebView and steals keyboard
-                            // control from open menus or aborts active pointer drags mid-flight.
+                            // drag, inline rename, or while a floating popover/menu is open: making
+                            // the Metal NSView first responder fires `window.blur` in WKWebView and
+                            // steals keyboard control from open menus/inputs or aborts pointer drags.
                             modelcat_metal_view_focus(view_ptr as *mut std::ffi::c_void);
                         }
                     }
@@ -1435,6 +1439,37 @@ pub(super) async fn host_native_terminal_action(
     {
         let manager = app.state::<Arc<NativeTerminalManager>>();
         let action = payload.action.trim().to_ascii_lowercase();
+
+        // Unfocusing resigns First Responder on all pooled views WITHOUT hiding them so
+        // inline HTML inputs (e.g. tab/pane rename) receive keyboard focus with zero flash.
+        if action == "unfocus" {
+            let all_slots: Vec<Arc<NativeSlot>> = {
+                let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
+                map.values()
+                    .map(|slot| {
+                        let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.focused = false;
+                        Arc::clone(slot)
+                    })
+                    .collect()
+            };
+            if !all_slots.is_empty() {
+                let _ = app.run_on_main_thread(move || {
+                    for slot in all_slots {
+                        if slot.destroyed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let vp = slot.inner.lock().unwrap_or_else(|e| e.into_inner()).view_ptr;
+                        if vp != 0 {
+                            unsafe {
+                                modelcat_metal_view_unfocus(vp as *mut std::ffi::c_void);
+                            }
+                        }
+                    }
+                });
+            }
+            return Ok(());
+        }
 
         // Dismissing paste-peek clears all pooled views unconditionally so no stale card lingers.
         if action == "dismiss_paste_peek" {

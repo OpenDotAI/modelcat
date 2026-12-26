@@ -13,8 +13,6 @@ import {
     clampNumber,
     effectiveAgentState,
     formatProxyBadge,
-    pathBasename,
-    toolBadgeText,
 } from './utils';
 
 export function createSlotNode(ctx: TerminalContext, index: number, col: number, row: number): SlotNode {
@@ -174,6 +172,7 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
         slotEl,
         headEl,
         metaEl,
+        actionsEl,
         dotEl,
         hostBadgeEl,
         titleEl,
@@ -212,9 +211,33 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
         }
     });
 
-    // Double-click slot header toggles zoom
+    // Double-click slot title opens safe inline rename (without triggering Zoom!)
+    titleEl.addEventListener('dblclick', ev => {
+        const sid = state.slotSessionIds[node.index];
+        if (!sid || !state.tabs.has(sid)) return;
+        ev.stopPropagation();
+        ev.preventDefault();
+        const resolved = actions.resolveSessionDisplayTitle(sid);
+        actions.beginInlineRename({
+            hiddenTargetEl: titleEl,
+            draggableAncestorEl: headEl,
+            mountParentEl: metaEl,
+            insertBeforeEl: titleEl.nextSibling,
+            initialValue: actions.getSessionCustomName(sid) ?? '',
+            placeholder: resolved.primary,
+            ariaLabel: '重命名会话',
+            onCommit: nextName => {
+                actions.setSessionCustomName(sid, nextName);
+            },
+        });
+    });
+
+    // Double-click empty slot header area toggles zoom
     headEl.addEventListener('dblclick', ev => {
-        if (ev.target instanceof Element && ev.target.closest('button, a, input, select')) {
+        if (
+            ev.target instanceof Element
+            && ev.target.closest('button, a, input, select, .term-slot-title, .term-inline-rename')
+        ) {
             return;
         }
         ev.preventDefault();
@@ -373,10 +396,12 @@ export function renderEmptySlotAttachOptions(
         node.emptyAttachWrapEl.replaceChildren();
         return;
     }
+    const duplicateOrdinals = actions.computeLiveDuplicateOrdinals();
     const sig = unassigned
         .map(id => {
             const t = state.tabs.get(id);
-            return `${id}:${t?.hostId || ''}:${t ? actions.getHostLabel(t.hostId) : ''}:${t?.session.tool_kind || ''}:${t?.session.cwd || ''}`;
+            const resolved = actions.resolveSessionDisplayTitle(id, duplicateOrdinals);
+            return `${id}:${t?.hostId || ''}:${t ? actions.getHostLabel(t.hostId) : ''}:${resolved.primary}:${resolved.secondary}:${resolved.ordinal}`;
         })
         .join('|');
     if (node.emptyAttachWrapEl.dataset.sig === sig && !node.emptyAttachWrapEl.hidden) {
@@ -394,6 +419,7 @@ export function renderEmptySlotAttachOptions(
     for (const sid of quickIds) {
         const t = state.tabs.get(sid);
         if (!t) continue;
+        const resolved = actions.resolveSessionDisplayTitle(sid, duplicateOrdinals);
         const pill = document.createElement('button');
         pill.type = 'button';
         pill.className = 'quiet-button term-slot-attach-pill';
@@ -401,7 +427,7 @@ export function renderEmptySlotAttachOptions(
         const showHost = actions.shouldShowHostBadge(t.hostId);
         const fullHostLabel = showHost ? actions.getHostLabel(t.hostId) : '';
         const compactHostLabel = showHost ? actions.getCompactHostLabel(t.hostId) : '';
-        pill.title = `移入此窗格：${fullHostLabel ? `[${fullHostLabel}] ` : ''}${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
+        pill.title = `移入此窗格：${fullHostLabel ? `[${fullHostLabel}] ` : ''}${resolved.fullText}`;
         if (showHost) {
             const hostBadge = document.createElement('span');
             hostBadge.className = 'term-host-badge term-slot-attach-host';
@@ -412,11 +438,20 @@ export function renderEmptySlotAttachOptions(
         }
         const toolSpan = document.createElement('span');
         toolSpan.className = 'term-slot-attach-tool';
-        toolSpan.textContent = toolBadgeText(t.session.tool_kind);
-        const dirSpan = document.createElement('span');
-        dirSpan.className = 'term-slot-attach-dir';
-        dirSpan.textContent = pathBasename(t.session.cwd);
-        pill.append(toolSpan, dirSpan);
+        toolSpan.textContent = resolved.primary;
+        pill.append(toolSpan);
+        if (resolved.secondary) {
+            const dirSpan = document.createElement('span');
+            dirSpan.className = 'term-slot-attach-dir';
+            dirSpan.textContent = resolved.secondary;
+            pill.append(dirSpan);
+        }
+        if (resolved.ordinal) {
+            const ordSpan = document.createElement('span');
+            ordSpan.className = 'term-title-ordinal';
+            ordSpan.textContent = resolved.ordinal;
+            pill.append(ordSpan);
+        }
         pill.addEventListener('click', ev => {
             ev.stopPropagation();
             actions.assignSessionToSlot(node.index, sid, true);
@@ -435,12 +470,13 @@ export function renderEmptySlotAttachOptions(
         for (const sid of unassigned) {
             const t = state.tabs.get(sid);
             if (!t) continue;
+            const resolved = actions.resolveSessionDisplayTitle(sid, duplicateOrdinals);
             const opt = document.createElement('option');
             opt.value = sid;
             const hostPrefix = actions.shouldShowHostBadge(t.hostId)
                 ? `[${actions.getHostLabel(t.hostId)}] `
                 : '';
-            opt.textContent = `${hostPrefix}${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
+            opt.textContent = `${hostPrefix}${resolved.fullText}`;
             select.append(opt);
         }
         select.addEventListener('change', () => {
@@ -461,6 +497,14 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
     if (!actions.isMultiPane()) return;
     const unassigned = actions.unassignedSessionIds();
     const def = actions.currentPresetDef();
+    const duplicateOrdinals = actions.computeLiveDuplicateOrdinals();
+
+    const distinctOccupiedHostIds = new Set<string>();
+    for (const sid of state.slotSessionIds) {
+        if (!sid) continue;
+        const occupiedTab = state.tabs.get(sid);
+        if (occupiedTab) distinctOccupiedHostIds.add(occupiedTab.hostId);
+    }
 
     for (const node of state.slotNodes) {
         const sid = state.slotSessionIds[node.index] ?? null;
@@ -527,11 +571,13 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
                 ? `${actions.getHostLabel(tab.hostId)} 连接已断开`
                 : agentStateLabel(agentState);
 
-            const showHostBadge = actions.shouldShowHostBadge(tab.hostId);
-            const hostLabel = showHostBadge ? actions.getHostLabel(tab.hostId) : '';
-            const compactHostLabel = showHostBadge ? actions.getCompactHostLabel(tab.hostId) : '';
-            const hostBadgeTitle = showHostBadge ? actions.getHostBadgeTitle(tab.hostId) : '';
-            if (showHostBadge) {
+            const hostEligible = actions.shouldShowHostBadge(tab.hostId);
+            const showSlotHostBadge =
+                (distinctOccupiedHostIds.size > 1 && hostEligible) || Boolean(tab.hostDisconnected);
+            const hostLabel = hostEligible || tab.hostDisconnected ? actions.getHostLabel(tab.hostId) : '';
+            const compactHostLabel = showSlotHostBadge ? actions.getCompactHostLabel(tab.hostId) : '';
+            const hostBadgeTitle = showSlotHostBadge ? actions.getHostBadgeTitle(tab.hostId) : '';
+            if (showSlotHostBadge) {
                 node.hostBadgeEl.hidden = false;
                 node.hostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? 'local' : 'ssh';
                 if (node.hostBadgeEl.textContent !== compactHostLabel) {
@@ -546,25 +592,36 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
                 delete node.hostBadgeEl.dataset.hostKind;
             }
 
-            const toolName = toolBadgeText(s.tool_kind);
-            const dirName = pathBasename(s.cwd);
-            const titleKey = `${toolName}\u0000${dirName}`;
+            const resolved = actions.resolveSessionDisplayTitle(tab.id, duplicateOrdinals);
+            const titleKey = `${resolved.source}\u0000${resolved.primary}\u0000${resolved.secondary}\u0000${resolved.ordinal}`;
+            node.titleEl.dataset.titleSource = resolved.source;
             if (node.titleEl.dataset.titleKey !== titleKey) {
                 node.titleEl.dataset.titleKey = titleKey;
-                const toolEl = document.createElement('span');
-                toolEl.className = 'term-slot-tool';
-                toolEl.textContent = toolName;
-                if (dirName) {
-                    const dirEl = document.createElement('span');
-                    dirEl.className = 'term-slot-dir';
-                    dirEl.textContent = dirName;
-                    node.titleEl.replaceChildren(toolEl, dirEl);
-                } else {
-                    node.titleEl.replaceChildren(toolEl);
+                const primaryEl = document.createElement('span');
+                primaryEl.className = 'term-slot-tool';
+                primaryEl.textContent = resolved.primary;
+                const children: Node[] = [primaryEl];
+                if (resolved.secondary) {
+                    const secEl = document.createElement('span');
+                    secEl.className = 'term-slot-dir';
+                    secEl.textContent = resolved.secondary;
+                    children.push(secEl);
                 }
+                if (resolved.ordinal) {
+                    const ordEl = document.createElement('span');
+                    ordEl.className = 'term-title-ordinal';
+                    ordEl.textContent = resolved.ordinal;
+                    children.push(ordEl);
+                }
+                node.titleEl.replaceChildren(...children);
+            }
+            if (node.titleEl.title !== '双击重命名会话') {
+                node.titleEl.title = '双击重命名会话';
             }
 
-            const pillText = agentStatePillText(agentState);
+            // Hide `[运行中]` pill in split slot headers (dot communicates running/working calmly);
+            // keep pills ONLY for attention-worthy states: blocked (待确认), done (已完成), exited (已退出).
+            const pillText = agentState === 'working' ? '' : agentStatePillText(agentState);
             if (pillText) {
                 node.statePillEl.hidden = false;
                 node.statePillEl.dataset.agentState = agentState;
@@ -579,19 +636,54 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
                 delete node.statePillEl.dataset.agentState;
             }
 
-            const hostPrefix = showHostBadge ? `[${hostLabel}] ` : '';
-            const tooltipLines = [`${hostPrefix}${s.title || toolName} (${agentStateLabel(agentState)})`];
-            if (s.cwd) tooltipLines.push(s.cwd);
+            const hostPrefix = hostLabel ? `[${hostLabel}] ` : '';
+            const tooltipLines = [`${hostPrefix}${resolved.fullText} (${agentStateLabel(agentState)})`];
+            if (s.cwd && !resolved.fullText.includes(s.cwd)) tooltipLines.push(s.cwd);
             if (s.last_line) tooltipLines.push(s.last_line);
+            tooltipLines.push('双击标题可重命名会话');
             const tooltip = tooltipLines.join('\n');
             if (node.metaEl.title !== tooltip) node.metaEl.title = tooltip;
 
-            const badge = formatProxyBadge(s, true, { isRemoteHost: tab.hostId !== LOCAL_HOST_ID });
+            const isRemoteHost = tab.hostId !== LOCAL_HOST_ID;
+            const badge = formatProxyBadge(s, true, { isRemoteHost });
             node.proxyEl.hidden = false;
-            if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
             node.proxyEl.dataset.mode = badge.mode;
-            if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
             node.proxyEl.disabled = state.remoteMode;
+            if (badge.mode === 'proxy') {
+                if (node.proxyEl.parentElement !== node.metaEl) {
+                    node.metaEl.append(node.proxyEl);
+                }
+                if (node.proxyEl.className !== 'term-slot-proxy') {
+                    node.proxyEl.className = 'term-slot-proxy';
+                }
+                if (node.proxyEl.dataset.renderKind !== 'pill' || node.proxyEl.textContent !== badge.text) {
+                    node.proxyEl.dataset.renderKind = 'pill';
+                    node.proxyEl.textContent = badge.text;
+                }
+                if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
+                const ariaLabel = `网络模式：${badge.text}`;
+                if (node.proxyEl.getAttribute('aria-label') !== ariaLabel) {
+                    node.proxyEl.setAttribute('aria-label', ariaLabel);
+                }
+            } else {
+                if (node.proxyEl.parentElement !== node.actionsEl) {
+                    node.actionsEl.insertBefore(node.proxyEl, node.collapseBtn);
+                }
+                if (node.proxyEl.className !== 'quiet-button term-slot-btn term-slot-proxy') {
+                    node.proxyEl.className = 'quiet-button term-slot-btn term-slot-proxy';
+                }
+                if (node.proxyEl.dataset.renderKind !== 'icon') {
+                    node.proxyEl.dataset.renderKind = 'icon';
+                    node.proxyEl.innerHTML = SLOT_ICONS.globe;
+                }
+                const directLabel = isRemoteHost ? '远端直连' : '本机直连';
+                const directTitle = `${directLabel}（点击切换为固定出口）`;
+                const directAria = `网络模式：${directLabel}`;
+                if (node.proxyEl.title !== directTitle) node.proxyEl.title = directTitle;
+                if (node.proxyEl.getAttribute('aria-label') !== directAria) {
+                    node.proxyEl.setAttribute('aria-label', directAria);
+                }
+            }
 
             node.restartBtn.hidden = false;
             node.clearBtn.hidden = false;
@@ -600,7 +692,9 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
             node.closeBtn.setAttribute('aria-label', '关闭会话');
             node.emptyEl.hidden = true;
 
-            const railLabel = dirName ? `${toolName} ${dirName}` : (s.title || toolName);
+            const railLabel = resolved.source === 'default'
+                ? resolved.fullText
+                : resolved.primary;
             if (node.railTitleEl.textContent !== railLabel) {
                 node.railTitleEl.textContent = railLabel;
             }
@@ -618,6 +712,8 @@ export function renderSlotHeaders(ctx: TerminalContext): void {
             delete node.hostBadgeEl.dataset.hostKind;
             node.statePillEl.hidden = true;
             delete node.statePillEl.dataset.agentState;
+            delete node.titleEl.dataset.titleSource;
+            node.titleEl.title = '';
             if (node.titleEl.dataset.titleKey !== '__empty__') {
                 node.titleEl.dataset.titleKey = '__empty__';
                 const emptyTitleEl = document.createElement('span');

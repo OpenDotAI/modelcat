@@ -27,6 +27,7 @@ fn sample_session(
     TerminalSessionSummary {
         id: id.to_owned(),
         title: title.to_owned(),
+        osc_title: None,
         tool_kind,
         cwd: cwd.to_owned(),
         model_id: None,

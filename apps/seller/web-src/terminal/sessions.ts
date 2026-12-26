@@ -605,6 +605,12 @@ export function registerSessions(ctx: TerminalContext): void {
 
     function closeTransientOverlay(): boolean {
         const now = performance.now();
+        if (state.inlineRenameActive) {
+            if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+            state.lastCloseShortcutAt = now;
+            actions.cancelInlineRename(true);
+            return true;
+        }
         if (state.previewController?.isFullscreenOpen?.()) {
             if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
             state.lastCloseShortcutAt = now;
@@ -720,6 +726,7 @@ export function registerSessions(ctx: TerminalContext): void {
         const ownerWsIdx = ownerWs ? state.workspaces.indexOf(ownerWs) : -1;
 
         actions.disposeTab(id);
+        actions.pruneSessionCustomName(id);
         state.sessionsOrder = state.sessionsOrder.filter(sid => sid !== id);
 
         // Defensively clear id from any non-owner workspace too
@@ -906,6 +913,7 @@ export function registerSessions(ctx: TerminalContext): void {
 
             for (const sid of deletedIds) {
                 actions.disposeTab(sid);
+                actions.pruneSessionCustomName(sid);
             }
             if (deletedIds.size > 0) {
                 state.sessionsOrder = state.sessionsOrder.filter(sid => !deletedIds.has(sid));
@@ -1063,6 +1071,8 @@ export function registerSessions(ctx: TerminalContext): void {
                 }
             );
             const created = normalizeSessionForHost(rawCreated, targetHostId);
+            // Preserve user's custom session name across restart / egress toggle!
+            actions.migrateSessionCustomName(oldId, created.id);
             // Remove old session after replacement succeeds; keep old tab visible if deletion fails.
             let oldDeleted = true;
             try {
