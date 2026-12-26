@@ -650,7 +650,9 @@ describe('desktop SSH host edit, configurable timeout & non-blocking cancel (Pla
       await page.click('#sidebar-host-switcher');
       await page.click('[data-ssh-host-id="host-macmini"]');
       await page.waitForFunction(
-        () => document.getElementById('sidebar-host-label')?.textContent === 'Mac Mini',
+        () =>
+          document.getElementById('sidebar-host-label')?.textContent === 'Mac Mini'
+          && document.getElementById('sidebar-host-switcher')?.dataset.state === 'online',
         undefined,
         { timeout: 4000, polling: 20 },
       );
@@ -709,7 +711,9 @@ describe('desktop SSH host edit, configurable timeout & non-blocking cancel (Pla
       await page.click('#sidebar-host-switcher');
       await page.click('[data-ssh-host-id="host-macmini"]');
       await page.waitForFunction(
-        () => document.getElementById('sidebar-host-label')?.textContent === 'Mac Mini',
+        () =>
+          document.getElementById('sidebar-host-label')?.textContent === 'Mac Mini'
+          && document.getElementById('sidebar-host-switcher')?.dataset.state === 'online',
         undefined,
         { timeout: 4000, polling: 20 },
       );

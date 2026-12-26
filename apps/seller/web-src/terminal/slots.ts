@@ -201,10 +201,11 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
         if (!actions.isMultiPane() || state.collapsedSlots.has(node.index)) return;
         const target = ev.target instanceof Element ? ev.target : null;
         const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
+        const isTitleOrRename = Boolean(target?.closest('.term-slot-title, .term-inline-rename'));
         const targetInXterm = Boolean(target?.closest('.xterm'));
         const sid = state.slotSessionIds[node.index] ?? null;
         if (!targetInXterm || node.index !== state.focusedSlotIndex || state.activeSessionId !== sid) {
-            actions.focusSlot(node.index, !isInteractive && !targetInXterm);
+            actions.focusSlot(node.index, !isInteractive && !isTitleOrRename && !targetInXterm);
         }
         if (!isInteractive && sid) {
             actions.acknowledgeSession(sid);
@@ -223,6 +224,8 @@ export function createSlotNode(ctx: TerminalContext, index: number, col: number,
             draggableAncestorEl: headEl,
             mountParentEl: metaEl,
             insertBeforeEl: titleEl.nextSibling,
+            targetSessionId: sid,
+            slotIndex: node.index,
             initialValue: actions.getSessionCustomName(sid) ?? '',
             placeholder: resolved.primary,
             ariaLabel: '重命名会话',
@@ -495,6 +498,13 @@ export function renderEmptySlotAttachOptions(
 export function renderSlotHeaders(ctx: TerminalContext): void {
     const { state, actions } = ctx;
     if (!actions.isMultiPane()) return;
+    const activeRename = actions.getActiveInlineRenameTarget?.();
+    if (activeRename && activeRename.slotIndex !== undefined) {
+        const renamedSlotSid = state.slotSessionIds[activeRename.slotIndex] ?? null;
+        if (!renamedSlotSid || renamedSlotSid !== activeRename.targetSessionId) {
+            actions.cancelInlineRename(false);
+        }
+    }
     const unassigned = actions.unassignedSessionIds();
     const def = actions.currentPresetDef();
     const duplicateOrdinals = actions.computeLiveDuplicateOrdinals();
@@ -817,6 +827,7 @@ export function mountTabPaneIntoSlot(tab: TabEntry, bodyEl: HTMLElement): void {
 export function collapseSlot(ctx: TerminalContext, slotIdx: number): void {
     const { state, actions } = ctx;
     if (!actions.canCollapseSlot(slotIdx)) return;
+    actions.cancelInlineRename(false);
     actions.captureDisplayedBottomState(false);
     state.collapsedSlots.add(slotIdx);
     if (state.focusedSlotIndex === slotIdx) {
@@ -927,6 +938,7 @@ export function swapSlots(ctx: TerminalContext, indexA: number, indexB: number):
     if (indexA < 0 || indexB < 0 || indexA >= state.slotSessionIds.length || indexB >= state.slotSessionIds.length) {
         return;
     }
+    actions.cancelInlineRename(false);
     actions.captureDisplayedBottomState(false);
     const temp = state.slotSessionIds[indexA];
     state.slotSessionIds[indexA] = state.slotSessionIds[indexB];
@@ -959,6 +971,7 @@ export function setZoomedSlot(ctx: TerminalContext, slotIdx: number | null): voi
         state.zoomedSlotIndex = null;
         return;
     }
+    actions.cancelInlineRename(false);
     actions.captureDisplayedBottomState(false);
     if (slotIdx === null) {
         state.zoomedSlotIndex = null;

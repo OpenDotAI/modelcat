@@ -131,6 +131,7 @@ pub(crate) struct VtEventListener {
 }
 
 impl VtEventListener {
+    #[cfg(test)]
     fn current_title(&self) -> Option<String> {
         self.osc_title
             .lock()
@@ -139,18 +140,50 @@ impl VtEventListener {
     }
 }
 
+fn is_invisible_or_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+fn clean_osc_title_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for c in raw.chars() {
+        if is_invisible_or_bidi_format_char(c) {
+            continue;
+        }
+        if c == '\t' || c == '\n' || c == '\r' || c.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        out.push(c);
+        prev_space = false;
+    }
+    out.trim().to_owned()
+}
+
 impl EventListener for VtEventListener {
     fn send_event(&self, event: Event) {
         match event {
             Event::Title(title) => {
-                let cleaned: String = title
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect::<String>()
-                    .trim()
+                let cleaned: String = clean_osc_title_chars(&title)
                     .chars()
                     .take(OSC_RAW_TITLE_MAX_CHARS)
-                    .collect();
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned();
                 let mut guard = self.osc_title.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = if cleaned.is_empty() {
                     None
@@ -176,6 +209,17 @@ fn is_leading_osc_status_symbol(c: char) -> bool {
         )
 }
 
+fn looks_like_version_token(s: &str) -> bool {
+    let rest = s
+        .strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s);
+    !rest.is_empty()
+        && rest
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn looks_like_user_host_title(s: &str) -> bool {
     let Some((left, right)) = s.split_once('@') else {
         return false;
@@ -183,13 +227,18 @@ fn looks_like_user_host_title(s: &str) -> bool {
     if left.is_empty() || right.is_empty() || left.chars().any(char::is_whitespace) {
         return false;
     }
-    if !right.chars().any(char::is_whitespace) {
+    let mut tokens = right.split_whitespace();
+    let Some(host_token) = tokens.next() else {
+        return false;
+    };
+    let next_token = tokens.next();
+    if next_token.is_none() {
+        return !looks_like_version_token(host_token);
+    }
+    if host_token.contains(':') {
         return true;
     }
-    right
-        .split_whitespace()
-        .next()
-        .is_some_and(|token| token.contains(':'))
+    next_token.is_some_and(|t| t == "~" || t.starts_with("~/") || t.starts_with('/'))
 }
 
 fn shorten_home_prefix(path: &str) -> Option<String> {
@@ -221,9 +270,8 @@ pub(crate) fn sanitize_meaningful_osc_title(
     tool_kind: TerminalToolKind,
     cwd: &str,
 ) -> Option<String> {
-    let no_ctrl: String = raw.chars().filter(|c| !c.is_control()).collect();
-    let stripped = no_ctrl
-        .trim()
+    let cleaned = clean_osc_title_chars(raw);
+    let stripped = cleaned
         .trim_start_matches(is_leading_osc_status_symbol)
         .trim();
 
@@ -339,8 +387,13 @@ impl VtScreen {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn osc_title(&self) -> Option<String> {
         self.listener.current_title()
+    }
+
+    pub(crate) fn osc_title_handle(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.listener.osc_title)
     }
 
     pub(crate) fn stream_boundary_state(&self) -> StreamBoundaryState {

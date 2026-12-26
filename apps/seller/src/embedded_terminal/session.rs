@@ -187,6 +187,7 @@ pub struct TerminalSession {
     pub proxy_region: Option<String>,
     pub(super) child_pid: Option<u32>,
     pub(super) meta: Mutex<SessionMeta>,
+    pub(super) osc_title: Arc<Mutex<Option<String>>>,
     pub(super) vt_screen: Mutex<VtScreen>,
     pub(super) cols: AtomicU16,
     pub(super) rows: AtomicU16,
@@ -253,13 +254,16 @@ impl TerminalSession {
     }
 
     pub(crate) fn summary_at(&self, now: DateTime<Utc>) -> TerminalSessionSummary {
-        // Lock `vt_screen` strictly before `meta` (and drop it immediately) to preserve the
-        // acyclic `vt_screen -> meta` lock ordering.
+        // Read the shared OSC title handle directly without contending on `vt_screen`,
+        // dropping its lock immediately before acquiring `meta`.
         let osc_title = {
-            let vt = self.vt_screen.lock().unwrap_or_else(|e| e.into_inner());
-            vt.osc_title()
-                .as_deref()
-                .and_then(|raw| sanitize_meaningful_osc_title(raw, self.tool_kind, &self.cwd))
+            let raw = self
+                .osc_title
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            raw.as_deref()
+                .and_then(|s| sanitize_meaningful_osc_title(s, self.tool_kind, &self.cwd))
         };
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         let (status, exit_code) = match meta.status {

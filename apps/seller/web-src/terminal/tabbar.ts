@@ -155,6 +155,9 @@ export function registerTabBar(ctx: TerminalContext): void {
         const validWsIds = new Set(state.workspaces.map(w => w.id));
         for (const [wid, el] of existingByWsId.entries()) {
             if (!validWsIds.has(wid)) {
+                if (actions.isInlineRenameInside?.(el)) {
+                    actions.cancelInlineRename(false);
+                }
                 el.remove();
                 existingByWsId.delete(wid);
             }
@@ -408,6 +411,8 @@ export function registerTabBar(ctx: TerminalContext): void {
                             insertBeforeEl: liveCloseBtn,
                             wrapClassName: 'term-tab-rename-wrap',
                             withLeadingDot: true,
+                            targetSessionId: sid,
+                            targetWorkspaceId: wsId,
                             initialValue: actions.getSessionCustomName(sid) ?? '',
                             placeholder: resolved.primary,
                             ariaLabel: '重命名会话',
@@ -424,6 +429,7 @@ export function registerTabBar(ctx: TerminalContext): void {
                             insertBeforeEl: liveCloseBtn,
                             wrapClassName: 'term-tab-rename-wrap',
                             withLeadingDot: true,
+                            targetWorkspaceId: wsId,
                             initialValue: liveWs.customName ?? '',
                             placeholder: currentTitle,
                             ariaLabel: '重命名工作区',
@@ -443,8 +449,9 @@ export function registerTabBar(ctx: TerminalContext): void {
                 tabStatePill.hidden = true;
 
                 mainBtn.append(dot, hostBadge, titleSpan, splitBadge, tabStatePill);
-                mainBtn.addEventListener('click', () => {
-                    actions.activateWorkspace(wsId, { focus: true });
+                mainBtn.addEventListener('click', (ev: MouseEvent) => {
+                    const suppressFocus = ev.detail >= 2 || state.inlineRenameActive;
+                    actions.activateWorkspace(wsId, { focus: !suppressFocus });
                     if (state.activeSessionId) {
                         actions.acknowledgeSession(state.activeSessionId);
                     }

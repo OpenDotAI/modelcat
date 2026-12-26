@@ -24,6 +24,49 @@ static const CGFloat kSplitterPassThroughPt = 4.0;
 
 @end
 
+@interface MCHudOverlayView : NSVisualEffectView
+@property (nonatomic, weak) NSView *ibeamSubview;
+@end
+
+@implementation MCHudOverlayView
+
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    NSRect b = self.bounds;
+    if (NSIsEmptyRect(b)) return;
+    NSView *field = self.ibeamSubview;
+    if (field && !field.hidden && field.superview == self) {
+        NSRect f = NSIntersectionRect(b, field.frame);
+        if (!NSIsEmptyRect(f)) {
+            if (f.origin.x > b.origin.x) {
+                [self addCursorRect:NSMakeRect(b.origin.x, b.origin.y, f.origin.x - b.origin.x, b.size.height)
+                             cursor:[NSCursor arrowCursor]];
+            }
+            CGFloat fMaxX = NSMaxX(f);
+            CGFloat bMaxX = NSMaxX(b);
+            if (bMaxX > fMaxX) {
+                [self addCursorRect:NSMakeRect(fMaxX, b.origin.y, bMaxX - fMaxX, b.size.height)
+                             cursor:[NSCursor arrowCursor]];
+            }
+            if (f.origin.y > b.origin.y) {
+                [self addCursorRect:NSMakeRect(f.origin.x, b.origin.y, f.size.width, f.origin.y - b.origin.y)
+                             cursor:[NSCursor arrowCursor]];
+            }
+            CGFloat fMaxY = NSMaxY(f);
+            CGFloat bMaxY = NSMaxY(b);
+            if (bMaxY > fMaxY) {
+                [self addCursorRect:NSMakeRect(f.origin.x, fMaxY, f.size.width, bMaxY - fMaxY)
+                             cursor:[NSCursor arrowCursor]];
+            }
+            [self addCursorRect:f cursor:[NSCursor IBeamCursor]];
+            return;
+        }
+    }
+    [self addCursorRect:b cursor:[NSCursor arrowCursor]];
+}
+
+@end
+
 @interface MCShortcutBinding : NSObject
 @property (nonatomic, copy) NSString *action;
 @property (nonatomic, copy) NSString *key;
@@ -226,12 +269,12 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     BOOL _hoveringLink;
 
     // Native HUD overlays
-    NSVisualEffectView *_scrollPill;
+    MCHudOverlayView *_scrollPill;
     NSButton *_scrollPillButton;
     NSView *_scrollPillDot;
     BOOL _scrollPillHasNewOutput;
 
-    NSVisualEffectView *_searchBar;
+    MCHudOverlayView *_searchBar;
     NSTextField *_searchField;
     NSTextField *_searchCountLabel;
     NSButton *_searchPrevBtn;
@@ -662,7 +705,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 
 - (void)setupHUD {
     // 1. Bottom-right frosted scroll-to-bottom pill
-    _scrollPill = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 114, 28)];
+    _scrollPill = [[MCHudOverlayView alloc] initWithFrame:NSMakeRect(0, 0, 114, 28)];
     _scrollPill.material = NSVisualEffectMaterialHUDWindow;
     _scrollPill.blendingMode = NSVisualEffectBlendingModeWithinWindow;
     _scrollPill.state = NSVisualEffectStateActive;
@@ -688,7 +731,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     [self addSubview:_scrollPill];
 
     // 2. Top-right compact search bar (⌘F)
-    _searchBar = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, 312, 34)];
+    _searchBar = [[MCHudOverlayView alloc] initWithFrame:NSMakeRect(0, 0, 312, 34)];
     _searchBar.material = NSVisualEffectMaterialHUDWindow;
     _searchBar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
     _searchBar.state = NSVisualEffectStateActive;
@@ -706,6 +749,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     _searchField.focusRingType = NSFocusRingTypeNone;
     _searchField.delegate = self;
     [_searchBar addSubview:_searchField];
+    _searchBar.ibeamSubview = _searchField;
 
     _searchCountLabel = [NSTextField labelWithString:@""];
     _searchCountLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
@@ -850,6 +894,14 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     }
 
     [self layoutFpsHud];
+    if (self.window) {
+        if (_scrollPill && !_scrollPill.hidden) {
+            [self.window invalidateCursorRectsForView:_scrollPill];
+        }
+        if (_searchBar && !_searchBar.hidden) {
+            [self.window invalidateCursorRectsForView:_searchBar];
+        }
+    }
 }
 
 - (void)showPastePeekWithId:(uint64_t)peekId
@@ -1647,8 +1699,19 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     [super flagsChanged:event];
     if (_destroyed || self.hidden || !self.window) return;
     NSPoint winPt = self.window.mouseLocationOutsideOfEventStream;
+    NSView *contentView = self.window.contentView;
+    NSPoint superPt = (contentView && contentView.superview)
+        ? [contentView.superview convertPoint:winPt fromView:nil]
+        : winPt;
+    NSView *hit = contentView ? [contentView hitTest:superPt] : nil;
+    if (hit != self) {
+        [self clearLinkHoverIfNeeded];
+        return;
+    }
     NSPoint viewPt = [self convertPoint:winPt fromView:nil];
-    if (NSPointInRect(viewPt, self.bounds) && ![self isPointInCutoutRect:viewPt]) {
+    if (NSPointInRect(viewPt, self.bounds) &&
+        ![self isPointInCutoutRect:viewPt] &&
+        ![self isPointInSplitterPassThroughMargin:viewPt]) {
         [self updateHoverAtPoint:viewPt flags:event.modifierFlags];
     }
 }
@@ -2091,6 +2154,39 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
     }
 }
 
+- (void)clearLinkHoverIfNeeded {
+    if (_hoveringLink) {
+        _hoveringLink = NO;
+        if (!_destroyed && _callbacks.on_link_hover) {
+            _callbacks.on_link_hover(_ctx, 0, 0, 0);
+        }
+    }
+}
+
+- (BOOL)isEventTargetingSelfCanvas:(NSEvent *)event localPoint:(NSPoint *)outLocalPt {
+    if (!self.window) {
+        return NO;
+    }
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (outLocalPt) {
+        *outLocalPt = pt;
+    }
+    if (!NSPointInRect(pt, self.bounds) ||
+        [self isPointInCutoutRect:pt] ||
+        [self isPointInSplitterPassThroughMargin:pt]) {
+        return NO;
+    }
+    NSView *contentView = self.window.contentView;
+    if (!contentView) {
+        return NO;
+    }
+    NSPoint superPt = contentView.superview
+        ? [contentView.superview convertPoint:event.locationInWindow fromView:nil]
+        : event.locationInWindow;
+    NSView *hit = [contentView hitTest:superPt];
+    return hit == self;
+}
+
 - (void)ensureActiveTerminalCursor {
     NSCursor *desiredCursor = _hoveringLink ? [NSCursor pointingHandCursor] : [NSCursor IBeamCursor];
     if ([NSCursor currentCursor] != desiredCursor) {
@@ -2103,10 +2199,8 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
         [super cursorUpdate:event];
         return;
     }
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    if (!NSPointInRect(pt, self.bounds) ||
-        [self isPointInCutoutRect:pt] ||
-        [self isPointInSplitterPassThroughMargin:pt]) {
+    if (![self isEventTargetingSelfCanvas:event localPoint:NULL]) {
+        [self clearLinkHoverIfNeeded];
         [super cursorUpdate:event];
         return;
     }
@@ -2116,8 +2210,9 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 - (void)mouseEntered:(NSEvent *)event {
     [super mouseEntered:event];
     if (_destroyed || self.hidden || _liveResizing) return;
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    if ([self isPointInCutoutRect:pt] || [self isPointInSplitterPassThroughMargin:pt]) {
+    NSPoint pt = NSZeroPoint;
+    if (![self isEventTargetingSelfCanvas:event localPoint:&pt]) {
+        [self clearLinkHoverIfNeeded];
         return;
     }
     [self updateHoverAtPoint:pt flags:event.modifierFlags];
@@ -2126,12 +2221,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 
 - (void)mouseExited:(NSEvent *)event {
     [super mouseExited:event];
-    if (_hoveringLink) {
-        _hoveringLink = NO;
-        if (!_destroyed && _callbacks.on_link_hover) {
-            _callbacks.on_link_hover(_ctx, 0, 0, 0);
-        }
-    }
+    [self clearLinkHoverIfNeeded];
     if (!_liveResizing) {
         [[NSCursor arrowCursor] set];
     }
@@ -2139,14 +2229,9 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 
 - (void)mouseMoved:(NSEvent *)event {
     if (_destroyed || self.hidden || _liveResizing) return;
-    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    if ([self isPointInCutoutRect:pt] || [self isPointInSplitterPassThroughMargin:pt]) {
-        if (_hoveringLink) {
-            _hoveringLink = NO;
-            if (_callbacks.on_link_hover) {
-                _callbacks.on_link_hover(_ctx, 0, 0, 0);
-            }
-        }
+    NSPoint pt = NSZeroPoint;
+    if (![self isEventTargetingSelfCanvas:event localPoint:&pt]) {
+        [self clearLinkHoverIfNeeded];
         return;
     }
     [self updateHoverAtPoint:pt flags:event.modifierFlags];

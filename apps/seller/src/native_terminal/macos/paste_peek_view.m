@@ -202,6 +202,42 @@ static const CGFloat kPastePeekActionsHeight = 26.0;
     } else {
         _thumbFrame.hidden = YES;
     }
+    if (self.window) {
+        [self.window invalidateCursorRectsForView:self];
+    }
+}
+
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    NSRect b = self.bounds;
+    if (NSIsEmptyRect(b)) return;
+    if (_thumbFrame && !_thumbFrame.hidden) {
+        NSRect thumb = NSIntersectionRect(b, _thumbFrame.frame);
+        if (!NSIsEmptyRect(thumb)) {
+            if (thumb.origin.x > b.origin.x) {
+                [self addCursorRect:NSMakeRect(b.origin.x, b.origin.y, thumb.origin.x - b.origin.x, b.size.height)
+                             cursor:[NSCursor arrowCursor]];
+            }
+            CGFloat tMaxX = NSMaxX(thumb);
+            CGFloat bMaxX = NSMaxX(b);
+            if (bMaxX > tMaxX) {
+                [self addCursorRect:NSMakeRect(tMaxX, b.origin.y, bMaxX - tMaxX, b.size.height)
+                             cursor:[NSCursor arrowCursor]];
+            }
+            if (thumb.origin.y > b.origin.y) {
+                [self addCursorRect:NSMakeRect(thumb.origin.x, b.origin.y, thumb.size.width, thumb.origin.y - b.origin.y)
+                             cursor:[NSCursor arrowCursor]];
+            }
+            CGFloat tMaxY = NSMaxY(thumb);
+            CGFloat bMaxY = NSMaxY(b);
+            if (bMaxY > tMaxY) {
+                [self addCursorRect:NSMakeRect(thumb.origin.x, tMaxY, thumb.size.width, bMaxY - tMaxY)
+                             cursor:[NSCursor arrowCursor]];
+            }
+            return;
+        }
+    }
+    [self addCursorRect:b cursor:[NSCursor arrowCursor]];
 }
 
 - (void)updateAppearanceDark:(BOOL)isDark {

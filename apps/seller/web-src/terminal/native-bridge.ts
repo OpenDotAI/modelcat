@@ -286,6 +286,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
 
     function flushNativeLayoutSync(force = false): void {
         if (!isNativeRendererActive()) return;
+        actions.ensureInlineRenameAlive?.();
         const overlayBlocked = isNativeOverlayBlocked();
         const overlayCutouts = overlayBlocked ? [] : collectOverlayCutouts();
         const liveResizing = Boolean(
@@ -338,6 +339,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
     }
 
     function focusNativeSlot(slotIdx: number): void {
+        actions.ensureInlineRenameAlive?.();
         if (!isNativeRendererActive() || isNativeOverlayBlocked() || state.inlineRenameActive || collectOverlayCutouts().length > 0) return;
         if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
         const sid = state.slotSessionIds[slotIdx];

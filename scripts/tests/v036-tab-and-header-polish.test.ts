@@ -783,4 +783,184 @@ describe('v0.3.6 Terminal Tab & Split-Pane Header Redesign (WebKit E2E)', () => 
       await context.close();
     }
   });
+
+  it('hardens inline rename lifecycle: zero focus race on dblclick, Cmd+W cancels cleanly, layout/tab transitions never stick suspendFocus, BiDi chars stripped, and 19px slot input height', async (t) => {
+    if (!browser) {
+      t.skip(skipReason || 'Playwright unavailable');
+      return;
+    }
+    const context = await browser.newContext({ viewport: { width: 1200, height: 760 } });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(String(e)));
+
+    try {
+      await page.goto(`http://127.0.0.1:${port}/harness.html`, { waitUntil: 'networkidle' });
+      const guest = page.frames().find((f) => f.url().includes('/guest.html'))!;
+      assert.ok(guest, 'guest frame must load');
+
+      await guest.waitForFunction(
+        () => document.querySelectorAll('.term-tab').length === 3,
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+
+      await page.evaluate(() => {
+        (window as unknown as { __sendToGuest: (m: unknown) => void }).__sendToGuest({
+          type: 'native-terminal-capability',
+          supported: true,
+          renderer: 'native',
+        });
+      });
+
+      // Set up 1x2 split with local-agy-1 and local-agy-2
+      await guest.click('#term-layout-btn');
+      await guest.click('[data-layout-preset="1x2"]');
+      await guest.waitForFunction(
+        () => document.querySelectorAll('.term-slot').length === 2,
+        undefined,
+        { timeout: 5000, polling: 20 },
+      );
+      await guest.click('.term-slot[data-slot-index="1"] [data-slot-attach-session="local-agy-2"]');
+      // Let commitLayoutAndRefresh's post-attach rAF settle before measuring dblclick messages
+      await guest.evaluate(
+        () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
+      );
+
+      // Clear parent messages and double-click inactive slot 0 title -> must NOT emit native-terminal-focus!
+      await page.evaluate(() => {
+        (window as unknown as { __parentMessages: unknown[] }).__parentMessages.length = 0;
+      });
+      await guest.dblclick('.term-slot[data-slot-index="0"] .term-slot-title');
+      await guest.waitForFunction(
+        () => Boolean(document.querySelector('.term-slot[data-slot-index="0"] input.term-inline-rename')),
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+
+      // Verify Visual Minor #1: slot inline rename input height is 19px and fontSize is 11.5px
+      const inputStyle = await guest.evaluate(() => {
+        const input = document.querySelector('.term-slot[data-slot-index="0"] input.term-inline-rename') as HTMLInputElement;
+        const cs = getComputedStyle(input);
+        return { height: cs.height, fontSize: cs.fontSize };
+      });
+      assert.equal(inputStyle.height, '19px', 'slot inline rename height must be 19px');
+      assert.equal(inputStyle.fontSize, '11.5px', 'slot inline rename fontSize must be 11.5px');
+
+      const focusRaceCheck = await page.evaluate(() => {
+        const msgs = (window as unknown as {
+          __parentMessages: Array<{ type: string; payload?: Record<string, unknown> }>;
+        }).__parentMessages;
+        const focusMsgs = msgs.filter((m) => m.type === 'native-terminal-focus');
+        const unfocusMsgs = msgs.filter(
+          (m) => m.type === 'native-terminal-action' && m.payload?.action === 'unfocus',
+        );
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        return {
+          focusCount: focusMsgs.length,
+          unfocusCount: unfocusMsgs.length,
+          lastSuspendFocus: syncs[syncs.length - 1]?.payload?.suspendFocus,
+        };
+      });
+      assert.equal(focusRaceCheck.focusCount, 0, 'double-clicking slot title must not fire native-terminal-focus');
+      assert.ok(focusRaceCheck.unfocusCount >= 1, 'must send native unfocus action');
+      assert.equal(focusRaceCheck.lastSuspendFocus, true);
+
+      // Finding #6: Pressing Meta+w inside inline rename cancels rename WITHOUT closing the session!
+      await guest.fill('.term-slot[data-slot-index="0"] input.term-inline-rename', 'should-not-commit');
+      await page.keyboard.press('Meta+w');
+      await guest.waitForFunction(
+        () => !document.querySelector('input.term-inline-rename'),
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+      const afterCmdW = await guest.evaluate(() => ({
+        slot0Primary: document.querySelector('.term-slot[data-slot-index="0"] .term-slot-tool')?.textContent?.trim(),
+        tabCount: document.querySelectorAll('.term-tab').length,
+        slotCount: document.querySelectorAll('.term-slot').length,
+      }));
+      assert.notEqual(afterCmdW.slot0Primary, 'should-not-commit', 'Cmd+W must cancel without committing');
+      assert.equal(afterCmdW.slotCount, 2, 'Cmd+W during rename must NOT close the terminal session');
+      assert.equal(afterCmdW.tabCount, 2, 'Cmd+W during rename must NOT close any workspace tab');
+
+      const suspendAfterCmdW = await page.evaluate(() => {
+        const msgs = (window as unknown as {
+          __parentMessages: Array<{ type: string; payload?: Record<string, unknown> }>;
+        }).__parentMessages;
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        return syncs[syncs.length - 1]?.payload?.suspendFocus;
+      });
+      assert.equal(suspendAfterCmdW, false, 'suspendFocus must reset to false after Cmd+W cancel');
+
+      // Finding #4: BiDi override & zero-width chars are stripped in custom names
+      await guest.dblclick('.term-slot[data-slot-index="0"] .term-slot-title');
+      await guest.waitForFunction(
+        () => Boolean(document.querySelector('.term-slot[data-slot-index="0"] input.term-inline-rename')),
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+      await guest.fill('.term-slot[data-slot-index="0"] input.term-inline-rename', '\u202EBuild\u200B\tTask\uFEFF');
+      await page.keyboard.press('Enter');
+      await guest.waitForFunction(
+        () => !document.querySelector('input.term-inline-rename'),
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+      const sanitizedName = await guest.evaluate(() =>
+        document.querySelector('.term-slot[data-slot-index="0"] .term-slot-tool')?.textContent?.trim(),
+      );
+      assert.equal(sanitizedName, 'Build Task');
+
+      // Finding #1: Switching layout preset (1x2 -> 1x1) while renaming cancels rename & clears suspendFocus!
+      await guest.dblclick('.term-slot[data-slot-index="0"] .term-slot-title');
+      await guest.waitForFunction(
+        () => Boolean(document.querySelector('.term-slot[data-slot-index="0"] input.term-inline-rename')),
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+      await guest.click('#term-layout-btn');
+      await guest.click('[data-layout-preset="1x1"]');
+      await guest.waitForFunction(
+        () => !document.querySelector('input.term-inline-rename'),
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+      const suspendAfterLayoutSwitch = await page.evaluate(() => {
+        const msgs = (window as unknown as {
+          __parentMessages: Array<{ type: string; payload?: Record<string, unknown> }>;
+        }).__parentMessages;
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        return syncs[syncs.length - 1]?.payload?.suspendFocus;
+      });
+      assert.equal(suspendAfterLayoutSwitch, false, 'switching layout preset must clear suspendFocus');
+
+      // Finding #1 liveness guard: if active rename input is forcefully disconnected, next syncNativeLayout auto-heals suspendFocus!
+      await guest.dblclick('.term-tab[data-active="true"] .term-tab-title');
+      await guest.waitForFunction(
+        () => Boolean(document.querySelector('.term-tab[data-active="true"] input.term-inline-rename')),
+        undefined,
+        { timeout: 3000, polling: 20 },
+      );
+      await guest.evaluate(() => {
+        const wrap = document.querySelector('.term-tab-rename-wrap');
+        wrap?.remove();
+        (window as unknown as {
+          modelcatTerminal: { syncNativeLayout: (opts?: { immediate?: boolean; force?: boolean }) => void };
+        }).modelcatTerminal.syncNativeLayout({ immediate: true, force: true });
+      });
+      const suspendAfterOrphanHeal = await page.evaluate(() => {
+        const msgs = (window as unknown as {
+          __parentMessages: Array<{ type: string; payload?: Record<string, unknown> }>;
+        }).__parentMessages;
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        return syncs[syncs.length - 1]?.payload?.suspendFocus;
+      });
+      assert.equal(suspendAfterOrphanHeal, false, 'ensureInlineRenameAlive must auto-heal disconnected rename input');
+
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+      await context.close();
+    }
+  });
 });

@@ -10,10 +10,23 @@ import { pathBasename, toolBadgeText } from './utils';
 
 const OSC_TITLE_MAX_CHARS = 64;
 
+function isInvisibleOrBidiFormatCode(code: number): boolean {
+    return (
+        code === 0x061c
+        || (code >= 0x200b && code <= 0x200f)
+        || (code >= 0x202a && code <= 0x202e)
+        || (code >= 0x2060 && code <= 0x206f)
+        || code === 0xfeff
+    );
+}
+
 function stripControlChars(raw: string): string {
     let out = '';
     for (const ch of raw) {
         const code = ch.codePointAt(0) ?? 0;
+        if (isInvisibleOrBidiFormatCode(code)) {
+            continue;
+        }
         if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
             if (ch === '\t' || ch === '\n' || ch === '\r') {
                 out += ' ';
@@ -81,9 +94,18 @@ export function persistSessionCustomNames(map: Map<string, string>): void {
     }
 }
 
+interface ActiveInlineRename {
+    input: HTMLInputElement;
+    mountedEl: HTMLElement;
+    targetSessionId?: string;
+    targetWorkspaceId?: string;
+    slotIndex?: number;
+    cancel: (restoreFocus: boolean, syncNative?: boolean) => void;
+}
+
 export function registerTitlesController(ctx: TerminalContext): void {
     const { state, actions } = ctx;
-    let activeRenameCancel: ((restoreFocus: boolean) => void) | null = null;
+    let activeRename: ActiveInlineRename | null = null;
 
     function getSessionCustomName(tabKey: string): string | null {
         if (!tabKey) return null;
@@ -227,15 +249,53 @@ export function registerTitlesController(ctx: TerminalContext): void {
     }
 
     function cancelInlineRename(restoreFocus = false): boolean {
-        if (!activeRenameCancel) return false;
-        const fn = activeRenameCancel;
-        fn(restoreFocus);
+        if (!activeRename) {
+            if (state.inlineRenameActive) {
+                state.inlineRenameActive = false;
+                if (actions.isNativeRendererActive()) {
+                    actions.scheduleNativeLayoutSync({ immediate: true });
+                }
+            }
+            return false;
+        }
+        activeRename.cancel(restoreFocus, true);
         return true;
     }
 
+    function ensureInlineRenameAlive(): boolean {
+        if (!state.inlineRenameActive && !activeRename) return false;
+        if (!activeRename) {
+            state.inlineRenameActive = false;
+            return true;
+        }
+        const { input } = activeRename;
+        if (!input.isConnected || input.offsetParent === null) {
+            activeRename.cancel(false, false);
+            return true;
+        }
+        return false;
+    }
+
+    function isInlineRenameInside(container: Node | null | undefined): boolean {
+        return Boolean(activeRename && container && container.contains(activeRename.input));
+    }
+
+    function getActiveInlineRenameTarget(): {
+        targetSessionId?: string;
+        targetWorkspaceId?: string;
+        slotIndex?: number;
+    } | null {
+        if (!activeRename) return null;
+        return {
+            targetSessionId: activeRename.targetSessionId,
+            targetWorkspaceId: activeRename.targetWorkspaceId,
+            slotIndex: activeRename.slotIndex,
+        };
+    }
+
     function beginInlineRename(opts: InlineRenameOptions): void {
-        if (activeRenameCancel) {
-            activeRenameCancel(false);
+        if (activeRename) {
+            activeRename.cancel(false, false);
         }
 
         const {
@@ -245,6 +305,9 @@ export function registerTitlesController(ctx: TerminalContext): void {
             insertBeforeEl,
             wrapClassName,
             withLeadingDot,
+            targetSessionId,
+            targetWorkspaceId,
+            slotIndex,
             initialValue,
             placeholder,
             ariaLabel,
@@ -288,19 +351,35 @@ export function registerTitlesController(ctx: TerminalContext): void {
             mountParentEl.append(mountedEl);
         }
 
-        state.inlineRenameActive = true;
-        if (actions.isNativeRendererActive()) {
-            actions.sendNativeTerminalAction({ action: 'unfocus' });
-            actions.scheduleNativeLayoutSync({ immediate: true });
-        }
-        actions.requestGuestFrameFocus();
-
         let finished = false;
-        const finish = (commit: boolean, restoreTerminalFocus: boolean): void => {
+        let blurCausedByOtherTarget = false;
+        const onDocPointerDown = (ev: PointerEvent): void => {
+            const target = ev.target instanceof Element ? ev.target : null;
+            if (!target || mountedEl.contains(target)) return;
+            const clickedSlot = target.closest<HTMLElement>('.term-slot');
+            const clickedSlotIdx = clickedSlot ? Number(clickedSlot.dataset.slotIndex) : NaN;
+            const clickedOtherSlot = Number.isInteger(clickedSlotIdx)
+                && slotIndex !== undefined
+                && clickedSlotIdx !== slotIndex;
+            if (
+                clickedOtherSlot
+                || Boolean(
+                    target.closest(
+                        '.term-pane, .xterm, .term-tab, button, a, input, select, textarea, [tabindex]'
+                    )
+                )
+            ) {
+                blurCausedByOtherTarget = true;
+            }
+        };
+        document.addEventListener('pointerdown', onDocPointerDown, true);
+
+        const finish = (commit: boolean, restoreTerminalFocus: boolean, syncNative = true): void => {
             if (finished) return;
             finished = true;
-            if (activeRenameCancel === cancelFn) {
-                activeRenameCancel = null;
+            document.removeEventListener('pointerdown', onDocPointerDown, true);
+            if (activeRename === renameRecord) {
+                activeRename = null;
             }
             mountedEl.remove();
             hiddenTargetEl.hidden = false;
@@ -313,7 +392,7 @@ export function registerTitlesController(ctx: TerminalContext): void {
                 const nextName = sanitizeCustomName(input.value);
                 onCommit(nextName);
             }
-            if (actions.isNativeRendererActive()) {
+            if (syncNative && actions.isNativeRendererActive()) {
                 actions.scheduleNativeLayoutSync({ immediate: true });
             }
             if (restoreTerminalFocus && state.isPageVisible && state.activeSessionId) {
@@ -321,10 +400,23 @@ export function registerTitlesController(ctx: TerminalContext): void {
             }
         };
 
-        const cancelFn = (restoreFocus: boolean): void => {
-            finish(false, restoreFocus);
+        const renameRecord: ActiveInlineRename = {
+            input,
+            mountedEl,
+            targetSessionId,
+            targetWorkspaceId,
+            slotIndex,
+            cancel: (restoreFocus: boolean, syncNative = true) => {
+                finish(false, restoreFocus, syncNative);
+            },
         };
-        activeRenameCancel = cancelFn;
+        activeRename = renameRecord;
+        state.inlineRenameActive = true;
+        if (actions.isNativeRendererActive()) {
+            actions.sendNativeTerminalAction({ action: 'unfocus' });
+            actions.scheduleNativeLayoutSync({ immediate: true });
+        }
+        actions.requestGuestFrameFocus();
 
         const stopPointerEvent = (ev: Event): void => {
             ev.stopPropagation();
@@ -335,6 +427,18 @@ export function registerTitlesController(ctx: TerminalContext): void {
         input.addEventListener('dblclick', stopPointerEvent);
 
         input.addEventListener('keydown', (ev: KeyboardEvent) => {
+            if (
+                (ev.metaKey || ev.ctrlKey)
+                && !ev.altKey
+                && !ev.shiftKey
+                && (ev.code === 'KeyW' || ev.key.toLowerCase() === 'w')
+            ) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                state.lastCloseShortcutAt = performance.now();
+                finish(false, true);
+                return;
+            }
             if (ev.isComposing || ev.keyCode === 229) return;
             if (ev.key === 'Enter' || ev.key === 'Tab') {
                 ev.preventDefault();
@@ -353,10 +457,8 @@ export function registerTitlesController(ctx: TerminalContext): void {
 
         input.addEventListener('blur', (ev: FocusEvent) => {
             const related = ev.relatedTarget instanceof HTMLElement ? ev.relatedTarget : null;
-            const clickedOtherInteractive = Boolean(
-                related?.closest('button, a, input, select, textarea, [tabindex]')
-            );
-            finish(true, !clickedOtherInteractive);
+            const shouldRestoreFocus = related === null && !blurCausedByOtherTarget && document.hasFocus();
+            finish(true, shouldRestoreFocus);
         });
 
         input.focus({ preventScroll: true });
@@ -372,4 +474,7 @@ export function registerTitlesController(ctx: TerminalContext): void {
     actions.resolveSessionDisplayTitle = resolveSessionDisplayTitle;
     actions.beginInlineRename = beginInlineRename;
     actions.cancelInlineRename = cancelInlineRename;
+    actions.ensureInlineRenameAlive = ensureInlineRenameAlive;
+    actions.isInlineRenameInside = isInlineRenameInside;
+    actions.getActiveInlineRenameTarget = getActiveInlineRenameTarget;
 }

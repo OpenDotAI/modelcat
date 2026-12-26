@@ -484,12 +484,24 @@ pub struct NativeTerminalManager {
     slots: Mutex<HashMap<SlotPoolKey, Arc<NativeSlot>>>,
     /// Latest user-customized keyboard shortcuts synced from WebUI (`ShortcutsConfig`).
     shortcuts: Mutex<Option<Vec<NativeShortcutBinding>>>,
+    /// True whenever native terminal First Responder focus must be suppressed (e.g. inline
+    /// rename `<input>`, floating cutout menus, or modal overlays) so in-flight
+    /// `host_native_terminal_focus` calls cannot race `unfocus` / `suspendFocus`.
+    focus_suspended: AtomicBool,
     activity_seq: AtomicU64,
     last_sync_seq: AtomicU64,
     sync_lock: tokio::sync::Mutex<()>,
 }
 
 impl NativeTerminalManager {
+    pub(super) fn set_focus_suspended(&self, suspended: bool) {
+        self.focus_suspended.store(suspended, Ordering::Release);
+    }
+
+    pub(super) fn is_focus_suspended(&self) -> bool {
+        self.focus_suspended.load(Ordering::Acquire)
+    }
+
     fn next_activity_seq(&self) -> u64 {
         self.activity_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -533,6 +545,7 @@ impl NativeTerminalManager {
 
     pub fn detach_all(&self) {
         self.last_sync_seq.store(0, Ordering::Release);
+        self.focus_suspended.store(false, Ordering::Release);
         let drained: Vec<Arc<NativeSlot>> = {
             let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, v)| v).collect()
@@ -543,6 +556,7 @@ impl NativeTerminalManager {
     }
 
     pub fn hide_all(&self, app: &tauri::AppHandle) {
+        self.focus_suspended.store(false, Ordering::Release);
         #[cfg(target_os = "macos")]
         {
             // Capture `Arc<NativeSlot>` rather than raw `view_ptr` so concurrent `teardown()`
@@ -1119,6 +1133,12 @@ pub(super) async fn host_native_terminal_sync_layout(
         let suspend_focus = payload.suspend_focus;
         let has_floating_overlay = !sanitized_cutouts.is_empty();
         let block_focus = has_floating_overlay || suspend_focus;
+        let next_focus_suspended = payload.overlay_blocked || block_focus;
+        // Engage suspension immediately under sync_lock so concurrent focus calls bail out
+        // before any slot creation/update finishes.
+        if next_focus_suspended {
+            manager.set_focus_suspended(true);
+        }
 
         for rect in plan.create_slots {
             let key = rect.pool_key();
@@ -1188,8 +1208,10 @@ pub(super) async fn host_native_terminal_sync_layout(
                 None
             };
             let app_for_main = app.clone();
+            let manager_for_main = Arc::clone(manager.inner());
             let (tx_done, rx_done) = tokio::sync::oneshot::channel::<()>();
             app.run_on_main_thread(move || {
+                manager_for_main.set_focus_suspended(next_focus_suspended);
                 let content_h = app_for_main
                     .get_webview_window("main")
                     .and_then(|w| w.ns_window().ok())
@@ -1369,6 +1391,8 @@ pub(super) async fn host_native_terminal_sync_layout(
             })
             .map_err(|e| format!("无法同步原生终端布局：{e}"))?;
             let _ = rx_done.await;
+        } else {
+            manager.set_focus_suspended(next_focus_suspended);
         }
     }
 
@@ -1385,6 +1409,9 @@ pub(super) async fn host_native_terminal_focus(
     #[cfg(target_os = "macos")]
     {
         let manager = app.state::<Arc<NativeTerminalManager>>();
+        if manager.is_focus_suspended() {
+            return Ok(());
+        }
         let slot = {
             let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
             session_id
@@ -1413,7 +1440,11 @@ pub(super) async fn host_native_terminal_focus(
         let Some(slot) = slot else {
             return Ok(());
         };
+        let manager_for_main = Arc::clone(manager.inner());
         let _ = app.run_on_main_thread(move || {
+            if manager_for_main.is_focus_suspended() || slot.destroyed.load(Ordering::Acquire) {
+                return;
+            }
             let (view_ptr, visible) = {
                 let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                 (guard.view_ptr, guard.visible)
@@ -1443,6 +1474,7 @@ pub(super) async fn host_native_terminal_action(
         // Unfocusing resigns First Responder on all pooled views WITHOUT hiding them so
         // inline HTML inputs (e.g. tab/pane rename) receive keyboard focus with zero flash.
         if action == "unfocus" {
+            manager.set_focus_suspended(true);
             let all_slots: Vec<Arc<NativeSlot>> = {
                 let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
                 map.values()

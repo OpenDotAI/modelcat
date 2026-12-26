@@ -1420,6 +1420,60 @@ fn sanitize_meaningful_osc_title_filters_boilerplate_and_caps_length() {
         Some("Fix @auth/core login".to_owned())
     );
 
+    // Preserves package@version strings (not user@host boilerplate)
+    assert_eq!(
+        sanitize_meaningful_osc_title("codex@0.2", TerminalToolKind::Codex, sub_cwd),
+        Some("codex@0.2".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("react@19", TerminalToolKind::Claude, sub_cwd),
+        Some("react@19".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("vite@v6.1.2", TerminalToolKind::Agy, sub_cwd),
+        Some("vite@v6.1.2".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("codex@0.2 release notes", TerminalToolKind::Codex, sub_cwd),
+        Some("codex@0.2 release notes".to_owned())
+    );
+
+    // Rejects space-separated user@host ~/path and user@host /path shell titles
+    for host_path_title in [
+        "creek@MacBook ~/work/modelcat",
+        "creek@MacBook /var/log",
+        "creek@MacBook ~",
+        "mini@10.0.0.8 ~/backend",
+    ] {
+        assert_eq!(
+            sanitize_meaningful_osc_title(host_path_title, TerminalToolKind::Shell, sub_cwd),
+            None,
+            "expected shell user@host path title {host_path_title:?} to be filtered"
+        );
+    }
+
+    // Strips BiDi override & invisible zero-width format chars and preserves whitespace separators
+    assert_eq!(
+        sanitize_meaningful_osc_title("\u{202E}txt.exe", TerminalToolKind::Shell, sub_cwd),
+        Some("txt.exe".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("\u{200B}\u{200B}", TerminalToolKind::Shell, sub_cwd),
+        None
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("zsh\u{200B}", TerminalToolKind::Shell, sub_cwd),
+        None
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("foo\tbar", TerminalToolKind::Claude, sub_cwd),
+        Some("foo bar".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("build\n\rstep\u{FEFF} 2", TerminalToolKind::Codex, sub_cwd),
+        Some("build step 2".to_owned())
+    );
+
     // Caps cleanly at 64 Unicode chars
     let long_title = "测".repeat(80);
     let capped = sanitize_meaningful_osc_title(&long_title, TerminalToolKind::Agy, sub_cwd).unwrap();

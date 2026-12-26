@@ -9943,7 +9943,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     cursor: text;
 }
 
-.term-slot[data-empty="false"] .term-slot-title:hover {
+.term-slot[data-empty="false"] .term-slot-head:hover .term-slot-title:hover {
     background: color-mix(in srgb, var(--ink) 7%, transparent);
 }
 
@@ -9988,7 +9988,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     }
 }
 
-.term-slot-meta .term-inline-rename {
+.workspace-main .terminal-workspace .term-slot-meta input.term-inline-rename {
     flex: 1 1 100px;
     width: auto;
     min-width: 60px;

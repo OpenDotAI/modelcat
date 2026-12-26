@@ -9497,10 +9497,16 @@
 
   // terminal/titles.ts
   var OSC_TITLE_MAX_CHARS = 64;
+  function isInvisibleOrBidiFormatCode(code) {
+    return code === 1564 || code >= 8203 && code <= 8207 || code >= 8234 && code <= 8238 || code >= 8288 && code <= 8303 || code === 65279;
+  }
   function stripControlChars(raw) {
     let out = "";
     for (const ch of raw) {
       const code = ch.codePointAt(0) ?? 0;
+      if (isInvisibleOrBidiFormatCode(code)) {
+        continue;
+      }
       if (code < 32 || code === 127 || code >= 128 && code <= 159) {
         if (ch === "	" || ch === "\n" || ch === "\r") {
           out += " ";
@@ -9563,7 +9569,7 @@
   }
   function registerTitlesController(ctx) {
     const { state, actions } = ctx;
-    let activeRenameCancel = null;
+    let activeRename = null;
     function getSessionCustomName(tabKey) {
       if (!tabKey) return null;
       return state.sessionCustomNames.get(tabKey) ?? null;
@@ -9693,14 +9699,45 @@
       };
     }
     function cancelInlineRename(restoreFocus = false) {
-      if (!activeRenameCancel) return false;
-      const fn = activeRenameCancel;
-      fn(restoreFocus);
+      if (!activeRename) {
+        if (state.inlineRenameActive) {
+          state.inlineRenameActive = false;
+          if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync({ immediate: true });
+          }
+        }
+        return false;
+      }
+      activeRename.cancel(restoreFocus, true);
       return true;
     }
+    function ensureInlineRenameAlive() {
+      if (!state.inlineRenameActive && !activeRename) return false;
+      if (!activeRename) {
+        state.inlineRenameActive = false;
+        return true;
+      }
+      const { input } = activeRename;
+      if (!input.isConnected || input.offsetParent === null) {
+        activeRename.cancel(false, false);
+        return true;
+      }
+      return false;
+    }
+    function isInlineRenameInside(container) {
+      return Boolean(activeRename && container && container.contains(activeRename.input));
+    }
+    function getActiveInlineRenameTarget() {
+      if (!activeRename) return null;
+      return {
+        targetSessionId: activeRename.targetSessionId,
+        targetWorkspaceId: activeRename.targetWorkspaceId,
+        slotIndex: activeRename.slotIndex
+      };
+    }
     function beginInlineRename(opts) {
-      if (activeRenameCancel) {
-        activeRenameCancel(false);
+      if (activeRename) {
+        activeRename.cancel(false, false);
       }
       const {
         hiddenTargetEl,
@@ -9709,6 +9746,9 @@
         insertBeforeEl,
         wrapClassName,
         withLeadingDot,
+        targetSessionId,
+        targetWorkspaceId,
+        slotIndex,
         initialValue,
         placeholder,
         ariaLabel,
@@ -9747,18 +9787,29 @@
       } else {
         mountParentEl.append(mountedEl);
       }
-      state.inlineRenameActive = true;
-      if (actions.isNativeRendererActive()) {
-        actions.sendNativeTerminalAction({ action: "unfocus" });
-        actions.scheduleNativeLayoutSync({ immediate: true });
-      }
-      actions.requestGuestFrameFocus();
       let finished = false;
-      const finish = (commit, restoreTerminalFocus) => {
+      let blurCausedByOtherTarget = false;
+      const onDocPointerDown = (ev) => {
+        const target = ev.target instanceof Element ? ev.target : null;
+        if (!target || mountedEl.contains(target)) return;
+        const clickedSlot = target.closest(".term-slot");
+        const clickedSlotIdx = clickedSlot ? Number(clickedSlot.dataset.slotIndex) : NaN;
+        const clickedOtherSlot = Number.isInteger(clickedSlotIdx) && slotIndex !== void 0 && clickedSlotIdx !== slotIndex;
+        if (clickedOtherSlot || Boolean(
+          target.closest(
+            ".term-pane, .xterm, .term-tab, button, a, input, select, textarea, [tabindex]"
+          )
+        )) {
+          blurCausedByOtherTarget = true;
+        }
+      };
+      document.addEventListener("pointerdown", onDocPointerDown, true);
+      const finish = (commit, restoreTerminalFocus, syncNative = true) => {
         if (finished) return;
         finished = true;
-        if (activeRenameCancel === cancelFn) {
-          activeRenameCancel = null;
+        document.removeEventListener("pointerdown", onDocPointerDown, true);
+        if (activeRename === renameRecord) {
+          activeRename = null;
         }
         mountedEl.remove();
         hiddenTargetEl.hidden = false;
@@ -9771,17 +9822,30 @@
           const nextName = sanitizeCustomName(input.value);
           onCommit(nextName);
         }
-        if (actions.isNativeRendererActive()) {
+        if (syncNative && actions.isNativeRendererActive()) {
           actions.scheduleNativeLayoutSync({ immediate: true });
         }
         if (restoreTerminalFocus && state.isPageVisible && state.activeSessionId) {
           actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
         }
       };
-      const cancelFn = (restoreFocus) => {
-        finish(false, restoreFocus);
+      const renameRecord = {
+        input,
+        mountedEl,
+        targetSessionId,
+        targetWorkspaceId,
+        slotIndex,
+        cancel: (restoreFocus, syncNative = true) => {
+          finish(false, restoreFocus, syncNative);
+        }
       };
-      activeRenameCancel = cancelFn;
+      activeRename = renameRecord;
+      state.inlineRenameActive = true;
+      if (actions.isNativeRendererActive()) {
+        actions.sendNativeTerminalAction({ action: "unfocus" });
+        actions.scheduleNativeLayoutSync({ immediate: true });
+      }
+      actions.requestGuestFrameFocus();
       const stopPointerEvent = (ev) => {
         ev.stopPropagation();
       };
@@ -9790,6 +9854,13 @@
       input.addEventListener("click", stopPointerEvent);
       input.addEventListener("dblclick", stopPointerEvent);
       input.addEventListener("keydown", (ev) => {
+        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && (ev.code === "KeyW" || ev.key.toLowerCase() === "w")) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          state.lastCloseShortcutAt = performance.now();
+          finish(false, true);
+          return;
+        }
         if (ev.isComposing || ev.keyCode === 229) return;
         if (ev.key === "Enter" || ev.key === "Tab") {
           ev.preventDefault();
@@ -9807,10 +9878,8 @@
       });
       input.addEventListener("blur", (ev) => {
         const related = ev.relatedTarget instanceof HTMLElement ? ev.relatedTarget : null;
-        const clickedOtherInteractive = Boolean(
-          related?.closest("button, a, input, select, textarea, [tabindex]")
-        );
-        finish(true, !clickedOtherInteractive);
+        const shouldRestoreFocus = related === null && !blurCausedByOtherTarget && document.hasFocus();
+        finish(true, shouldRestoreFocus);
       });
       input.focus({ preventScroll: true });
       input.select();
@@ -9824,6 +9893,9 @@
     actions.resolveSessionDisplayTitle = resolveSessionDisplayTitle;
     actions.beginInlineRename = beginInlineRename;
     actions.cancelInlineRename = cancelInlineRename;
+    actions.ensureInlineRenameAlive = ensureInlineRenameAlive;
+    actions.isInlineRenameInside = isInlineRenameInside;
+    actions.getActiveInlineRenameTarget = getActiveInlineRenameTarget;
   }
 
   // terminal/geometry.ts
@@ -11075,6 +11147,7 @@
     }
     function flushNativeLayoutSync(force = false) {
       if (!isNativeRendererActive()) return;
+      actions.ensureInlineRenameAlive?.();
       const overlayBlocked = isNativeOverlayBlocked();
       const overlayCutouts = overlayBlocked ? [] : collectOverlayCutouts();
       const liveResizing = Boolean(
@@ -11124,6 +11197,7 @@
       }
     }
     function focusNativeSlot(slotIdx) {
+      actions.ensureInlineRenameAlive?.();
       if (!isNativeRendererActive() || isNativeOverlayBlocked() || state.inlineRenameActive || collectOverlayCutouts().length > 0) return;
       if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
       const sid = state.slotSessionIds[slotIdx];
@@ -13420,10 +13494,11 @@
       if (!actions.isMultiPane() || state.collapsedSlots.has(node.index)) return;
       const target = ev.target instanceof Element ? ev.target : null;
       const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
+      const isTitleOrRename = Boolean(target?.closest(".term-slot-title, .term-inline-rename"));
       const targetInXterm = Boolean(target?.closest(".xterm"));
       const sid = state.slotSessionIds[node.index] ?? null;
       if (!targetInXterm || node.index !== state.focusedSlotIndex || state.activeSessionId !== sid) {
-        actions.focusSlot(node.index, !isInteractive && !targetInXterm);
+        actions.focusSlot(node.index, !isInteractive && !isTitleOrRename && !targetInXterm);
       }
       if (!isInteractive && sid) {
         actions.acknowledgeSession(sid);
@@ -13440,6 +13515,8 @@
         draggableAncestorEl: headEl,
         mountParentEl: metaEl,
         insertBeforeEl: titleEl.nextSibling,
+        targetSessionId: sid,
+        slotIndex: node.index,
         initialValue: actions.getSessionCustomName(sid) ?? "",
         placeholder: resolved.primary,
         ariaLabel: "重命名会话",
@@ -13675,6 +13752,13 @@
   function renderSlotHeaders(ctx) {
     const { state, actions } = ctx;
     if (!actions.isMultiPane()) return;
+    const activeRename = actions.getActiveInlineRenameTarget?.();
+    if (activeRename && activeRename.slotIndex !== void 0) {
+      const renamedSlotSid = state.slotSessionIds[activeRename.slotIndex] ?? null;
+      if (!renamedSlotSid || renamedSlotSid !== activeRename.targetSessionId) {
+        actions.cancelInlineRename(false);
+      }
+    }
     const unassigned = actions.unassignedSessionIds();
     const def = actions.currentPresetDef();
     const duplicateOrdinals = actions.computeLiveDuplicateOrdinals();
@@ -13950,6 +14034,7 @@
   function collapseSlot(ctx, slotIdx) {
     const { state, actions } = ctx;
     if (!actions.canCollapseSlot(slotIdx)) return;
+    actions.cancelInlineRename(false);
     actions.captureDisplayedBottomState(false);
     state.collapsedSlots.add(slotIdx);
     if (state.focusedSlotIndex === slotIdx) {
@@ -14054,6 +14139,7 @@
     if (indexA < 0 || indexB < 0 || indexA >= state.slotSessionIds.length || indexB >= state.slotSessionIds.length) {
       return;
     }
+    actions.cancelInlineRename(false);
     actions.captureDisplayedBottomState(false);
     const temp = state.slotSessionIds[indexA];
     state.slotSessionIds[indexA] = state.slotSessionIds[indexB];
@@ -14081,6 +14167,7 @@
       state.zoomedSlotIndex = null;
       return;
     }
+    actions.cancelInlineRename(false);
     actions.captureDisplayedBottomState(false);
     if (slotIdx === null) {
       state.zoomedSlotIndex = null;
@@ -14155,6 +14242,9 @@
         finalizedSlots.push(node);
       }
       for (const removedNode of unclaimed) {
+        if (actions.isInlineRenameInside?.(removedNode.slotEl)) {
+          actions.cancelInlineRename(false);
+        }
         for (const child of Array.from(removedNode.bodyEl.children)) {
           if (child instanceof HTMLElement && child.classList.contains("term-pane")) {
             const sid = child.dataset.sessionId;
@@ -14200,6 +14290,9 @@
           }
         }
         if (singleNode) {
+          if (actions.isInlineRenameInside?.(singleNode.headEl)) {
+            actions.cancelInlineRename(false);
+          }
           singleNode.slotEl.hidden = false;
           singleNode.slotEl.style.gridColumn = "1";
           singleNode.slotEl.style.gridRow = "1";
@@ -14404,6 +14497,7 @@
       return false;
     }
     function switchLayoutPreset(nextPreset, _opts = {}) {
+      actions.cancelInlineRename(false);
       actions.closeProxyPopover(false);
       actions.closeNewShellMenu?.(false);
       if (nextPreset === state.layoutPreset) {
@@ -14488,6 +14582,7 @@
       const targetWs = state.workspaces.find((w) => w.id === workspaceId);
       if (!targetWs) return;
       const focus = opts.focus !== false;
+      actions.cancelInlineRename(false);
       actions.closeProxyPopover(false);
       actions.closeLayoutMenu(false);
       actions.closeNewShellMenu?.(false);
@@ -14848,6 +14943,9 @@
       const validWsIds = new Set(state.workspaces.map((w) => w.id));
       for (const [wid, el] of existingByWsId.entries()) {
         if (!validWsIds.has(wid)) {
+          if (actions.isInlineRenameInside?.(el)) {
+            actions.cancelInlineRename(false);
+          }
           el.remove();
           existingByWsId.delete(wid);
         }
@@ -15064,6 +15162,8 @@
                 insertBeforeEl: liveCloseBtn,
                 wrapClassName: "term-tab-rename-wrap",
                 withLeadingDot: true,
+                targetSessionId: sid,
+                targetWorkspaceId: wsId,
                 initialValue: actions.getSessionCustomName(sid) ?? "",
                 placeholder: resolved.primary,
                 ariaLabel: "重命名会话",
@@ -15080,6 +15180,7 @@
                 insertBeforeEl: liveCloseBtn,
                 wrapClassName: "term-tab-rename-wrap",
                 withLeadingDot: true,
+                targetWorkspaceId: wsId,
                 initialValue: liveWs.customName ?? "",
                 placeholder: currentTitle,
                 ariaLabel: "重命名工作区",
@@ -15096,8 +15197,9 @@
           tabStatePill2.className = "term-state-pill term-tab-state";
           tabStatePill2.hidden = true;
           mainBtn2.append(dot, hostBadge, titleSpan2, splitBadge2, tabStatePill2);
-          mainBtn2.addEventListener("click", () => {
-            actions.activateWorkspace(wsId, { focus: true });
+          mainBtn2.addEventListener("click", (ev) => {
+            const suppressFocus = ev.detail >= 2 || state.inlineRenameActive;
+            actions.activateWorkspace(wsId, { focus: !suppressFocus });
             if (state.activeSessionId) {
               actions.acknowledgeSession(state.activeSessionId);
             }
@@ -20774,6 +20876,7 @@
       }
       state.previewController?.syncRemoteMode(state.remoteMode);
       if (state.remoteMode) {
+        actions.cancelInlineRename(false);
         actions.closeQuickLaunch(false);
         actions.closeJumpPalette(false);
         actions.closeProxyPopover(false);

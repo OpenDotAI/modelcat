@@ -1316,3 +1316,19 @@ fn layout_sync_deserializes_overlay_cutouts_with_defaults() {
         ]
     );
 }
+
+#[test]
+fn focus_suspended_flag_tracks_unfocus_and_resets_on_detach() {
+    let mgr = NativeTerminalManager::default();
+    assert!(!mgr.is_focus_suspended());
+    mgr.set_focus_suspended(true);
+    assert!(mgr.is_focus_suspended());
+    mgr.set_focus_suspended(false);
+    assert!(!mgr.is_focus_suspended());
+    mgr.set_focus_suspended(true);
+    mgr.detach_all();
+    assert!(
+        !mgr.is_focus_suspended(),
+        "detach_all must clear focus_suspended so fresh views can receive focus"
+    );
+}

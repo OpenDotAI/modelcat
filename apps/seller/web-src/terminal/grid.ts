@@ -88,6 +88,9 @@ export function registerGrid(ctx: TerminalContext): void {
 
         // Only detach/park panes inside slots that are actually being removed
         for (const removedNode of unclaimed) {
+            if (actions.isInlineRenameInside?.(removedNode.slotEl)) {
+                actions.cancelInlineRename(false);
+            }
             for (const child of Array.from(removedNode.bodyEl.children)) {
                 if (child instanceof HTMLElement && child.classList.contains('term-pane')) {
                     const sid = child.dataset.sessionId;
@@ -141,6 +144,9 @@ export function registerGrid(ctx: TerminalContext): void {
             }
 
             if (singleNode) {
+                if (actions.isInlineRenameInside?.(singleNode.headEl)) {
+                    actions.cancelInlineRename(false);
+                }
                 singleNode.slotEl.hidden = false;
                 singleNode.slotEl.style.gridColumn = '1';
                 singleNode.slotEl.style.gridRow = '1';
@@ -378,6 +384,7 @@ export function registerGrid(ctx: TerminalContext): void {
         nextPreset: LayoutPresetId,
         _opts: { autoFillBackground?: boolean } = {}
     ): void {
+        actions.cancelInlineRename(false);
         actions.closeProxyPopover(false);
         actions.closeNewShellMenu?.(false);
         if (nextPreset === state.layoutPreset) {
@@ -478,6 +485,7 @@ export function registerGrid(ctx: TerminalContext): void {
         const targetWs = state.workspaces.find(w => w.id === workspaceId);
         if (!targetWs) return;
         const focus = opts.focus !== false;
+        actions.cancelInlineRename(false);
         actions.closeProxyPopover(false);
         actions.closeLayoutMenu(false);
         actions.closeNewShellMenu?.(false);

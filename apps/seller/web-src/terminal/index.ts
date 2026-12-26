@@ -1333,6 +1333,7 @@ export function initTerminal(): void {
         }
         state.previewController?.syncRemoteMode(state.remoteMode);
         if (state.remoteMode) {
+            actions.cancelInlineRename(false);
             actions.closeQuickLaunch(false);
             actions.closeJumpPalette(false);
             actions.closeProxyPopover(false);

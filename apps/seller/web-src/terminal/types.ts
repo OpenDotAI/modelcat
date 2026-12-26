@@ -456,6 +456,9 @@ export interface InlineRenameOptions {
     insertBeforeEl: Node | null;
     wrapClassName?: string;
     withLeadingDot?: boolean;
+    targetSessionId?: string;
+    targetWorkspaceId?: string;
+    slotIndex?: number;
     initialValue: string;
     placeholder: string;
     ariaLabel: string;
@@ -873,6 +876,13 @@ export interface TerminalActions {
     ) => ResolvedSessionDisplayTitle;
     beginInlineRename: (opts: InlineRenameOptions) => void;
     cancelInlineRename: (restoreFocus?: boolean) => boolean;
+    ensureInlineRenameAlive: () => boolean;
+    isInlineRenameInside: (container: Node | null | undefined) => boolean;
+    getActiveInlineRenameTarget: () => {
+        targetSessionId?: string;
+        targetWorkspaceId?: string;
+        slotIndex?: number;
+    } | null;
 }
 
 export interface TerminalContext {
