@@ -272,14 +272,18 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     function syncDrawerVisibility(
         forceResize: boolean,
         opts?: { pinBottom?: boolean; immediateCleanup?: boolean }
-    ): void {
+    ): boolean {
         const wasVisible = host.workspaceBodyEl.dataset.previewOpen === 'true';
         const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
         const visibilityChanged = visible !== wasVisible;
         const pinBottom = Boolean(opts?.pinBottom);
-        const shouldReflowOnNextFrame = visibilityChanged && !opts?.immediateCleanup;
+        const nativeActive = Boolean(host.isNativeRendererActive?.());
+        const shouldSyncNativeImmediately = nativeActive && visibilityChanged && !opts?.immediateCleanup;
+        const shouldReflowOnNextFrame = !nativeActive && visibilityChanged && !opts?.immediateCleanup;
 
-        if (shouldReflowOnNextFrame) {
+        if (shouldSyncNativeImmediately) {
+            cancelPendingGeometrySync();
+        } else if (shouldReflowOnNextFrame) {
             host.onDrawerGeometryStart(pinBottom);
             host.workspaceBodyEl.dataset.previewAnimating = 'true';
         }
@@ -314,6 +318,10 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         }
         host.workspaceBodyEl.dataset.previewOpen = String(visible);
         syncToggleButton();
+        if (shouldSyncNativeImmediately) {
+            host.onDrawerGeometryChange(true, pinBottom);
+            return host.isPageVisible() && host.hasSessions() && !host.isRemoteMode();
+        }
         if (shouldReflowOnNextFrame) {
             if (geometryRaf) {
                 cancelAnimationFrame(geometryRaf);
@@ -339,6 +347,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
                 host.scrollFocusedToBottom();
             }
         }
+        return false;
     }
 
     function setViewMode(next: 'browser' | 'detail'): void {
@@ -411,8 +420,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         artifacts.abortBrowserLoad();
         detail.abortDetailLoad();
         pendingCloseReset = true;
-        syncDrawerVisibility(true);
-        if (restoreFocus) {
+        const flushedNativeSync = syncDrawerVisibility(true);
+        if (restoreFocus && !flushedNativeSync) {
             host.focusActiveTerminal();
         }
     }

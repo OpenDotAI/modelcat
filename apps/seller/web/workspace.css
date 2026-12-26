@@ -11783,17 +11783,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     transition: none;
 }
 
-@keyframes term-preview-drawer-enter {
-    from {
-        opacity: 0;
-        transform: translateX(10px);
-    }
-    to {
-        opacity: 1;
-        transform: translateX(0);
-    }
-}
-
 .term-preview-drawer {
     flex: 0 0 var(--term-preview-width, clamp(280px, 34%, 920px));
     width: var(--term-preview-width, clamp(280px, 34%, 920px));
@@ -11807,10 +11796,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     overflow: hidden;
     opacity: 1;
     visibility: visible;
-}
-
-.term-preview-drawer[data-open="true"] > * {
-    animation: term-preview-drawer-enter 140ms ease-out both;
 }
 
 .term-preview-drawer[data-open="false"] {
@@ -13012,7 +12997,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 @media (prefers-reduced-motion: reduce) {
     .term-preview-drawer,
     .term-preview-drawer[data-open="false"],
-    .term-preview-drawer[data-open="true"] > *,
     .term-preview-resizer,
     .term-preview-resizer[data-open="false"],
     .term-paste-peek,

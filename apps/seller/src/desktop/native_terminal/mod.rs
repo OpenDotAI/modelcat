@@ -1690,7 +1690,7 @@ pub(super) async fn host_native_terminal_action(
                         scrolled
                     };
                     if was_scrolled_up {
-                        slot.render_now_on_main_thread();
+                        slot.render_if_not_holding_on_main_thread();
                     }
                 }
                 "clear" => {

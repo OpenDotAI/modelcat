@@ -262,7 +262,7 @@ pub extern "C" fn on_focus(ctx: *mut c_void, focused: u8) {
             "sessionId": slot.session_id,
         }));
     }
-    slot.render_now_on_main_thread();
+    slot.render_if_not_holding_on_main_thread();
 }
 
 pub extern "C" fn on_shortcut(ctx: *mut c_void, action_utf8: *const u8, len: usize) {
@@ -449,7 +449,7 @@ pub extern "C" fn on_link_hover(ctx: *mut c_void, col: u32, row: u32, cmd_down: 
             .update_hover_link_checked(col as usize, row as usize, cmd_down != 0)
     };
     if changed {
-        slot.render_now_on_main_thread();
+        slot.render_if_not_holding_on_main_thread();
     }
     u8::from(is_link && cmd_down != 0)
 }

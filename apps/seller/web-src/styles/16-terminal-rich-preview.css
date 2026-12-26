@@ -361,7 +361,6 @@
 @media (prefers-reduced-motion: reduce) {
     .term-preview-drawer,
     .term-preview-drawer[data-open="false"],
-    .term-preview-drawer[data-open="true"] > *,
     .term-preview-resizer,
     .term-preview-resizer[data-open="false"],
     .term-paste-peek,

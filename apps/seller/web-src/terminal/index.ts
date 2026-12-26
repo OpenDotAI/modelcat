@@ -1289,6 +1289,10 @@ export function initTerminal(): void {
             },
             onDrawerGeometryChange: (forceResize: boolean, pinBottom = false) => {
                 if (!state.isPageVisible) return;
+                if (actions.isNativeRendererActive()) {
+                    actions.scheduleNativeLayoutSync({ immediate: true });
+                    return;
+                }
                 actions.applyPostGeometryPinAndFit(forceResize, pinBottom);
                 actions.scheduleNativeLayoutSync({ immediate: true });
             },

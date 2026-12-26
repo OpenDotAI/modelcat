@@ -185,11 +185,11 @@ function buildGuestHtml(): string {
   <link rel="stylesheet" href="/workspace.css" />
   <style>
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
-    #terminal-workspace { width: 100vw; height: 100vh; }
+    .workspace-main, #app, #terminal-workspace { width: 100%; height: 100%; }
   </style>
 </head>
-<body>
-  ${sectionMarkup}
+<body class="workspace embedded" data-active-page="terminal">
+  <main class="workspace-main"><div id="app">${sectionMarkup}</div></main>
   <script>
     window.__apiCalls = [];
     window.__artifactsMode = 'ok';
@@ -648,6 +648,103 @@ describe('Server artifacts sync, defensive anchor stripping & drawer liveResizin
         const syncs = msgs.filter(m => m.type === 'native-terminal-sync');
         return syncs.length > 0 && syncs[syncs.length - 1].payload?.liveResizing === false;
       });
+
+      // 7) Native drawer close & re-open syncs exact geometry synchronously on Frame 0
+      //    without previewAnimating, enter CSS animation, or a racing native-terminal-focus IPC.
+      const closedSnapshot = await guestFrame.evaluate(() => {
+        const drawer = document.getElementById('term-preview-drawer');
+        const browserView = document.getElementById('term-preview-browser');
+        const body = document.getElementById('term-workspace-body');
+        const animName = browserView ? getComputedStyle(browserView).animationName : '';
+        const openWidth = document.querySelector<HTMLElement>('.term-slot-body')?.getBoundingClientRect().width ?? 0;
+        const closeBtn = document.getElementById('term-preview-detail-close') as HTMLButtonElement | null;
+        return {
+          open: drawer?.dataset.open,
+          animName,
+          openWidth,
+          hasCloseBtn: Boolean(closeBtn),
+          previewAnimatingBefore: body?.dataset.previewAnimating ?? null,
+        };
+      });
+      assert.equal(closedSnapshot.open, 'true');
+      assert.equal(closedSnapshot.animName, 'none', 'drawer children must not have enter fade animation');
+      assert.equal(closedSnapshot.previewAnimatingBefore, null);
+
+      await page.evaluate(() => {
+        (window as unknown as { __parentMessages: RecordedParentMessage[] }).__parentMessages = [];
+      });
+      const syncCloseCheck = await guestFrame.evaluate(() => {
+        const body = document.getElementById('term-workspace-body');
+        const closeBtn = document.getElementById('term-preview-detail-close') as HTMLButtonElement | null;
+        closeBtn?.click();
+        return {
+          previewOpen: body?.dataset.previewOpen ?? null,
+          previewAnimating: body?.dataset.previewAnimating ?? null,
+          stageWidthAfterClose: document.querySelector<HTMLElement>('.term-slot-body')?.getBoundingClientRect().width ?? 0,
+        };
+      });
+      assert.equal(syncCloseCheck.previewOpen, 'false');
+      assert.equal(syncCloseCheck.previewAnimating, null, 'native drawer close must not set previewAnimating');
+      assert.ok(
+        syncCloseCheck.stageWidthAfterClose > closedSnapshot.openWidth + 150,
+        'stage width must expand immediately after closing drawer',
+      );
+      await page.waitForFunction((expectedMinWidth: number) => {
+        const msgs = (window as unknown as { __parentMessages: RecordedParentMessage[] }).__parentMessages;
+        return msgs.some(m => {
+          if (m.type !== 'native-terminal-sync') return false;
+          const slots = m.payload?.slots as Array<{ width?: number; focused?: boolean }> | undefined;
+          return Boolean(slots && slots[0] && (slots[0].width ?? 0) >= expectedMinWidth && slots[0].focused === true);
+        });
+      }, syncCloseCheck.stageWidthAfterClose - 2);
+
+      const closeMessages = await page.evaluate(() =>
+        (window as unknown as { __parentMessages: RecordedParentMessage[] }).__parentMessages.map(m => ({
+          type: m.type,
+          slots: m.payload?.slots,
+        })),
+      );
+      assert.equal(
+        closeMessages.filter(m => m.type === 'native-terminal-focus').length,
+        0,
+        'closing drawer in native mode must NOT send a separate racing native-terminal-focus IPC',
+      );
+
+      // Re-opening drawer must emit a single native-terminal-sync at the shrunk width (never stale wide width).
+      await page.evaluate(() => {
+        (window as unknown as { __parentMessages: RecordedParentMessage[] }).__parentMessages = [];
+      });
+      const syncOpenCheck = await guestFrame.evaluate(() => {
+        const body = document.getElementById('term-workspace-body');
+        document.getElementById('term-files-btn')?.click();
+        return {
+          previewOpen: body?.dataset.previewOpen ?? null,
+          previewAnimating: body?.dataset.previewAnimating ?? null,
+          stageWidthAfterOpen: document.querySelector<HTMLElement>('.term-slot-body')?.getBoundingClientRect().width ?? 0,
+        };
+      });
+      assert.equal(syncOpenCheck.previewOpen, 'true');
+      assert.equal(syncOpenCheck.previewAnimating, null, 'native drawer open must not set previewAnimating');
+      assert.ok(
+        syncOpenCheck.stageWidthAfterOpen < syncCloseCheck.stageWidthAfterClose - 150,
+        'stage width must shrink immediately after opening drawer',
+      );
+      await page.waitForFunction(() => {
+        const msgs = (window as unknown as { __parentMessages: RecordedParentMessage[] }).__parentMessages;
+        return msgs.some(m => m.type === 'native-terminal-sync');
+      });
+      const openSyncWidths = await page.evaluate(() =>
+        (window as unknown as { __parentMessages: RecordedParentMessage[] }).__parentMessages
+          .filter(m => m.type === 'native-terminal-sync')
+          .map(m => ((m.payload?.slots as Array<{ width?: number }> | undefined)?.[0]?.width ?? 0)),
+      );
+      assert.ok(openSyncWidths.length >= 1);
+      for (const w of openSyncWidths) {
+        assert.ok(
+          Math.abs(w - syncOpenCheck.stageWidthAfterOpen) <= 2,
+          `expected every open sync width (${w}) to match shrunk stage width (${syncOpenCheck.stageWidthAfterOpen}) with zero stale-width frame`,
+        );
+      }
 
       assert.deepEqual(errors, [], `unexpected page errors: ${errors.join('; ')}`);
     } finally {

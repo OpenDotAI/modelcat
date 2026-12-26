@@ -267,6 +267,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     NSPoint _lastDragPoint;
     NSTimer *_autoScrollTimer;
     BOOL _hoveringLink;
+    BOOL _consumedLinkClick;
 
     // Native HUD overlays
     MCHudOverlayView *_scrollPill;
@@ -612,6 +613,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 - (BOOL)resignFirstResponder {
     BOOL ok = [super resignFirstResponder];
     if (ok) {
+        _consumedLinkClick = NO;
         if (_markedText.length > 0) {
             [_markedText setString:@""];
             _markedSelectedRange = NSMakeRange(NSNotFound, 0);
@@ -679,6 +681,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
 - (void)detachAndDestroy {
     if (_destroyed) return;
     _destroyed = YES;
+    _consumedLinkClick = NO;
     memset(&_callbacks, 0, sizeof(_callbacks));
     _ctx = NULL;
 
@@ -2255,6 +2258,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 
 - (void)mouseDown:(NSEvent *)event {
     if (_destroyed) return;
+    _consumedLinkClick = NO;
     BOOL becameFirstResponder = NO;
     if (self.window && self.window.firstResponder != self) {
         becameFirstResponder = [self.window makeFirstResponder:self];
@@ -2270,6 +2274,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
     // Cmd+Click opens detected URL or file path!
     if ((event.modifierFlags & NSEventModifierFlagCommand) != 0 && event.clickCount == 1) {
         if (_callbacks.on_link_click) {
+            _consumedLinkClick = YES;
             _callbacks.on_link_click(_ctx, col, row);
             return;
         }
@@ -2294,7 +2299,7 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 }
 
 - (void)mouseDragged:(NSEvent *)event {
-    if (_destroyed) return;
+    if (_destroyed || _consumedLinkClick) return;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     _lastDragPoint = pt;
 
@@ -2323,6 +2328,10 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 
 - (void)mouseUp:(NSEvent *)event {
     if (_destroyed) return;
+    if (_consumedLinkClick) {
+        _consumedLinkClick = NO;
+        return;
+    }
     _isDraggingSelection = NO;
     [self stopAutoScrollTimer];
 

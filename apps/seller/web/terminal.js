@@ -7547,8 +7547,12 @@
       const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
       const visibilityChanged = visible !== wasVisible;
       const pinBottom = Boolean(opts?.pinBottom);
-      const shouldReflowOnNextFrame = visibilityChanged && !opts?.immediateCleanup;
-      if (shouldReflowOnNextFrame) {
+      const nativeActive = Boolean(host.isNativeRendererActive?.());
+      const shouldSyncNativeImmediately = nativeActive && visibilityChanged && !opts?.immediateCleanup;
+      const shouldReflowOnNextFrame = !nativeActive && visibilityChanged && !opts?.immediateCleanup;
+      if (shouldSyncNativeImmediately) {
+        cancelPendingGeometrySync();
+      } else if (shouldReflowOnNextFrame) {
         host.onDrawerGeometryStart(pinBottom);
         host.workspaceBodyEl.dataset.previewAnimating = "true";
       }
@@ -7583,6 +7587,10 @@
       }
       host.workspaceBodyEl.dataset.previewOpen = String(visible);
       syncToggleButton();
+      if (shouldSyncNativeImmediately) {
+        host.onDrawerGeometryChange(true, pinBottom);
+        return host.isPageVisible() && host.hasSessions() && !host.isRemoteMode();
+      }
       if (shouldReflowOnNextFrame) {
         if (geometryRaf) {
           cancelAnimationFrame(geometryRaf);
@@ -7608,6 +7616,7 @@
           host.scrollFocusedToBottom();
         }
       }
+      return false;
     }
     function setViewMode(next) {
       viewMode = next;
@@ -7675,8 +7684,8 @@
       artifacts.abortBrowserLoad();
       detail.abortDetailLoad();
       pendingCloseReset = true;
-      syncDrawerVisibility(true);
-      if (restoreFocus) {
+      const flushedNativeSync = syncDrawerVisibility(true);
+      if (restoreFocus && !flushedNativeSync) {
         host.focusActiveTerminal();
       }
     }
@@ -20833,6 +20842,10 @@
         },
         onDrawerGeometryChange: (forceResize, pinBottom = false) => {
           if (!state.isPageVisible) return;
+          if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync({ immediate: true });
+            return;
+          }
           actions.applyPostGeometryPinAndFit(forceResize, pinBottom);
           actions.scheduleNativeLayoutSync({ immediate: true });
         },
