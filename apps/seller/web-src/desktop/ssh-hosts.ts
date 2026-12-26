@@ -1116,6 +1116,9 @@ export function renderSshHostMenu(): void {
         openSshHostDialog();
     });
     menu.append(addBtn);
+    if (desktopState.sshMenuOpen && !menu.hidden) {
+        syncHostNativeTerminalOverlayState();
+    }
 }
 
 export function openSshHostMenu(): void {
@@ -1127,7 +1130,7 @@ export function openSshHostMenu(): void {
     renderSshHostMenu();
     menu.hidden = false;
     trigger.setAttribute('aria-expanded', 'true');
-    syncHostNativeTerminalOverlayState(true);
+    syncHostNativeTerminalOverlayState();
     void refreshSshHosts();
 }
 

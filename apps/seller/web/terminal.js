@@ -5502,7 +5502,10 @@
     async function processClipboardImageUpload(file, targetSessionId, targetSessionCwd) {
       const api = host.getApi();
       if (!api || host.isRemoteMode() || !host.hasSessions()) return;
-      deps.refocusTerminalIfAppropriate();
+      const nativeNoDrawerAtStart = Boolean(host.isNativeRendererActive?.() && !deps.getDrawerOpen());
+      if (!nativeNoDrawerAtStart) {
+        deps.refocusTerminalIfAppropriate();
+      }
       try {
         const rawMime = (file.type || "").trim().toLowerCase();
         const uploadBody = rawMime.startsWith("image/") || rawMime === "application/octet-stream" ? file : file.slice(0, file.size, "application/octet-stream");
@@ -5529,25 +5532,36 @@
             host.notify("截图已保存至原会话产物栏");
             return;
           }
-          host.insertInputToFocused(`${escaped} `);
-          host.scrollFocusedToBottom();
-          deps.refocusTerminalIfAppropriate();
+          const pastedText = `${escaped} `;
+          if (host.pasteTextToFocused) {
+            host.pasteTextToFocused(pastedText);
+          } else {
+            host.insertInputToFocused(pastedText);
+          }
+          const drawerOpenNow = deps.getDrawerOpen();
+          const nativeNoDrawerNow = Boolean(host.isNativeRendererActive?.() && !drawerOpenNow);
+          if (!nativeNoDrawerNow) {
+            host.scrollFocusedToBottom();
+            deps.refocusTerminalIfAppropriate();
+          }
           host.notify("已保存截图并填入路径");
-          if (deps.getDrawerOpen()) {
+          if (drawerOpenNow) {
             showLocalImagePreview(saved, file, { sessionId: targetSessionId, pinBottom: true });
           } else {
             deps.showPastePeek(saved, file, targetSessionId);
           }
-          host.scrollFocusedToBottom();
-          deps.refocusTerminalIfAppropriate();
-          requestAnimationFrame(() => {
+          if (!nativeNoDrawerNow) {
             host.scrollFocusedToBottom();
             deps.refocusTerminalIfAppropriate();
             requestAnimationFrame(() => {
               host.scrollFocusedToBottom();
               deps.refocusTerminalIfAppropriate();
+              requestAnimationFrame(() => {
+                host.scrollFocusedToBottom();
+                deps.refocusTerminalIfAppropriate();
+              });
             });
-          });
+          }
         }
       } catch (err) {
         host.notify(`保存截图失败：${errorMessageOf(err)}`, "error");
@@ -5596,7 +5610,9 @@
         }
       } finally {
         uploadingImage = false;
-        deps.refocusTerminalIfAppropriate();
+        if (!(host.isNativeRendererActive?.() && !deps.getDrawerOpen())) {
+          deps.refocusTerminalIfAppropriate();
+        }
       }
     }
     return {
@@ -10607,9 +10623,48 @@
       if (!sid || !state.tabs.has(sid)) return null;
       return `slot-${idx}`;
     }
+    function measureFloatingCutout(el) {
+      if (!el || el.hidden) return null;
+      const rect = el.getBoundingClientRect();
+      if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width < 4 || rect.height < 4) {
+        return null;
+      }
+      const padLeft = 10;
+      const padRight = 10;
+      const padTop = 6;
+      const padBottom = 16;
+      const x = roundCoord(Math.max(0, rect.left - padLeft));
+      const y = roundCoord(Math.max(0, rect.top - padTop));
+      const width = roundCoord(Math.max(0, rect.right + padRight - x));
+      const height = roundCoord(Math.max(0, rect.bottom + padBottom - y));
+      if (width < 4 || height < 4) return null;
+      return { x, y, width, height, radius: 12 };
+    }
+    function hasUnmeasuredFloatingMenu() {
+      if (state.layoutMenuOpen && !measureFloatingCutout(dom.layoutMenuEl)) return true;
+      if (state.newShellMenuOpen && !measureFloatingCutout(dom.newShellMenuEl)) return true;
+      if (state.proxyPopoverOpen && !measureFloatingCutout(dom.proxyPopoverEl)) return true;
+      return false;
+    }
+    function collectOverlayCutouts() {
+      const cutouts = [];
+      if (state.layoutMenuOpen) {
+        const c = measureFloatingCutout(dom.layoutMenuEl);
+        if (c) cutouts.push(c);
+      }
+      if (state.newShellMenuOpen) {
+        const c = measureFloatingCutout(dom.newShellMenuEl);
+        if (c) cutouts.push(c);
+      }
+      if (state.proxyPopoverOpen) {
+        const c = measureFloatingCutout(dom.proxyPopoverEl);
+        if (c) cutouts.push(c);
+      }
+      return cutouts;
+    }
     function isNativeOverlayBlocked() {
       return Boolean(
-        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || state.quickLaunchOpen || state.jumpPaletteOpen || state.layoutMenuOpen || state.newShellMenuOpen || state.proxyPopoverOpen || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
+        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || state.quickLaunchOpen || state.jumpPaletteOpen || hasUnmeasuredFloatingMenu() || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
       );
     }
     function collectVisibleNativeSlots() {
@@ -10682,12 +10737,14 @@
     function flushNativeLayoutSync(force = false) {
       if (!isNativeRendererActive()) return;
       const overlayBlocked = isNativeOverlayBlocked();
+      const overlayCutouts = overlayBlocked ? [] : collectOverlayCutouts();
       const liveResizing = Boolean(
         dom.workspaceBodyEl?.dataset.previewResizing === "true" || dom.stageEl.dataset.resizing === "true"
       );
       const payload = {
         enabled: true,
         overlayBlocked,
+        overlayCutouts,
         theme: isDarkThemeActive() ? "dark" : "light",
         fontSize: state.currentTermFontSize,
         liveResizing,
@@ -10727,7 +10784,7 @@
       }
     }
     function focusNativeSlot(slotIdx) {
-      if (!isNativeRendererActive() || isNativeOverlayBlocked()) return;
+      if (!isNativeRendererActive() || isNativeOverlayBlocked() || collectOverlayCutouts().length > 0) return;
       if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
       const sid = state.slotSessionIds[slotIdx];
       const tab = sid ? state.tabs.get(sid) : null;
@@ -11035,6 +11092,9 @@
         }
       });
       slotResizeObserver.observe(dom.stageEl);
+      if (dom.layoutMenuEl) slotResizeObserver.observe(dom.layoutMenuEl);
+      if (dom.newShellMenuEl) slotResizeObserver.observe(dom.newShellMenuEl);
+      if (dom.proxyPopoverEl) slotResizeObserver.observe(dom.proxyPopoverEl);
     }
     if (typeof MutationObserver === "function") {
       const lightboxEl = document.getElementById("term-image-lightbox");
@@ -11262,6 +11322,7 @@
       }
       dom.proxyPopoverEl.append(titleEl, noteEl, actionsEl);
       positionProxyPopover();
+      actions.scheduleNativeLayoutSync({ immediate: true });
     }
     function openProxyPopover(sessionId, anchor) {
       if (state.remoteMode || !dom.proxyPopoverEl) return;
@@ -11276,7 +11337,6 @@
         state.proxyPopoverAnchor.setAttribute("aria-expanded", "false");
       }
       state.proxyPopoverOpen = true;
-      actions.scheduleNativeLayoutSync({ immediate: true });
       state.proxyPopoverSessionId = sessionId;
       state.proxyPopoverAnchor = anchor;
       const seq = ++state.proxyPopoverSeq;
@@ -14877,11 +14937,12 @@
     function openLayoutMenu() {
       if (!dom.layoutMenuEl || !dom.layoutBtn) return;
       closeNewShellMenu(false);
+      actions.closeProxyPopover?.(false);
       state.layoutMenuOpen = true;
-      actions.scheduleNativeLayoutSync({ immediate: true });
       renderLayoutMenuState();
       dom.layoutMenuEl.hidden = false;
       dom.layoutBtn.setAttribute("aria-expanded", "true");
+      actions.scheduleNativeLayoutSync({ immediate: true });
     }
     function closeLayoutMenu(restoreFocus = false) {
       if (!state.layoutMenuOpen) return;
@@ -14973,16 +15034,19 @@
       });
       frag.append(qlBtn);
       dom.newShellMenuEl.replaceChildren(frag);
+      if (state.newShellMenuOpen && !dom.newShellMenuEl.hidden) {
+        actions.scheduleNativeLayoutSync({ immediate: true });
+      }
     }
     function openNewShellMenu() {
       if (!dom.newShellMenuEl || !dom.newShellBtn || !actions.isMultiHostAvailable()) return;
       closeLayoutMenu(false);
       actions.closeProxyPopover?.(false);
       state.newShellMenuOpen = true;
-      actions.scheduleNativeLayoutSync({ immediate: true });
       renderNewShellMenu();
       dom.newShellMenuEl.hidden = false;
       dom.newShellBtn.setAttribute("aria-expanded", "true");
+      actions.scheduleNativeLayoutSync({ immediate: true });
     }
     function closeNewShellMenu(restoreFocus = false) {
       if (!state.newShellMenuOpen) return;
@@ -20012,6 +20076,36 @@
               action: "input",
               data
             });
+          }
+          if (actions.flushPendingInput(tab) && actions.sendWsJson(tab, { type: "input", data })) {
+            return true;
+          }
+          if (tab.pendingInputOverflow) return false;
+          const byteLen = utf8ByteLength(data);
+          if (tab.pendingInput.length < 64 && tab.pendingInputBytes + byteLen <= 16384) {
+            tab.pendingInput.push(data);
+            tab.pendingInputBytes += byteLen;
+            return true;
+          }
+          return false;
+        },
+        pasteTextToFocused: (data) => {
+          if (!data) return false;
+          const targetId = actions.getFocusedSessionIdForPreview();
+          const tab = targetId ? state.tabs.get(targetId) : null;
+          if (!tab || tab.disposed || tab.session.status !== "running") return false;
+          if (actions.isNativeRendererActive()) {
+            const slotIdx = state.slotSessionIds.indexOf(tab.id);
+            return actions.sendNativeTerminalAction({
+              slotId: slotIdx >= 0 ? `slot-${slotIdx}` : actions.getFocusedNativeSlotId() ?? void 0,
+              sessionId: tab.id,
+              action: "paste_text",
+              data
+            });
+          }
+          if (tab.term && typeof tab.term.paste === "function") {
+            tab.term.paste(data);
+            return true;
           }
           if (actions.flushPendingInput(tab) && actions.sendWsJson(tab, { type: "input", data })) {
             return true;

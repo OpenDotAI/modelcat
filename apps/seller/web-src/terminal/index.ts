@@ -1226,6 +1226,36 @@ export function initTerminal(): void {
                 }
                 return false;
             },
+            pasteTextToFocused: (data: string): boolean => {
+                if (!data) return false;
+                const targetId = actions.getFocusedSessionIdForPreview();
+                const tab = targetId ? state.tabs.get(targetId) : null;
+                if (!tab || tab.disposed || tab.session.status !== 'running') return false;
+                if (actions.isNativeRendererActive()) {
+                    const slotIdx = state.slotSessionIds.indexOf(tab.id);
+                    return actions.sendNativeTerminalAction({
+                        slotId: slotIdx >= 0 ? `slot-${slotIdx}` : (actions.getFocusedNativeSlotId() ?? undefined),
+                        sessionId: tab.id,
+                        action: 'paste_text',
+                        data,
+                    });
+                }
+                if (tab.term && typeof tab.term.paste === 'function') {
+                    tab.term.paste(data);
+                    return true;
+                }
+                if (actions.flushPendingInput(tab) && actions.sendWsJson(tab, { type: 'input', data })) {
+                    return true;
+                }
+                if (tab.pendingInputOverflow) return false;
+                const byteLen = utf8ByteLength(data);
+                if (tab.pendingInput.length < 64 && tab.pendingInputBytes + byteLen <= 16384) {
+                    tab.pendingInput.push(data);
+                    tab.pendingInputBytes += byteLen;
+                    return true;
+                }
+                return false;
+            },
             focusActiveTerminal: () => {
                 const targetId = actions.getFocusedSessionIdForPreview();
                 const tab = targetId ? state.tabs.get(targetId) : null;

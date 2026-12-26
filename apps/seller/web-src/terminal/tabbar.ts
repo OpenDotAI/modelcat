@@ -750,11 +750,12 @@ export function registerTabBar(ctx: TerminalContext): void {
     function openLayoutMenu(): void {
         if (!dom.layoutMenuEl || !dom.layoutBtn) return;
         closeNewShellMenu(false);
+        actions.closeProxyPopover?.(false);
         state.layoutMenuOpen = true;
-        actions.scheduleNativeLayoutSync({ immediate: true });
         renderLayoutMenuState();
         dom.layoutMenuEl.hidden = false;
         dom.layoutBtn.setAttribute('aria-expanded', 'true');
+        actions.scheduleNativeLayoutSync({ immediate: true });
     }
 
     function closeLayoutMenu(restoreFocus = false): void {
@@ -877,6 +878,9 @@ export function registerTabBar(ctx: TerminalContext): void {
         frag.append(qlBtn);
 
         dom.newShellMenuEl.replaceChildren(frag);
+        if (state.newShellMenuOpen && !dom.newShellMenuEl.hidden) {
+            actions.scheduleNativeLayoutSync({ immediate: true });
+        }
     }
 
     function openNewShellMenu(): void {
@@ -884,10 +888,10 @@ export function registerTabBar(ctx: TerminalContext): void {
         closeLayoutMenu(false);
         actions.closeProxyPopover?.(false);
         state.newShellMenuOpen = true;
-        actions.scheduleNativeLayoutSync({ immediate: true });
         renderNewShellMenu();
         dom.newShellMenuEl.hidden = false;
         dom.newShellBtn.setAttribute('aria-expanded', 'true');
+        actions.scheduleNativeLayoutSync({ immediate: true });
     }
 
     function closeNewShellMenu(restoreFocus = false): void {

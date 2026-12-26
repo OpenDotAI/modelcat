@@ -5,6 +5,7 @@ import type {
     NativeActiveSessionRef,
     NativeShortcutBinding,
     NativeTerminalActionPayload,
+    NativeTerminalCutoutRect,
     NativeTerminalSlotRect,
     NativeTerminalSyncPayload,
     TerminalContext,
@@ -151,6 +152,48 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         return `slot-${idx}`;
     }
 
+    function measureFloatingCutout(el: HTMLElement | null): NativeTerminalCutoutRect | null {
+        if (!el || el.hidden) return null;
+        const rect = el.getBoundingClientRect();
+        if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width < 4 || rect.height < 4) {
+            return null;
+        }
+        const padLeft = 10;
+        const padRight = 10;
+        const padTop = 6;
+        const padBottom = 16;
+        const x = roundCoord(Math.max(0, rect.left - padLeft));
+        const y = roundCoord(Math.max(0, rect.top - padTop));
+        const width = roundCoord(Math.max(0, rect.right + padRight - x));
+        const height = roundCoord(Math.max(0, rect.bottom + padBottom - y));
+        if (width < 4 || height < 4) return null;
+        return { x, y, width, height, radius: 12 };
+    }
+
+    function hasUnmeasuredFloatingMenu(): boolean {
+        if (state.layoutMenuOpen && !measureFloatingCutout(dom.layoutMenuEl)) return true;
+        if (state.newShellMenuOpen && !measureFloatingCutout(dom.newShellMenuEl)) return true;
+        if (state.proxyPopoverOpen && !measureFloatingCutout(dom.proxyPopoverEl)) return true;
+        return false;
+    }
+
+    function collectOverlayCutouts(): NativeTerminalCutoutRect[] {
+        const cutouts: NativeTerminalCutoutRect[] = [];
+        if (state.layoutMenuOpen) {
+            const c = measureFloatingCutout(dom.layoutMenuEl);
+            if (c) cutouts.push(c);
+        }
+        if (state.newShellMenuOpen) {
+            const c = measureFloatingCutout(dom.newShellMenuEl);
+            if (c) cutouts.push(c);
+        }
+        if (state.proxyPopoverOpen) {
+            const c = measureFloatingCutout(dom.proxyPopoverEl);
+            if (c) cutouts.push(c);
+        }
+        return cutouts;
+    }
+
     function isNativeOverlayBlocked(): boolean {
         return Boolean(
             !state.isPageVisible
@@ -159,9 +202,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             || state.remoteMode
             || state.quickLaunchOpen
             || state.jumpPaletteOpen
-            || state.layoutMenuOpen
-            || state.newShellMenuOpen
-            || state.proxyPopoverOpen
+            || hasUnmeasuredFloatingMenu()
             || state.previewController?.isLightboxOpen()
             || state.previewController?.isFullscreenOpen?.()
             || document.querySelector('dialog[open]')
@@ -246,6 +287,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
     function flushNativeLayoutSync(force = false): void {
         if (!isNativeRendererActive()) return;
         const overlayBlocked = isNativeOverlayBlocked();
+        const overlayCutouts = overlayBlocked ? [] : collectOverlayCutouts();
         const liveResizing = Boolean(
             dom.workspaceBodyEl?.dataset.previewResizing === 'true'
             || dom.stageEl.dataset.resizing === 'true'
@@ -253,6 +295,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
         const payload: NativeTerminalSyncPayload = {
             enabled: true,
             overlayBlocked,
+            overlayCutouts,
             theme: isDarkThemeActive() ? 'dark' : 'light',
             fontSize: state.currentTermFontSize,
             liveResizing,
@@ -294,7 +337,7 @@ export function registerNativeBridge(ctx: TerminalContext): void {
     }
 
     function focusNativeSlot(slotIdx: number): void {
-        if (!isNativeRendererActive() || isNativeOverlayBlocked()) return;
+        if (!isNativeRendererActive() || isNativeOverlayBlocked() || collectOverlayCutouts().length > 0) return;
         if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
         const sid = state.slotSessionIds[slotIdx];
         const tab = sid ? state.tabs.get(sid) : null;
@@ -644,6 +687,9 @@ export function registerNativeBridge(ctx: TerminalContext): void {
             }
         });
         slotResizeObserver.observe(dom.stageEl);
+        if (dom.layoutMenuEl) slotResizeObserver.observe(dom.layoutMenuEl);
+        if (dom.newShellMenuEl) slotResizeObserver.observe(dom.newShellMenuEl);
+        if (dom.proxyPopoverEl) slotResizeObserver.observe(dom.proxyPopoverEl);
     }
 
     if (typeof MutationObserver === 'function') {

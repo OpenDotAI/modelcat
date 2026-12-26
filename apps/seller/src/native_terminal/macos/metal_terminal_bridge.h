@@ -130,6 +130,14 @@ typedef struct {
     uint8_t shift;
 } ModelCatShortcutBinding;
 
+typedef struct ModelCatCutoutRect {
+    double x;
+    double y;
+    double width;
+    double height;
+    double radius;
+} ModelCatCutoutRect;
+
 typedef struct {
     void (*on_text_input)(void *ctx, const uint8_t *utf8, size_t len);
     void (*on_key_event)(void *ctx, uint16_t special_key, uint32_t codepoint, uint8_t mods);
@@ -208,6 +216,12 @@ void modelcat_metal_view_set_show_fps(void *view_ptr, bool show);
 void modelcat_metal_view_set_shortcuts(
     void *view_ptr,
     const ModelCatShortcutBinding *bindings,
+    size_t count
+);
+
+void modelcat_metal_view_set_cutouts(
+    void *view_ptr,
+    const ModelCatCutoutRect *rects,
     size_t count
 );
 

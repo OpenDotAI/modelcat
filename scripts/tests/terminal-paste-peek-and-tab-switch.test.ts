@@ -485,18 +485,30 @@ describe('paste-peek queue, native paste-peek bridge, and instant web tab switch
         }
       }
 
-      // Wait for all 3 `input` actions and the native `show_paste_peek` action for paste-3.png!
+      // Wait for all 3 `paste_text` actions and the native `show_paste_peek` action for paste-3.png!
       await page.waitForFunction(() => {
         const msgs = (window as unknown as { __parentMessages: RecordedParentMessage[] }).__parentMessages;
-        const inputs = msgs.filter((m) => m.type === 'native-terminal-action' && m.payload?.action === 'input');
+        const pastes = msgs.filter((m) => m.type === 'native-terminal-action' && m.payload?.action === 'paste_text');
         const peeks = msgs.filter(
           (m) =>
             m.type === 'native-terminal-action'
             && m.payload?.action === 'show_paste_peek'
             && (m.payload?.pastePeek as Record<string, unknown> | undefined)?.title === 'paste-3.png',
         );
-        return inputs.length === 3 && peeks.length >= 1;
+        return pastes.length === 3 && peeks.length >= 1;
       });
+
+      const pasteBurstMetrics = await page.evaluate(() => {
+        const msgs = (window as unknown as { __parentMessages: RecordedParentMessage[] }).__parentMessages;
+        return {
+          pasteTextCount: msgs.filter((m) => m.type === 'native-terminal-action' && m.payload?.action === 'paste_text').length,
+          scrollToBottomCount: msgs.filter((m) => m.type === 'native-terminal-action' && m.payload?.action === 'scroll_to_bottom').length,
+          focusCount: msgs.filter((m) => m.type === 'native-terminal-focus').length,
+        };
+      });
+      assert.equal(pasteBurstMetrics.pasteTextCount, 3, 'all 3 pasted image paths must use atomic paste_text');
+      assert.equal(pasteBurstMetrics.scrollToBottomCount, 0, 'native image paste must NOT spam redundant scroll_to_bottom');
+      assert.equal(pasteBurstMetrics.focusCount, 0, 'native image paste must NOT spam redundant native-terminal-focus');
 
       const nativePeekMsg = await page.evaluate(() => {
         const msgs = (window as unknown as { __parentMessages: RecordedParentMessage[] }).__parentMessages;

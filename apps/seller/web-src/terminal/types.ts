@@ -127,9 +127,18 @@ export interface NativeShortcutBinding {
     shift: boolean;
 }
 
+export interface NativeTerminalCutoutRect {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    radius?: number;
+}
+
 export interface NativeTerminalSyncPayload {
     enabled: boolean;
     overlayBlocked: boolean;
+    overlayCutouts?: NativeTerminalCutoutRect[];
     theme: 'dark' | 'light';
     fontSize: number;
     liveResizing?: boolean;
@@ -155,6 +164,7 @@ export type NativeTerminalActionKind =
     | 'find'
     | 'scroll_to_bottom'
     | 'input'
+    | 'paste_text'
     | 'show_paste_peek'
     | 'dismiss_paste_peek';
 

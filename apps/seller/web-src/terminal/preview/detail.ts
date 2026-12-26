@@ -1193,7 +1193,10 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
     ): Promise<void> {
         const api = host.getApi();
         if (!api || host.isRemoteMode() || !host.hasSessions()) return;
-        deps.refocusTerminalIfAppropriate();
+        const nativeNoDrawerAtStart = Boolean(host.isNativeRendererActive?.() && !deps.getDrawerOpen());
+        if (!nativeNoDrawerAtStart) {
+            deps.refocusTerminalIfAppropriate();
+        }
         try {
             const rawMime = (file.type || '').trim().toLowerCase();
             const uploadBody: Blob = (rawMime.startsWith('image/') || rawMime === 'application/octet-stream')
@@ -1225,25 +1228,36 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
                     host.notify('截图已保存至原会话产物栏');
                     return;
                 }
-                host.insertInputToFocused(`${escaped} `);
-                host.scrollFocusedToBottom();
-                deps.refocusTerminalIfAppropriate();
+                const pastedText = `${escaped} `;
+                if (host.pasteTextToFocused) {
+                    host.pasteTextToFocused(pastedText);
+                } else {
+                    host.insertInputToFocused(pastedText);
+                }
+                const drawerOpenNow = deps.getDrawerOpen();
+                const nativeNoDrawerNow = Boolean(host.isNativeRendererActive?.() && !drawerOpenNow);
+                if (!nativeNoDrawerNow) {
+                    host.scrollFocusedToBottom();
+                    deps.refocusTerminalIfAppropriate();
+                }
                 host.notify('已保存截图并填入路径');
-                if (deps.getDrawerOpen()) {
+                if (drawerOpenNow) {
                     showLocalImagePreview(saved, file, { sessionId: targetSessionId, pinBottom: true });
                 } else {
                     deps.showPastePeek(saved, file, targetSessionId);
                 }
-                host.scrollFocusedToBottom();
-                deps.refocusTerminalIfAppropriate();
-                requestAnimationFrame(() => {
+                if (!nativeNoDrawerNow) {
                     host.scrollFocusedToBottom();
                     deps.refocusTerminalIfAppropriate();
                     requestAnimationFrame(() => {
                         host.scrollFocusedToBottom();
                         deps.refocusTerminalIfAppropriate();
+                        requestAnimationFrame(() => {
+                            host.scrollFocusedToBottom();
+                            deps.refocusTerminalIfAppropriate();
+                        });
                     });
-                });
+                }
             }
         } catch (err: unknown) {
             host.notify(`保存截图失败：${errorMessageOf(err)}`, 'error');
@@ -1296,7 +1310,9 @@ export function createPreviewDetailController(deps: PreviewDetailDeps): PreviewD
             }
         } finally {
             uploadingImage = false;
-            deps.refocusTerminalIfAppropriate();
+            if (!(host.isNativeRendererActive?.() && !deps.getDrawerOpen())) {
+                deps.refocusTerminalIfAppropriate();
+            }
         }
     }
 

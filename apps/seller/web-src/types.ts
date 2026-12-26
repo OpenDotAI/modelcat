@@ -560,6 +560,7 @@ export interface XtermTerminal {
   loadAddon(addon: unknown): void;
   write(data: string | Uint8Array, callback?: () => void): void;
   writeln(data: string): void;
+  paste?(data: string): void;
   clear(): void;
   reset(): void;
   focus(): void;
