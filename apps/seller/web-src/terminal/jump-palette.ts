@@ -473,6 +473,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
             frag.append(emptyMsg);
             dom.jumpListEl.replaceChildren(frag);
             setJumpActiveIndex(-1, false);
+            actions.scheduleNativeLayoutSync?.();
             return;
         }
 
@@ -620,18 +621,19 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         dom.jumpListEl.replaceChildren(frag);
         const targetIndex = preservedIndex >= 0 ? preservedIndex : 0;
         setJumpActiveIndex(targetIndex, resetActive);
+        actions.scheduleNativeLayoutSync?.();
     }
 
     function openJumpPalette(triggerEl: HTMLElement | null = null): void {
         if (state.remoteMode || !dom.jumpPaletteEl) return;
         actions.closeLayoutMenu(false);
         actions.closeNewShellMenu?.(false);
+        actions.closeProxyPopover?.(false);
         if (state.quickLaunchOpen) {
             actions.closeQuickLaunch(false);
         }
         state.jumpTriggerEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
         state.jumpPaletteOpen = true;
-        actions.scheduleNativeLayoutSync({ immediate: true });
         state.jumpFilter = 'all';
         state.jumpActiveIndex = 0;
         if (dom.jumpInputEl) {
@@ -640,6 +642,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
         dom.jumpPaletteEl.hidden = false;
         dom.jumpBtn?.setAttribute('aria-expanded', 'true');
         renderJumpPaletteList(true);
+        actions.scheduleNativeLayoutSync({ immediate: true });
         dom.jumpInputEl?.focus({ preventScroll: true });
         void actions.syncSessionsFromServer(true);
         requestAnimationFrame(() => {

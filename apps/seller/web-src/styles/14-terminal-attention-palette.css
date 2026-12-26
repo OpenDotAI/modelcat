@@ -190,6 +190,22 @@
     background: rgba(0, 0, 0, 0.48);
 }
 
+body[data-native-terminal="true"] .term-jp-backdrop {
+    background: rgba(20, 20, 18, 0.22);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) body[data-native-terminal="true"] .term-jp-backdrop {
+        background: rgba(0, 0, 0, 0.44);
+    }
+}
+
+:root[data-theme="dark"] body[data-native-terminal="true"] .term-jp-backdrop {
+    background: rgba(0, 0, 0, 0.44);
+}
+
 .term-jp-card {
     position: relative;
     z-index: 1;

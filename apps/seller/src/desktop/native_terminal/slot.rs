@@ -182,6 +182,10 @@ impl SlotInner {
         now < effective_until
     }
 
+    pub(super) fn should_suppress_render_at(&self, now: Instant) -> bool {
+        !self.visible || self.live_resizing || self.is_holding_resize_repaint_at(now)
+    }
+
     pub(super) fn apply_ws_inbound(&mut self, msg: WsInbound) -> SlotInboundEffects {
         self.apply_ws_inbound_at(msg, Instant::now())
     }
@@ -569,22 +573,38 @@ impl NativeSlot {
                 // Clear dirty BEFORE snapshotting so output arriving during snapshot/present
                 // sets `render_dirty = true` and schedules a paced follow-up frame.
                 slot.render_dirty.store(false, Ordering::SeqCst);
-                let (frame_opt, search_followup_delay) = {
+                let (frame_opt, search_followup_delay, suppressed_by_hold) = {
                     let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.view_ptr == 0 || !guard.visible || guard.live_resizing {
-                        (None, None)
+                    let now = Instant::now();
+                    let holding = guard.is_holding_resize_repaint_at(now);
+                    if guard.view_ptr == 0 || guard.should_suppress_render_at(now) {
+                        (None, None, holding)
                     } else {
                         guard.grid.flush_search_if_due();
                         let followup = guard
                             .grid
                             .is_search_dirty()
-                            .then(|| guard.grid.search_recompute_remaining(Instant::now()));
-                        (Some((guard.view_ptr, guard.grid.build_render_frame())), followup)
+                            .then(|| guard.grid.search_recompute_remaining(now));
+                        (
+                            Some((guard.view_ptr, guard.grid.build_render_frame())),
+                            followup,
+                            false,
+                        )
                     }
                 };
                 let Some((view_ptr, frame)) = frame_opt else {
-                    // Hidden/uninitialized view: release gate without spin-retrying (unhide draws).
+                    // Hidden/uninitialized/held view: release gate without spin-retrying.
+                    // If suppressed due to resize-hold and `resize_flush_task` cleared the hold
+                    // and marked `render_dirty = true` right before we released `render_scheduled`,
+                    // re-schedule so the final settled frame is never dropped.
                     slot.render_scheduled.store(false, Ordering::SeqCst);
+                    if suppressed_by_hold
+                        && !slot.destroyed.load(Ordering::Acquire)
+                        && slot.render_dirty.load(Ordering::SeqCst)
+                        && !slot.is_holding_resize_repaint()
+                    {
+                        slot.schedule_render();
+                    }
                     return;
                 };
                 slot.last_render_seq.fetch_add(1, Ordering::Relaxed);
@@ -620,19 +640,38 @@ impl NativeSlot {
     /// Immediate synchronous render when already executing on the AppKit main thread.
     #[cfg(target_os = "macos")]
     pub(super) fn render_now_on_main_thread(&self) {
+        self.render_on_main_thread_inner(false);
+    }
+
+    /// Immediate synchronous render on the AppKit main thread that suppresses presentation
+    /// while a post-resize blank/sparse hold is active (for passive callbacks like focus,
+    /// link hover, and programmatic scroll-to-bottom).
+    #[cfg(target_os = "macos")]
+    pub(super) fn render_if_not_holding_on_main_thread(&self) {
+        self.render_on_main_thread_inner(true);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_on_main_thread_inner(&self, respect_resize_hold: bool) {
         if self.destroyed.load(Ordering::Acquire) {
             return;
         }
         let ((view_ptr, frame), search_followup_delay) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.view_ptr == 0 || !guard.visible || guard.live_resizing {
+            let now = Instant::now();
+            let suppressed = if respect_resize_hold {
+                guard.should_suppress_render_at(now)
+            } else {
+                !guard.visible || guard.live_resizing
+            };
+            if guard.view_ptr == 0 || suppressed {
                 return;
             }
             guard.grid.flush_search_if_due();
             let followup = guard
                 .grid
                 .is_search_dirty()
-                .then(|| guard.grid.search_recompute_remaining(Instant::now()));
+                .then(|| guard.grid.search_recompute_remaining(now));
             ((guard.view_ptr, guard.grid.build_render_frame()), followup)
         };
         self.last_render_seq.fetch_add(1, Ordering::Relaxed);

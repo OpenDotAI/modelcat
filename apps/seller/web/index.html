@@ -1233,11 +1233,12 @@ window.modelcatApiUrl = (path) => {
     <div id="term-empty" class="term-empty">
         <div class="term-empty-icon" data-icon="terminal" aria-hidden="true"></div>
         <h3>暂无终端会话</h3>
-        <p class="muted">直接启动 AI 开发工具，或新建终端。</p>
+        <p id="term-empty-status" class="muted">直接启动 AI 开发工具，或新建终端。</p>
         <div id="term-empty-host-picker" class="term-host-picker term-host-picker-empty" role="group" aria-label="选择目标主机" hidden></div>
         <div class="controls">
             <button type="button" id="term-empty-open-launcher" class="primary" data-icon="play">启动工具</button>
             <button type="button" id="term-empty-new-shell" class="quiet-button" data-icon="plus">新建终端</button>
+            <button type="button" id="term-empty-restore" class="quiet-button term-empty-restore-btn" data-icon="restart" hidden><span class="term-empty-restore-label">恢复上次会话</span></button>
         </div>
     </div>
     <div id="term-workspace-body" class="term-workspace-body" hidden>

@@ -113,8 +113,53 @@ export function registerTabBar(ctx: TerminalContext): void {
 
     function renderEmptyState(): void {
         const hasSessions = state.sessionsOrder.length > 0;
+        const restoring = state.restoringSnapshot;
         if (dom.tabBarEl) dom.tabBarEl.hidden = !hasSessions;
-        if (dom.emptyEl) dom.emptyEl.hidden = hasSessions;
+        if (dom.emptyEl) {
+            dom.emptyEl.hidden = hasSessions;
+            if (restoring) dom.emptyEl.dataset.restoring = 'true';
+            else delete dom.emptyEl.dataset.restoring;
+        }
+        if (dom.emptyStatusEl) {
+            const nextStatus = restoring
+                ? '正在恢复上次会话…'
+                : '直接启动 AI 开发工具，或新建终端。';
+            if (dom.emptyStatusEl.textContent !== nextStatus) {
+                dom.emptyStatusEl.textContent = nextStatus;
+            }
+        }
+        if (dom.quickLaunchBtn) {
+            dom.quickLaunchBtn.disabled = state.remoteMode || restoring;
+        }
+        if (dom.newShellBtn) {
+            dom.newShellBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+        }
+        if (dom.emptyLauncherBtn) {
+            dom.emptyLauncherBtn.disabled = state.remoteMode || restoring;
+        }
+        if (dom.emptyNewShellBtn) {
+            dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+        }
+        for (const node of state.slotNodes) {
+            node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+            node.emptyLauncherBtn.disabled = state.remoteMode || restoring;
+        }
+        if (dom.emptyRestoreBtn) {
+            const restorableCount = !restoring && !state.remoteMode && !hasSessions
+                ? (actions.countRestorableSnapshotSessions?.() ?? 0)
+                : 0;
+            dom.emptyRestoreBtn.hidden = restorableCount === 0;
+            dom.emptyRestoreBtn.disabled = restoring || state.remoteMode;
+            if (restorableCount > 0) {
+                const labelText = `恢复上次会话 (${restorableCount})`;
+                const labelEl = dom.emptyRestoreBtn.querySelector<HTMLElement>('.term-empty-restore-label');
+                if (labelEl) {
+                    if (labelEl.textContent !== labelText) labelEl.textContent = labelText;
+                } else {
+                    dom.emptyRestoreBtn.textContent = labelText;
+                }
+            }
+        }
         if (dom.infoBarEl) dom.infoBarEl.hidden = !hasSessions || actions.isMultiPane();
         if (dom.workspaceBodyEl) dom.workspaceBodyEl.hidden = !hasSessions;
         dom.stageEl.hidden = !hasSessions;
@@ -956,7 +1001,7 @@ export function registerTabBar(ctx: TerminalContext): void {
             btn.dataset.hostKind = host.kind;
             btn.dataset.connected = String(host.connected);
             btn.dataset.connecting = String(Boolean(host.connecting));
-            btn.disabled = state.remoteMode || Boolean(host.connecting);
+            btn.disabled = state.remoteMode || state.restoringSnapshot || Boolean(host.connecting);
 
             const dot = document.createElement('span');
             dot.className = 'term-host-picker-dot term-new-shell-dot';
@@ -1015,7 +1060,7 @@ export function registerTabBar(ctx: TerminalContext): void {
         qlBtn.className = 'term-layout-option term-new-shell-ql-action';
         qlBtn.setAttribute('role', 'menuitem');
         qlBtn.dataset.action = 'quick-launch';
-        qlBtn.disabled = state.remoteMode;
+        qlBtn.disabled = state.remoteMode || state.restoringSnapshot;
         qlBtn.innerHTML =
             `<span class="term-layout-option-icon" aria-hidden="true">${SLOT_ICONS.play}</span>` +
             `<span class="term-layout-option-label">启动 AI 工具…</span>`;

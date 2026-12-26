@@ -139,6 +139,7 @@ export interface NativeTerminalCutoutRect {
 export interface NativeTerminalSyncPayload {
     enabled: boolean;
     overlayBlocked: boolean;
+    overlayDimmed?: boolean;
     suspendFocus?: boolean;
     overlayCutouts?: NativeTerminalCutoutRect[];
     theme: 'dark' | 'light';
@@ -432,11 +433,47 @@ export const SLOT_ICONS = {
         '</svg>',
 } as const;
 
+export type TerminalToolKind = 'shell' | 'agy' | 'codex' | 'claude';
+
+export interface PersistedSessionSpec {
+    sessionId: string;
+    hostId: string;
+    toolKind: TerminalToolKind;
+    cwd: string;
+    modelId: string | null;
+    crossPoolAuto: boolean;
+    pinnedCanonicalId: string | null;
+    skipPermissions: boolean;
+    proxyEnabled: boolean;
+    customName?: string;
+}
+
+export interface PersistedWorkspaceEntry {
+    customName?: string;
+    layoutPreset: LayoutPresetId;
+    focusedSlotIndex: number;
+    zoomedSlotIndex: number | null;
+    collapsedSlots: number[];
+    colWeights: number[];
+    rowWeights: number[];
+    slots: Array<PersistedSessionSpec | null>;
+}
+
+export interface PersistedWorkspaceSnapshot {
+    version: 1;
+    savedAt: number;
+    activeWorkspaceIndex: number;
+    workspaces: PersistedWorkspaceEntry[];
+}
+
 export const STORAGE_TERMINAL_DEFAULT_PROXY_KEY = 'modelcat.terminal.defaultProxy';
 export const LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = 'modelcat.launcher.useFixedEgress';
 export const LEGACY_STORAGE_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
 export const STORAGE_LAYOUT_KEY = 'modelcat.terminal.layout.v1';
 export const STORAGE_SESSION_NAMES_KEY = 'modelcat.terminal.sessionNames.v1';
+export const STORAGE_SNAPSHOT_KEY = 'modelcat.terminal.snapshot.v1';
+export const MAX_SNAPSHOT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAX_RESTORE_SESSIONS = 12;
 export const MAX_SESSION_CUSTOM_NAME_LEN = 48;
 export const MAX_STORED_SESSION_NAMES = 200;
 
@@ -510,9 +547,11 @@ export interface TerminalDom {
     closeBtn: HTMLButtonElement | null;
     workspaceBodyEl: HTMLElement | null;
     emptyEl: HTMLElement | null;
+    emptyStatusEl: HTMLElement | null;
     emptyHostPickerEl: HTMLElement | null;
     emptyNewShellBtn: HTMLButtonElement | null;
     emptyLauncherBtn: HTMLButtonElement | null;
+    emptyRestoreBtn: HTMLButtonElement | null;
     statusBannerEl: HTMLElement | null;
     jumpPaletteEl: HTMLElement | null;
     jumpBackdropEl: HTMLElement | null;
@@ -646,6 +685,10 @@ export interface TerminalState {
     lastAppliedDark: boolean | null;
     sessionCustomNames: Map<string, string>;
     inlineRenameActive: boolean;
+    restoringSnapshot: boolean;
+    hasAttemptedAutoRestore: boolean;
+    hasReceivedAuthoritativeHostsRoster: boolean;
+    rosterWaitTimer: number;
 }
 
 export interface TerminalActions {
@@ -780,7 +823,7 @@ export interface TerminalActions {
     setSelectedTargetHostId: (hostId: string) => void;
     renderHostPickers: () => void;
     ensureHostConnected: (hostId: string) => Promise<{ ok: boolean; error?: string }>;
-    setHostsRoster: (hosts: unknown, activeHostId?: unknown) => void;
+    setHostsRoster: (hosts: unknown, activeHostId?: unknown, hostsLoaded?: boolean) => void;
 
     // Quick launch
     onQuickLaunchHostChanged?: () => void;
@@ -883,6 +926,15 @@ export interface TerminalActions {
         targetWorkspaceId?: string;
         slotIndex?: number;
     } | null;
+
+    // Workspace snapshot persistence & restore
+    saveWorkspaceSnapshot: () => void;
+    clearWorkspaceSnapshot: () => void;
+    loadWorkspaceSnapshot: () => PersistedWorkspaceSnapshot | null;
+    hasRestorableSnapshot: () => boolean;
+    countRestorableSnapshotSessions: () => number;
+    maybeAutoRestoreWorkspaceSnapshot: () => void;
+    restoreWorkspaceSnapshot: (opts?: { auto?: boolean }) => Promise<void>;
 }
 
 export interface TerminalContext {

@@ -41,10 +41,11 @@ use channel_node::native_terminal::ffi::{
     modelcat_metal_view_dismiss_paste_peek, modelcat_metal_view_focus,
     modelcat_metal_view_get_grid_size, modelcat_metal_view_set_cutouts,
     modelcat_metal_view_set_font_size, modelcat_metal_view_set_frame,
-    modelcat_metal_view_set_search_open, modelcat_metal_view_set_shortcuts,
-    modelcat_metal_view_set_show_fps, modelcat_metal_view_set_theme,
-    modelcat_metal_view_show_paste_peek, modelcat_metal_view_trigger_paste,
-    modelcat_metal_view_unfocus, modelcat_metal_window_content_height, NativeShortcutBindingFfi,
+    modelcat_metal_view_set_overlay_dimmed, modelcat_metal_view_set_search_open,
+    modelcat_metal_view_set_shortcuts, modelcat_metal_view_set_show_fps,
+    modelcat_metal_view_set_theme, modelcat_metal_view_show_paste_peek,
+    modelcat_metal_view_trigger_paste, modelcat_metal_view_unfocus,
+    modelcat_metal_window_content_height, NativeShortcutBindingFfi,
 };
 #[cfg(target_os = "macos")]
 use slot::SlotCleanupGuard;
@@ -421,6 +422,8 @@ pub struct NativeTerminalLayoutSync {
     pub enabled: bool,
     pub overlay_blocked: bool,
     #[serde(default)]
+    pub overlay_dimmed: bool,
+    #[serde(default)]
     pub suspend_focus: bool,
     #[serde(default)]
     pub overlay_cutouts: Vec<NativeTerminalCutoutRect>,
@@ -584,6 +587,10 @@ impl NativeTerminalManager {
                         };
                         if vp != 0 {
                             unsafe {
+                                modelcat_metal_view_set_overlay_dimmed(
+                                    vp as *mut std::ffi::c_void,
+                                    false,
+                                );
                                 modelcat_metal_view_set_cutouts(
                                     vp as *mut std::ffi::c_void,
                                     std::ptr::null(),
@@ -695,6 +702,7 @@ async fn create_slot_on_macos(
     show_fps_hud: bool,
     shortcuts: Option<Vec<NativeShortcutBinding>>,
     overlay_cutouts: Vec<NativeTerminalCutoutRect>,
+    overlay_dimmed: bool,
     has_floating_overlay: bool,
 ) -> Result<Arc<NativeSlot>, String> {
     let grid = TerminalGrid::new(80, 24, theme);
@@ -820,6 +828,7 @@ async fn create_slot_on_macos(
                     local_cutouts.len(),
                 );
             }
+            modelcat_metal_view_set_overlay_dimmed(view_ptr, effective_visible && overlay_dimmed);
             modelcat_metal_view_set_show_fps(view_ptr, show_fps_hud);
             if let Some(ref bindings) = shortcuts {
                 apply_shortcuts_to_metal_view(view_ptr, bindings);
@@ -1130,9 +1139,10 @@ pub(super) async fn host_native_terminal_sync_layout(
         } else {
             sanitize_overlay_cutouts(&payload.overlay_cutouts)
         };
+        let overlay_dimmed = !payload.overlay_blocked && payload.overlay_dimmed;
         let suspend_focus = payload.suspend_focus;
         let has_floating_overlay = !sanitized_cutouts.is_empty();
-        let block_focus = has_floating_overlay || suspend_focus;
+        let block_focus = has_floating_overlay || suspend_focus || overlay_dimmed;
         let next_focus_suspended = payload.overlay_blocked || block_focus;
         // Engage suspension immediately under sync_lock so concurrent focus calls bail out
         // before any slot creation/update finishes.
@@ -1161,6 +1171,7 @@ pub(super) async fn host_native_terminal_sync_layout(
                 payload.show_fps_hud,
                 active_shortcuts.clone(),
                 sanitized_cutouts.clone(),
+                overlay_dimmed,
                 block_focus,
             )
             .await?;
@@ -1249,6 +1260,10 @@ pub(super) async fn host_native_terminal_sync_layout(
                     };
                     if view_ptr != 0 {
                         unsafe {
+                            modelcat_metal_view_set_overlay_dimmed(
+                                view_ptr as *mut std::ffi::c_void,
+                                false,
+                            );
                             modelcat_metal_view_set_cutouts(
                                 view_ptr as *mut std::ffi::c_void,
                                 std::ptr::null(),
@@ -1351,6 +1366,10 @@ pub(super) async fn host_native_terminal_sync_layout(
                                 local_cutouts.len(),
                             );
                         }
+                        modelcat_metal_view_set_overlay_dimmed(
+                            view_ptr as *mut std::ffi::c_void,
+                            item.effective_visible && overlay_dimmed,
+                        );
                         if fps_changed {
                             modelcat_metal_view_set_show_fps(
                                 view_ptr as *mut std::ffi::c_void,
@@ -1690,7 +1709,7 @@ pub(super) async fn host_native_terminal_action(
                         scrolled
                     };
                     if was_scrolled_up {
-                        slot.render_now_on_main_thread();
+                        slot.render_if_not_holding_on_main_thread();
                     }
                 }
                 "clear" => {

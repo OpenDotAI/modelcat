@@ -235,7 +235,7 @@ export function registerHostsController(ctx: TerminalContext): void {
             selectedHostId: selected,
             onSelect: hostId => setSelectedTargetHostId(hostId),
             compact: false,
-            disabled: state.remoteMode,
+            disabled: state.remoteMode || state.restoringSnapshot,
         });
         if (dom.qlHostRowEl && dom.qlHostPickerEl) {
             dom.qlHostRowEl.hidden = !isMultiHostAvailable();
@@ -299,7 +299,7 @@ export function registerHostsController(ctx: TerminalContext): void {
         });
     }
 
-    function setHostsRoster(rawHosts: unknown, rawActiveHostId?: unknown): void {
+    function setHostsRoster(rawHosts: unknown, rawActiveHostId?: unknown, hostsLoaded?: boolean): void {
         const incoming = Array.isArray(rawHosts) ? rawHosts : [];
         const normalizedHosts: TerminalHostInfo[] = [];
         const seen = new Set<string>();
@@ -437,12 +437,27 @@ export function registerHostsController(ctx: TerminalContext): void {
             actions.renderJumpPaletteList?.(false);
         }
 
+        const hasAnySshHost = normalizedHosts.some(h => h.kind === 'ssh');
+        const isAuthoritative = hostsLoaded === true || (hostsLoaded === undefined && hasAnySshHost);
+        const becameAuthoritative = isAuthoritative && !state.hasReceivedAuthoritativeHostsRoster;
+        if (becameAuthoritative) {
+            state.hasReceivedAuthoritativeHostsRoster = true;
+            if (state.rosterWaitTimer) {
+                window.clearTimeout(state.rosterWaitTimer);
+                state.rosterWaitTimer = 0;
+            }
+        }
+
         if (anyTabHostStateChanged || topologyChanged) {
             actions.syncTabStreams?.();
             actions.scheduleNativeLayoutSync?.({ immediate: true, force: true });
         }
 
-        if (topologyChanged && state.api && !state.remoteMode) {
+        if (becameAuthoritative) {
+            actions.maybeAutoRestoreWorkspaceSnapshot?.();
+        }
+
+        if (topologyChanged && state.api && !state.remoteMode && !state.restoringSnapshot) {
             void actions.syncSessionsFromServer?.(false);
         }
     }
@@ -460,7 +475,11 @@ export function registerHostsController(ctx: TerminalContext): void {
         const msg = event.data as Record<string, unknown> | null | undefined;
         if (!msg || typeof msg !== 'object') return;
         if (msg.type === 'modelcat:hosts-updated') {
-            setHostsRoster(msg.hosts, msg.activeHostId);
+            setHostsRoster(
+                msg.hosts,
+                msg.activeHostId,
+                typeof msg.hostsLoaded === 'boolean' ? msg.hostsLoaded : undefined
+            );
         } else if (msg.type === 'modelcat:connect-ssh-host:result') {
             const reqId = msg.requestId !== undefined && msg.requestId !== null ? String(msg.requestId) : '';
             const pending = reqId ? pendingHostConnects.get(reqId) : undefined;

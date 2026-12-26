@@ -48,9 +48,6 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             desktop: true
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            desktop: true
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             desktop: false
@@ -136,6 +133,6 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           node scripts/release-meta.ts release-notes --release-dir release --version "$VERSION" --sha "$GITHUB_SHA" --changelog CHANGELOG.md --output release-notes.md
-          node scripts/sign-release.ts --release-dir release --version "$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --verify-pubkey "AvJGjfwhEtnpv86L5FntKZjDpzv4Tn/dh3YtMvFQtQk=" --require-targets "aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu"
+          node scripts/sign-release.ts --release-dir release --version "$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --verify-pubkey "AvJGjfwhEtnpv86L5FntKZjDpzv4Tn/dh3YtMvFQtQk=" --require-targets "aarch64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu"
           node scripts/release-meta.ts sha256sums --release-dir release
           gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "ModelCat $VERSION" --notes-file release-notes.md --latest

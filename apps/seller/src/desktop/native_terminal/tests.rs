@@ -1280,11 +1280,13 @@ fn layout_sync_deserializes_overlay_cutouts_with_defaults() {
     }))
     .expect("deserialize layout sync without overlayCutouts");
     assert!(omitted.overlay_cutouts.is_empty());
+    assert!(!omitted.overlay_dimmed, "overlayDimmed must default to false");
     assert!(!omitted.suspend_focus);
 
     let explicit: NativeTerminalLayoutSync = serde_json::from_value(json!({
         "enabled": true,
         "overlayBlocked": false,
+        "overlayDimmed": true,
         "suspendFocus": true,
         "overlayCutouts": [
             { "x": 12.5, "y": 48.0, "width": 260.0, "height": 180.0, "radius": 12.0 },
@@ -1295,6 +1297,7 @@ fn layout_sync_deserializes_overlay_cutouts_with_defaults() {
         "slots": []
     }))
     .expect("deserialize layout sync with overlayCutouts");
+    assert!(explicit.overlay_dimmed, "overlayDimmed=true must deserialize to true");
     assert!(explicit.suspend_focus);
     assert_eq!(
         explicit.overlay_cutouts,
@@ -1318,6 +1321,57 @@ fn layout_sync_deserializes_overlay_cutouts_with_defaults() {
 }
 
 #[test]
+fn modal_overlay_dimmed_objc_and_host_contracts() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    let header = std::fs::read_to_string(
+        manifest_dir.join("src/native_terminal/macos/metal_terminal_bridge.h"),
+    )
+    .expect("read metal_terminal_bridge.h");
+    assert!(
+        header.contains("void modelcat_metal_view_set_overlay_dimmed(void *view_ptr, bool dimmed);"),
+        "C FFI header must declare modelcat_metal_view_set_overlay_dimmed"
+    );
+
+    let objc = std::fs::read_to_string(
+        manifest_dir.join("src/native_terminal/macos/metal_terminal_view.m"),
+    )
+    .expect("read metal_terminal_view.m");
+    assert!(objc.contains("BOOL _overlayDimmed;"));
+    assert!(objc.contains("CALayer *_backdropDimLayer;"));
+    assert!(objc.contains("_backdropDimLayer.zPosition = 1000.0;"));
+    assert!(objc.contains("void modelcat_metal_view_set_overlay_dimmed(void *view_ptr, bool dimmed)"));
+
+    let hit_test_start = objc.find("- (NSView *)hitTest:(NSPoint)point").expect("hitTest:");
+    let hit_test_end = objc.find("- (BOOL)acceptsFirstResponder").expect("acceptsFirstResponder");
+    let hit_test_body = &objc[hit_test_start..hit_test_end];
+    assert!(
+        hit_test_body.contains("_overlayDimmed"),
+        "hitTest: must return nil when _overlayDimmed is YES"
+    );
+
+    let cursor_start = objc.find("- (void)cursorUpdate:(NSEvent *)event").expect("cursorUpdate:");
+    let mouse_down_start = objc.find("- (void)mouseDown:(NSEvent *)event").expect("mouseDown:");
+    let pointer_body = &objc[cursor_start..mouse_down_start];
+    assert!(
+        pointer_body.matches("_overlayDimmed").count() >= 3,
+        "cursorUpdate:, mouseEntered:, and mouseMoved: must all bail when _overlayDimmed is YES"
+    );
+
+    let mod_rs =
+        std::fs::read_to_string(manifest_dir.join("src/desktop/native_terminal/mod.rs"))
+            .expect("read desktop/native_terminal/mod.rs");
+    assert!(
+        mod_rs.contains("let block_focus = has_floating_overlay || suspend_focus || overlay_dimmed;"),
+        "desktop host must block Metal focus while overlay_dimmed is active"
+    );
+    assert!(
+        mod_rs.matches("modelcat_metal_view_set_overlay_dimmed(").count() >= 4,
+        "desktop host must wire modelcat_metal_view_set_overlay_dimmed in hide_all, create_slot, to_hide, and updates"
+    );
+}
+
+#[test]
 fn focus_suspended_flag_tracks_unfocus_and_resets_on_detach() {
     let mgr = NativeTerminalManager::default();
     assert!(!mgr.is_focus_suspended());
@@ -1330,5 +1384,164 @@ fn focus_suspended_flag_tracks_unfocus_and_resets_on_detach() {
     assert!(
         !mgr.is_focus_suspended(),
         "detach_all must clear focus_suspended so fresh views can receive focus"
+    );
+}
+
+#[test]
+fn should_suppress_render_at_enforces_visibility_live_resize_and_active_resize_hold() {
+    let mut inner = make_slot_inner(100, 24);
+    inner.replaying = false;
+
+    let t0 = Instant::now();
+    let full_tui: String = (1..=12)
+        .map(|i| format!("\x1b[{i};1HRow {i:02} content"))
+        .collect();
+    let _ = inner.apply_ws_inbound_at(WsInbound::Output(full_tui.into_bytes()), t0);
+
+    // Normal visible, idle slot renders freely.
+    assert!(!inner.should_suppress_render_at(t0));
+
+    // Hidden or live-resizing slot suppresses renders.
+    inner.visible = false;
+    assert!(inner.should_suppress_render_at(t0));
+    inner.visible = true;
+    inner.live_resizing = true;
+    assert!(inner.should_suppress_render_at(t0));
+    inner.live_resizing = false;
+    assert!(!inner.should_suppress_render_at(t0));
+
+    // Arm a post-resize blank hold -> should_suppress_render_at MUST return true during the hold
+    // so in-flight 8ms-paced renders and passive focus/hover callbacks cannot flash blank white.
+    let pre_rows = inner.grid.visible_non_blank_row_count();
+    assert!(inner.apply_viewport_resize(68, 24));
+    inner.note_pty_resize_sent_with_pre_rows(t0, pre_rows);
+    let t_clear = t0 + Duration::from_millis(15);
+    let _ = inner.apply_ws_inbound_at(WsInbound::Output(b"\x1b[2J\x1b[H".to_vec()), t_clear);
+    assert!(
+        inner.should_suppress_render_at(t_clear + Duration::from_millis(5)),
+        "active sparse resize hold must suppress renders"
+    );
+    assert!(
+        inner.should_suppress_render_at(t_clear + Duration::from_millis(600)),
+        "active sparse resize hold must keep suppressing while waiting for slow TUI repaint"
+    );
+
+    // Once sparse cap expires, renders are no longer suppressed.
+    assert!(
+        !inner.should_suppress_render_at(
+            t_clear + RESIZE_HOLD_SPARSE_MAX_DURATION + Duration::from_millis(1)
+        ),
+        "renders must resume after sparse hold cap settles"
+    );
+
+    // Real user input cancelling hold immediately unsuppresses rendering.
+    assert!(inner.should_suppress_render_at(t_clear + Duration::from_millis(20)));
+    assert!(inner.cancel_resize_hold());
+    assert!(
+        !inner.should_suppress_render_at(t_clear + Duration::from_millis(21)),
+        "cancelling resize hold on user input must immediately allow renders"
+    );
+}
+
+#[test]
+fn preview_drawer_zero_flash_and_release_workflow_contracts() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("apps/seller -> repo root");
+
+    // 1. metal_terminal_view.m: suppress orphaned mouseDragged:/mouseUp: after Cmd+Click link
+    let objc = std::fs::read_to_string(
+        manifest_dir.join("src/native_terminal/macos/metal_terminal_view.m"),
+    )
+    .expect("read metal_terminal_view.m");
+    assert!(
+        objc.contains("BOOL _consumedLinkClick;"),
+        "ModelCatMetalTerminalView must declare _consumedLinkClick ivar"
+    );
+    let mouse_down_start = objc.find("- (void)mouseDown:(NSEvent *)event").expect("mouseDown:");
+    let mouse_drag_start = objc.find("- (void)mouseDragged:(NSEvent *)event").expect("mouseDragged:");
+    let mouse_up_start = objc.find("- (void)mouseUp:(NSEvent *)event").expect("mouseUp:");
+    let right_down_start = objc.find("- (void)rightMouseDown:(NSEvent *)event").expect("rightMouseDown:");
+    let mouse_down_body = &objc[mouse_down_start..mouse_drag_start];
+    let mouse_drag_body = &objc[mouse_drag_start..mouse_up_start];
+    let mouse_up_body = &objc[mouse_up_start..right_down_start];
+    assert!(
+        mouse_down_body.contains("_consumedLinkClick = NO;")
+            && mouse_down_body.contains("_consumedLinkClick = YES;"),
+        "mouseDown: must reset _consumedLinkClick and set YES on Cmd+Click link"
+    );
+    assert!(
+        mouse_drag_body.contains("_consumedLinkClick"),
+        "mouseDragged: must return early when _consumedLinkClick is YES"
+    );
+    assert!(
+        mouse_up_body.contains("if (_consumedLinkClick)")
+            && mouse_up_body.contains("_consumedLinkClick = NO;"),
+        "mouseUp: must reset _consumedLinkClick and skip on_mouse_event"
+    );
+
+    // 2. slot.rs: dispatch_render_to_main_thread enforces active resize-hold
+    let slot_rs =
+        std::fs::read_to_string(manifest_dir.join("src/desktop/native_terminal/slot.rs"))
+            .expect("read slot.rs");
+    let dispatch_start = slot_rs
+        .find("fn dispatch_render_to_main_thread")
+        .expect("dispatch_render_to_main_thread");
+    let render_now_start = slot_rs
+        .find("pub(super) fn render_now_on_main_thread")
+        .expect("render_now_on_main_thread");
+    let dispatch_body = &slot_rs[dispatch_start..render_now_start];
+    assert!(
+        dispatch_body.contains("is_holding_resize_repaint_at")
+            && dispatch_body.contains("should_suppress_render_at")
+            && dispatch_body.contains("slot.is_holding_resize_repaint()"),
+        "dispatch_render_to_main_thread must enforce resize-hold and re-schedule if hold ended concurrently"
+    );
+
+    // 3. callbacks.rs: passive on_focus and on_link_hover use render_if_not_holding_on_main_thread
+    let callbacks_rs =
+        std::fs::read_to_string(manifest_dir.join("src/desktop/native_terminal/callbacks.rs"))
+            .expect("read callbacks.rs");
+    let on_focus_start = callbacks_rs.find("pub extern \"C\" fn on_focus").expect("on_focus");
+    let on_shortcut_start = callbacks_rs
+        .find("pub extern \"C\" fn on_shortcut")
+        .expect("on_shortcut");
+    let on_focus_body = &callbacks_rs[on_focus_start..on_shortcut_start];
+    assert!(
+        on_focus_body.contains("slot.render_if_not_holding_on_main_thread()")
+            && !on_focus_body.contains("slot.render_now_on_main_thread()"),
+        "on_focus must respect active resize-hold"
+    );
+    let on_hover_start = callbacks_rs
+        .find("pub extern \"C\" fn on_link_hover")
+        .expect("on_link_hover");
+    let on_peek_start = callbacks_rs
+        .find("pub extern \"C\" fn on_paste_peek_action")
+        .expect("on_paste_peek_action");
+    let on_hover_body = &callbacks_rs[on_hover_start..on_peek_start];
+    assert!(
+        on_hover_body.contains("slot.render_if_not_holding_on_main_thread()")
+            && !on_hover_body.contains("slot.render_now_on_main_thread()"),
+        "on_link_hover must respect active resize-hold"
+    );
+
+    // 4. .github/workflows/release.yml: macos-15-intel removed, exact 3 --require-targets
+    let release_yml = std::fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
+        .expect("read release.yml");
+    assert!(
+        !release_yml.contains("macos-15-intel"),
+        "release.yml must not reference deprecated macos-15-intel runner"
+    );
+    assert!(
+        !release_yml.contains("x86_64-apple-darwin"),
+        "release.yml must not require or build x86_64-apple-darwin"
+    );
+    assert!(
+        release_yml.contains(
+            "--require-targets \"aarch64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu\""
+        ),
+        "release.yml must require the exact 3 supported targets"
     );
 }

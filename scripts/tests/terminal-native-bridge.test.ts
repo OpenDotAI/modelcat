@@ -98,6 +98,7 @@ interface NativeCutoutRect {
 interface NativeSyncPayload {
   enabled: boolean;
   overlayBlocked: boolean;
+  overlayDimmed?: boolean;
   overlayCutouts?: NativeCutoutRect[];
   controlBaseUrl?: string;
   controlToken?: string;
@@ -306,8 +307,28 @@ function buildGuestTerminalHarnessHtml(): string {
     selectedModelBadge: '',
     selectedModelIsAuto: true,
     selectedModelStale: false,
-    pickerAutoItem: null,
-    pickerGroups: [],
+    pickerAutoItem: {
+      value: '',
+      displayName: '自动',
+      sourceBadge: '推荐',
+      groupLabel: '',
+      isAuto: true,
+    },
+    pickerGroups: [
+      {
+        id: 'direct',
+        label: '直连模型',
+        items: [
+          {
+            value: 'gpt-5.4',
+            displayName: 'GPT-5.4',
+            sourceBadge: 'OpenAI',
+            groupLabel: '直连模型',
+            isAuto: false,
+          },
+        ],
+      },
+    ],
     skipPermissions: false,
     skipPermissionsTitle: '',
     cliMissing: false,
@@ -1014,17 +1035,136 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
       await guestFrame.evaluate(() => window.dispatchEvent(new Event('blur')));
       await waitForCutoutCount(0, 'guest window blur must dismiss proxy popover and clear overlayCutouts to []');
 
-      // 3. Quick Launch modal (full-screen obscuring overlay) -> overlayBlocked=true
-      await guestFrame.click('#term-quick-launch-btn');
-      await waitForOverlayBlocked(true, 'quick launch modal must block native overlay immediately');
-      await guestFrame.click('#term-ql-close');
-      await waitForOverlayBlocked(false, 'closing quick launch must unblock native overlay');
+      // 3. Quick Launch modal (#term-quick-launch): keeps live dimmed Metal terminal visible
+      //    (overlayBlocked=false, overlayDimmed=true) with exact rounded cutout around .term-ql-card
+      //    (zero halo), adds #term-ql-model-panel cutout when model dropdown opens, and tracks resizes!
+      const qlOpenImmediate = await guestFrame.evaluate(() => {
+        const origPost = window.parent.postMessage.bind(window.parent);
+        const immediateSyncs: Array<{ overlayBlocked?: boolean; overlayDimmed?: boolean; overlayCutouts?: NativeCutoutRect[] }> = [];
+        const patched = (msg: unknown, targetOrigin?: string) => {
+          if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'native-terminal-sync') {
+            immediateSyncs.push(
+              (msg as { payload?: { overlayBlocked?: boolean; overlayDimmed?: boolean; overlayCutouts?: NativeCutoutRect[] } }).payload ?? {},
+            );
+          }
+          origPost(msg, targetOrigin || '*');
+        };
+        window.parent.postMessage = patched as typeof window.parent.postMessage;
+        try {
+          document.getElementById('term-quick-launch-btn')!.click();
+          const card = document.querySelector<HTMLElement>('.term-ql-card')!;
+          const cardRect = card.getBoundingClientRect();
+          const backdropStyle = getComputedStyle(document.querySelector<HTMLElement>('.term-ql-backdrop')!);
+          const matched = immediateSyncs.find(
+            (p) => p.overlayBlocked === false && p.overlayDimmed === true && (p.overlayCutouts?.length ?? 0) === 1,
+          );
+          return {
+            matched: Boolean(matched),
+            anyBlocked: immediateSyncs.some((p) => p.overlayBlocked === true),
+            cutout: matched?.overlayCutouts?.[0] ?? null,
+            cardRect: { left: cardRect.left, top: cardRect.top, right: cardRect.right, bottom: cardRect.bottom },
+            nativeBodyAttr: document.body.dataset.nativeTerminal || '',
+            backdropFilter: backdropStyle.backdropFilter || '',
+            backdropBg: backdropStyle.backgroundColor || '',
+          };
+        } finally {
+          window.parent.postMessage = origPost;
+        }
+      });
+      assert.equal(qlOpenImmediate.matched, true, 'Quick Launch must synchronously emit overlayBlocked=false, overlayDimmed=true, and 1 card cutout');
+      assert.equal(qlOpenImmediate.anyBlocked, false, 'Quick Launch must NOT emit an intermediate overlayBlocked=true frame');
+      assert.equal(qlOpenImmediate.nativeBodyAttr, 'true', 'body[data-native-terminal="true"] must be set in native mode');
+      assert.equal(qlOpenImmediate.backdropFilter, 'none', '.term-ql-backdrop must disable backdrop-filter in native mode');
+      assert.ok(qlOpenImmediate.cutout);
+      assert.equal(qlOpenImmediate.cutout.radius, 12);
+      assert.equal(qlOpenImmediate.cutout.x, Math.max(0, Math.floor(qlOpenImmediate.cardRect.left)));
+      assert.equal(qlOpenImmediate.cutout.y, Math.max(0, Math.floor(qlOpenImmediate.cardRect.top)));
+      assert.equal(qlOpenImmediate.cutout.width, Math.ceil(qlOpenImmediate.cardRect.right) - qlOpenImmediate.cutout.x);
+      assert.equal(qlOpenImmediate.cutout.height, Math.ceil(qlOpenImmediate.cardRect.bottom) - qlOpenImmediate.cutout.y);
 
-      // 4. Jump Palette modal (full-screen obscuring overlay) -> overlayBlocked=true
-      await guestFrame.click('#term-jump-btn');
-      await waitForOverlayBlocked(true, 'jump palette must block native overlay immediately');
+      // Opening model dropdown inside Quick Launch adds #term-ql-model-panel cutout (radius 10)!
+      await guestFrame.click('#term-ql-model-trigger');
+      const qlWithModelSync = await waitForCutoutCount(2, 'opening #term-ql-model-panel must emit 2 cutouts (card + model panel)');
+      assert.equal(qlWithModelSync.overlayBlocked, false);
+      assert.equal(qlWithModelSync.overlayDimmed, true);
+      assert.equal(qlWithModelSync.overlayCutouts?.[1]?.radius, 10);
+      await guestFrame.click('#term-ql-model-trigger');
+      const qlAfterModelClose = await waitForCutoutCount(1, 'closing #term-ql-model-panel must restore 1 card cutout');
+      assert.equal(qlAfterModelClose.overlayDimmed, true);
+
+      // Dynamic card height change (e.g. error banner shown) must update the card cutout height!
+      const heightBeforeBanner = qlAfterModelClose.overlayCutouts![0].height;
+      await guestFrame.evaluate(() => {
+        const errEl = document.getElementById('term-ql-error')!;
+        errEl.textContent = '示例错误提示：目录不可写，请重新选择工作目录以测试卡片高度自适应';
+        errEl.hidden = false;
+      });
+      await page.waitForFunction(
+        (prevH: number) => {
+          const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+          const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+          const last = syncs[syncs.length - 1]?.payload;
+          return Boolean(last && last.overlayDimmed === true && (last.overlayCutouts?.[0]?.height ?? 0) > prevH + 4);
+        },
+        heightBeforeBanner,
+        { timeout: 1500, polling: 10 },
+      );
+
+      // Closing Quick Launch clears overlayDimmed & overlayCutouts!
+      await guestFrame.click('#term-ql-close');
+      const qlClosedSync = await waitForCutoutCount(0, 'closing quick launch must clear cutouts');
+      assert.equal(qlClosedSync.overlayBlocked, false);
+      assert.equal(qlClosedSync.overlayDimmed, false);
+
+      // 4. Jump Palette modal (#term-jump-palette): keeps live dimmed Metal terminal visible
+      //    (overlayBlocked=false, overlayDimmed=true) with exact rounded cutout around .term-jp-card!
+      const jpOpenImmediate = await guestFrame.evaluate(() => {
+        const origPost = window.parent.postMessage.bind(window.parent);
+        const immediateSyncs: Array<{ overlayBlocked?: boolean; overlayDimmed?: boolean; overlayCutouts?: NativeCutoutRect[] }> = [];
+        const patched = (msg: unknown, targetOrigin?: string) => {
+          if (msg && typeof msg === 'object' && (msg as { type?: string }).type === 'native-terminal-sync') {
+            immediateSyncs.push(
+              (msg as { payload?: { overlayBlocked?: boolean; overlayDimmed?: boolean; overlayCutouts?: NativeCutoutRect[] } }).payload ?? {},
+            );
+          }
+          origPost(msg, targetOrigin || '*');
+        };
+        window.parent.postMessage = patched as typeof window.parent.postMessage;
+        try {
+          document.getElementById('term-jump-btn')!.click();
+          const card = document.querySelector<HTMLElement>('.term-jp-card')!;
+          const cardRect = card.getBoundingClientRect();
+          const backdropStyle = getComputedStyle(document.querySelector<HTMLElement>('.term-jp-backdrop')!);
+          const matched = immediateSyncs.find(
+            (p) => p.overlayBlocked === false && p.overlayDimmed === true && (p.overlayCutouts?.length ?? 0) === 1,
+          );
+          return {
+            matched: Boolean(matched),
+            anyBlocked: immediateSyncs.some((p) => p.overlayBlocked === true),
+            cutout: matched?.overlayCutouts?.[0] ?? null,
+            cardRect: { left: cardRect.left, top: cardRect.top, right: cardRect.right, bottom: cardRect.bottom },
+            backdropFilter: backdropStyle.backdropFilter || '',
+            backdropBg: backdropStyle.backgroundColor || '',
+          };
+        } finally {
+          window.parent.postMessage = origPost;
+        }
+      });
+      assert.equal(jpOpenImmediate.matched, true, 'Jump Palette must synchronously emit overlayBlocked=false, overlayDimmed=true, and 1 card cutout');
+      assert.equal(jpOpenImmediate.anyBlocked, false, 'Jump Palette must NOT emit an intermediate overlayBlocked=true frame');
+      assert.equal(jpOpenImmediate.backdropFilter, 'none', '.term-jp-backdrop must disable backdrop-filter in native mode');
+      assert.equal(jpOpenImmediate.backdropBg, 'rgba(0, 0, 0, 0.44)', '.term-jp-backdrop dark dim must match native CoreAnimation scrim');
+      assert.ok(jpOpenImmediate.cutout);
+      assert.equal(jpOpenImmediate.cutout.radius, 12);
+      assert.equal(jpOpenImmediate.cutout.x, Math.max(0, Math.floor(jpOpenImmediate.cardRect.left)));
+      assert.equal(jpOpenImmediate.cutout.y, Math.max(0, Math.floor(jpOpenImmediate.cardRect.top)));
+      assert.equal(jpOpenImmediate.cutout.width, Math.ceil(jpOpenImmediate.cardRect.right) - jpOpenImmediate.cutout.x);
+      assert.equal(jpOpenImmediate.cutout.height, Math.ceil(jpOpenImmediate.cardRect.bottom) - jpOpenImmediate.cutout.y);
+
       await guestFrame.click('.term-jp-backdrop', { position: { x: 12, y: 12 } });
-      await waitForOverlayBlocked(false, 'closing jump palette must unblock native overlay');
+      const jpClosedSync = await waitForCutoutCount(0, 'closing jump palette via backdrop must clear cutouts');
+      assert.equal(jpClosedSync.overlayBlocked, false);
+      assert.equal(jpClosedSync.overlayDimmed, false);
 
       // 5. Real Preview Lightbox (open image via open_file -> click 全屏预览 -> close lightbox)
       await page.evaluate(() => {
@@ -1038,6 +1178,13 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
       );
       await guestFrame.click('#term-preview-mode-actions button[data-preview-action="fullscreen"]');
       await waitForOverlayBlocked(true, 'preview lightbox must block native overlay immediately');
+      const lightboxSync = await page.evaluate(() => {
+        const msgs = (window as ParentWrapperWindow).__parentMessages ?? [];
+        const syncs = msgs.filter((m) => m.type === 'native-terminal-sync');
+        return syncs[syncs.length - 1]?.payload ?? null;
+      });
+      assert.equal(lightboxSync?.overlayDimmed, false, 'fullscreen lightbox must have overlayDimmed=false');
+      assert.deepEqual(lightboxSync?.overlayCutouts ?? [], [], 'fullscreen lightbox must emit empty overlayCutouts');
       await guestFrame.click('#term-lightbox-close');
       await waitForOverlayBlocked(false, 'closing preview lightbox must unblock native overlay');
 
@@ -1492,6 +1639,65 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
       assert.equal(localSync.overlayBlocked, false);
       assert.ok(Math.abs(localSync.slots[0].x - (10 + guestOffset.left)) < 1);
       assert.ok(Math.abs(localSync.slots[0].y - (20 + guestOffset.top)) < 1);
+
+      // Guest sends overlayDimmed=true (e.g. Quick Launch / Jump Palette open):
+      // host forwards overlayDimmed=true with overlayBlocked=false and suppresses host_native_terminal_focus!
+      await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        m.focusCalls.length = 0;
+      });
+      await localFrame.evaluate(() => {
+        window.parent.postMessage(
+          {
+            type: 'native-terminal-sync',
+            payload: {
+              enabled: true,
+              overlayBlocked: false,
+              overlayDimmed: true,
+              overlayCutouts: [],
+              theme: 'light',
+              fontSize: 14,
+              slots: [{ slotId: 'slot-0', sessionId: 'sess-local', x: 10, y: 20, width: 500, height: 400, focused: true }],
+            },
+          },
+          '*',
+        );
+        window.parent.postMessage({ type: 'native-terminal-focus', slotId: 'slot-0', sessionId: 'sess-local' }, '*');
+      });
+      await page.waitForFunction(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        const last = m.syncCalls[m.syncCalls.length - 1];
+        return Boolean(last && last.overlayBlocked === false && last.overlayDimmed === true);
+      });
+      const focusCallsWhileDimmed = await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        return m.focusCalls.length;
+      });
+      assert.equal(focusCallsWhileDimmed, 0, 'desktop host must suppress host_native_terminal_focus while overlayDimmed=true');
+
+      // Clear overlayDimmed before continuing
+      await localFrame.evaluate(() => {
+        window.parent.postMessage(
+          {
+            type: 'native-terminal-sync',
+            payload: {
+              enabled: true,
+              overlayBlocked: false,
+              overlayDimmed: false,
+              overlayCutouts: [],
+              theme: 'light',
+              fontSize: 14,
+              slots: [{ slotId: 'slot-0', sessionId: 'sess-local', x: 10, y: 20, width: 500, height: 400, focused: true }],
+            },
+          },
+          '*',
+        );
+      });
+      await page.waitForFunction(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        const last = m.syncCalls[m.syncCalls.length - 1];
+        return Boolean(last && last.overlayBlocked === false && last.overlayDimmed === false);
+      });
 
       // Opening SSH dropdown menu keeps overlayBlocked=false and emits non-empty overlayCutouts
       // containing #sidebar-host-menu's expanded rect; closing it clears overlayCutouts to []!

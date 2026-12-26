@@ -412,6 +412,7 @@ export function registerGeometry(ctx: TerminalContext): void {
         } catch {
             // Ignore storage quota or private mode errors
         }
+        actions.saveWorkspaceSnapshot?.();
     }
 
     function isSessionInGrid(id: string | null | undefined): boolean {

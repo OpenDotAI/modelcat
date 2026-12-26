@@ -14,11 +14,9 @@
 
 ## 安装与首次运行
 
-### macOS（Apple Silicon / Intel）
+### macOS（Apple Silicon）
 
-1. 前往 [Releases](https://github.com/OpenDotAI/modelcat/releases/latest) 下载对应架构的安装镜像：
-   - Apple Silicon（M 系列）：`modelcat-aarch64-apple-darwin.dmg`
-   - Intel：`modelcat-x86_64-apple-darwin.dmg`
+1. 前往 [Releases](https://github.com/OpenDotAI/modelcat/releases/latest) 下载 Apple Silicon（M 系列）安装镜像：`modelcat-aarch64-apple-darwin.dmg`。
 2. 打开 DMG，将 **ModelCat.app** 拖入「应用程序」文件夹后打开。
 3. 关闭主窗口会自动隐藏至后台以保持本地网关与网络服务在线；点击 Dock 图标可恢复窗口，按 `⌘Q` 彻底退出。
 

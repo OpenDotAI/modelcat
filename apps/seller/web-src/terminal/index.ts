@@ -58,6 +58,7 @@ import { registerTabBar } from './tabbar';
 import { registerQuickLaunch } from './quick-launch';
 import { registerJumpPalette } from './jump-palette';
 import { registerSessions } from './sessions';
+import { registerSnapshotController } from './snapshot';
 import { loadSessionCustomNames, registerTitlesController } from './titles';
 
 export function initTerminal(): void {
@@ -109,9 +110,11 @@ export function initTerminal(): void {
         closeBtn: byId<HTMLButtonElement>('term-action-close'),
         workspaceBodyEl: byId('term-workspace-body'),
         emptyEl: byId('term-empty'),
+        emptyStatusEl: byId('term-empty-status'),
         emptyHostPickerEl: byId('term-empty-host-picker'),
         emptyNewShellBtn: byId<HTMLButtonElement>('term-empty-new-shell'),
         emptyLauncherBtn: byId<HTMLButtonElement>('term-empty-open-launcher'),
+        emptyRestoreBtn: byId<HTMLButtonElement>('term-empty-restore'),
         statusBannerEl: byId('term-status-banner'),
         jumpPaletteEl,
         jumpBackdropEl: jumpPaletteEl?.querySelector<HTMLElement>('.term-jp-backdrop') ?? null,
@@ -160,9 +163,11 @@ export function initTerminal(): void {
     };
 
     const isMac = isMacPlatform();
+    const isSshHost = new URLSearchParams(location.search).get('ssh') === '1';
+    const isEmbeddedFrame = window.self !== window.top;
     const state: TerminalState = {
         isMac,
-        isSshHost: new URLSearchParams(location.search).get('ssh') === '1',
+        isSshHost,
         hosts: [
             {
                 id: LOCAL_HOST_ID,
@@ -253,6 +258,10 @@ export function initTerminal(): void {
         lastAppliedDark: null,
         sessionCustomNames: loadSessionCustomNames(),
         inlineRenameActive: false,
+        restoringSnapshot: false,
+        hasAttemptedAutoRestore: false,
+        hasReceivedAuthoritativeHostsRoster: !isEmbeddedFrame || isSshHost,
+        rosterWaitTimer: 0,
     };
 
     const actions = {} as TerminalActions;
@@ -786,6 +795,7 @@ export function initTerminal(): void {
     registerQuickLaunch(ctx);
     registerJumpPalette(ctx);
     registerSessions(ctx);
+    registerSnapshotController(ctx);
 
     actions.buildLayoutMenu();
 
@@ -1137,6 +1147,9 @@ export function initTerminal(): void {
     dom.emptyLauncherBtn?.addEventListener('click', () => {
         actions.openQuickLaunch(null, dom.emptyLauncherBtn, { newWorkspace: true });
     });
+    dom.emptyRestoreBtn?.addEventListener('click', () => {
+        void actions.restoreWorkspaceSnapshot({ auto: false });
+    });
     dom.restartBtn?.addEventListener('click', () => {
         if (state.activeSessionId) void actions.restartSession(state.activeSessionId, dom.restartBtn);
     });
@@ -1289,6 +1302,10 @@ export function initTerminal(): void {
             },
             onDrawerGeometryChange: (forceResize: boolean, pinBottom = false) => {
                 if (!state.isPageVisible) return;
+                if (actions.isNativeRendererActive()) {
+                    actions.scheduleNativeLayoutSync({ immediate: true });
+                    return;
+                }
                 actions.applyPostGeometryPinAndFit(forceResize, pinBottom);
                 actions.scheduleNativeLayoutSync({ immediate: true });
             },
@@ -1323,14 +1340,16 @@ export function initTerminal(): void {
 
     function syncRemoteUi(): void {
         if (dom.jumpBtn) dom.jumpBtn.disabled = state.remoteMode;
-        if (dom.quickLaunchBtn) dom.quickLaunchBtn.disabled = state.remoteMode;
-        if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || state.creatingShell;
-        if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell;
+        if (dom.quickLaunchBtn) dom.quickLaunchBtn.disabled = state.remoteMode || state.restoringSnapshot;
+        if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || state.creatingShell || state.restoringSnapshot;
+        if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell || state.restoringSnapshot;
+        if (dom.emptyLauncherBtn) dom.emptyLauncherBtn.disabled = state.remoteMode || state.restoringSnapshot;
         if (dom.filesBtn) dom.filesBtn.disabled = state.remoteMode;
         for (const node of state.slotNodes) {
-            node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell;
-            node.emptyLauncherBtn.disabled = state.remoteMode;
+            node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell || state.restoringSnapshot;
+            node.emptyLauncherBtn.disabled = state.remoteMode || state.restoringSnapshot;
         }
+        actions.renderEmptyState();
         state.previewController?.syncRemoteMode(state.remoteMode);
         if (state.remoteMode) {
             actions.cancelInlineRename(false);
@@ -1366,8 +1385,8 @@ export function initTerminal(): void {
             actions.syncPolling();
             actions.syncTabStreams();
         },
-        setHostsRoster(hosts: unknown, activeHostId?: unknown): void {
-            actions.setHostsRoster(hosts, activeHostId);
+        setHostsRoster(hosts: unknown, activeHostId?: unknown, hostsLoaded?: boolean): void {
+            actions.setHostsRoster(hosts, activeHostId, hostsLoaded);
         },
         attachSession: actions.attachSession,
         closeTopOpenGuestDialog: actions.closeTopOpenGuestDialog,
@@ -1438,6 +1457,9 @@ export function initTerminal(): void {
                 requestAnimationFrame(() => {
                     actions.fitVisibleTabs(true, true);
                 });
+            }
+            if (state.hasSyncedFromServer && !state.hasAttemptedAutoRestore && !state.restoringSnapshot) {
+                actions.maybeAutoRestoreWorkspaceSnapshot?.();
             }
             void actions.syncSessionsFromServer().then(() => {
                 if (state.isPageVisible && state.activeSessionId && !state.quickLaunchOpen && !state.jumpPaletteOpen) {

@@ -39,6 +39,7 @@ export interface NativeShortcutBinding {
 export interface NativeTerminalSyncPayload {
     enabled: boolean;
     overlayBlocked: boolean;
+    overlayDimmed?: boolean;
     suspendFocus?: boolean;
     overlayCutouts?: NativeTerminalCutoutRect[];
     controlBaseUrl: string;
@@ -57,6 +58,7 @@ export interface NativeTerminalSyncPayload {
 export interface GuestNativeTerminalSyncData {
     enabled: boolean;
     overlayBlocked: boolean;
+    overlayDimmed?: boolean;
     suspendFocus?: boolean;
     overlayCutouts?: NativeTerminalCutoutRect[];
     theme: 'dark' | 'light';
@@ -401,6 +403,7 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
     return {
         enabled: rec.enabled !== false,
         overlayBlocked: Boolean(rec.overlayBlocked),
+        overlayDimmed: Boolean(rec.overlayDimmed),
         suspendFocus: Boolean(rec.suspendFocus),
         ...(overlayCutouts !== undefined ? { overlayCutouts } : {}),
         theme,
@@ -462,10 +465,12 @@ export function handleGuestNativeTerminalSync(rawPayload: unknown): void {
     if (!nativeTerminalSupported) return;
     const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
     const overlayBlocked = computeHostOverlayBlocked(parsed.overlayBlocked);
+    const overlayDimmed = !overlayBlocked && Boolean(parsed.overlayDimmed);
     const overlayCutouts = overlayBlocked ? [] : translateAndMergeOverlayCutouts(parsed.overlayCutouts);
     const payload: NativeTerminalSyncPayload = {
         enabled: parsed.enabled && hostRendererPref === 'native',
         overlayBlocked,
+        overlayDimmed,
         suspendFocus: Boolean(parsed.suspendFocus),
         overlayCutouts,
         controlBaseUrl,
@@ -491,6 +496,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         dispatchSyncPayload({
             enabled: hostRendererPref === 'native',
             overlayBlocked: true,
+            overlayDimmed: false,
             overlayCutouts: [],
             controlBaseUrl,
             controlToken,
@@ -504,9 +510,11 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
     }
     const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
     const overlayCutouts = overlayBlocked ? [] : translateAndMergeOverlayCutouts(lastGuestSync.overlayCutouts);
+    const overlayDimmed = !overlayBlocked && Boolean(lastGuestSync.overlayDimmed);
     dispatchSyncPayload({
         enabled: lastGuestSync.enabled && hostRendererPref === 'native',
         overlayBlocked,
+        overlayDimmed,
         suspendFocus: Boolean(lastGuestSync.suspendFocus),
         overlayCutouts,
         controlBaseUrl,
@@ -519,7 +527,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         ...(lastGuestSync.activeSessionIds !== undefined ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}),
         ...(lastGuestSync.activeSessions !== undefined ? { activeSessions: lastGuestSync.activeSessions } : {}),
         ...(lastGuestSync.shortcuts !== undefined ? { shortcuts: lastGuestSync.shortcuts } : {}),
-    }, !overlayBlocked && overlayCutouts.length === 0 && !lastGuestSync.suspendFocus);
+    }, !overlayBlocked && !overlayDimmed && overlayCutouts.length === 0 && !lastGuestSync.suspendFocus);
 }
 
 export function handleGuestNativeTerminalFocus(
@@ -528,7 +536,7 @@ export function handleGuestNativeTerminalFocus(
 ): void {
     if (!nativeTerminalSupported || !slotId) return;
     if (computeHostOverlayBlocked(false)) return;
-    if (lastGuestSync?.suspendFocus) return;
+    if (lastGuestSync?.suspendFocus || lastGuestSync?.overlayDimmed) return;
     if (translateAndMergeOverlayCutouts(lastGuestSync?.overlayCutouts).length > 0) return;
     void invoke('host_native_terminal_focus', {
         slotId,

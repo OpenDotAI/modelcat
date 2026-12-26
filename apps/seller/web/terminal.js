@@ -5677,6 +5677,9 @@
   var LEGACY_STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
   var STORAGE_LAYOUT_KEY = "modelcat.terminal.layout.v1";
   var STORAGE_SESSION_NAMES_KEY = "modelcat.terminal.sessionNames.v1";
+  var STORAGE_SNAPSHOT_KEY = "modelcat.terminal.snapshot.v1";
+  var MAX_SNAPSHOT_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
+  var MAX_RESTORE_SESSIONS = 12;
   var MAX_SESSION_CUSTOM_NAME_LEN = 48;
   var MAX_STORED_SESSION_NAMES = 200;
   var TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
@@ -7547,8 +7550,13 @@
       const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
       const visibilityChanged = visible !== wasVisible;
       const pinBottom = Boolean(opts?.pinBottom);
-      const shouldReflowOnNextFrame = visibilityChanged && !opts?.immediateCleanup;
-      if (shouldReflowOnNextFrame) {
+      const nativeActive = Boolean(host.isNativeRendererActive?.());
+      const shouldSyncNativeImmediately = nativeActive && visibilityChanged && !opts?.immediateCleanup;
+      const shouldReflowOnNextFrame = !nativeActive && visibilityChanged && !opts?.immediateCleanup;
+      const prevStageWidth = shouldSyncNativeImmediately ? host.stageEl.getBoundingClientRect().width : 0;
+      if (shouldSyncNativeImmediately) {
+        cancelPendingGeometrySync();
+      } else if (shouldReflowOnNextFrame) {
         host.onDrawerGeometryStart(pinBottom);
         host.workspaceBodyEl.dataset.previewAnimating = "true";
       }
@@ -7583,6 +7591,11 @@
       }
       host.workspaceBodyEl.dataset.previewOpen = String(visible);
       syncToggleButton();
+      if (shouldSyncNativeImmediately) {
+        const nextStageWidth = host.stageEl.getBoundingClientRect().width;
+        host.onDrawerGeometryChange(true, pinBottom);
+        return Math.abs(nextStageWidth - prevStageWidth) >= 1 && host.isPageVisible() && host.hasSessions() && !host.isRemoteMode();
+      }
       if (shouldReflowOnNextFrame) {
         if (geometryRaf) {
           cancelAnimationFrame(geometryRaf);
@@ -7608,6 +7621,7 @@
           host.scrollFocusedToBottom();
         }
       }
+      return false;
     }
     function setViewMode(next) {
       viewMode = next;
@@ -7675,8 +7689,8 @@
       artifacts.abortBrowserLoad();
       detail.abortDetailLoad();
       pendingCloseReset = true;
-      syncDrawerVisibility(true);
-      if (restoreFocus) {
+      const flushedNativeSync = syncDrawerVisibility(true);
+      if (restoreFocus && !flushedNativeSync) {
         host.focusActiveTerminal();
       }
     }
@@ -9265,7 +9279,7 @@
         selectedHostId: selected,
         onSelect: (hostId) => setSelectedTargetHostId(hostId),
         compact: false,
-        disabled: state.remoteMode
+        disabled: state.remoteMode || state.restoringSnapshot
       });
       if (dom.qlHostRowEl && dom.qlHostPickerEl) {
         dom.qlHostRowEl.hidden = !isMultiHostAvailable();
@@ -9326,7 +9340,7 @@
         );
       });
     }
-    function setHostsRoster(rawHosts, rawActiveHostId) {
+    function setHostsRoster(rawHosts, rawActiveHostId, hostsLoaded) {
       const incoming = Array.isArray(rawHosts) ? rawHosts : [];
       const normalizedHosts = [];
       const seen = /* @__PURE__ */ new Set();
@@ -9439,11 +9453,24 @@
       if (state.jumpPaletteOpen) {
         actions.renderJumpPaletteList?.(false);
       }
+      const hasAnySshHost = normalizedHosts.some((h) => h.kind === "ssh");
+      const isAuthoritative = hostsLoaded === true || hostsLoaded === void 0 && hasAnySshHost;
+      const becameAuthoritative = isAuthoritative && !state.hasReceivedAuthoritativeHostsRoster;
+      if (becameAuthoritative) {
+        state.hasReceivedAuthoritativeHostsRoster = true;
+        if (state.rosterWaitTimer) {
+          window.clearTimeout(state.rosterWaitTimer);
+          state.rosterWaitTimer = 0;
+        }
+      }
       if (anyTabHostStateChanged || topologyChanged) {
         actions.syncTabStreams?.();
         actions.scheduleNativeLayoutSync?.({ immediate: true, force: true });
       }
-      if (topologyChanged && state.api && !state.remoteMode) {
+      if (becameAuthoritative) {
+        actions.maybeAutoRestoreWorkspaceSnapshot?.();
+      }
+      if (topologyChanged && state.api && !state.remoteMode && !state.restoringSnapshot) {
         void actions.syncSessionsFromServer?.(false);
       }
     }
@@ -9459,7 +9486,11 @@
       const msg = event.data;
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "modelcat:hosts-updated") {
-        setHostsRoster(msg.hosts, msg.activeHostId);
+        setHostsRoster(
+          msg.hosts,
+          msg.activeHostId,
+          typeof msg.hostsLoaded === "boolean" ? msg.hostsLoaded : void 0
+        );
       } else if (msg.type === "modelcat:connect-ssh-host:result") {
         const reqId = msg.requestId !== void 0 && msg.requestId !== null ? String(msg.requestId) : "";
         const pending = reqId ? pendingHostConnects.get(reqId) : void 0;
@@ -9586,6 +9617,7 @@
         state.sessionCustomNames.delete(tabKey);
       }
       persistSessionCustomNames(state.sessionCustomNames);
+      actions.saveWorkspaceSnapshot?.();
       actions.renderSlotHeaders();
       actions.renderTabBar();
       actions.renderInfoBar();
@@ -10220,6 +10252,7 @@
         localStorage.setItem(STORAGE_LAYOUT_KEY, JSON.stringify(payload));
       } catch {
       }
+      actions.saveWorkspaceSnapshot?.();
     }
     function isSessionInGrid(id) {
       if (!id) return false;
@@ -11000,6 +11033,8 @@
   }
   function registerNativeBridge(ctx) {
     const { dom, state, actions } = ctx;
+    const qlCardEl = dom.qlOverlayEl?.querySelector(".term-ql-card") ?? null;
+    const jpCardEl = dom.jumpPaletteEl?.querySelector(".term-jp-card") ?? null;
     let nativeSupported = false;
     let rendererPref = readStoredRendererPref();
     let nativeActive = false;
@@ -11051,10 +11086,25 @@
       if (width < 4 || height < 4) return null;
       return { x, y, width, height, radius: 12 };
     }
-    function hasUnmeasuredFloatingMenu() {
+    function measureModalCutout(el, radius = 12) {
+      if (!el || el.hidden) return null;
+      const rect = el.getBoundingClientRect();
+      if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width < 4 || rect.height < 4) {
+        return null;
+      }
+      const x = Math.max(0, Math.floor(rect.left));
+      const y = Math.max(0, Math.floor(rect.top));
+      const width = Math.max(0, Math.ceil(rect.right) - x);
+      const height = Math.max(0, Math.ceil(rect.bottom) - y);
+      if (width < 4 || height < 4) return null;
+      return { x, y, width, height, radius };
+    }
+    function hasUnmeasuredFloatingOverlay() {
       if (state.layoutMenuOpen && !measureFloatingCutout(dom.layoutMenuEl)) return true;
       if (state.newShellMenuOpen && !measureFloatingCutout(dom.newShellMenuEl)) return true;
       if (state.proxyPopoverOpen && !measureFloatingCutout(dom.proxyPopoverEl)) return true;
+      if (state.quickLaunchOpen && !measureModalCutout(qlCardEl, 12)) return true;
+      if (state.jumpPaletteOpen && !measureModalCutout(jpCardEl, 12)) return true;
       return false;
     }
     function collectOverlayCutouts() {
@@ -11071,11 +11121,23 @@
         const c = measureFloatingCutout(dom.proxyPopoverEl);
         if (c) cutouts.push(c);
       }
+      if (state.quickLaunchOpen) {
+        const card = measureModalCutout(qlCardEl, 12);
+        if (card) cutouts.push(card);
+        if (dom.qlModelPanel && !dom.qlModelPanel.hidden) {
+          const panel = measureModalCutout(dom.qlModelPanel, 10);
+          if (panel) cutouts.push(panel);
+        }
+      }
+      if (state.jumpPaletteOpen) {
+        const card = measureModalCutout(jpCardEl, 12);
+        if (card) cutouts.push(card);
+      }
       return cutouts;
     }
     function isNativeOverlayBlocked() {
       return Boolean(
-        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || state.quickLaunchOpen || state.jumpPaletteOpen || hasUnmeasuredFloatingMenu() || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
+        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || hasUnmeasuredFloatingOverlay() || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
       );
     }
     function collectVisibleNativeSlots() {
@@ -11149,6 +11211,7 @@
       if (!isNativeRendererActive()) return;
       actions.ensureInlineRenameAlive?.();
       const overlayBlocked = isNativeOverlayBlocked();
+      const overlayDimmed = !overlayBlocked && (state.quickLaunchOpen || state.jumpPaletteOpen);
       const overlayCutouts = overlayBlocked ? [] : collectOverlayCutouts();
       const liveResizing = Boolean(
         dom.workspaceBodyEl?.dataset.previewResizing === "true" || dom.stageEl.dataset.resizing === "true"
@@ -11156,6 +11219,7 @@
       const payload = {
         enabled: true,
         overlayBlocked,
+        overlayDimmed,
         suspendFocus: Boolean(state.inlineRenameActive),
         overlayCutouts,
         theme: isDarkThemeActive() ? "dark" : "light",
@@ -11198,7 +11262,7 @@
     }
     function focusNativeSlot(slotIdx) {
       actions.ensureInlineRenameAlive?.();
-      if (!isNativeRendererActive() || isNativeOverlayBlocked() || state.inlineRenameActive || collectOverlayCutouts().length > 0) return;
+      if (!isNativeRendererActive() || isNativeOverlayBlocked() || state.inlineRenameActive || state.quickLaunchOpen || state.jumpPaletteOpen || collectOverlayCutouts().length > 0) return;
       if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
       const sid = state.slotSessionIds[slotIdx];
       const tab = sid ? state.tabs.get(sid) : null;
@@ -11265,8 +11329,12 @@
       const nextActive = isNativeRendererActive();
       if (nextActive) {
         dom.stageEl.dataset.nativeRenderer = "true";
+        dom.root.dataset.nativeRenderer = "true";
+        if (document.body) document.body.dataset.nativeTerminal = "true";
       } else {
         delete dom.stageEl.dataset.nativeRenderer;
+        delete dom.root.dataset.nativeRenderer;
+        if (document.body) delete document.body.dataset.nativeTerminal;
       }
       actions.syncAttentionToastPlacement?.();
       actions.renderLayoutMenuState?.();
@@ -11512,6 +11580,9 @@
       if (dom.layoutMenuEl) slotResizeObserver.observe(dom.layoutMenuEl);
       if (dom.newShellMenuEl) slotResizeObserver.observe(dom.newShellMenuEl);
       if (dom.proxyPopoverEl) slotResizeObserver.observe(dom.proxyPopoverEl);
+      if (qlCardEl) slotResizeObserver.observe(qlCardEl);
+      if (dom.qlModelPanel) slotResizeObserver.observe(dom.qlModelPanel);
+      if (jpCardEl) slotResizeObserver.observe(jpCardEl);
     }
     if (typeof MutationObserver === "function") {
       const lightboxEl = document.getElementById("term-image-lightbox");
@@ -14903,8 +14974,49 @@
     }
     function renderEmptyState() {
       const hasSessions = state.sessionsOrder.length > 0;
+      const restoring = state.restoringSnapshot;
       if (dom.tabBarEl) dom.tabBarEl.hidden = !hasSessions;
-      if (dom.emptyEl) dom.emptyEl.hidden = hasSessions;
+      if (dom.emptyEl) {
+        dom.emptyEl.hidden = hasSessions;
+        if (restoring) dom.emptyEl.dataset.restoring = "true";
+        else delete dom.emptyEl.dataset.restoring;
+      }
+      if (dom.emptyStatusEl) {
+        const nextStatus = restoring ? "正在恢复上次会话…" : "直接启动 AI 开发工具，或新建终端。";
+        if (dom.emptyStatusEl.textContent !== nextStatus) {
+          dom.emptyStatusEl.textContent = nextStatus;
+        }
+      }
+      if (dom.quickLaunchBtn) {
+        dom.quickLaunchBtn.disabled = state.remoteMode || restoring;
+      }
+      if (dom.newShellBtn) {
+        dom.newShellBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+      }
+      if (dom.emptyLauncherBtn) {
+        dom.emptyLauncherBtn.disabled = state.remoteMode || restoring;
+      }
+      if (dom.emptyNewShellBtn) {
+        dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+      }
+      for (const node of state.slotNodes) {
+        node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+        node.emptyLauncherBtn.disabled = state.remoteMode || restoring;
+      }
+      if (dom.emptyRestoreBtn) {
+        const restorableCount = !restoring && !state.remoteMode && !hasSessions ? actions.countRestorableSnapshotSessions?.() ?? 0 : 0;
+        dom.emptyRestoreBtn.hidden = restorableCount === 0;
+        dom.emptyRestoreBtn.disabled = restoring || state.remoteMode;
+        if (restorableCount > 0) {
+          const labelText = `恢复上次会话 (${restorableCount})`;
+          const labelEl = dom.emptyRestoreBtn.querySelector(".term-empty-restore-label");
+          if (labelEl) {
+            if (labelEl.textContent !== labelText) labelEl.textContent = labelText;
+          } else {
+            dom.emptyRestoreBtn.textContent = labelText;
+          }
+        }
+      }
       if (dom.infoBarEl) dom.infoBarEl.hidden = !hasSessions || actions.isMultiPane();
       if (dom.workspaceBodyEl) dom.workspaceBodyEl.hidden = !hasSessions;
       dom.stageEl.hidden = !hasSessions;
@@ -15655,7 +15767,7 @@
         btn.dataset.hostKind = host.kind;
         btn.dataset.connected = String(host.connected);
         btn.dataset.connecting = String(Boolean(host.connecting));
-        btn.disabled = state.remoteMode || Boolean(host.connecting);
+        btn.disabled = state.remoteMode || state.restoringSnapshot || Boolean(host.connecting);
         const dot = document.createElement("span");
         dot.className = "term-host-picker-dot term-new-shell-dot";
         dot.dataset.tone = host.connecting ? "connecting" : host.connected ? "online" : "idle";
@@ -15690,7 +15802,7 @@
       qlBtn.className = "term-layout-option term-new-shell-ql-action";
       qlBtn.setAttribute("role", "menuitem");
       qlBtn.dataset.action = "quick-launch";
-      qlBtn.disabled = state.remoteMode;
+      qlBtn.disabled = state.remoteMode || state.restoringSnapshot;
       qlBtn.innerHTML = `<span class="term-layout-option-icon" aria-hidden="true">${SLOT_ICONS.play}</span><span class="term-layout-option-label">启动 AI 工具…</span>`;
       qlBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -16924,9 +17036,10 @@
       const { pickerGroups, allItems } = buildRemotePickerGroups(remote, compactHostLabel);
       const rawSelectedModel = remote.selectedModelByTool[remote.activeTool] || "";
       const selectedModelObj = rawSelectedModel ? allItems.find((m) => m.value === rawSelectedModel) || null : null;
+      const autoLabel = `自动（使用 ${toolMeta.label} 默认模型）`;
       const autoItem = {
         value: "",
-        displayName: "自动选择（远端推荐）",
+        displayName: autoLabel,
         sourceBadge: compactHostLabel,
         groupLabel: "",
         isAuto: true
@@ -16959,7 +17072,7 @@
         errorCode: "",
         errorEgressReason: "",
         selectedModel: selectedModelObj ? selectedModelObj.value : "",
-        selectedModelDisplay: selectedModelObj ? selectedModelObj.displayName : "自动选择（远端推荐）",
+        selectedModelDisplay: selectedModelObj ? selectedModelObj.displayName : autoLabel,
         selectedModelBadge: selectedModelObj ? selectedModelObj.sourceBadge : compactHostLabel,
         selectedModelBadgeTone: selectedModelObj?.badgeTone,
         selectedModelIsAuto: !selectedModelObj,
@@ -17179,6 +17292,9 @@
       rdir.lastRequestedDir = "";
       if (dom.qlRemoteDirFilterInput) dom.qlRemoteDirFilterInput.value = "";
       renderRemoteDirPicker();
+      if (wasOpen && state.quickLaunchOpen) {
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
+      }
       if (wasOpen && restoreFocus && dom.qlChooseDirBtn && !dom.qlChooseDirBtn.disabled) {
         dom.qlChooseDirBtn.focus({ preventScroll: true });
       }
@@ -17278,6 +17394,7 @@
       if (!hostInfo?.connected) {
         rdir.connecting = true;
         renderRemoteDirPicker();
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
         const connected = await actions.ensureHostConnected(hostId);
         if (seq !== rdir.seq || !rdir.open || rdir.hostId !== hostId) return;
         rdir.connecting = false;
@@ -17295,6 +17412,9 @@
       }
       const initialDir = remote.projectDir.trim() || remote.homeDir || "";
       await loadRemoteDir(initialDir, { fallbackHome: true });
+      if (state.quickLaunchOpen) {
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
+      }
     }
     function selectCurrentRemoteDir() {
       if (!rdir.open || !rdir.hostId || rdir.loading || rdir.connecting || !rdir.currentDir) return;
@@ -17349,6 +17469,9 @@
       const chromeHeight = 64;
       const maxHeight = Math.max(96, Math.min(320, availableSpace - chromeHeight));
       dom.qlModelResults.style.maxHeight = maxHeight + "px";
+      if (state.quickLaunchOpen) {
+        actions.scheduleNativeLayoutSync?.();
+      }
     }
     function closeQlModelPicker(restoreFocus = false) {
       if (!dom.qlModelPanel || !dom.qlModelTrigger || !dom.qlModelResults || !dom.qlModelSearch) return;
@@ -17359,6 +17482,9 @@
       dom.qlModelTrigger.setAttribute("aria-expanded", "false");
       dom.qlModelSearch.removeAttribute("aria-activedescendant");
       state.qlModelActiveIndex = -1;
+      if (wasOpen && state.quickLaunchOpen) {
+        actions.scheduleNativeLayoutSync?.({ immediate: true });
+      }
       if (wasOpen && restoreFocus && !dom.qlModelTrigger.disabled) {
         dom.qlModelTrigger.focus({ preventScroll: true });
       }
@@ -17479,6 +17605,7 @@
       dom.qlModelPanel.hidden = false;
       dom.qlModelTrigger.setAttribute("aria-expanded", "true");
       refreshQlModelPicker(true);
+      actions.scheduleNativeLayoutSync?.({ immediate: true });
       dom.qlModelSearch.focus({ preventScroll: true });
     }
     function selectQlModelValue(value) {
@@ -17709,6 +17836,7 @@
       return firstEmpty >= 0 ? firstEmpty : null;
     }
     function openQuickLaunch(targetSlotIndex = null, triggerEl = null, opts = {}) {
+      if (state.restoringSnapshot) return;
       const newWorkspace = Boolean(opts.newWorkspace);
       if (state.remoteMode || !dom.qlOverlayEl || !window.modelcatLauncher?.getQuickLaunchState) {
         if (!newWorkspace && typeof targetSlotIndex === "number") {
@@ -17721,6 +17849,7 @@
       }
       actions.closeLayoutMenu(false);
       actions.closeNewShellMenu?.(false);
+      actions.closeProxyPopover?.(false);
       const validSlot = !newWorkspace && typeof targetSlotIndex === "number" && actions.isMultiPane() && targetSlotIndex >= 0 && targetSlotIndex < actions.slotCount() ? targetSlotIndex : null;
       state.quickLaunchNewWorkspace = newWorkspace;
       state.quickLaunchTargetSlotIndex = validSlot;
@@ -17728,11 +17857,10 @@
       if (state.jumpPaletteOpen) {
         actions.closeJumpPalette(false);
       }
-      state.quickLaunchOpen = true;
-      actions.scheduleNativeLayoutSync({ immediate: true });
-      state.qlLastRecentSig = "";
       closeQlModelPicker(false);
       closeQlRemoteDirPicker(false);
+      state.quickLaunchOpen = true;
+      state.qlLastRecentSig = "";
       state.qlUnsubscribe?.();
       state.qlUnsubscribe = window.modelcatLauncher.subscribeQuickLaunch(() => {
         if (!isRemoteTargetHost()) {
@@ -17745,6 +17873,7 @@
       }
       renderQuickLaunch();
       dom.qlOverlayEl.hidden = false;
+      actions.scheduleNativeLayoutSync({ immediate: true });
       requestAnimationFrame(() => {
         if (!state.quickLaunchOpen) return;
         if (dom.qlDirInput && !dom.qlDirInput.value.trim()) {
@@ -17758,9 +17887,9 @@
     }
     function closeQuickLaunch(restoreFocus = false) {
       if (!state.quickLaunchOpen) return;
+      state.quickLaunchOpen = false;
       closeQlModelPicker(false);
       closeQlRemoteDirPicker(false);
-      state.quickLaunchOpen = false;
       state.quickLaunchTargetSlotIndex = null;
       state.quickLaunchNewWorkspace = false;
       state.qlUnsubscribe?.();
@@ -18542,6 +18671,7 @@
         frag.append(emptyMsg);
         dom.jumpListEl.replaceChildren(frag);
         setJumpActiveIndex(-1, false);
+        actions.scheduleNativeLayoutSync?.();
         return;
       }
       let addedActionDivider = false;
@@ -18655,17 +18785,18 @@
       dom.jumpListEl.replaceChildren(frag);
       const targetIndex = preservedIndex >= 0 ? preservedIndex : 0;
       setJumpActiveIndex(targetIndex, resetActive);
+      actions.scheduleNativeLayoutSync?.();
     }
     function openJumpPalette(triggerEl = null) {
       if (state.remoteMode || !dom.jumpPaletteEl) return;
       actions.closeLayoutMenu(false);
       actions.closeNewShellMenu?.(false);
+      actions.closeProxyPopover?.(false);
       if (state.quickLaunchOpen) {
         actions.closeQuickLaunch(false);
       }
       state.jumpTriggerEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       state.jumpPaletteOpen = true;
-      actions.scheduleNativeLayoutSync({ immediate: true });
       state.jumpFilter = "all";
       state.jumpActiveIndex = 0;
       if (dom.jumpInputEl) {
@@ -18674,6 +18805,7 @@
       dom.jumpPaletteEl.hidden = false;
       dom.jumpBtn?.setAttribute("aria-expanded", "true");
       renderJumpPaletteList(true);
+      actions.scheduleNativeLayoutSync({ immediate: true });
       dom.jumpInputEl?.focus({ preventScroll: true });
       void actions.syncSessionsFromServer(true);
       requestAnimationFrame(() => {
@@ -18862,7 +18994,7 @@
       actions.scheduleNativeLayoutSync({ immediate: true });
       actions.syncWebFpsHud?.();
     }
-    function normalizeSessionForHost(raw, hostId) {
+    function normalizeSessionForHost2(raw, hostId) {
       const normalizedHost = normalizeHostId(hostId);
       const remoteId = raw.remote_session_id || parseTabKey(raw.id).sessionId;
       const tabKey = makeTabKey(normalizedHost, remoteId);
@@ -18874,7 +19006,7 @@
       };
     }
     async function syncSessionsFromServer(fromPoll = false) {
-      if (!state.api || state.remoteMode) return;
+      if (!state.api || state.remoteMode || state.restoringSnapshot) return;
       const seq = ++state.sessionListSeq;
       try {
         const pollTargets = [LOCAL_HOST_ID];
@@ -18896,7 +19028,7 @@
             const rawList = Array.isArray(data?.sessions) ? data.sessions : [];
             return {
               hostId,
-              sessions: rawList.filter((s) => Boolean(s?.id)).map((s) => normalizeSessionForHost(s, hostId))
+              sessions: rawList.filter((s) => Boolean(s?.id)).map((s) => normalizeSessionForHost2(s, hostId))
             };
           })
         );
@@ -18945,6 +19077,10 @@
           }
         }
         if (fromPoll && !structuralChanged && !metadataChanged) {
+          state.hasSyncedFromServer = true;
+          if (state.isPageVisible && !state.hasAttemptedAutoRestore && !state.restoringSnapshot) {
+            actions.maybeAutoRestoreWorkspaceSnapshot?.();
+          }
           return;
         }
         const seen = /* @__PURE__ */ new Set();
@@ -18979,6 +19115,7 @@
         }
         state.hasSeededInitialAgentStates = true;
         if (fromPoll && !structuralChanged && state.workspaces.length > 0) {
+          state.hasSyncedFromServer = true;
           actions.renderTabBar();
           actions.renderSlotHeaders();
           actions.renderInfoBar();
@@ -18988,6 +19125,9 @@
           }
           if (toastCandidate) {
             actions.showAttentionToast(toastCandidate.session, toastCandidate.kind);
+          }
+          if (state.isPageVisible && !state.hasAttemptedAutoRestore && !state.restoringSnapshot) {
+            actions.maybeAutoRestoreWorkspaceSnapshot?.();
           }
           return;
         }
@@ -19003,6 +19143,7 @@
           actions.persistLayout();
           actions.renderLayoutMenuState();
           actions.commitLayoutAndRefresh(false, false);
+          actions.maybeAutoRestoreWorkspaceSnapshot?.();
           return;
         }
         if (state.hasSyncedFromServer && state.activeWorkspaceId) {
@@ -19065,19 +19206,23 @@
         if (toastCandidate) {
           actions.showAttentionToast(toastCandidate.session, toastCandidate.kind);
         }
+        actions.maybeAutoRestoreWorkspaceSnapshot?.();
       } catch {
       }
     }
     function setCreatingShellUi(busy) {
       state.creatingShell = busy;
-      if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || busy;
-      if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = state.remoteMode || busy;
+      const disabled = state.remoteMode || busy || state.restoringSnapshot;
+      if (dom.newShellBtn) dom.newShellBtn.disabled = disabled;
+      if (dom.quickLaunchBtn) dom.quickLaunchBtn.disabled = state.remoteMode || state.restoringSnapshot;
+      if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = disabled;
       for (const node of state.slotNodes) {
-        node.emptyNewBtn.disabled = state.remoteMode || busy;
+        node.emptyNewBtn.disabled = disabled;
+        node.emptyLauncherBtn.disabled = state.remoteMode || state.restoringSnapshot;
       }
     }
     async function createShellSession(targetSlotIndex, opts = {}) {
-      if (!state.api || state.creatingShell || state.remoteMode) return;
+      if (!state.api || state.creatingShell || state.remoteMode || state.restoringSnapshot) return;
       const explicitSlot = opts.newWorkspace ? void 0 : targetSlotIndex;
       if (opts.newWorkspace) {
         state.pendingTargetSlotIndex = null;
@@ -19141,7 +19286,7 @@
             throw err;
           }
         }
-        const session = normalizeSessionForHost(rawSession, targetHostId);
+        const session = normalizeSessionForHost2(rawSession, targetHostId);
         if (dom.statusBannerEl?.textContent?.includes("正在")) {
           actions.setBanner("");
         }
@@ -19164,7 +19309,7 @@
       state.legacyHydratePending = false;
       const rawTerm = session;
       const hostId = normalizeHostId(opts.hostId ?? rawTerm.host_id ?? parseTabKey(rawTerm.id).hostId);
-      const termSession = normalizeSessionForHost(rawTerm, hostId);
+      const termSession = normalizeSessionForHost2(rawTerm, hostId);
       if (!state.sessionsOrder.includes(termSession.id)) {
         state.sessionsOrder.push(termSession.id);
       }
@@ -19393,6 +19538,7 @@
       }
       if (!ownerWs) {
         if (state.sessionsOrder.length === 0) {
+          actions.clearWorkspaceSnapshot?.();
           resetAllWorkspacesToEmpty();
           actions.persistLayout();
           actions.renderLayoutMenuState();
@@ -19426,6 +19572,7 @@
         const curWsIdx = state.workspaces.indexOf(ownerWs);
         if (curWsIdx >= 0) state.workspaces.splice(curWsIdx, 1);
         if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
+          if (state.sessionsOrder.length === 0) actions.clearWorkspaceSnapshot?.();
           resetAllWorkspacesToEmpty();
           actions.persistLayout();
           actions.renderLayoutMenuState();
@@ -19449,6 +19596,7 @@
         const curWsIdx = state.workspaces.indexOf(ownerWs);
         if (curWsIdx >= 0) state.workspaces.splice(curWsIdx, 1);
         if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
+          if (state.sessionsOrder.length === 0) actions.clearWorkspaceSnapshot?.();
           resetAllWorkspacesToEmpty();
           actions.persistLayout();
           actions.renderLayoutMenuState();
@@ -19572,6 +19720,7 @@
               state.activeWorkspaceId = null;
               actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
             } else {
+              if (state.sessionsOrder.length === 0) actions.clearWorkspaceSnapshot?.();
               resetAllWorkspacesToEmpty();
               actions.persistLayout();
               actions.renderLayoutMenuState();
@@ -19618,6 +19767,7 @@
         if (workspaceId === state.activeWorkspaceId) {
           state.activeWorkspaceId = null;
           if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
+            if (state.sessionsOrder.length === 0) actions.clearWorkspaceSnapshot?.();
             resetAllWorkspacesToEmpty();
             actions.persistLayout();
             actions.renderLayoutMenuState();
@@ -19628,6 +19778,7 @@
           actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
         } else {
           if (state.sessionsOrder.length === 0 && state.workspaces.length === 0) {
+            actions.clearWorkspaceSnapshot?.();
             resetAllWorkspacesToEmpty();
             actions.persistLayout();
             actions.renderLayoutMenuState();
@@ -19684,7 +19835,7 @@
             rows: tab.term?.rows || fallbackSize.rows
           }
         );
-        const created = normalizeSessionForHost(rawCreated, targetHostId);
+        const created = normalizeSessionForHost2(rawCreated, targetHostId);
         actions.migrateSessionCustomName(oldId, created.id);
         let oldDeleted = true;
         try {
@@ -19766,6 +19917,661 @@
     actions.handleVisibilityChange = handleVisibilityChange;
   }
 
+  // terminal/snapshot.ts
+  var MAX_FUTURE_CLOCK_SKEW_MS = 60 * 60 * 1e3;
+  function normalizeTerminalToolKind(raw) {
+    if (typeof raw !== "string") return null;
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === "shell" || normalized === "agy" || normalized === "codex" || normalized === "claude") {
+      return normalized;
+    }
+    return null;
+  }
+  function isInvalidCwdError(err) {
+    const info = asApiError(err);
+    if (info.status !== void 0 && info.status !== 400) {
+      return false;
+    }
+    const msg = String(info.message || "").toLowerCase();
+    return msg.includes("工作目录") || msg.includes("有效目录") || msg.includes("目录不存在") || msg.includes("directory") || msg.includes("path") || msg.includes("enoent");
+  }
+  function normalizeSessionForHost(raw, hostId) {
+    const normalizedHost = normalizeHostId(hostId);
+    const remoteId = raw.remote_session_id || parseTabKey(raw.id).sessionId;
+    const tabKey = makeTabKey(normalizedHost, remoteId);
+    return {
+      ...raw,
+      id: tabKey,
+      host_id: normalizedHost,
+      remote_session_id: remoteId
+    };
+  }
+  function countSnapshotSpecs(snapshot) {
+    let count = 0;
+    for (const ws of snapshot.workspaces) {
+      for (const slot of ws.slots) {
+        if (slot) count += 1;
+      }
+    }
+    return count;
+  }
+  function snapshotHasLocalSession(snapshot) {
+    for (const ws of snapshot.workspaces) {
+      for (const slot of ws.slots) {
+        if (slot && normalizeHostId(slot.hostId) === LOCAL_HOST_ID) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function snapshotHasRemoteSession(snapshot) {
+    for (const ws of snapshot.workspaces) {
+      for (const slot of ws.slots) {
+        if (slot && normalizeHostId(slot.hostId) !== LOCAL_HOST_ID) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function canonicalSpecTabKey(spec) {
+    if (!spec.sessionId) return "";
+    const hostId = normalizeHostId(spec.hostId);
+    const parsed = parseTabKey(spec.sessionId);
+    return makeTabKey(hostId, parsed.sessionId);
+  }
+  function registerSnapshotController(ctx) {
+    const { state, actions } = ctx;
+    function specMatchesLiveTabKey(spec, liveKey) {
+      if (!liveKey || !spec.sessionId) return false;
+      if (liveKey === spec.sessionId) return true;
+      const canonical = canonicalSpecTabKey(spec);
+      return Boolean(canonical && liveKey === canonical);
+    }
+    function snapshotNeedsReconciliation(snapshot) {
+      if (snapshotHasLocalSession(snapshot)) {
+        return true;
+      }
+      for (const ws of snapshot.workspaces) {
+        for (const slot of ws.slots) {
+          if (!slot) continue;
+          if (!slot.sessionId) return true;
+          const canonical = canonicalSpecTabKey(slot);
+          if (!state.tabs.has(slot.sessionId) && (!canonical || !state.tabs.has(canonical))) {
+            return true;
+          }
+        }
+        const def = LAYOUT_PRESET_MAP[ws.layoutPreset] || LAYOUT_PRESET_MAP["1x1"];
+        if (def.cols * def.rows > 1) {
+          const matched = state.workspaces.some((liveWs) => {
+            if (liveWs.layoutPreset !== ws.layoutPreset) return false;
+            if (liveWs.slotSessionIds.length !== ws.slots.length) return false;
+            for (let i = 0; i < ws.slots.length; i++) {
+              const spec = ws.slots[i];
+              const liveSid = liveWs.slotSessionIds[i] ?? null;
+              if (!spec) {
+                if (liveSid) return false;
+              } else if (!specMatchesLiveTabKey(spec, liveSid)) {
+                return false;
+              }
+            }
+            return true;
+          });
+          if (!matched) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    function loadWorkspaceSnapshot() {
+      try {
+        const raw = localStorage.getItem(STORAGE_SNAPSHOT_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return null;
+        }
+        const rec = parsed;
+        if (rec.version !== 1) return null;
+        const savedAt = typeof rec.savedAt === "number" ? rec.savedAt : NaN;
+        const now = Date.now();
+        if (!Number.isFinite(savedAt) || savedAt <= 0 || now - savedAt > MAX_SNAPSHOT_AGE_MS || savedAt > now + MAX_FUTURE_CLOCK_SKEW_MS) {
+          return null;
+        }
+        if (!Array.isArray(rec.workspaces) || rec.workspaces.length === 0) {
+          return null;
+        }
+        let totalSpecs = 0;
+        const rawActiveIndex = typeof rec.activeWorkspaceIndex === "number" && Number.isFinite(rec.activeWorkspaceIndex) ? Math.floor(rec.activeWorkspaceIndex) : 0;
+        let mappedActiveIndex = 0;
+        const workspaces = [];
+        for (let rawIdx = 0; rawIdx < rec.workspaces.length; rawIdx++) {
+          if (totalSpecs >= MAX_RESTORE_SESSIONS) break;
+          const item = rec.workspaces[rawIdx];
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const wRec = item;
+          const layoutPreset = isLayoutPresetId(wRec.layoutPreset) ? wRec.layoutPreset : "1x1";
+          const def = LAYOUT_PRESET_MAP[layoutPreset];
+          const slotCount = def.cols * def.rows;
+          const rawSlots = Array.isArray(wRec.slots) ? wRec.slots : [];
+          let wsValidCount = 0;
+          const slots = Array.from({ length: slotCount }, (_, i) => {
+            if (totalSpecs >= MAX_RESTORE_SESSIONS) return null;
+            const rawSpec = rawSlots[i];
+            if (!rawSpec || typeof rawSpec !== "object" || Array.isArray(rawSpec)) return null;
+            const sRec = rawSpec;
+            const toolKind = normalizeTerminalToolKind(sRec.toolKind);
+            if (!toolKind) return null;
+            const sessionId = typeof sRec.sessionId === "string" ? sRec.sessionId.trim() : "";
+            const hostId = normalizeHostId(sRec.hostId);
+            const cwd = typeof sRec.cwd === "string" ? sRec.cwd.trim() : "";
+            const modelId = typeof sRec.modelId === "string" && sRec.modelId.trim() ? sRec.modelId.trim() : null;
+            const pinnedCanonicalId = typeof sRec.pinnedCanonicalId === "string" && sRec.pinnedCanonicalId.trim() ? sRec.pinnedCanonicalId.trim() : null;
+            const customName2 = sanitizeCustomName(sRec.customName);
+            totalSpecs += 1;
+            wsValidCount += 1;
+            return {
+              sessionId,
+              hostId,
+              toolKind,
+              cwd,
+              modelId,
+              crossPoolAuto: Boolean(sRec.crossPoolAuto),
+              pinnedCanonicalId,
+              skipPermissions: Boolean(sRec.skipPermissions),
+              proxyEnabled: Boolean(sRec.proxyEnabled),
+              ...customName2 ? { customName: customName2 } : {}
+            };
+          });
+          if (wsValidCount === 0) continue;
+          const colWeights = normalizeWeights(wRec.colWeights, def.cols, MIN_COL_WEIGHT);
+          const rowWeights = normalizeWeights(wRec.rowWeights, def.rows, MIN_ROW_WEIGHT);
+          const focusedSlotIndex = clampNumber(
+            typeof wRec.focusedSlotIndex === "number" && Number.isFinite(wRec.focusedSlotIndex) ? Math.floor(wRec.focusedSlotIndex) : 0,
+            0,
+            Math.max(0, slotCount - 1)
+          );
+          const zoomedSlotIndex = slotCount > 1 && typeof wRec.zoomedSlotIndex === "number" && Number.isInteger(wRec.zoomedSlotIndex) && wRec.zoomedSlotIndex >= 0 && wRec.zoomedSlotIndex < slotCount ? wRec.zoomedSlotIndex : null;
+          const collapsedSet = /* @__PURE__ */ new Set();
+          if (slotCount > 1 && Array.isArray(wRec.collapsedSlots)) {
+            for (const idx of wRec.collapsedSlots) {
+              if (typeof idx === "number" && Number.isInteger(idx) && idx >= 0 && idx < slotCount) {
+                collapsedSet.add(idx);
+              }
+            }
+          }
+          if (collapsedSet.size >= slotCount) collapsedSet.clear();
+          const customName = sanitizeCustomName(wRec.customName);
+          if (rawIdx === rawActiveIndex) {
+            mappedActiveIndex = workspaces.length;
+          }
+          workspaces.push({
+            ...customName ? { customName } : {},
+            layoutPreset,
+            focusedSlotIndex,
+            zoomedSlotIndex,
+            collapsedSlots: [...collapsedSet].sort((a, b) => a - b),
+            colWeights,
+            rowWeights,
+            slots
+          });
+        }
+        if (workspaces.length === 0) return null;
+        return {
+          version: 1,
+          savedAt,
+          activeWorkspaceIndex: clampNumber(mappedActiveIndex, 0, workspaces.length - 1),
+          workspaces
+        };
+      } catch {
+        return null;
+      }
+    }
+    function saveWorkspaceSnapshot() {
+      if (state.remoteMode || state.restoringSnapshot || state.sessionsOrder.length === 0) {
+        return;
+      }
+      if (!state.hasReceivedAuthoritativeHostsRoster) {
+        const existing = loadWorkspaceSnapshot();
+        if (existing && snapshotHasRemoteSession(existing)) {
+          return;
+        }
+      }
+      if (!state.hasAttemptedAutoRestore) {
+        const allLiveAreRemote = state.sessionsOrder.every((sid) => {
+          const tab = state.tabs.get(sid);
+          return Boolean(tab && tab.hostId !== LOCAL_HOST_ID);
+        });
+        if (allLiveAreRemote) {
+          const existing = loadWorkspaceSnapshot();
+          if (existing && snapshotNeedsReconciliation(existing)) {
+            return;
+          }
+        }
+      }
+      try {
+        if (state.activeWorkspaceId) {
+          actions.syncActiveWorkspaceFromState();
+        }
+        let totalSpecs = 0;
+        let activeWorkspaceIndex = 0;
+        const entries = [];
+        for (const ws of state.workspaces) {
+          if (totalSpecs >= MAX_RESTORE_SESSIONS) break;
+          const def = LAYOUT_PRESET_MAP[ws.layoutPreset] || LAYOUT_PRESET_MAP["1x1"];
+          const slotCount = def.cols * def.rows;
+          let wsValidCount = 0;
+          const slots = Array.from({ length: slotCount }, (_, i) => {
+            if (totalSpecs >= MAX_RESTORE_SESSIONS) return null;
+            const sid = ws.slotSessionIds[i] ?? null;
+            if (!sid) return null;
+            const tab = state.tabs.get(sid);
+            if (!tab || tab.disposed) return null;
+            const s = tab.session;
+            const toolKind = normalizeTerminalToolKind(s.tool_kind) ?? "shell";
+            const customName = actions.getSessionCustomName(sid);
+            totalSpecs += 1;
+            wsValidCount += 1;
+            return {
+              sessionId: sid,
+              hostId: normalizeHostId(tab.hostId),
+              toolKind,
+              cwd: typeof s.cwd === "string" ? s.cwd.trim() : "",
+              modelId: typeof s.model_id === "string" && s.model_id.trim() ? s.model_id.trim() : null,
+              crossPoolAuto: Boolean(s.cross_pool_auto),
+              pinnedCanonicalId: typeof s.pinned_canonical_id === "string" && s.pinned_canonical_id.trim() ? s.pinned_canonical_id.trim() : null,
+              skipPermissions: Boolean(s.skip_permissions),
+              proxyEnabled: Boolean(s.proxy_enabled),
+              ...customName ? { customName } : {}
+            };
+          });
+          if (wsValidCount === 0) continue;
+          if (ws.id === state.activeWorkspaceId) {
+            activeWorkspaceIndex = entries.length;
+          }
+          entries.push({
+            ...ws.customName ? { customName: ws.customName } : {},
+            layoutPreset: ws.layoutPreset,
+            focusedSlotIndex: clampNumber(ws.focusedSlotIndex, 0, Math.max(0, slotCount - 1)),
+            zoomedSlotIndex: slotCount > 1 && typeof ws.zoomedSlotIndex === "number" && ws.zoomedSlotIndex >= 0 && ws.zoomedSlotIndex < slotCount ? ws.zoomedSlotIndex : null,
+            collapsedSlots: slotCount > 1 ? [...ws.collapsedSlots].filter((i) => Number.isInteger(i) && i >= 0 && i < slotCount) : [],
+            colWeights: ws.colWeights.map((w) => Number(w.toFixed(6))),
+            rowWeights: ws.rowWeights.map((w) => Number(w.toFixed(6))),
+            slots
+          });
+        }
+        if (entries.length === 0) return;
+        const snapshot = {
+          version: 1,
+          savedAt: Date.now(),
+          activeWorkspaceIndex: clampNumber(activeWorkspaceIndex, 0, entries.length - 1),
+          workspaces: entries
+        };
+        localStorage.setItem(STORAGE_SNAPSHOT_KEY, JSON.stringify(snapshot));
+      } catch {
+      }
+    }
+    function clearWorkspaceSnapshot() {
+      try {
+        localStorage.removeItem(STORAGE_SNAPSHOT_KEY);
+      } catch {
+      }
+    }
+    function hasRestorableSnapshot() {
+      return loadWorkspaceSnapshot() !== null;
+    }
+    function countRestorableSnapshotSessions() {
+      const snapshot = loadWorkspaceSnapshot();
+      return snapshot ? countSnapshotSpecs(snapshot) : 0;
+    }
+    function maybeAutoRestoreWorkspaceSnapshot() {
+      if (!state.isPageVisible || !state.hasSyncedFromServer || state.remoteMode || !state.api || state.hasAttemptedAutoRestore || state.restoringSnapshot) {
+        return;
+      }
+      const snapshot = loadWorkspaceSnapshot();
+      if (!snapshot) {
+        state.hasAttemptedAutoRestore = true;
+        return;
+      }
+      if (snapshotHasRemoteSession(snapshot) && !state.hasReceivedAuthoritativeHostsRoster) {
+        if (!state.rosterWaitTimer) {
+          state.rosterWaitTimer = window.setTimeout(() => {
+            state.rosterWaitTimer = 0;
+            if (!state.hasReceivedAuthoritativeHostsRoster) {
+              state.hasReceivedAuthoritativeHostsRoster = true;
+              maybeAutoRestoreWorkspaceSnapshot();
+            }
+          }, 1500);
+        }
+        return;
+      }
+      if (state.sessionsOrder.length === 0) {
+        void restoreWorkspaceSnapshot({ auto: true });
+        return;
+      }
+      const allLiveAreRemote = state.sessionsOrder.every((sid) => {
+        const tab = state.tabs.get(sid);
+        return Boolean(tab && tab.hostId !== LOCAL_HOST_ID);
+      });
+      if (allLiveAreRemote && snapshotNeedsReconciliation(snapshot)) {
+        void restoreWorkspaceSnapshot({ auto: true });
+        return;
+      }
+      state.hasAttemptedAutoRestore = true;
+    }
+    async function restoreWorkspaceSnapshot(opts = {}) {
+      if (!state.api || state.remoteMode || state.restoringSnapshot) return;
+      const isAuto = Boolean(opts.auto);
+      if (state.rosterWaitTimer) {
+        window.clearTimeout(state.rosterWaitTimer);
+        state.rosterWaitTimer = 0;
+      }
+      const snapshot = loadWorkspaceSnapshot();
+      if (!snapshot) {
+        if (isAuto) state.hasAttemptedAutoRestore = true;
+        actions.renderEmptyState();
+        return;
+      }
+      if (isAuto) {
+        if (state.hasAttemptedAutoRestore) return;
+        state.hasAttemptedAutoRestore = true;
+      }
+      state.restoringSnapshot = true;
+      state.sessionListSeq++;
+      actions.renderEmptyState();
+      const remoteConnectCache = /* @__PURE__ */ new Map();
+      const remoteLiveSessionsCache = /* @__PURE__ */ new Map();
+      const reusedTabKeys = /* @__PURE__ */ new Set();
+      const skippedOfflineHosts = /* @__PURE__ */ new Set();
+      const skippedDeletedHosts = /* @__PURE__ */ new Set();
+      let restoredCount = 0;
+      let failedSessions = 0;
+      let customNamesChanged = false;
+      const baseSize = actions.estimateSize();
+      async function getLiveRemoteSessions(hostId) {
+        const cached = remoteLiveSessionsCache.get(hostId);
+        if (cached) return cached;
+        const map = /* @__PURE__ */ new Map();
+        try {
+          const data = await state.api(
+            apiPathForHost(hostId, "/api/terminal/sessions")
+          );
+          const rawList = Array.isArray(data?.sessions) ? data.sessions : [];
+          for (const raw of rawList) {
+            if (!raw?.id) continue;
+            const normalized = normalizeSessionForHost(raw, hostId);
+            map.set(normalized.id, normalized);
+          }
+        } catch {
+          for (const tab of state.tabs.values()) {
+            if (!tab.disposed && tab.hostId === hostId) {
+              map.set(tab.id, tab.session);
+            }
+          }
+        }
+        remoteLiveSessionsCache.set(hostId, map);
+        return map;
+      }
+      async function createSessionFromSpec(hostId, spec, cols, rows) {
+        const endpoint = apiPathForHost(hostId, "/api/terminal/sessions");
+        let payload = {
+          tool: spec.toolKind,
+          cwd: spec.cwd || void 0,
+          model_id: spec.modelId,
+          cross_pool_auto: spec.crossPoolAuto,
+          pinned_canonical_id: spec.pinnedCanonicalId,
+          skip_permissions: spec.skipPermissions,
+          proxy_enabled: spec.proxyEnabled,
+          cols,
+          rows
+        };
+        let retriedProxy = false;
+        let retriedCwd = false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const raw = await state.api(endpoint, payload);
+            if (!raw?.id) {
+              failedSessions += 1;
+              return null;
+            }
+            restoredCount += 1;
+            return normalizeSessionForHost(raw, hostId);
+          } catch (err) {
+            if (!retriedProxy && payload.proxy_enabled === true && isProxyUnavailableError(err)) {
+              retriedProxy = true;
+              payload = { ...payload, proxy_enabled: false };
+              continue;
+            }
+            if (!retriedCwd && spec.toolKind === "shell" && typeof payload.cwd === "string" && payload.cwd && isInvalidCwdError(err)) {
+              retriedCwd = true;
+              payload = { ...payload, cwd: void 0 };
+              continue;
+            }
+            failedSessions += 1;
+            return null;
+          }
+        }
+        failedSessions += 1;
+        return null;
+      }
+      async function restoreSingleSpec(spec) {
+        const hostId = normalizeHostId(spec.hostId);
+        if (hostId !== LOCAL_HOST_ID) {
+          const hostInfo = actions.getHostById(hostId);
+          if (!hostInfo) {
+            skippedDeletedHosts.add(hostId);
+            return null;
+          }
+          let conn = remoteConnectCache.get(hostId);
+          if (!conn) {
+            conn = await actions.ensureHostConnected(hostId);
+            remoteConnectCache.set(hostId, conn);
+          }
+          if (!conn.ok) {
+            skippedOfflineHosts.add(hostId);
+            return null;
+          }
+          const liveMap = await getLiveRemoteSessions(hostId);
+          const candidateKeys = [];
+          if (spec.sessionId) {
+            candidateKeys.push(spec.sessionId);
+            const parsed = parseTabKey(spec.sessionId);
+            const canonicalKey = makeTabKey(hostId, parsed.sessionId);
+            if (canonicalKey !== spec.sessionId) {
+              candidateKeys.push(canonicalKey);
+            }
+          }
+          for (const key of candidateKeys) {
+            const liveSession = liveMap.get(key);
+            if (liveSession && !reusedTabKeys.has(liveSession.id)) {
+              reusedTabKeys.add(liveSession.id);
+              restoredCount += 1;
+              return liveSession;
+            }
+          }
+          return createSessionFromSpec(hostId, spec, baseSize.cols, baseSize.rows);
+        }
+        if (spec.sessionId && !reusedTabKeys.has(spec.sessionId)) {
+          const existingLocal = state.tabs.get(spec.sessionId);
+          if (existingLocal && !existingLocal.disposed && existingLocal.hostId === LOCAL_HOST_ID) {
+            reusedTabKeys.add(existingLocal.id);
+            restoredCount += 1;
+            return existingLocal.session;
+          }
+        }
+        return createSessionFromSpec(LOCAL_HOST_ID, spec, baseSize.cols, baseSize.rows);
+      }
+      try {
+        const reconstructed = [];
+        let targetActiveWsId = null;
+        const assignedIds = /* @__PURE__ */ new Set();
+        for (let wsIdx = 0; wsIdx < snapshot.workspaces.length; wsIdx++) {
+          const wsEntry = snapshot.workspaces[wsIdx];
+          const def = LAYOUT_PRESET_MAP[wsEntry.layoutPreset] || LAYOUT_PRESET_MAP["1x1"];
+          const slotCount = def.cols * def.rows;
+          const newSlotIds = Array.from({ length: slotCount }, () => null);
+          let expectedCount = 0;
+          let restoredInWs = 0;
+          for (let slotIdx = 0; slotIdx < slotCount; slotIdx++) {
+            const spec = wsEntry.slots[slotIdx] ?? null;
+            if (!spec) continue;
+            expectedCount += 1;
+            const session = await restoreSingleSpec(spec);
+            if (!session) continue;
+            const tab = actions.ensureTab(session, { deferConnect: true });
+            tab.unread = false;
+            tab.disconnected = false;
+            tab.reconnectAttempts = 0;
+            state.prevAgentStates.set(session.id, effectiveAgentState(session));
+            if (spec.customName) {
+              if (spec.sessionId && spec.sessionId !== session.id && !state.tabs.has(spec.sessionId)) {
+                state.sessionCustomNames.delete(spec.sessionId);
+              }
+              state.sessionCustomNames.delete(session.id);
+              state.sessionCustomNames.set(session.id, spec.customName);
+              customNamesChanged = true;
+            }
+            newSlotIds[slotIdx] = session.id;
+            assignedIds.add(session.id);
+            restoredInWs += 1;
+          }
+          if (restoredInWs === 0) continue;
+          const baseWs = actions.createWorkspaceTab(null);
+          const ws = {
+            id: baseWs.id,
+            ...wsEntry.customName ? { customName: wsEntry.customName } : {},
+            layoutPreset: wsEntry.layoutPreset,
+            slotSessionIds: newSlotIds,
+            focusedSlotIndex: clampNumber(wsEntry.focusedSlotIndex, 0, Math.max(0, slotCount - 1)),
+            zoomedSlotIndex: wsEntry.zoomedSlotIndex,
+            collapsedSlots: [...wsEntry.collapsedSlots],
+            colWeights: [...wsEntry.colWeights],
+            rowWeights: [...wsEntry.rowWeights]
+          };
+          if (restoredInWs < expectedCount) {
+            actions.compactWorkspaceLayout(ws);
+          } else {
+            if (ws.zoomedSlotIndex !== null && !ws.slotSessionIds[ws.zoomedSlotIndex]) {
+              ws.zoomedSlotIndex = null;
+            }
+            if (!ws.slotSessionIds[ws.focusedSlotIndex]) {
+              const firstOccupied = ws.slotSessionIds.findIndex((sid) => Boolean(sid));
+              ws.focusedSlotIndex = firstOccupied >= 0 ? firstOccupied : 0;
+              ws.collapsedSlots = ws.collapsedSlots.filter((i) => i !== ws.focusedSlotIndex);
+            }
+          }
+          if (actions.workspaceSessionIds(ws).length === 0) continue;
+          reconstructed.push(ws);
+          if (wsIdx === snapshot.activeWorkspaceIndex) {
+            targetActiveWsId = ws.id;
+          }
+        }
+        if (customNamesChanged) {
+          persistSessionCustomNames(state.sessionCustomNames);
+        }
+        if (reconstructed.length > 0) {
+          if (state.activeWorkspaceId) {
+            actions.syncActiveWorkspaceFromState();
+          }
+          const liveWorkspaces = state.workspaces.map((ws) => ({
+            ...ws,
+            slotSessionIds: [...ws.slotSessionIds],
+            collapsedSlots: [...ws.collapsedSlots],
+            colWeights: [...ws.colWeights],
+            rowWeights: [...ws.rowWeights]
+          }));
+          const liveSessionIds = [...state.sessionsOrder].filter((sid) => {
+            const tab = state.tabs.get(sid);
+            return Boolean(tab && !tab.disposed);
+          });
+          const finalWorkspaces = [...reconstructed];
+          for (const prevWs of liveWorkspaces) {
+            const remainingSlots = prevWs.slotSessionIds.map((sid) => sid && state.tabs.has(sid) && !assignedIds.has(sid) ? sid : null);
+            const remainingIds = remainingSlots.filter((sid) => Boolean(sid));
+            if (remainingIds.length === 0) continue;
+            const preservedWs = {
+              ...prevWs,
+              slotSessionIds: remainingSlots
+            };
+            actions.compactWorkspaceLayout(preservedWs);
+            if (actions.workspaceSessionIds(preservedWs).length > 0) {
+              for (const sid of actions.workspaceSessionIds(preservedWs)) {
+                assignedIds.add(sid);
+              }
+              finalWorkspaces.push(preservedWs);
+            }
+          }
+          for (const sid of liveSessionIds) {
+            if (!assignedIds.has(sid) && state.tabs.has(sid)) {
+              finalWorkspaces.push(actions.createWorkspaceTab(sid));
+              assignedIds.add(sid);
+            }
+          }
+          const nextOrder = [];
+          const orderSeen = /* @__PURE__ */ new Set();
+          for (const ws of finalWorkspaces) {
+            for (const sid of actions.workspaceSessionIds(ws)) {
+              if (!orderSeen.has(sid) && state.tabs.has(sid)) {
+                orderSeen.add(sid);
+                nextOrder.push(sid);
+              }
+            }
+          }
+          state.workspaces = finalWorkspaces;
+          state.sessionsOrder = nextOrder;
+          state.legacyHydratePending = false;
+          state.hasSeededInitialAgentStates = true;
+          const activeWs = (targetActiveWsId ? finalWorkspaces.find((w) => w.id === targetActiveWsId) : null) || finalWorkspaces[0];
+          actions.loadWorkspaceIntoState(activeWs);
+          actions.syncActiveFromFocusedSlot();
+          state.restoringSnapshot = false;
+          state.sessionListSeq++;
+          actions.persistLayout();
+          actions.renderLayoutMenuState();
+          actions.commitLayoutAndRefresh(state.isPageVisible, true);
+        } else {
+          state.restoringSnapshot = false;
+          actions.renderEmptyState();
+        }
+        if (restoredCount > 0) {
+          const prefix = isAuto ? "已自动恢复" : "已恢复";
+          const notes = [];
+          if (skippedOfflineHosts.size > 0) {
+            notes.push(`${skippedOfflineHosts.size} 个远端主机未连接`);
+          }
+          if (skippedDeletedHosts.size > 0) {
+            notes.push(`${skippedDeletedHosts.size} 个远端主机已移除`);
+          }
+          if (failedSessions > 0) {
+            notes.push(`${failedSessions} 个会话未能恢复`);
+          }
+          const summary = notes.length > 0 ? `${prefix} ${restoredCount} 个会话（${notes.join("，")}）` : `${prefix} ${restoredCount} 个会话`;
+          state.notify(summary);
+        } else if (!isAuto) {
+          if (skippedOfflineHosts.size > 0) {
+            state.notify("远端主机未连接，暂未能恢复上次会话");
+          } else {
+            state.notify("未能恢复上次会话，请检查目录或工具状态");
+          }
+        }
+      } finally {
+        if (state.restoringSnapshot) {
+          state.restoringSnapshot = false;
+          actions.renderEmptyState();
+        }
+      }
+    }
+    actions.saveWorkspaceSnapshot = saveWorkspaceSnapshot;
+    actions.clearWorkspaceSnapshot = clearWorkspaceSnapshot;
+    actions.loadWorkspaceSnapshot = loadWorkspaceSnapshot;
+    actions.hasRestorableSnapshot = hasRestorableSnapshot;
+    actions.countRestorableSnapshotSessions = countRestorableSnapshotSessions;
+    actions.maybeAutoRestoreWorkspaceSnapshot = maybeAutoRestoreWorkspaceSnapshot;
+    actions.restoreWorkspaceSnapshot = restoreWorkspaceSnapshot;
+  }
+
   // terminal/index.ts
   function initTerminal() {
     const byId = (id) => document.getElementById(id);
@@ -19809,9 +20615,11 @@
       closeBtn: byId("term-action-close"),
       workspaceBodyEl: byId("term-workspace-body"),
       emptyEl: byId("term-empty"),
+      emptyStatusEl: byId("term-empty-status"),
       emptyHostPickerEl: byId("term-empty-host-picker"),
       emptyNewShellBtn: byId("term-empty-new-shell"),
       emptyLauncherBtn: byId("term-empty-open-launcher"),
+      emptyRestoreBtn: byId("term-empty-restore"),
       statusBannerEl: byId("term-status-banner"),
       jumpPaletteEl,
       jumpBackdropEl: jumpPaletteEl?.querySelector(".term-jp-backdrop") ?? null,
@@ -19859,9 +20667,11 @@
       qlSubmitBtn: byId("term-ql-submit")
     };
     const isMac = isMacPlatform();
+    const isSshHost = new URLSearchParams(location.search).get("ssh") === "1";
+    const isEmbeddedFrame = window.self !== window.top;
     const state = {
       isMac,
-      isSshHost: new URLSearchParams(location.search).get("ssh") === "1",
+      isSshHost,
       hosts: [
         {
           id: LOCAL_HOST_ID,
@@ -19952,7 +20762,11 @@
       cachedProxyStatus: null,
       lastAppliedDark: null,
       sessionCustomNames: loadSessionCustomNames(),
-      inlineRenameActive: false
+      inlineRenameActive: false,
+      restoringSnapshot: false,
+      hasAttemptedAutoRestore: false,
+      hasReceivedAuthoritativeHostsRoster: !isEmbeddedFrame || isSshHost,
+      rosterWaitTimer: 0
     };
     const actions = {};
     const ctx = { dom, state, actions };
@@ -20422,6 +21236,7 @@
     registerQuickLaunch(ctx);
     registerJumpPalette(ctx);
     registerSessions(ctx);
+    registerSnapshotController(ctx);
     actions.buildLayoutMenu();
     document.addEventListener("pointerdown", (ev) => {
       const target = ev.target instanceof Node ? ev.target : null;
@@ -20687,6 +21502,9 @@
     dom.emptyLauncherBtn?.addEventListener("click", () => {
       actions.openQuickLaunch(null, dom.emptyLauncherBtn, { newWorkspace: true });
     });
+    dom.emptyRestoreBtn?.addEventListener("click", () => {
+      void actions.restoreWorkspaceSnapshot({ auto: false });
+    });
     dom.restartBtn?.addEventListener("click", () => {
       if (state.activeSessionId) void actions.restartSession(state.activeSessionId, dom.restartBtn);
     });
@@ -20833,6 +21651,10 @@
         },
         onDrawerGeometryChange: (forceResize, pinBottom = false) => {
           if (!state.isPageVisible) return;
+          if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync({ immediate: true });
+            return;
+          }
           actions.applyPostGeometryPinAndFit(forceResize, pinBottom);
           actions.scheduleNativeLayoutSync({ immediate: true });
         },
@@ -20866,14 +21688,16 @@
     }
     function syncRemoteUi() {
       if (dom.jumpBtn) dom.jumpBtn.disabled = state.remoteMode;
-      if (dom.quickLaunchBtn) dom.quickLaunchBtn.disabled = state.remoteMode;
-      if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || state.creatingShell;
-      if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell;
+      if (dom.quickLaunchBtn) dom.quickLaunchBtn.disabled = state.remoteMode || state.restoringSnapshot;
+      if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || state.creatingShell || state.restoringSnapshot;
+      if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell || state.restoringSnapshot;
+      if (dom.emptyLauncherBtn) dom.emptyLauncherBtn.disabled = state.remoteMode || state.restoringSnapshot;
       if (dom.filesBtn) dom.filesBtn.disabled = state.remoteMode;
       for (const node of state.slotNodes) {
-        node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell;
-        node.emptyLauncherBtn.disabled = state.remoteMode;
+        node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell || state.restoringSnapshot;
+        node.emptyLauncherBtn.disabled = state.remoteMode || state.restoringSnapshot;
       }
+      actions.renderEmptyState();
       state.previewController?.syncRemoteMode(state.remoteMode);
       if (state.remoteMode) {
         actions.cancelInlineRename(false);
@@ -20907,8 +21731,8 @@
         actions.syncPolling();
         actions.syncTabStreams();
       },
-      setHostsRoster(hosts, activeHostId) {
-        actions.setHostsRoster(hosts, activeHostId);
+      setHostsRoster(hosts, activeHostId, hostsLoaded) {
+        actions.setHostsRoster(hosts, activeHostId, hostsLoaded);
       },
       attachSession: actions.attachSession,
       closeTopOpenGuestDialog: actions.closeTopOpenGuestDialog,
@@ -20973,6 +21797,9 @@
           requestAnimationFrame(() => {
             actions.fitVisibleTabs(true, true);
           });
+        }
+        if (state.hasSyncedFromServer && !state.hasAttemptedAutoRestore && !state.restoringSnapshot) {
+          actions.maybeAutoRestoreWorkspaceSnapshot?.();
         }
         void actions.syncSessionsFromServer().then(() => {
           if (state.isPageVisible && state.activeSessionId && !state.quickLaunchOpen && !state.jumpPaletteOpen) {

@@ -971,6 +971,11 @@
     background: rgba(0, 0, 0, 0.44);
 }
 
+body[data-native-terminal="true"] .term-ql-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
 .term-ql-card {
     position: relative;
     z-index: 1;

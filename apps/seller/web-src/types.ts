@@ -396,7 +396,7 @@ export interface TerminalCallbacks {
 export interface ModelcatTerminal {
   configure(call: ApiCallFn, toast?: NotifyFn, opts?: TerminalCallbacks): void;
   setRemoteMode(isRemote: boolean): void;
-  setHostsRoster?(hosts: unknown, activeHostId?: unknown): void;
+  setHostsRoster?(hosts: unknown, activeHostId?: unknown, hostsLoaded?: boolean): void;
   attachSession(
     session: TerminalSessionSummary,
     targetSlotIndex?: number | null,

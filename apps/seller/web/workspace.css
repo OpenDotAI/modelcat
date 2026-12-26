@@ -9402,6 +9402,19 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     max-width: 420px;
 }
 
+.term-empty[data-restoring="true"] #term-empty-status {
+    color: var(--ink);
+}
+
+.term-empty .controls {
+    flex-wrap: wrap;
+    justify-content: center;
+}
+
+.term-empty-restore-btn[hidden] {
+    display: none;
+}
+
 /* --- Multi-Pane Grid Terminal Workspace --- */
 .term-pane-parking {
     display: none !important;
@@ -10375,6 +10388,11 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     background: rgba(0, 0, 0, 0.44);
 }
 
+body[data-native-terminal="true"] .term-ql-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
 .term-ql-card {
     position: relative;
     z-index: 1;
@@ -11186,6 +11204,22 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     background: rgba(0, 0, 0, 0.48);
 }
 
+body[data-native-terminal="true"] .term-jp-backdrop {
+    background: rgba(20, 20, 18, 0.22);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) body[data-native-terminal="true"] .term-jp-backdrop {
+        background: rgba(0, 0, 0, 0.44);
+    }
+}
+
+:root[data-theme="dark"] body[data-native-terminal="true"] .term-jp-backdrop {
+    background: rgba(0, 0, 0, 0.44);
+}
+
 .term-jp-card {
     position: relative;
     z-index: 1;
@@ -11783,17 +11817,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     transition: none;
 }
 
-@keyframes term-preview-drawer-enter {
-    from {
-        opacity: 0;
-        transform: translateX(10px);
-    }
-    to {
-        opacity: 1;
-        transform: translateX(0);
-    }
-}
-
 .term-preview-drawer {
     flex: 0 0 var(--term-preview-width, clamp(280px, 34%, 920px));
     width: var(--term-preview-width, clamp(280px, 34%, 920px));
@@ -11807,10 +11830,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     overflow: hidden;
     opacity: 1;
     visibility: visible;
-}
-
-.term-preview-drawer[data-open="true"] > * {
-    animation: term-preview-drawer-enter 140ms ease-out both;
 }
 
 .term-preview-drawer[data-open="false"] {
@@ -13012,7 +13031,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 @media (prefers-reduced-motion: reduce) {
     .term-preview-drawer,
     .term-preview-drawer[data-open="false"],
-    .term-preview-drawer[data-open="true"] > *,
     .term-preview-resizer,
     .term-preview-resizer[data-open="false"],
     .term-paste-peek,
