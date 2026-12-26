@@ -387,15 +387,14 @@ pub(super) fn compute_slot_local_cutouts(
         {
             continue;
         }
-        let effective_h = (content_h - c.y).min(c.height);
-        if effective_h <= 0.5 {
-            continue;
-        }
-        let cutout_ak = css_rect_to_appkit_frame(content_h, c.x, c.y, c.width, effective_h);
-        let inter_min_x = cutout_ak.x.max(slot_min_x);
-        let inter_min_y = cutout_ak.y.max(slot_min_y);
-        let inter_max_x = (cutout_ak.x + cutout_ak.width).min(slot_max_x);
-        let inter_max_y = (cutout_ak.y + cutout_ak.height).min(slot_max_y);
+        // Preserve unclipped AppKit rect (cutout_ak_y may be negative if shadow padding extends
+        // below content_h) so edges crossing the slot boundary clip straight via masksToBounds
+        // while real outer menu corners keep their smooth border-radius.
+        let cutout_ak_y = content_h - c.y - c.height;
+        let inter_min_x = c.x.max(slot_min_x);
+        let inter_min_y = cutout_ak_y.max(slot_min_y);
+        let inter_max_x = (c.x + c.width).min(slot_max_x);
+        let inter_max_y = (cutout_ak_y + c.height).min(slot_max_y);
         let inter_w = inter_max_x - inter_min_x;
         let inter_h = inter_max_y - inter_min_y;
         if inter_w > 0.5 && inter_h > 0.5 {
@@ -405,10 +404,10 @@ pub(super) fn compute_slot_local_cutouts(
                 0.0
             };
             out.push(NativeCutoutRect {
-                x: inter_min_x - slot_min_x,
-                y: inter_min_y - slot_min_y,
-                width: inter_w,
-                height: inter_h,
+                x: c.x - slot_min_x,
+                y: cutout_ak_y - slot_min_y,
+                width: c.width,
+                height: c.height,
                 radius,
             });
         }

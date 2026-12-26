@@ -946,24 +946,73 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
         && layoutCutoutImmediate.cutout.height >= layoutCutoutImmediate.menuRect.height,
         `expected expanded layout menu cutout, got ${JSON.stringify(layoutCutoutImmediate)}`,
       );
+      // Clicking Metal terminal (slot_focused event) must dismiss open #term-layout-menu & clear cutouts!
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { kind: 'slot_focused', slotId: 'slot-0', sessionId: 'sess-1' },
+        });
+      });
+      await waitForCutoutCount(0, 'slot_focused must dismiss layout menu and clear overlayCutouts to []');
+      assert.equal(
+        await guestFrame.evaluate(() => document.getElementById('term-layout-menu')?.hidden),
+        true,
+        'layout menu must be hidden after slot_focused',
+      );
+      // Re-open layout menu and verify guest window blur also dismisses it (e.g. clicking desktop chrome)!
       await guestFrame.click('#term-layout-btn');
-      await waitForCutoutCount(0, 'closing layout menu must clear overlayCutouts to []');
+      await waitForCutoutCount(1, 're-opening layout menu must emit 1 cutout');
+      await guestFrame.evaluate(() => window.dispatchEvent(new Event('blur')));
+      await waitForCutoutCount(0, 'guest window blur must dismiss layout menu and clear overlayCutouts to []');
+      assert.equal(
+        await guestFrame.evaluate(() => document.getElementById('term-layout-menu')?.hidden),
+        true,
+        'layout menu must be hidden after guest window blur',
+      );
 
       // 1b. New-shell (+) menu (#term-new-shell-menu): keeps overlayBlocked=false & emits cutout!
       await guestFrame.click('#term-new-shell');
       const newShellSync = await waitForCutoutCount(1, 'new-shell menu must emit overlayCutouts without blocking Metal');
       assert.equal(newShellSync.overlayBlocked, false);
       assert.ok((newShellSync.overlayCutouts?.[0]?.width ?? 0) > 80);
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { kind: 'slot_focused', slotId: 'slot-0', sessionId: 'sess-1' },
+        });
+      });
+      await waitForCutoutCount(0, 'slot_focused must dismiss new-shell menu and clear overlayCutouts to []');
+      assert.equal(
+        await guestFrame.evaluate(() => document.getElementById('term-new-shell-menu')?.hidden),
+        true,
+        'new-shell menu must be hidden after slot_focused',
+      );
       await guestFrame.click('#term-new-shell');
-      await waitForCutoutCount(0, 'closing new-shell menu must clear overlayCutouts to []');
+      await waitForCutoutCount(1, 're-opening new-shell menu must emit 1 cutout');
+      await guestFrame.evaluate(() => window.dispatchEvent(new Event('blur')));
+      await waitForCutoutCount(0, 'guest window blur must dismiss new-shell menu and clear overlayCutouts to []');
 
       // 2. Proxy popover (#term-proxy-popover): keeps overlayBlocked=false & emits cutout!
       await guestFrame.click('#term-info-proxy-badge');
       const proxySync = await waitForCutoutCount(1, 'proxy popover must emit overlayCutouts without blocking Metal');
       assert.equal(proxySync.overlayBlocked, false);
       assert.ok((proxySync.overlayCutouts?.[0]?.width ?? 0) > 120);
+      await page.evaluate(() => {
+        (window as ParentWrapperWindow).__sendToGuest!({
+          type: 'native-terminal-event',
+          event: { kind: 'slot_focused', slotId: 'slot-0', sessionId: 'sess-1' },
+        });
+      });
+      await waitForCutoutCount(0, 'slot_focused must dismiss proxy popover and clear overlayCutouts to []');
+      assert.equal(
+        await guestFrame.evaluate(() => document.getElementById('term-proxy-popover')?.hidden),
+        true,
+        'proxy popover must be hidden after slot_focused',
+      );
       await guestFrame.click('#term-info-proxy-badge');
-      await waitForCutoutCount(0, 'closing proxy popover must clear overlayCutouts to []');
+      await waitForCutoutCount(1, 're-opening proxy popover must emit 1 cutout');
+      await guestFrame.evaluate(() => window.dispatchEvent(new Event('blur')));
+      await waitForCutoutCount(0, 'guest window blur must dismiss proxy popover and clear overlayCutouts to []');
 
       // 3. Quick Launch modal (full-screen obscuring overlay) -> overlayBlocked=true
       await guestFrame.click('#term-quick-launch-btn');
@@ -1467,7 +1516,8 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
         `expected cutout to cover #sidebar-host-menu rect, got ${JSON.stringify(sshMenuCutoutState)}`,
       );
 
-      // Guest overlayCutouts must be translated by (guestRect.left, guestRect.top) and merged with host cutouts!
+      // Guest overlayCutouts must be translated by (guestRect.left, guestRect.top) and merged AFTER
+      // desktop host cutouts so host chrome (#sidebar-host-menu) always takes priority!
       await localFrame.evaluate(() => {
         window.parent.postMessage(
           {
@@ -1494,10 +1544,52 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
         return m.syncCalls[m.syncCalls.length - 1]?.overlayCutouts ?? [];
       });
       assert.equal(mergedCutouts.length, 2);
-      assert.ok(Math.abs(mergedCutouts[0].x - (30 + guestOffset.left)) < 1, 'guest cutout x must be translated by guestRect.left');
-      assert.ok(Math.abs(mergedCutouts[0].y - (40 + guestOffset.top)) < 1, 'guest cutout y must be translated by guestRect.top');
+      assert.deepEqual(mergedCutouts[0], sshMenuCutoutState.cutouts[0], 'desktop host cutout must be prioritized ahead of guest cutouts');
+      assert.ok(Math.abs(mergedCutouts[1].x - (30 + guestOffset.left)) < 1, 'guest cutout x must be translated by guestRect.left');
+      assert.ok(Math.abs(mergedCutouts[1].y - (40 + guestOffset.top)) < 1, 'guest cutout y must be translated by guestRect.top');
 
-      // Clear guest cutout & close #sidebar-host-menu -> overlayCutouts becomes []!
+      // Flooding 16 guest cutouts must NEVER evict #sidebar-host-menu's desktop host cutout!
+      await localFrame.evaluate(() => {
+        const flood = Array.from({ length: 16 }, (_, idx) => ({
+          x: 20 + idx * 12,
+          y: 30 + idx * 6,
+          width: 64,
+          height: 48,
+          radius: 8,
+        }));
+        window.parent.postMessage(
+          {
+            type: 'native-terminal-sync',
+            payload: {
+              enabled: true,
+              overlayBlocked: false,
+              overlayCutouts: flood,
+              theme: 'light',
+              fontSize: 14,
+              slots: [{ slotId: 'slot-0', sessionId: 'sess-local', x: 10, y: 20, width: 500, height: 400, focused: true }],
+            },
+          },
+          '*',
+        );
+      });
+      await page.waitForFunction(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        const last = m.syncCalls[m.syncCalls.length - 1];
+        return Boolean(last && !last.overlayBlocked && (last.overlayCutouts?.length ?? 0) === 16);
+      });
+      const floodCutouts = await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        return m.syncCalls[m.syncCalls.length - 1]?.overlayCutouts ?? [];
+      });
+      assert.equal(floodCutouts.length, 16, 'merged cutouts must still respect MAX_OVERLAY_CUTOUTS=16');
+      assert.deepEqual(
+        floodCutouts[0],
+        sshMenuCutoutState.cutouts[0],
+        '16 guest cutouts must NOT evict #sidebar-host-menu desktop host cutout',
+      );
+      assert.ok(Math.abs(floodCutouts[1].x - (20 + guestOffset.left)) < 1);
+
+      // Clear guest cutouts, then fire native slot_focused -> must automatically dismiss #sidebar-host-menu & clear cutouts!
       await localFrame.evaluate(() => {
         window.parent.postMessage(
           {
@@ -1514,11 +1606,28 @@ describe('native Metal terminal WebUI bridge & desktop host coordinator (Playwri
           '*',
         );
       });
-      await page.click('#sidebar-host-switcher');
       await page.waitForFunction(() => {
         const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
         const last = m.syncCalls[m.syncCalls.length - 1];
-        return Boolean(last && !last.overlayBlocked && Array.isArray(last.overlayCutouts) && last.overlayCutouts.length === 0);
+        return Boolean(last && !last.overlayBlocked && (last.overlayCutouts?.length ?? 0) === 1);
+      });
+      await page.evaluate(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        for (const fn of m.tauriListeners['native-terminal-event'] ?? []) {
+          fn({ payload: { kind: 'slot_focused', hostId: 'local', slotId: 'slot-0', sessionId: 'sess-local' } });
+        }
+      });
+      await page.waitForFunction(() => {
+        const m = (window as unknown as { __DESKTOP_NATIVE_MOCK__: DesktopNativeMockState }).__DESKTOP_NATIVE_MOCK__;
+        const last = m.syncCalls[m.syncCalls.length - 1];
+        const menu = document.getElementById('sidebar-host-menu');
+        return Boolean(
+          menu?.hidden
+          && last
+          && !last.overlayBlocked
+          && Array.isArray(last.overlayCutouts)
+          && last.overlayCutouts.length === 0,
+        );
       });
       // Re-open #sidebar-host-menu for the SSH switch step below
       await page.click('#sidebar-host-switcher');

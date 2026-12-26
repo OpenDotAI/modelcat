@@ -335,6 +335,9 @@ export function initTerminal(): void {
 
     window.addEventListener('blur', () => {
         finishStuckTerminalSelection();
+        actions.closeLayoutMenu?.(false);
+        actions.closeNewShellMenu?.(false);
+        actions.closeProxyPopover?.(false);
     });
 
     window.addEventListener('pointercancel', () => {

@@ -387,6 +387,10 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         [nextRadii addObject:@(rad)];
     }
 
+    if (nextRects.count > 0 && _pastePeek != nil) {
+        [self dismissPastePeekNotify:YES];
+    }
+
     if (nextRects.count == _cutoutRects.count) {
         BOOL same = YES;
         for (NSUInteger i = 0; i < nextRects.count; i++) {
@@ -438,23 +442,81 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
         _cutoutMaskLayer.fillRule = kCAFillRuleEvenOdd;
     }
     _cutoutMaskLayer.frame = bounds;
-    CGMutablePathRef path = CGPathCreateMutable();
-    CGPathAddRect(path, NULL, bounds);
+    _cutoutMaskLayer.masksToBounds = YES;
+
     NSUInteger count = MIN(_cutoutRects.count, _cutoutRadii.count);
+    // Keep unclipped slot-relative rects (so edges crossing bounds clip straight via
+    // masksToBounds instead of rounding artificial clipped corners) and union overlapping
+    // cutouts on macOS 13+ to prevent even-odd overlap inversion.
+    CGPathRef combinedCutout = NULL;
+    CGMutablePathRef fallbackCutout = NULL;
+    NSUInteger activeCount = 0;
+
     for (NSUInteger i = 0; i < count; i++) {
         NSRect raw = [_cutoutRects[i] rectValue];
-        NSRect clipped = NSIntersectionRect(raw, bounds);
-        if (clipped.size.width <= 0.5 || clipped.size.height <= 0.5) {
+        if (!NSIntersectsRect(raw, bounds)) {
+            continue;
+        }
+        NSRect inter = NSIntersectionRect(raw, bounds);
+        if (inter.size.width <= 0.5 || inter.size.height <= 0.5) {
             continue;
         }
         CGFloat rad = (CGFloat)[_cutoutRadii[i] doubleValue];
-        CGFloat maxRad = fmin(clipped.size.width, clipped.size.height) * 0.5;
+        CGFloat maxRad = fmin(raw.size.width, raw.size.height) * 0.5;
         rad = fmax(0.0, fmin(rad, maxRad));
+
+        CGMutablePathRef itemPath = CGPathCreateMutable();
         if (rad >= 0.5) {
-            CGPathAddRoundedRect(path, NULL, clipped, rad, rad);
+            CGPathAddRoundedRect(itemPath, NULL, raw, rad, rad);
         } else {
-            CGPathAddRect(path, NULL, clipped);
+            CGPathAddRect(itemPath, NULL, raw);
         }
+
+        if (activeCount == 0) {
+            if (@available(macOS 13.0, *)) {
+                combinedCutout = itemPath;
+            } else {
+                fallbackCutout = itemPath;
+            }
+        } else {
+            if (@available(macOS 13.0, *)) {
+                CGPathRef unioned = CGPathCreateCopyByUnioningPath(combinedCutout, itemPath, false);
+                if (unioned) {
+                    CGPathRelease(combinedCutout);
+                    combinedCutout = unioned;
+                } else {
+                    CGMutablePathRef merged = CGPathCreateMutableCopy(combinedCutout);
+                    CGPathAddPath(merged, NULL, itemPath);
+                    CGPathRelease(combinedCutout);
+                    combinedCutout = merged;
+                }
+            } else {
+                CGPathAddPath(fallbackCutout, NULL, itemPath);
+            }
+            CGPathRelease(itemPath);
+        }
+        activeCount += 1;
+    }
+
+    if (activeCount == 0) {
+        if (combinedCutout) CGPathRelease(combinedCutout);
+        if (fallbackCutout) CGPathRelease(fallbackCutout);
+        if (layer.mask != nil) {
+            layer.mask = nil;
+        }
+        layer.opaque = YES;
+        [CATransaction commit];
+        return;
+    }
+
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathAddRect(path, NULL, bounds);
+    if (combinedCutout) {
+        CGPathAddPath(path, NULL, combinedCutout);
+        CGPathRelease(combinedCutout);
+    } else if (fallbackCutout) {
+        CGPathAddPath(path, NULL, fallbackCutout);
+        CGPathRelease(fallbackCutout);
     }
     _cutoutMaskLayer.path = path;
     CGPathRelease(path);
@@ -828,7 +890,7 @@ static uint16_t specialKeyFromKeyCode(unsigned short keyCode) {
     }];
     weakCard = card;
     _pastePeek = card;
-    [hostView addSubview:card positioned:NSWindowAbove relativeTo:self];
+    [hostView addSubview:card positioned:NSWindowAbove relativeTo:nil];
     [self layoutHUD];
 }
 
@@ -2087,8 +2149,12 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 
 - (void)mouseDown:(NSEvent *)event {
     if (_destroyed) return;
+    BOOL becameFirstResponder = NO;
     if (self.window && self.window.firstResponder != self) {
-        [self.window makeFirstResponder:self];
+        becameFirstResponder = [self.window makeFirstResponder:self];
+    }
+    if (!becameFirstResponder && _cutoutRects.count > 0 && _callbacks.on_focus) {
+        _callbacks.on_focus(_ctx, 1);
     }
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     uint32_t col = 0, row = 0;
@@ -2174,8 +2240,12 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 
 - (void)rightMouseDown:(NSEvent *)event {
     if (_destroyed) return;
+    BOOL becameFirstResponder = NO;
     if (self.window && self.window.firstResponder != self) {
-        [self.window makeFirstResponder:self];
+        becameFirstResponder = [self.window makeFirstResponder:self];
+    }
+    if (!becameFirstResponder && _cutoutRects.count > 0 && _callbacks.on_focus) {
+        _callbacks.on_focus(_ctx, 1);
     }
     if (_callbacks.on_mouse_event) {
         NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
@@ -2214,7 +2284,11 @@ static BOOL isSingleHttpUrlOrImageFilename(NSString *trimmed) {
 }
 
 - (void)otherMouseDown:(NSEvent *)event {
-    if (_destroyed || !_callbacks.on_mouse_event) return;
+    if (_destroyed) return;
+    if (_cutoutRects.count > 0 && _callbacks.on_focus) {
+        _callbacks.on_focus(_ctx, 1);
+    }
+    if (!_callbacks.on_mouse_event) return;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     uint32_t col = 0, row = 0;
     uint8_t sideRight = 0;

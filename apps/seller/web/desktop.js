@@ -9691,7 +9691,11 @@
   }
   function translateAndMergeOverlayCutouts(guestCutouts) {
     const merged = [];
-    if (guestCutouts && guestCutouts.length > 0) {
+    for (const hostCutout of collectHostOverlayCutouts()) {
+      if (merged.length >= MAX_OVERLAY_CUTOUTS) break;
+      merged.push(hostCutout);
+    }
+    if (guestCutouts && guestCutouts.length > 0 && merged.length < MAX_OVERLAY_CUTOUTS) {
       const guestRect = guest?.getBoundingClientRect();
       const offsetX = guestRect && Number.isFinite(guestRect.left) ? guestRect.left : 0;
       const offsetY = guestRect && Number.isFinite(guestRect.top) ? guestRect.top : 0;
@@ -9717,10 +9721,6 @@
           ...radius > 0 ? { radius } : {}
         });
       }
-    }
-    for (const hostCutout of collectHostOverlayCutouts()) {
-      if (merged.length >= MAX_OVERLAY_CUTOUTS) break;
-      merged.push(hostCutout);
     }
     return merged;
   }
@@ -11462,7 +11462,15 @@
       const listeners = tauriEvent ? Promise.all([
         tauriEvent.listen("tauri://blur", skipWorkspaceArrival),
         tauriEvent.listen("native-terminal-event", (event) => {
-          forwardNativeTerminalEventToGuest(event.payload);
+          const payload = event.payload;
+          if (payload && typeof payload === "object") {
+            const rec = payload;
+            const kind = String(rec.kind ?? rec.type ?? "").trim();
+            if (kind === "slot_focused" && desktopState.sshMenuOpen) {
+              closeSshHostMenu(false);
+            }
+          }
+          forwardNativeTerminalEventToGuest(payload);
         }),
         tauriEvent.listen(
           "desktop-window-visibility",

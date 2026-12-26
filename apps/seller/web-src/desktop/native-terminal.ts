@@ -201,7 +201,13 @@ function translateAndMergeOverlayCutouts(
     guestCutouts?: readonly NativeTerminalCutoutRect[]
 ): NativeTerminalCutoutRect[] {
     const merged: NativeTerminalCutoutRect[] = [];
-    if (guestCutouts && guestCutouts.length > 0) {
+    // Prioritize desktop host cutouts ahead of guest cutouts so an untrusted SSH guest
+    // can never starve #sidebar-host-menu out of the MAX_OVERLAY_CUTOUTS cap.
+    for (const hostCutout of collectHostOverlayCutouts()) {
+        if (merged.length >= MAX_OVERLAY_CUTOUTS) break;
+        merged.push(hostCutout);
+    }
+    if (guestCutouts && guestCutouts.length > 0 && merged.length < MAX_OVERLAY_CUTOUTS) {
         const guestRect = guest?.getBoundingClientRect();
         const offsetX = guestRect && Number.isFinite(guestRect.left) ? guestRect.left : 0;
         const offsetY = guestRect && Number.isFinite(guestRect.top) ? guestRect.top : 0;
@@ -227,10 +233,6 @@ function translateAndMergeOverlayCutouts(
                 ...(radius > 0 ? { radius } : {}),
             });
         }
-    }
-    for (const hostCutout of collectHostOverlayCutouts()) {
-        if (merged.length >= MAX_OVERLAY_CUTOUTS) break;
-        merged.push(hostCutout);
     }
     return merged;
 }

@@ -1166,7 +1166,9 @@ fn compute_slot_local_cutouts_handles_y_flip_partial_overlap_cap_and_invalid_rec
     assert_eq!(slot_ak.height, 736.0);
 
     // 1) Sidebar #sidebar-host-menu starts at CSS x=8, y=56, w=280, h=220 (extends 68pt into slot x=220..288,
-    //    and overlaps slot vertically across CSS y=64..276 => AppKit y=524..736, h=212).
+    //    and overlaps slot vertically across CSS y=64..276 => AppKit y=524..744).
+    //    Must preserve unclipped slot-relative coordinates (x < 0, top > slot_h) so edges crossing the
+    //    terminal slot boundary stay flush/straight via masksToBounds while real outer corners stay rounded!
     let host_menu = NativeTerminalCutoutRect {
         x: 8.0,
         y: 56.0,
@@ -1178,13 +1180,14 @@ fn compute_slot_local_cutouts_handles_y_flip_partial_overlap_cap_and_invalid_rec
     assert_eq!(
         local,
         vec![NativeCutoutRect {
-            x: 0.0,
+            x: -212.0,
             y: 524.0,
-            width: 68.0,
-            height: 212.0,
+            width: 280.0,
+            height: 220.0,
             radius: 12.0,
         }]
     );
+    assert!(local[0].x < 0.0, "crossing left edge must preserve negative slot-local x");
 
     // 2) Fully interior floating menu (#term-layout-menu) at CSS x=960, y=100, w=200, h=180
     //    -> AppKit y = 800 - 100 - 180 = 520; slot-local x = 960 - 220 = 740, y = 520 - 0 = 520.
@@ -1217,7 +1220,8 @@ fn compute_slot_local_cutouts_handles_y_flip_partial_overlap_cap_and_invalid_rec
     };
     assert!(compute_slot_local_cutouts(content_h, slot_ak, &[sidebar_only]).is_empty());
 
-    // 4) Bottom-edge shadow padding extending past content_h does NOT shift the top edge upward.
+    // 4) Bottom-edge shadow padding extending past content_h preserves unclipped AppKit y < 0
+    //    and full height so top corners stay aligned at y=20 while bottom edge clips straight at y=0.
     let bottom_clipped = NativeTerminalCutoutRect {
         x: 300.0,
         y: 780.0,
@@ -1229,9 +1233,9 @@ fn compute_slot_local_cutouts_handles_y_flip_partial_overlap_cap_and_invalid_rec
         compute_slot_local_cutouts(content_h, slot_ak, &[bottom_clipped]),
         vec![NativeCutoutRect {
             x: 80.0,
-            y: 0.0,
+            y: -20.0,
             width: 100.0,
-            height: 20.0,
+            height: 40.0,
             radius: 12.0,
         }]
     );

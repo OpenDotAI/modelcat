@@ -10947,6 +10947,9 @@
       if (!eventType) return;
       switch (eventType) {
         case "slot_focused": {
+          actions.closeLayoutMenu(false);
+          actions.closeNewShellMenu(false);
+          actions.closeProxyPopover(false);
           let slotIdx = parseSlotIndex(ev.slotId ?? ev.slot_id, ev.slotIndex ?? ev.slot_index);
           const resolvedTabKey = resolveEventTabKey(ev);
           if (slotIdx < 0 && resolvedTabKey) {
@@ -19337,6 +19340,9 @@
     }, true);
     window.addEventListener("blur", () => {
       finishStuckTerminalSelection();
+      actions.closeLayoutMenu?.(false);
+      actions.closeNewShellMenu?.(false);
+      actions.closeProxyPopover?.(false);
     });
     window.addEventListener("pointercancel", () => {
       finishStuckTerminalSelection();

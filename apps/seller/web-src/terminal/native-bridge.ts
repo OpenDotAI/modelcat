@@ -521,6 +521,9 @@ export function registerNativeBridge(ctx: TerminalContext): void {
 
         switch (eventType) {
             case 'slot_focused': {
+                actions.closeLayoutMenu(false);
+                actions.closeNewShellMenu(false);
+                actions.closeProxyPopover(false);
                 let slotIdx = parseSlotIndex(ev.slotId ?? ev.slot_id, ev.slotIndex ?? ev.slot_index);
                 const resolvedTabKey = resolveEventTabKey(ev);
                 if (slotIdx < 0 && resolvedTabKey) {
