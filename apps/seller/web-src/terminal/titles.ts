@@ -124,6 +124,7 @@ export function registerTitlesController(ctx: TerminalContext): void {
             state.sessionCustomNames.delete(tabKey);
         }
         persistSessionCustomNames(state.sessionCustomNames);
+        actions.saveWorkspaceSnapshot?.();
         actions.renderSlotHeaders();
         actions.renderTabBar();
         actions.renderInfoBar();

@@ -553,7 +553,7 @@ describe('Quick Launch remote directory picker, remote model list, connect retry
       // Switching to codex shows codex + ollama models ONLY and resets display to auto (never keeping gemini-2.5-pro)!
       await guest.click('#term-ql-tools button[data-ql-tool="codex"]');
       const codexDisplay = await guest.evaluate(() => document.getElementById('term-ql-model-name')?.textContent?.trim());
-      assert.ok(codexDisplay?.includes('自动选择'), `expected auto model on codex switch, got: ${codexDisplay}`);
+      assert.equal(codexDisplay, '自动（使用 Codex 默认模型）', `expected auto model on codex switch, got: ${codexDisplay}`);
       await guest.click('#term-ql-model-trigger');
       await guest.waitForFunction(() => !document.getElementById('term-ql-model-panel')?.hidden, undefined, { timeout: 3000, polling: 20 });
       const codexModelValues = await guest.evaluate(() =>

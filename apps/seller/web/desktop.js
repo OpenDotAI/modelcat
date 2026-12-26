@@ -5851,8 +5851,86 @@
   var connectingHostIds = /* @__PURE__ */ new Set();
   var backgroundConnectingHostIds = /* @__PURE__ */ new Set();
   var backgroundConnectGen = /* @__PURE__ */ new Map();
+  var backgroundConnectInFlight = /* @__PURE__ */ new Map();
   var explicitlyDisconnectedHostIds = /* @__PURE__ */ new Set();
   var droppedHostIds = /* @__PURE__ */ new Set();
+  var SSH_AUTOCONNECT_STORAGE_KEY = "modelcat.ssh.autoconnect.v1";
+  var SSH_AUTOCONNECT_MAX_HOSTS = 16;
+  var hasTriggeredStartupSshReconnect = false;
+  function loadPersistedSshAutoConnectIds() {
+    try {
+      const raw = localStorage.getItem(SSH_AUTOCONNECT_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const result = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const item of parsed) {
+        if (typeof item !== "string") continue;
+        const trimmed = item.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        result.push(trimmed);
+        if (result.length >= SSH_AUTOCONNECT_MAX_HOSTS) break;
+      }
+      return result;
+    } catch {
+      return [];
+    }
+  }
+  function savePersistedSshAutoConnectIds(ids) {
+    try {
+      const clean = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const id of ids) {
+        const trimmed = typeof id === "string" ? id.trim() : "";
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        clean.push(trimmed);
+      }
+      const capped = clean.length > SSH_AUTOCONNECT_MAX_HOSTS ? clean.slice(clean.length - SSH_AUTOCONNECT_MAX_HOSTS) : clean;
+      localStorage.setItem(SSH_AUTOCONNECT_STORAGE_KEY, JSON.stringify(capped));
+    } catch {
+    }
+  }
+  function rememberSshAutoConnectHost(id) {
+    const trimmed = typeof id === "string" ? id.trim() : "";
+    if (!trimmed) return;
+    const current = loadPersistedSshAutoConnectIds();
+    const filtered = current.filter((existing) => existing !== trimmed);
+    filtered.push(trimmed);
+    savePersistedSshAutoConnectIds(filtered);
+  }
+  function forgetSshAutoConnectHost(id) {
+    const trimmed = typeof id === "string" ? id.trim() : "";
+    if (!trimmed) return;
+    const current = loadPersistedSshAutoConnectIds();
+    if (!current.includes(trimmed)) return;
+    savePersistedSshAutoConnectIds(current.filter((existing) => existing !== trimmed));
+  }
+  function pruneSshAutoConnectHosts(validIds) {
+    const current = loadPersistedSshAutoConnectIds();
+    if (current.length === 0) return;
+    const next = current.filter((id) => validIds.has(id));
+    if (next.length !== current.length) {
+      savePersistedSshAutoConnectIds(next);
+    }
+  }
+  function triggerStartupSshAutoReconnect() {
+    if (hasTriggeredStartupSshReconnect) return;
+    hasTriggeredStartupSshReconnect = true;
+    const persistedIds = loadPersistedSshAutoConnectIds();
+    if (persistedIds.length === 0) return;
+    for (const id of persistedIds) {
+      const host = desktopState.sshHosts.find((h) => h.id === id);
+      if (!host) continue;
+      if (host.connected) continue;
+      if (desktopState.activeSshHost?.host_id === id) continue;
+      if (explicitlyDisconnectedHostIds.has(id)) continue;
+      if (connectingHostIds.has(id) || backgroundConnectingHostIds.has(id)) continue;
+      void connectSshHostInBackground(id, { activateSidebar: false, auto: true });
+    }
+  }
   function bumpBackgroundConnectGen(hostId) {
     const next = (backgroundConnectGen.get(hostId) ?? 0) + 1;
     backgroundConnectGen.set(hostId, next);
@@ -6316,6 +6394,7 @@
     desktopState.sshHosts = Array.isArray(res.hosts) ? res.hosts : [];
     desktopState.sshAliases = Array.isArray(res.ssh_aliases) ? res.ssh_aliases : [];
     const validHostIds = new Set(desktopState.sshHosts.map((h) => h.id));
+    pruneSshAutoConnectHosts(validHostIds);
     for (const id of Array.from(droppedHostIds)) {
       if (!validHostIds.has(id)) {
         droppedHostIds.delete(id);
@@ -6329,6 +6408,9 @@
     }
     for (const h of desktopState.sshHosts) {
       if (h.connected) {
+        if (!explicitlyDisconnectedHostIds.has(h.id)) {
+          rememberSshAutoConnectHost(h.id);
+        }
         explicitlyDisconnectedHostIds.delete(h.id);
         droppedHostIds.delete(h.id);
         cancelBackgroundSshReconnect(h.id);
@@ -6429,6 +6511,9 @@
     try {
       const res = await invoke("ssh_hosts_list");
       applySshHostsList(res);
+      if (res && Array.isArray(res.hosts)) {
+        triggerStartupSshAutoReconnect();
+      }
       return res;
     } catch {
       return null;
@@ -6482,6 +6567,7 @@
     }
     if (targetId) {
       bumpBackgroundConnectGen(targetId);
+      backgroundConnectInFlight.delete(targetId);
       connectingHostIds.delete(targetId);
       backgroundConnectingHostIds.delete(targetId);
       if (sshDialogConnectingHostId === targetId) {
@@ -6491,6 +6577,7 @@
       for (const id of backgroundConnectingHostIds) {
         bumpBackgroundConnectGen(id);
       }
+      backgroundConnectInFlight.clear();
       connectingHostIds.clear();
       backgroundConnectingHostIds.clear();
       sshDialogConnectingHostId = null;
@@ -6959,46 +7046,61 @@
       cancelBackgroundSshReconnect(id);
       explicitlyDisconnectedHostIds.delete(id);
     }
+    const existingInFlight = backgroundConnectInFlight.get(id);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
     const gen = bumpBackgroundConnectGen(id);
     backgroundConnectingHostIds.add(id);
     sendHostsUpdatedToGuest();
-    try {
-      await invoke("ssh_host_connect", { id, activateSidebar: false });
-      const staleOrRevoked = gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id);
-      if (staleOrRevoked) {
-        const ownedByForeground = !explicitlyDisconnectedHostIds.has(id) && desktopState.sshHosts.some((h) => h.id === id) && (desktopState.activeSshHost?.host_id === id || connectingHostIds.has(id));
-        if (!ownedByForeground) {
-          void invoke("ssh_host_disconnect", { id }).catch(() => {
-          });
+    let runPromise;
+    runPromise = (async () => {
+      try {
+        await invoke("ssh_host_connect", { id, activateSidebar: false });
+        const staleOrRevoked = gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id);
+        if (staleOrRevoked) {
+          const ownedByForeground = !explicitlyDisconnectedHostIds.has(id) && desktopState.sshHosts.some((h) => h.id === id) && (desktopState.activeSshHost?.host_id === id || connectingHostIds.has(id));
+          if (!ownedByForeground) {
+            void invoke("ssh_host_disconnect", { id }).catch(() => {
+            });
+          }
+          return { ok: false };
         }
-        return { ok: false };
+        rememberSshAutoConnectHost(id);
+        explicitlyDisconnectedHostIds.delete(id);
+        droppedHostIds.delete(id);
+        cancelBackgroundSshReconnect(id);
+        const list = await invoke("ssh_hosts_list");
+        if (gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id)) {
+          return { ok: false };
+        }
+        applySshHostsList(list);
+        if (isHostVisible()) {
+          startSshHealthPoll();
+        }
+        return { ok: true };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error || "无法建立 SSH 隧道");
+        return { ok: false, error: msg };
+      } finally {
+        if (backgroundConnectInFlight.get(id) === runPromise) {
+          backgroundConnectInFlight.delete(id);
+        }
+        if (gen === backgroundConnectGen.get(id)) {
+          backgroundConnectingHostIds.delete(id);
+        }
+        sendHostsUpdatedToGuest();
       }
-      explicitlyDisconnectedHostIds.delete(id);
-      droppedHostIds.delete(id);
-      cancelBackgroundSshReconnect(id);
-      const list = await invoke("ssh_hosts_list");
-      if (gen !== backgroundConnectGen.get(id) || explicitlyDisconnectedHostIds.has(id) || !desktopState.sshHosts.some((h) => h.id === id)) {
-        return { ok: false };
-      }
-      applySshHostsList(list);
-      if (isHostVisible()) {
-        startSshHealthPoll();
-      }
-      return { ok: true };
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error || "无法建立 SSH 隧道");
-      return { ok: false, error: msg };
-    } finally {
-      if (gen === backgroundConnectGen.get(id)) {
-        backgroundConnectingHostIds.delete(id);
-      }
-      sendHostsUpdatedToGuest();
-    }
+    })();
+    backgroundConnectInFlight.set(id, runPromise);
+    return runPromise;
   }
   async function disconnectSshHost(id) {
     if (sshSwitchToLocalInFlight || !id) return;
     clearPendingTerminalAttach();
     bumpBackgroundConnectGen(id);
+    backgroundConnectInFlight.delete(id);
+    forgetSshAutoConnectHost(id);
     explicitlyDisconnectedHostIds.add(id);
     droppedHostIds.delete(id);
     cancelBackgroundSshReconnect(id);
@@ -7118,6 +7220,7 @@
       cancelSshAutoReconnect();
     }
     bumpBackgroundConnectGen(id);
+    backgroundConnectInFlight.delete(id);
     explicitlyDisconnectedHostIds.delete(id);
     cancelBackgroundSshReconnect(id);
     const targetHostMeta = desktopState.sshHosts.find((h) => h.id === id);
@@ -7143,6 +7246,7 @@
         return false;
       }
       cancelSshAutoReconnect();
+      rememberSshAutoConnectHost(res.host_id);
       explicitlyDisconnectedHostIds.delete(res.host_id);
       droppedHostIds.delete(res.host_id);
       cancelBackgroundSshReconnect(res.host_id);
@@ -7316,6 +7420,7 @@
     renderSshHostUi();
     try {
       if (shouldDisconnect) {
+        forgetSshAutoConnectHost(activeId);
         explicitlyDisconnectedHostIds.add(activeId);
         droppedHostIds.delete(activeId);
         cancelBackgroundSshReconnect(activeId);
@@ -7413,6 +7518,8 @@
   async function deleteSshHost(id) {
     if (sshSwitchToLocalInFlight) return;
     bumpBackgroundConnectGen(id);
+    backgroundConnectInFlight.delete(id);
+    forgetSshAutoConnectHost(id);
     explicitlyDisconnectedHostIds.add(id);
     droppedHostIds.delete(id);
     cancelBackgroundSshReconnect(id);

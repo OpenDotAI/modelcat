@@ -235,7 +235,7 @@ export function registerHostsController(ctx: TerminalContext): void {
             selectedHostId: selected,
             onSelect: hostId => setSelectedTargetHostId(hostId),
             compact: false,
-            disabled: state.remoteMode,
+            disabled: state.remoteMode || state.restoringSnapshot,
         });
         if (dom.qlHostRowEl && dom.qlHostPickerEl) {
             dom.qlHostRowEl.hidden = !isMultiHostAvailable();

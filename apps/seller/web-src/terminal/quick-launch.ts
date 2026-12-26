@@ -478,9 +478,10 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
         const selectedModelObj = rawSelectedModel
             ? allItems.find(m => m.value === rawSelectedModel) || null
             : null;
+        const autoLabel = `自动（使用 ${toolMeta.label} 默认模型）`;
         const autoItem: QuickLaunchPickerItem = {
             value: '',
-            displayName: '自动选择（远端推荐）',
+            displayName: autoLabel,
             sourceBadge: compactHostLabel,
             groupLabel: '',
             isAuto: true,
@@ -514,7 +515,7 @@ export function registerQuickLaunch(ctx: TerminalContext): void {
             errorCode: '',
             errorEgressReason: '',
             selectedModel: selectedModelObj ? selectedModelObj.value : '',
-            selectedModelDisplay: selectedModelObj ? selectedModelObj.displayName : '自动选择（远端推荐）',
+            selectedModelDisplay: selectedModelObj ? selectedModelObj.displayName : autoLabel,
             selectedModelBadge: selectedModelObj ? selectedModelObj.sourceBadge : compactHostLabel,
             selectedModelBadgeTone: selectedModelObj?.badgeTone,
             selectedModelIsAuto: !selectedModelObj,

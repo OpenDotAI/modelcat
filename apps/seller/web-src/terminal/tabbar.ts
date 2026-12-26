@@ -113,8 +113,43 @@ export function registerTabBar(ctx: TerminalContext): void {
 
     function renderEmptyState(): void {
         const hasSessions = state.sessionsOrder.length > 0;
+        const restoring = state.restoringSnapshot;
         if (dom.tabBarEl) dom.tabBarEl.hidden = !hasSessions;
-        if (dom.emptyEl) dom.emptyEl.hidden = hasSessions;
+        if (dom.emptyEl) {
+            dom.emptyEl.hidden = hasSessions;
+            if (restoring) dom.emptyEl.dataset.restoring = 'true';
+            else delete dom.emptyEl.dataset.restoring;
+        }
+        if (dom.emptyStatusEl) {
+            const nextStatus = restoring
+                ? '正在恢复上次会话…'
+                : '直接启动 AI 开发工具，或新建终端。';
+            if (dom.emptyStatusEl.textContent !== nextStatus) {
+                dom.emptyStatusEl.textContent = nextStatus;
+            }
+        }
+        if (dom.emptyLauncherBtn) {
+            dom.emptyLauncherBtn.disabled = state.remoteMode || restoring;
+        }
+        if (dom.emptyNewShellBtn) {
+            dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell || restoring;
+        }
+        if (dom.emptyRestoreBtn) {
+            const restorableCount = !restoring && !state.remoteMode && !hasSessions
+                ? (actions.countRestorableSnapshotSessions?.() ?? 0)
+                : 0;
+            dom.emptyRestoreBtn.hidden = restorableCount === 0;
+            dom.emptyRestoreBtn.disabled = restoring || state.remoteMode;
+            if (restorableCount > 0) {
+                const labelText = `恢复上次会话 (${restorableCount})`;
+                const labelEl = dom.emptyRestoreBtn.querySelector<HTMLElement>('.term-empty-restore-label');
+                if (labelEl) {
+                    if (labelEl.textContent !== labelText) labelEl.textContent = labelText;
+                } else {
+                    dom.emptyRestoreBtn.textContent = labelText;
+                }
+            }
+        }
         if (dom.infoBarEl) dom.infoBarEl.hidden = !hasSessions || actions.isMultiPane();
         if (dom.workspaceBodyEl) dom.workspaceBodyEl.hidden = !hasSessions;
         dom.stageEl.hidden = !hasSessions;

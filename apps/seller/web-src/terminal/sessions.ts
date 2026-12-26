@@ -133,7 +133,7 @@ export function registerSessions(ctx: TerminalContext): void {
     }
 
     async function syncSessionsFromServer(fromPoll = false): Promise<void> {
-        if (!state.api || state.remoteMode) return;
+        if (!state.api || state.remoteMode || state.restoringSnapshot) return;
         const seq = ++state.sessionListSeq;
         try {
             // Poll Local AND all currently connected SSH hosts in parallel!
@@ -292,6 +292,7 @@ export function registerSessions(ctx: TerminalContext): void {
                 actions.persistLayout();
                 actions.renderLayoutMenuState();
                 actions.commitLayoutAndRefresh(false, false);
+                actions.maybeAutoRestoreWorkspaceSnapshot?.();
                 return;
             }
 
@@ -375,6 +376,7 @@ export function registerSessions(ctx: TerminalContext): void {
             if (toastCandidate) {
                 actions.showAttentionToast(toastCandidate.session, toastCandidate.kind);
             }
+            actions.maybeAutoRestoreWorkspaceSnapshot?.();
         } catch {
             // Silently ignore transient polling errors
         }
@@ -750,6 +752,7 @@ export function registerSessions(ctx: TerminalContext): void {
 
         if (!ownerWs) {
             if (state.sessionsOrder.length === 0) {
+                actions.clearWorkspaceSnapshot?.();
                 resetAllWorkspacesToEmpty();
                 actions.persistLayout();
                 actions.renderLayoutMenuState();
@@ -787,6 +790,7 @@ export function registerSessions(ctx: TerminalContext): void {
             const curWsIdx = state.workspaces.indexOf(ownerWs);
             if (curWsIdx >= 0) state.workspaces.splice(curWsIdx, 1);
             if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
+                if (state.sessionsOrder.length === 0) actions.clearWorkspaceSnapshot?.();
                 resetAllWorkspacesToEmpty();
                 actions.persistLayout();
                 actions.renderLayoutMenuState();
@@ -813,6 +817,7 @@ export function registerSessions(ctx: TerminalContext): void {
             const curWsIdx = state.workspaces.indexOf(ownerWs);
             if (curWsIdx >= 0) state.workspaces.splice(curWsIdx, 1);
             if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
+                if (state.sessionsOrder.length === 0) actions.clearWorkspaceSnapshot?.();
                 resetAllWorkspacesToEmpty();
                 actions.persistLayout();
                 actions.renderLayoutMenuState();
@@ -948,6 +953,7 @@ export function registerSessions(ctx: TerminalContext): void {
                         state.activeWorkspaceId = null;
                         actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
                     } else {
+                        if (state.sessionsOrder.length === 0) actions.clearWorkspaceSnapshot?.();
                         resetAllWorkspacesToEmpty();
                         actions.persistLayout();
                         actions.renderLayoutMenuState();
@@ -996,6 +1002,7 @@ export function registerSessions(ctx: TerminalContext): void {
             if (workspaceId === state.activeWorkspaceId) {
                 state.activeWorkspaceId = null;
                 if (state.workspaces.length === 0 || state.sessionsOrder.length === 0) {
+                    if (state.sessionsOrder.length === 0) actions.clearWorkspaceSnapshot?.();
                     resetAllWorkspacesToEmpty();
                     actions.persistLayout();
                     actions.renderLayoutMenuState();
@@ -1006,6 +1013,7 @@ export function registerSessions(ctx: TerminalContext): void {
                 actions.activateWorkspace(nextWs.id, { focus: state.isPageVisible });
             } else {
                 if (state.sessionsOrder.length === 0 && state.workspaces.length === 0) {
+                    actions.clearWorkspaceSnapshot?.();
                     resetAllWorkspacesToEmpty();
                     actions.persistLayout();
                     actions.renderLayoutMenuState();

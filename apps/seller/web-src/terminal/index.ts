@@ -58,6 +58,7 @@ import { registerTabBar } from './tabbar';
 import { registerQuickLaunch } from './quick-launch';
 import { registerJumpPalette } from './jump-palette';
 import { registerSessions } from './sessions';
+import { registerSnapshotController } from './snapshot';
 import { loadSessionCustomNames, registerTitlesController } from './titles';
 
 export function initTerminal(): void {
@@ -109,9 +110,11 @@ export function initTerminal(): void {
         closeBtn: byId<HTMLButtonElement>('term-action-close'),
         workspaceBodyEl: byId('term-workspace-body'),
         emptyEl: byId('term-empty'),
+        emptyStatusEl: byId('term-empty-status'),
         emptyHostPickerEl: byId('term-empty-host-picker'),
         emptyNewShellBtn: byId<HTMLButtonElement>('term-empty-new-shell'),
         emptyLauncherBtn: byId<HTMLButtonElement>('term-empty-open-launcher'),
+        emptyRestoreBtn: byId<HTMLButtonElement>('term-empty-restore'),
         statusBannerEl: byId('term-status-banner'),
         jumpPaletteEl,
         jumpBackdropEl: jumpPaletteEl?.querySelector<HTMLElement>('.term-jp-backdrop') ?? null,
@@ -253,6 +256,8 @@ export function initTerminal(): void {
         lastAppliedDark: null,
         sessionCustomNames: loadSessionCustomNames(),
         inlineRenameActive: false,
+        restoringSnapshot: false,
+        hasAttemptedAutoRestore: false,
     };
 
     const actions = {} as TerminalActions;
@@ -786,6 +791,7 @@ export function initTerminal(): void {
     registerQuickLaunch(ctx);
     registerJumpPalette(ctx);
     registerSessions(ctx);
+    registerSnapshotController(ctx);
 
     actions.buildLayoutMenu();
 
@@ -1137,6 +1143,9 @@ export function initTerminal(): void {
     dom.emptyLauncherBtn?.addEventListener('click', () => {
         actions.openQuickLaunch(null, dom.emptyLauncherBtn, { newWorkspace: true });
     });
+    dom.emptyRestoreBtn?.addEventListener('click', () => {
+        void actions.restoreWorkspaceSnapshot({ auto: false });
+    });
     dom.restartBtn?.addEventListener('click', () => {
         if (state.activeSessionId) void actions.restartSession(state.activeSessionId, dom.restartBtn);
     });
@@ -1329,12 +1338,14 @@ export function initTerminal(): void {
         if (dom.jumpBtn) dom.jumpBtn.disabled = state.remoteMode;
         if (dom.quickLaunchBtn) dom.quickLaunchBtn.disabled = state.remoteMode;
         if (dom.newShellBtn) dom.newShellBtn.disabled = state.remoteMode || state.creatingShell;
-        if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell;
+        if (dom.emptyNewShellBtn) dom.emptyNewShellBtn.disabled = state.remoteMode || state.creatingShell || state.restoringSnapshot;
+        if (dom.emptyLauncherBtn) dom.emptyLauncherBtn.disabled = state.remoteMode || state.restoringSnapshot;
         if (dom.filesBtn) dom.filesBtn.disabled = state.remoteMode;
         for (const node of state.slotNodes) {
             node.emptyNewBtn.disabled = state.remoteMode || state.creatingShell;
             node.emptyLauncherBtn.disabled = state.remoteMode;
         }
+        actions.renderEmptyState();
         state.previewController?.syncRemoteMode(state.remoteMode);
         if (state.remoteMode) {
             actions.cancelInlineRename(false);

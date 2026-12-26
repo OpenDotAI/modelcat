@@ -1249,3 +1249,16 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     max-width: 420px;
 }
 
+.term-empty[data-restoring="true"] #term-empty-status {
+    color: var(--ink);
+}
+
+.term-empty .controls {
+    flex-wrap: wrap;
+    justify-content: center;
+}
+
+.term-empty-restore-btn[hidden] {
+    display: none;
+}
+
