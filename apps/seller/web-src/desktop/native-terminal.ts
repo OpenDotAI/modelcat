@@ -5,7 +5,9 @@ import { isHostVisible, sendToGuest } from './guest-bridge';
 import { getCurrentPage } from './navigation';
 import { shortcutsState } from './shortcuts';
 import { desktopState, usesGuest } from './state';
+import type { NativeTerminalCutoutRect } from './types';
 
+export type { NativeTerminalCutoutRect } from './types';
 export type TerminalRendererPreference = 'native' | 'web';
 
 export interface NativeTerminalSlotRect {
@@ -37,6 +39,8 @@ export interface NativeShortcutBinding {
 export interface NativeTerminalSyncPayload {
     enabled: boolean;
     overlayBlocked: boolean;
+    suspendFocus?: boolean;
+    overlayCutouts?: NativeTerminalCutoutRect[];
     controlBaseUrl: string;
     controlToken: string;
     theme: 'dark' | 'light';
@@ -53,6 +57,8 @@ export interface NativeTerminalSyncPayload {
 export interface GuestNativeTerminalSyncData {
     enabled: boolean;
     overlayBlocked: boolean;
+    suspendFocus?: boolean;
+    overlayCutouts?: NativeTerminalCutoutRect[];
     theme: 'dark' | 'light';
     fontSize: number;
     liveResizing?: boolean;
@@ -171,18 +177,81 @@ export function sendNativeTerminalCapabilityToGuest(): void {
     });
 }
 
+const MAX_OVERLAY_CUTOUTS = 16;
+
+export function collectHostOverlayCutouts(): NativeTerminalCutoutRect[] {
+    if (!desktopState.sshMenuOpen) return [];
+    const menu = byId('sidebar-host-menu');
+    if (!menu || menu.hidden) return [];
+    const rect = menu.getBoundingClientRect();
+    if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width < 4 || rect.height < 4) {
+        return [];
+    }
+    const padLeft = 10;
+    const padRight = 14;
+    const padTop = 6;
+    const padBottom = 18;
+    const x = roundCoord(Math.max(0, rect.left - padLeft));
+    const y = roundCoord(Math.max(0, rect.top - padTop));
+    const width = roundCoord(Math.max(0, rect.right + padRight - x));
+    const height = roundCoord(Math.max(0, rect.bottom + padBottom - y));
+    if (width < 4 || height < 4) return [];
+    return [{ x, y, width, height, radius: 12 }];
+}
+
+function translateAndMergeOverlayCutouts(
+    guestCutouts?: readonly NativeTerminalCutoutRect[]
+): NativeTerminalCutoutRect[] {
+    const merged: NativeTerminalCutoutRect[] = [];
+    // Prioritize desktop host cutouts ahead of guest cutouts so an untrusted SSH guest
+    // can never starve #sidebar-host-menu out of the MAX_OVERLAY_CUTOUTS cap.
+    for (const hostCutout of collectHostOverlayCutouts()) {
+        if (merged.length >= MAX_OVERLAY_CUTOUTS) break;
+        merged.push(hostCutout);
+    }
+    if (guestCutouts && guestCutouts.length > 0 && merged.length < MAX_OVERLAY_CUTOUTS) {
+        const guestRect = guest?.getBoundingClientRect();
+        const offsetX = guestRect && Number.isFinite(guestRect.left) ? guestRect.left : 0;
+        const offsetY = guestRect && Number.isFinite(guestRect.top) ? guestRect.top : 0;
+        for (const item of guestCutouts) {
+            if (merged.length >= MAX_OVERLAY_CUTOUTS) break;
+            const rawX = Number(item.x);
+            const rawY = Number(item.y);
+            const rawW = Number(item.width);
+            const rawH = Number(item.height);
+            if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || !Number.isFinite(rawW) || !Number.isFinite(rawH)) {
+                continue;
+            }
+            const width = roundCoord(Math.max(0, rawW));
+            const height = roundCoord(Math.max(0, rawH));
+            if (width < 4 || height < 4) continue;
+            const rawRadius = Number(item.radius);
+            const radius = Number.isFinite(rawRadius) ? roundCoord(Math.max(0, Math.min(24, rawRadius))) : 0;
+            merged.push({
+                x: roundCoord(Math.max(0, rawX + offsetX)),
+                y: roundCoord(Math.max(0, rawY + offsetY)),
+                width,
+                height,
+                ...(radius > 0 ? { radius } : {}),
+            });
+        }
+    }
+    return merged;
+}
+
 export function computeHostOverlayBlocked(guestBlocked = false): boolean {
     const activeSshDisconnectedAndHostingGuest = Boolean(
         desktopState.activeSshHost?.disconnected
         && desktopState.guestOrigin === desktopState.activeSshHost.origin
     );
+    const unmeasuredSshMenu = desktopState.sshMenuOpen && collectHostOverlayCutouts().length === 0;
     return Boolean(
         guestBlocked
         || !desktopState.guestReady
         || getCurrentPage() !== 'terminal'
         || !usesGuest(getCurrentPage())
         || !isHostVisible()
-        || desktopState.sshMenuOpen
+        || unmeasuredSshMenu
         || Boolean(document.querySelector('dialog[open]'))
         || getDockingState() !== 'idle'
         || Boolean(desktopState.workspaceArrival)
@@ -303,9 +372,37 @@ function parseGuestSyncData(raw: unknown): GuestNativeTerminalSyncData | null {
             });
         }
     }
+    let overlayCutouts: NativeTerminalCutoutRect[] | undefined;
+    if (Array.isArray(rec.overlayCutouts)) {
+        overlayCutouts = [];
+        for (const item of rec.overlayCutouts) {
+            if (overlayCutouts.length >= MAX_OVERLAY_CUTOUTS) break;
+            if (!item || typeof item !== 'object') continue;
+            const c = item as Record<string, unknown>;
+            const x = Number(c.x);
+            const y = Number(c.y);
+            const width = Number(c.width);
+            const height = Number(c.height);
+            if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height)) {
+                continue;
+            }
+            if (x < 0 || y < 0 || width < 4 || height < 4) continue;
+            const rawRadius = Number(c.radius);
+            const radius = Number.isFinite(rawRadius) ? Math.max(0, Math.min(24, rawRadius)) : 0;
+            overlayCutouts.push({
+                x: roundCoord(x),
+                y: roundCoord(y),
+                width: roundCoord(width),
+                height: roundCoord(height),
+                ...(radius > 0 ? { radius: roundCoord(radius) } : {}),
+            });
+        }
+    }
     return {
         enabled: rec.enabled !== false,
         overlayBlocked: Boolean(rec.overlayBlocked),
+        suspendFocus: Boolean(rec.suspendFocus),
+        ...(overlayCutouts !== undefined ? { overlayCutouts } : {}),
         theme,
         fontSize,
         liveResizing: Boolean(rec.liveResizing),
@@ -365,9 +462,12 @@ export function handleGuestNativeTerminalSync(rawPayload: unknown): void {
     if (!nativeTerminalSupported) return;
     const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
     const overlayBlocked = computeHostOverlayBlocked(parsed.overlayBlocked);
+    const overlayCutouts = overlayBlocked ? [] : translateAndMergeOverlayCutouts(parsed.overlayCutouts);
     const payload: NativeTerminalSyncPayload = {
         enabled: parsed.enabled && hostRendererPref === 'native',
         overlayBlocked,
+        suspendFocus: Boolean(parsed.suspendFocus),
+        overlayCutouts,
         controlBaseUrl,
         controlToken,
         theme: parsed.theme,
@@ -391,6 +491,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         dispatchSyncPayload({
             enabled: hostRendererPref === 'native',
             overlayBlocked: true,
+            overlayCutouts: [],
             controlBaseUrl,
             controlToken,
             theme: resolveAppearanceTheme(desktopState.savedAppearance),
@@ -402,9 +503,12 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         return;
     }
     const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
+    const overlayCutouts = overlayBlocked ? [] : translateAndMergeOverlayCutouts(lastGuestSync.overlayCutouts);
     dispatchSyncPayload({
         enabled: lastGuestSync.enabled && hostRendererPref === 'native',
         overlayBlocked,
+        suspendFocus: Boolean(lastGuestSync.suspendFocus),
+        overlayCutouts,
         controlBaseUrl,
         controlToken,
         theme: lastGuestSync.theme,
@@ -415,7 +519,7 @@ export function syncHostNativeTerminalOverlayState(forceBlock = false): void {
         ...(lastGuestSync.activeSessionIds !== undefined ? { activeSessionIds: lastGuestSync.activeSessionIds } : {}),
         ...(lastGuestSync.activeSessions !== undefined ? { activeSessions: lastGuestSync.activeSessions } : {}),
         ...(lastGuestSync.shortcuts !== undefined ? { shortcuts: lastGuestSync.shortcuts } : {}),
-    }, !overlayBlocked);
+    }, !overlayBlocked && overlayCutouts.length === 0 && !lastGuestSync.suspendFocus);
 }
 
 export function handleGuestNativeTerminalFocus(
@@ -424,6 +528,8 @@ export function handleGuestNativeTerminalFocus(
 ): void {
     if (!nativeTerminalSupported || !slotId) return;
     if (computeHostOverlayBlocked(false)) return;
+    if (lastGuestSync?.suspendFocus) return;
+    if (translateAndMergeOverlayCutouts(lastGuestSync?.overlayCutouts).length > 0) return;
     void invoke('host_native_terminal_focus', {
         slotId,
         ...(opts.hostId ? { hostId: opts.hostId } : {}),
@@ -561,6 +667,8 @@ export function initNativeTerminalHost(): void {
             }
         });
         hostGuestResizeObserver.observe(guest);
+        const hostMenu = byId('sidebar-host-menu');
+        if (hostMenu) hostGuestResizeObserver.observe(hostMenu);
     }
 
     window.addEventListener('resize', () => {

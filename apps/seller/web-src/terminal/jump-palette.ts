@@ -160,13 +160,19 @@ export function registerJumpPalette(ctx: TerminalContext): void {
     }
 
     function showAttentionToast(session: TerminalSession, kind: 'blocked' | 'done'): void {
+        const resolvedTitle = actions.resolveSessionDisplayTitle(session.id);
+        const toastPrimary = resolvedTitle.ordinal
+            ? `${resolvedTitle.primary} ${resolvedTitle.ordinal}`
+            : resolvedTitle.primary;
+        const toastSecondary = resolvedTitle.secondary || pathBasename(session.cwd);
+
         if (
             !actions.isWindowVisible()
             && typeof Notification === 'function'
             && Notification.permission === 'granted'
         ) {
             try {
-                const title = `${toolBadgeText(session.tool_kind)} ${agentStateLabel(kind)} (${pathBasename(session.cwd)})`;
+                const title = `${toastPrimary} ${agentStateLabel(kind)} (${pathBasename(session.cwd)})`;
                 const body = (session.last_line || '').trim() || shortenHomePath(session.cwd);
                 const nativeNotice = new Notification(title, {
                     body,
@@ -227,11 +233,11 @@ export function registerJumpPalette(ctx: TerminalContext): void {
 
         const toolSpan = document.createElement('span');
         toolSpan.className = 'term-toast-tool';
-        toolSpan.textContent = toolBadgeText(session.tool_kind);
+        toolSpan.textContent = toastPrimary;
 
         const dirSpan = document.createElement('span');
         dirSpan.className = 'term-toast-dir';
-        dirSpan.textContent = pathBasename(session.cwd);
+        dirSpan.textContent = toastSecondary;
 
         const pillSpan = document.createElement('span');
         pillSpan.className = 'term-state-pill';
@@ -372,6 +378,7 @@ export function registerJumpPalette(ctx: TerminalContext): void {
 
         const rawQuery = (dom.jumpInputEl?.value || '').trim().toLowerCase();
         const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+        const duplicateOrdinals = actions.computeLiveDuplicateOrdinals();
 
         const matchedSessions = allSessions.filter(({ id, session, state: st }) => {
             if (state.jumpFilter !== 'all' && st !== state.jumpFilter) {
@@ -380,11 +387,17 @@ export function registerJumpPalette(ctx: TerminalContext): void {
             if (tokens.length === 0) return true;
             const hostId = normalizeHostId(session.host_id ?? state.tabs.get(id)?.hostId);
             const proxy = formatProxyBadge(session, true, { isRemoteHost: hostId !== LOCAL_HOST_ID }).text;
+            const resolved = actions.resolveSessionDisplayTitle(id, duplicateOrdinals);
             const haystack = [
                 actions.getHostLabel(hostId),
                 actions.getCompactHostLabel(hostId),
                 actions.getHostById(hostId)?.sshTarget || '',
                 hostId,
+                actions.getSessionCustomName(id) || '',
+                session.osc_title || '',
+                resolved.primary,
+                resolved.secondary,
+                resolved.ordinal,
                 toolBadgeText(session.tool_kind),
                 session.tool_kind || '',
                 session.title || '',
@@ -518,13 +531,19 @@ export function registerJumpPalette(ctx: TerminalContext): void {
                     hostBadge.title = actions.getHostBadgeTitle(hostId);
                 }
 
+                const resolved = actions.resolveSessionDisplayTitle(entry.id, duplicateOrdinals);
                 const toolEl = document.createElement('span');
                 toolEl.className = 'term-jp-tool';
-                toolEl.textContent = toolBadgeText(s.tool_kind);
+                toolEl.textContent = resolved.ordinal
+                    ? `${resolved.primary} ${resolved.ordinal}`
+                    : resolved.primary;
 
                 const dirEl = document.createElement('span');
                 dirEl.className = 'term-jp-dir';
-                dirEl.textContent = shortenHomePath(s.cwd);
+                const shortCwd = shortenHomePath(s.cwd);
+                dirEl.textContent = resolved.source === 'default'
+                    ? shortCwd
+                    : `${resolved.secondary} ${shortCwd}`;
 
                 const badgesWrap = document.createElement('span');
                 badgesWrap.className = 'term-jp-badges';

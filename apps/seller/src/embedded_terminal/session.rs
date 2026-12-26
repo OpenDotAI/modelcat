@@ -27,7 +27,7 @@ use super::types::{
 };
 #[cfg(unix)]
 use super::types::{kill, SIGKILL, SIGTERM};
-use super::vt_screen::VtScreen;
+use super::vt_screen::{sanitize_meaningful_osc_title, VtScreen};
 
 pub const REDRAW_NUDGE_DELAY: Duration = Duration::from_millis(60);
 const REDRAW_NUDGE_COOLDOWN: Duration = Duration::from_secs(2);
@@ -187,6 +187,7 @@ pub struct TerminalSession {
     pub proxy_region: Option<String>,
     pub(super) child_pid: Option<u32>,
     pub(super) meta: Mutex<SessionMeta>,
+    pub(super) osc_title: Arc<Mutex<Option<String>>>,
     pub(super) vt_screen: Mutex<VtScreen>,
     pub(super) cols: AtomicU16,
     pub(super) rows: AtomicU16,
@@ -253,6 +254,17 @@ impl TerminalSession {
     }
 
     pub(crate) fn summary_at(&self, now: DateTime<Utc>) -> TerminalSessionSummary {
+        // Read the shared OSC title handle directly without contending on `vt_screen`,
+        // dropping its lock immediately before acquiring `meta`.
+        let osc_title = {
+            let raw = self
+                .osc_title
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            raw.as_deref()
+                .and_then(|s| sanitize_meaningful_osc_title(s, self.tool_kind, &self.cwd))
+        };
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         let (status, exit_code) = match meta.status {
             TerminalStatus::Running => ("running".to_owned(), None),
@@ -262,6 +274,7 @@ impl TerminalSession {
         TerminalSessionSummary {
             id: self.id.clone(),
             title: self.title.clone(),
+            osc_title,
             tool_kind: self.tool_kind,
             cwd: self.cwd.clone(),
             model_id: self.model_id.clone(),

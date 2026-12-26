@@ -5502,7 +5502,10 @@
     async function processClipboardImageUpload(file, targetSessionId, targetSessionCwd) {
       const api = host.getApi();
       if (!api || host.isRemoteMode() || !host.hasSessions()) return;
-      deps.refocusTerminalIfAppropriate();
+      const nativeNoDrawerAtStart = Boolean(host.isNativeRendererActive?.() && !deps.getDrawerOpen());
+      if (!nativeNoDrawerAtStart) {
+        deps.refocusTerminalIfAppropriate();
+      }
       try {
         const rawMime = (file.type || "").trim().toLowerCase();
         const uploadBody = rawMime.startsWith("image/") || rawMime === "application/octet-stream" ? file : file.slice(0, file.size, "application/octet-stream");
@@ -5529,25 +5532,36 @@
             host.notify("截图已保存至原会话产物栏");
             return;
           }
-          host.insertInputToFocused(`${escaped} `);
-          host.scrollFocusedToBottom();
-          deps.refocusTerminalIfAppropriate();
+          const pastedText = `${escaped} `;
+          if (host.pasteTextToFocused) {
+            host.pasteTextToFocused(pastedText);
+          } else {
+            host.insertInputToFocused(pastedText);
+          }
+          const drawerOpenNow = deps.getDrawerOpen();
+          const nativeNoDrawerNow = Boolean(host.isNativeRendererActive?.() && !drawerOpenNow);
+          if (!nativeNoDrawerNow) {
+            host.scrollFocusedToBottom();
+            deps.refocusTerminalIfAppropriate();
+          }
           host.notify("已保存截图并填入路径");
-          if (deps.getDrawerOpen()) {
+          if (drawerOpenNow) {
             showLocalImagePreview(saved, file, { sessionId: targetSessionId, pinBottom: true });
           } else {
             deps.showPastePeek(saved, file, targetSessionId);
           }
-          host.scrollFocusedToBottom();
-          deps.refocusTerminalIfAppropriate();
-          requestAnimationFrame(() => {
+          if (!nativeNoDrawerNow) {
             host.scrollFocusedToBottom();
             deps.refocusTerminalIfAppropriate();
             requestAnimationFrame(() => {
               host.scrollFocusedToBottom();
               deps.refocusTerminalIfAppropriate();
+              requestAnimationFrame(() => {
+                host.scrollFocusedToBottom();
+                deps.refocusTerminalIfAppropriate();
+              });
             });
-          });
+          }
         }
       } catch (err) {
         host.notify(`保存截图失败：${errorMessageOf(err)}`, "error");
@@ -5596,7 +5610,9 @@
         }
       } finally {
         uploadingImage = false;
-        deps.refocusTerminalIfAppropriate();
+        if (!(host.isNativeRendererActive?.() && !deps.getDrawerOpen())) {
+          deps.refocusTerminalIfAppropriate();
+        }
       }
     }
     return {
@@ -5653,12 +5669,16 @@
     close: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6 6 18"/></svg>',
     plus: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>',
     play: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7L8 5Z"/></svg>',
-    check: '<svg class="term-layout-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12 4 4L19 6"/></svg>'
+    check: '<svg class="term-layout-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12 4 4L19 6"/></svg>',
+    globe: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>'
   };
   var STORAGE_TERMINAL_DEFAULT_PROXY_KEY = "modelcat.terminal.defaultProxy";
   var LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = "modelcat.launcher.useFixedEgress";
   var LEGACY_STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
   var STORAGE_LAYOUT_KEY = "modelcat.terminal.layout.v1";
+  var STORAGE_SESSION_NAMES_KEY = "modelcat.terminal.sessionNames.v1";
+  var MAX_SESSION_CUSTOM_NAME_LEN = 48;
+  var MAX_STORED_SESSION_NAMES = 200;
   var TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
   var TERM_LINE_HEIGHT = 1.28;
   var TERM_PANE_PAD_X = 32;
@@ -5964,6 +5984,7 @@
       s.last_line ?? "",
       s.exit_code ?? "",
       s.title ?? "",
+      s.osc_title ?? "",
       s.unread_since ?? "",
       s.last_output_at ?? "",
       s.kitty_keyboard_active ? "1" : "0",
@@ -9474,6 +9495,409 @@
     actions.setHostsRoster = setHostsRoster;
   }
 
+  // terminal/titles.ts
+  var OSC_TITLE_MAX_CHARS = 64;
+  function isInvisibleOrBidiFormatCode(code) {
+    return code === 1564 || code >= 8203 && code <= 8207 || code >= 8234 && code <= 8238 || code >= 8288 && code <= 8303 || code === 65279;
+  }
+  function stripControlChars(raw) {
+    let out = "";
+    for (const ch of raw) {
+      const code = ch.codePointAt(0) ?? 0;
+      if (isInvisibleOrBidiFormatCode(code)) {
+        continue;
+      }
+      if (code < 32 || code === 127 || code >= 128 && code <= 159) {
+        if (ch === "	" || ch === "\n" || ch === "\r") {
+          out += " ";
+        }
+        continue;
+      }
+      out += ch;
+    }
+    return out;
+  }
+  function sanitizeCustomName(raw) {
+    if (typeof raw !== "string") return null;
+    const cleaned = stripControlChars(raw).replace(/\s+/g, " ").trim();
+    if (!cleaned) return null;
+    const capped = Array.from(cleaned).slice(0, MAX_SESSION_CUSTOM_NAME_LEN).join("").trim();
+    return capped || null;
+  }
+  function normalizeOscTitle(raw) {
+    if (typeof raw !== "string") return null;
+    const cleaned = stripControlChars(raw).replace(/\s+/g, " ").trim();
+    if (!cleaned) return null;
+    const capped = Array.from(cleaned).slice(0, OSC_TITLE_MAX_CHARS).join("").trim();
+    return capped.length >= 2 ? capped : null;
+  }
+  function loadSessionCustomNames() {
+    const map = /* @__PURE__ */ new Map();
+    try {
+      const raw = localStorage.getItem(STORAGE_SESSION_NAMES_KEY);
+      if (!raw) return map;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return map;
+      }
+      for (const [key, val] of Object.entries(parsed)) {
+        const cleanKey = key.trim();
+        if (!cleanKey) continue;
+        const cleanVal = sanitizeCustomName(val);
+        if (!cleanVal) continue;
+        map.set(cleanKey, cleanVal);
+        if (map.size >= MAX_STORED_SESSION_NAMES) break;
+      }
+    } catch {
+    }
+    return map;
+  }
+  function persistSessionCustomNames(map) {
+    try {
+      while (map.size > MAX_STORED_SESSION_NAMES) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === void 0) break;
+        map.delete(oldestKey);
+      }
+      const obj = {};
+      for (const [k, v] of map.entries()) {
+        obj[k] = v;
+      }
+      localStorage.setItem(STORAGE_SESSION_NAMES_KEY, JSON.stringify(obj));
+    } catch {
+    }
+  }
+  function registerTitlesController(ctx) {
+    const { state, actions } = ctx;
+    let activeRename = null;
+    function getSessionCustomName(tabKey) {
+      if (!tabKey) return null;
+      return state.sessionCustomNames.get(tabKey) ?? null;
+    }
+    function setSessionCustomName(tabKey, name) {
+      if (!tabKey) return;
+      const sanitized = sanitizeCustomName(name);
+      const prev = state.sessionCustomNames.get(tabKey) ?? null;
+      if (sanitized === prev) return;
+      if (sanitized) {
+        state.sessionCustomNames.delete(tabKey);
+        state.sessionCustomNames.set(tabKey, sanitized);
+      } else {
+        state.sessionCustomNames.delete(tabKey);
+      }
+      persistSessionCustomNames(state.sessionCustomNames);
+      actions.renderSlotHeaders();
+      actions.renderTabBar();
+      actions.renderInfoBar();
+      if (state.jumpPaletteOpen) {
+        actions.renderJumpPaletteList(false);
+      }
+    }
+    function migrateSessionCustomName(oldTabKey, newTabKey) {
+      if (!oldTabKey || !newTabKey || oldTabKey === newTabKey) return;
+      const existing = state.sessionCustomNames.get(oldTabKey);
+      if (!existing) return;
+      state.sessionCustomNames.delete(oldTabKey);
+      state.sessionCustomNames.delete(newTabKey);
+      state.sessionCustomNames.set(newTabKey, existing);
+      persistSessionCustomNames(state.sessionCustomNames);
+    }
+    function pruneSessionCustomName(tabKey) {
+      if (!tabKey) return;
+      if (!state.sessionCustomNames.delete(tabKey)) return;
+      persistSessionCustomNames(state.sessionCustomNames);
+    }
+    function setWorkspaceCustomName(workspaceId, name) {
+      if (!workspaceId) return;
+      const ws = state.workspaces.find((w) => w.id === workspaceId);
+      if (!ws) return;
+      const sanitized = sanitizeCustomName(name);
+      const prev = ws.customName ?? null;
+      if (sanitized === prev) return;
+      if (sanitized) {
+        ws.customName = sanitized;
+      } else {
+        delete ws.customName;
+      }
+      actions.persistLayout();
+      actions.renderTabBar();
+    }
+    function computeLiveDuplicateOrdinals() {
+      const groups = /* @__PURE__ */ new Map();
+      for (const sid of state.sessionsOrder) {
+        const tab = state.tabs.get(sid);
+        if (!tab || tab.disposed) continue;
+        if (state.sessionCustomNames.has(sid)) continue;
+        if (normalizeOscTitle(tab.session.osc_title)) continue;
+        const key = `${tab.hostId}::${tab.session.tool_kind || "shell"}::${pathBasename(tab.session.cwd)}`;
+        let list = groups.get(key);
+        if (!list) {
+          list = [];
+          groups.set(key, list);
+        }
+        list.push(sid);
+      }
+      const ordinals = /* @__PURE__ */ new Map();
+      for (const list of groups.values()) {
+        if (list.length < 2) continue;
+        for (let i = 0; i < list.length; i++) {
+          ordinals.set(list[i], i + 1);
+        }
+      }
+      return ordinals;
+    }
+    function resolveSessionDisplayTitle(tabKey, duplicateOrdinals) {
+      const tab = state.tabs.get(tabKey);
+      if (!tab) {
+        return {
+          primary: "Shell",
+          secondary: "",
+          ordinal: "",
+          source: "default",
+          compact: "Shell",
+          fullText: "Shell"
+        };
+      }
+      const s = tab.session;
+      const toolName = toolBadgeText(s.tool_kind);
+      const dirName = pathBasename(s.cwd);
+      const cwdLabel = (s.cwd || "").trim() || dirName;
+      const customName = state.sessionCustomNames.get(tabKey);
+      if (customName) {
+        return {
+          primary: customName,
+          secondary: toolName,
+          ordinal: "",
+          source: "custom",
+          compact: customName,
+          fullText: cwdLabel ? `${customName} — ${toolName} (${cwdLabel})` : `${customName} — ${toolName}`
+        };
+      }
+      const oscTitle = normalizeOscTitle(s.osc_title);
+      if (oscTitle) {
+        return {
+          primary: oscTitle,
+          secondary: toolName,
+          ordinal: "",
+          source: "osc",
+          compact: oscTitle,
+          fullText: cwdLabel ? `${oscTitle} — ${toolName} (${cwdLabel})` : `${oscTitle} — ${toolName}`
+        };
+      }
+      const ordinals = duplicateOrdinals ?? computeLiveDuplicateOrdinals();
+      const dupNum = ordinals.get(tabKey);
+      const ordinal = dupNum !== void 0 ? `#${dupNum}` : "";
+      const compact = dirName && dirName !== "/" ? dirName : toolName;
+      const baseText = dirName ? `${toolName} ${dirName}` : toolName;
+      return {
+        primary: toolName,
+        secondary: dirName,
+        ordinal,
+        source: "default",
+        compact,
+        fullText: ordinal ? `${baseText} ${ordinal}` : baseText
+      };
+    }
+    function cancelInlineRename(restoreFocus = false) {
+      if (!activeRename) {
+        if (state.inlineRenameActive) {
+          state.inlineRenameActive = false;
+          if (actions.isNativeRendererActive()) {
+            actions.scheduleNativeLayoutSync({ immediate: true });
+          }
+        }
+        return false;
+      }
+      activeRename.cancel(restoreFocus, true);
+      return true;
+    }
+    function ensureInlineRenameAlive() {
+      if (!state.inlineRenameActive && !activeRename) return false;
+      if (!activeRename) {
+        state.inlineRenameActive = false;
+        return true;
+      }
+      const { input } = activeRename;
+      if (!input.isConnected || input.offsetParent === null) {
+        activeRename.cancel(false, false);
+        return true;
+      }
+      return false;
+    }
+    function isInlineRenameInside(container) {
+      return Boolean(activeRename && container && container.contains(activeRename.input));
+    }
+    function getActiveInlineRenameTarget() {
+      if (!activeRename) return null;
+      return {
+        targetSessionId: activeRename.targetSessionId,
+        targetWorkspaceId: activeRename.targetWorkspaceId,
+        slotIndex: activeRename.slotIndex
+      };
+    }
+    function beginInlineRename(opts) {
+      if (activeRename) {
+        activeRename.cancel(false, false);
+      }
+      const {
+        hiddenTargetEl,
+        draggableAncestorEl,
+        mountParentEl,
+        insertBeforeEl,
+        wrapClassName,
+        withLeadingDot,
+        targetSessionId,
+        targetWorkspaceId,
+        slotIndex,
+        initialValue,
+        placeholder,
+        ariaLabel,
+        onCommit
+      } = opts;
+      const prevDraggable = draggableAncestorEl ? draggableAncestorEl.draggable : false;
+      if (draggableAncestorEl) {
+        draggableAncestorEl.draggable = false;
+        draggableAncestorEl.dataset.renaming = "true";
+      }
+      hiddenTargetEl.hidden = true;
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "term-inline-rename";
+      input.maxLength = MAX_SESSION_CUSTOM_NAME_LEN;
+      input.value = initialValue;
+      input.placeholder = placeholder;
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.setAttribute("aria-label", ariaLabel);
+      let mountedEl = input;
+      if (wrapClassName) {
+        const wrap = document.createElement("span");
+        wrap.className = wrapClassName;
+        if (withLeadingDot) {
+          const dot = document.createElement("span");
+          dot.className = "term-tab-dot";
+          dot.setAttribute("aria-hidden", "true");
+          wrap.append(dot);
+        }
+        wrap.append(input);
+        mountedEl = wrap;
+      }
+      if (insertBeforeEl && insertBeforeEl.parentNode === mountParentEl) {
+        mountParentEl.insertBefore(mountedEl, insertBeforeEl);
+      } else {
+        mountParentEl.append(mountedEl);
+      }
+      let finished = false;
+      let blurCausedByOtherTarget = false;
+      const onDocPointerDown = (ev) => {
+        const target = ev.target instanceof Element ? ev.target : null;
+        if (!target || mountedEl.contains(target)) return;
+        const clickedSlot = target.closest(".term-slot");
+        const clickedSlotIdx = clickedSlot ? Number(clickedSlot.dataset.slotIndex) : NaN;
+        const clickedOtherSlot = Number.isInteger(clickedSlotIdx) && slotIndex !== void 0 && clickedSlotIdx !== slotIndex;
+        if (clickedOtherSlot || Boolean(
+          target.closest(
+            ".term-pane, .xterm, .term-tab, button, a, input, select, textarea, [tabindex]"
+          )
+        )) {
+          blurCausedByOtherTarget = true;
+        }
+      };
+      document.addEventListener("pointerdown", onDocPointerDown, true);
+      const finish = (commit, restoreTerminalFocus, syncNative = true) => {
+        if (finished) return;
+        finished = true;
+        document.removeEventListener("pointerdown", onDocPointerDown, true);
+        if (activeRename === renameRecord) {
+          activeRename = null;
+        }
+        mountedEl.remove();
+        hiddenTargetEl.hidden = false;
+        if (draggableAncestorEl) {
+          draggableAncestorEl.draggable = prevDraggable;
+          delete draggableAncestorEl.dataset.renaming;
+        }
+        state.inlineRenameActive = false;
+        if (commit) {
+          const nextName = sanitizeCustomName(input.value);
+          onCommit(nextName);
+        }
+        if (syncNative && actions.isNativeRendererActive()) {
+          actions.scheduleNativeLayoutSync({ immediate: true });
+        }
+        if (restoreTerminalFocus && state.isPageVisible && state.activeSessionId) {
+          actions.focusTerminalEntry(state.tabs.get(state.activeSessionId));
+        }
+      };
+      const renameRecord = {
+        input,
+        mountedEl,
+        targetSessionId,
+        targetWorkspaceId,
+        slotIndex,
+        cancel: (restoreFocus, syncNative = true) => {
+          finish(false, restoreFocus, syncNative);
+        }
+      };
+      activeRename = renameRecord;
+      state.inlineRenameActive = true;
+      if (actions.isNativeRendererActive()) {
+        actions.sendNativeTerminalAction({ action: "unfocus" });
+        actions.scheduleNativeLayoutSync({ immediate: true });
+      }
+      actions.requestGuestFrameFocus();
+      const stopPointerEvent = (ev) => {
+        ev.stopPropagation();
+      };
+      input.addEventListener("pointerdown", stopPointerEvent);
+      input.addEventListener("mousedown", stopPointerEvent);
+      input.addEventListener("click", stopPointerEvent);
+      input.addEventListener("dblclick", stopPointerEvent);
+      input.addEventListener("keydown", (ev) => {
+        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && (ev.code === "KeyW" || ev.key.toLowerCase() === "w")) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          state.lastCloseShortcutAt = performance.now();
+          finish(false, true);
+          return;
+        }
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === "Enter" || ev.key === "Tab") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(true, true);
+          return;
+        }
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(false, true);
+          return;
+        }
+        ev.stopPropagation();
+      });
+      input.addEventListener("blur", (ev) => {
+        const related = ev.relatedTarget instanceof HTMLElement ? ev.relatedTarget : null;
+        const shouldRestoreFocus = related === null && !blurCausedByOtherTarget && document.hasFocus();
+        finish(true, shouldRestoreFocus);
+      });
+      input.focus({ preventScroll: true });
+      input.select();
+    }
+    actions.getSessionCustomName = getSessionCustomName;
+    actions.setSessionCustomName = setSessionCustomName;
+    actions.migrateSessionCustomName = migrateSessionCustomName;
+    actions.pruneSessionCustomName = pruneSessionCustomName;
+    actions.setWorkspaceCustomName = setWorkspaceCustomName;
+    actions.computeLiveDuplicateOrdinals = computeLiveDuplicateOrdinals;
+    actions.resolveSessionDisplayTitle = resolveSessionDisplayTitle;
+    actions.beginInlineRename = beginInlineRename;
+    actions.cancelInlineRename = cancelInlineRename;
+    actions.ensureInlineRenameAlive = ensureInlineRenameAlive;
+    actions.isInlineRenameInside = isInlineRenameInside;
+    actions.getActiveInlineRenameTarget = getActiveInlineRenameTarget;
+  }
+
   // terminal/geometry.ts
   function registerGeometry(ctx) {
     const { dom, state, actions } = ctx;
@@ -9700,8 +10124,10 @@
         }
       }
       if (collapsedSet.size >= count) collapsedSet.clear();
+      const customName = sanitizeCustomName(rec.customName);
       return {
         id,
+        ...customName ? { customName } : {},
         layoutPreset: preset,
         slotSessionIds,
         focusedSlotIndex,
@@ -9781,6 +10207,7 @@
           activeWorkspaceId: state.activeWorkspaceId,
           workspaces: state.workspaces.map((ws) => ({
             id: ws.id,
+            ...ws.customName ? { customName: ws.customName } : {},
             layoutPreset: ws.layoutPreset,
             slotSessionIds: [...ws.slotSessionIds],
             focusedSlotIndex: ws.focusedSlotIndex,
@@ -10607,9 +11034,48 @@
       if (!sid || !state.tabs.has(sid)) return null;
       return `slot-${idx}`;
     }
+    function measureFloatingCutout(el) {
+      if (!el || el.hidden) return null;
+      const rect = el.getBoundingClientRect();
+      if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width < 4 || rect.height < 4) {
+        return null;
+      }
+      const padLeft = 10;
+      const padRight = 10;
+      const padTop = 6;
+      const padBottom = 16;
+      const x = roundCoord(Math.max(0, rect.left - padLeft));
+      const y = roundCoord(Math.max(0, rect.top - padTop));
+      const width = roundCoord(Math.max(0, rect.right + padRight - x));
+      const height = roundCoord(Math.max(0, rect.bottom + padBottom - y));
+      if (width < 4 || height < 4) return null;
+      return { x, y, width, height, radius: 12 };
+    }
+    function hasUnmeasuredFloatingMenu() {
+      if (state.layoutMenuOpen && !measureFloatingCutout(dom.layoutMenuEl)) return true;
+      if (state.newShellMenuOpen && !measureFloatingCutout(dom.newShellMenuEl)) return true;
+      if (state.proxyPopoverOpen && !measureFloatingCutout(dom.proxyPopoverEl)) return true;
+      return false;
+    }
+    function collectOverlayCutouts() {
+      const cutouts = [];
+      if (state.layoutMenuOpen) {
+        const c = measureFloatingCutout(dom.layoutMenuEl);
+        if (c) cutouts.push(c);
+      }
+      if (state.newShellMenuOpen) {
+        const c = measureFloatingCutout(dom.newShellMenuEl);
+        if (c) cutouts.push(c);
+      }
+      if (state.proxyPopoverOpen) {
+        const c = measureFloatingCutout(dom.proxyPopoverEl);
+        if (c) cutouts.push(c);
+      }
+      return cutouts;
+    }
     function isNativeOverlayBlocked() {
       return Boolean(
-        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || state.quickLaunchOpen || state.jumpPaletteOpen || state.layoutMenuOpen || state.newShellMenuOpen || state.proxyPopoverOpen || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
+        !state.isPageVisible || document.hidden || document.documentElement.dataset.windowHidden === "true" || state.remoteMode || state.quickLaunchOpen || state.jumpPaletteOpen || hasUnmeasuredFloatingMenu() || state.previewController?.isLightboxOpen() || state.previewController?.isFullscreenOpen?.() || document.querySelector("dialog[open]") || dom.stageEl.dataset.imageDrop === "true" || hasOpenPopoverElement()
       );
     }
     function collectVisibleNativeSlots() {
@@ -10681,13 +11147,17 @@
     }
     function flushNativeLayoutSync(force = false) {
       if (!isNativeRendererActive()) return;
+      actions.ensureInlineRenameAlive?.();
       const overlayBlocked = isNativeOverlayBlocked();
+      const overlayCutouts = overlayBlocked ? [] : collectOverlayCutouts();
       const liveResizing = Boolean(
         dom.workspaceBodyEl?.dataset.previewResizing === "true" || dom.stageEl.dataset.resizing === "true"
       );
       const payload = {
         enabled: true,
         overlayBlocked,
+        suspendFocus: Boolean(state.inlineRenameActive),
+        overlayCutouts,
         theme: isDarkThemeActive() ? "dark" : "light",
         fontSize: state.currentTermFontSize,
         liveResizing,
@@ -10727,7 +11197,8 @@
       }
     }
     function focusNativeSlot(slotIdx) {
-      if (!isNativeRendererActive() || isNativeOverlayBlocked()) return;
+      actions.ensureInlineRenameAlive?.();
+      if (!isNativeRendererActive() || isNativeOverlayBlocked() || state.inlineRenameActive || collectOverlayCutouts().length > 0) return;
       if (slotIdx < 0 || slotIdx >= state.slotSessionIds.length) return;
       const sid = state.slotSessionIds[slotIdx];
       const tab = sid ? state.tabs.get(sid) : null;
@@ -10890,6 +11361,9 @@
       if (!eventType) return;
       switch (eventType) {
         case "slot_focused": {
+          actions.closeLayoutMenu(false);
+          actions.closeNewShellMenu(false);
+          actions.closeProxyPopover(false);
           let slotIdx = parseSlotIndex(ev.slotId ?? ev.slot_id, ev.slotIndex ?? ev.slot_index);
           const resolvedTabKey = resolveEventTabKey(ev);
           if (slotIdx < 0 && resolvedTabKey) {
@@ -11035,6 +11509,9 @@
         }
       });
       slotResizeObserver.observe(dom.stageEl);
+      if (dom.layoutMenuEl) slotResizeObserver.observe(dom.layoutMenuEl);
+      if (dom.newShellMenuEl) slotResizeObserver.observe(dom.newShellMenuEl);
+      if (dom.proxyPopoverEl) slotResizeObserver.observe(dom.proxyPopoverEl);
     }
     if (typeof MutationObserver === "function") {
       const lightboxEl = document.getElementById("term-image-lightbox");
@@ -11262,6 +11739,7 @@
       }
       dom.proxyPopoverEl.append(titleEl, noteEl, actionsEl);
       positionProxyPopover();
+      actions.scheduleNativeLayoutSync({ immediate: true });
     }
     function openProxyPopover(sessionId, anchor) {
       if (state.remoteMode || !dom.proxyPopoverEl) return;
@@ -11276,7 +11754,6 @@
         state.proxyPopoverAnchor.setAttribute("aria-expanded", "false");
       }
       state.proxyPopoverOpen = true;
-      actions.scheduleNativeLayoutSync({ immediate: true });
       state.proxyPopoverSessionId = sessionId;
       state.proxyPopoverAnchor = anchor;
       const seq = ++state.proxyPopoverSeq;
@@ -12990,6 +13467,7 @@
       slotEl,
       headEl,
       metaEl,
+      actionsEl,
       dotEl,
       hostBadgeEl,
       titleEl,
@@ -13016,17 +13494,39 @@
       if (!actions.isMultiPane() || state.collapsedSlots.has(node.index)) return;
       const target = ev.target instanceof Element ? ev.target : null;
       const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
+      const isTitleOrRename = Boolean(target?.closest(".term-slot-title, .term-inline-rename"));
       const targetInXterm = Boolean(target?.closest(".xterm"));
       const sid = state.slotSessionIds[node.index] ?? null;
       if (!targetInXterm || node.index !== state.focusedSlotIndex || state.activeSessionId !== sid) {
-        actions.focusSlot(node.index, !isInteractive && !targetInXterm);
+        actions.focusSlot(node.index, !isInteractive && !isTitleOrRename && !targetInXterm);
       }
       if (!isInteractive && sid) {
         actions.acknowledgeSession(sid);
       }
     });
+    titleEl.addEventListener("dblclick", (ev) => {
+      const sid = state.slotSessionIds[node.index];
+      if (!sid || !state.tabs.has(sid)) return;
+      ev.stopPropagation();
+      ev.preventDefault();
+      const resolved = actions.resolveSessionDisplayTitle(sid);
+      actions.beginInlineRename({
+        hiddenTargetEl: titleEl,
+        draggableAncestorEl: headEl,
+        mountParentEl: metaEl,
+        insertBeforeEl: titleEl.nextSibling,
+        targetSessionId: sid,
+        slotIndex: node.index,
+        initialValue: actions.getSessionCustomName(sid) ?? "",
+        placeholder: resolved.primary,
+        ariaLabel: "重命名会话",
+        onCommit: (nextName) => {
+          actions.setSessionCustomName(sid, nextName);
+        }
+      });
+    });
     headEl.addEventListener("dblclick", (ev) => {
-      if (ev.target instanceof Element && ev.target.closest("button, a, input, select")) {
+      if (ev.target instanceof Element && ev.target.closest("button, a, input, select, .term-slot-title, .term-inline-rename")) {
         return;
       }
       ev.preventDefault();
@@ -13161,9 +13661,11 @@
       node.emptyAttachWrapEl.replaceChildren();
       return;
     }
+    const duplicateOrdinals = actions.computeLiveDuplicateOrdinals();
     const sig = unassigned.map((id) => {
       const t = state.tabs.get(id);
-      return `${id}:${t?.hostId || ""}:${t ? actions.getHostLabel(t.hostId) : ""}:${t?.session.tool_kind || ""}:${t?.session.cwd || ""}`;
+      const resolved = actions.resolveSessionDisplayTitle(id, duplicateOrdinals);
+      return `${id}:${t?.hostId || ""}:${t ? actions.getHostLabel(t.hostId) : ""}:${resolved.primary}:${resolved.secondary}:${resolved.ordinal}`;
     }).join("|");
     if (node.emptyAttachWrapEl.dataset.sig === sig && !node.emptyAttachWrapEl.hidden) {
       return;
@@ -13179,6 +13681,7 @@
     for (const sid of quickIds) {
       const t = state.tabs.get(sid);
       if (!t) continue;
+      const resolved = actions.resolveSessionDisplayTitle(sid, duplicateOrdinals);
       const pill = document.createElement("button");
       pill.type = "button";
       pill.className = "quiet-button term-slot-attach-pill";
@@ -13186,7 +13689,7 @@
       const showHost = actions.shouldShowHostBadge(t.hostId);
       const fullHostLabel = showHost ? actions.getHostLabel(t.hostId) : "";
       const compactHostLabel = showHost ? actions.getCompactHostLabel(t.hostId) : "";
-      pill.title = `移入此窗格：${fullHostLabel ? `[${fullHostLabel}] ` : ""}${t.session.cwd || toolBadgeText(t.session.tool_kind)}`;
+      pill.title = `移入此窗格：${fullHostLabel ? `[${fullHostLabel}] ` : ""}${resolved.fullText}`;
       if (showHost) {
         const hostBadge = document.createElement("span");
         hostBadge.className = "term-host-badge term-slot-attach-host";
@@ -13197,11 +13700,20 @@
       }
       const toolSpan = document.createElement("span");
       toolSpan.className = "term-slot-attach-tool";
-      toolSpan.textContent = toolBadgeText(t.session.tool_kind);
-      const dirSpan = document.createElement("span");
-      dirSpan.className = "term-slot-attach-dir";
-      dirSpan.textContent = pathBasename(t.session.cwd);
-      pill.append(toolSpan, dirSpan);
+      toolSpan.textContent = resolved.primary;
+      pill.append(toolSpan);
+      if (resolved.secondary) {
+        const dirSpan = document.createElement("span");
+        dirSpan.className = "term-slot-attach-dir";
+        dirSpan.textContent = resolved.secondary;
+        pill.append(dirSpan);
+      }
+      if (resolved.ordinal) {
+        const ordSpan = document.createElement("span");
+        ordSpan.className = "term-title-ordinal";
+        ordSpan.textContent = resolved.ordinal;
+        pill.append(ordSpan);
+      }
       pill.addEventListener("click", (ev) => {
         ev.stopPropagation();
         actions.assignSessionToSlot(node.index, sid, true);
@@ -13219,10 +13731,11 @@
       for (const sid of unassigned) {
         const t = state.tabs.get(sid);
         if (!t) continue;
+        const resolved = actions.resolveSessionDisplayTitle(sid, duplicateOrdinals);
         const opt = document.createElement("option");
         opt.value = sid;
         const hostPrefix = actions.shouldShowHostBadge(t.hostId) ? `[${actions.getHostLabel(t.hostId)}] ` : "";
-        opt.textContent = `${hostPrefix}${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
+        opt.textContent = `${hostPrefix}${resolved.fullText}`;
         select.append(opt);
       }
       select.addEventListener("change", () => {
@@ -13239,8 +13752,22 @@
   function renderSlotHeaders(ctx) {
     const { state, actions } = ctx;
     if (!actions.isMultiPane()) return;
+    const activeRename = actions.getActiveInlineRenameTarget?.();
+    if (activeRename && activeRename.slotIndex !== void 0) {
+      const renamedSlotSid = state.slotSessionIds[activeRename.slotIndex] ?? null;
+      if (!renamedSlotSid || renamedSlotSid !== activeRename.targetSessionId) {
+        actions.cancelInlineRename(false);
+      }
+    }
     const unassigned = actions.unassignedSessionIds();
     const def = actions.currentPresetDef();
+    const duplicateOrdinals = actions.computeLiveDuplicateOrdinals();
+    const distinctOccupiedHostIds = /* @__PURE__ */ new Set();
+    for (const sid of state.slotSessionIds) {
+      if (!sid) continue;
+      const occupiedTab = state.tabs.get(sid);
+      if (occupiedTab) distinctOccupiedHostIds.add(occupiedTab.hostId);
+    }
     for (const node of state.slotNodes) {
       const sid = state.slotSessionIds[node.index] ?? null;
       const tab = sid ? state.tabs.get(sid) : null;
@@ -13290,11 +13817,12 @@
         }
         node.headEl.dataset.agentState = agentState;
         node.dotEl.title = tab.hostDisconnected ? `${actions.getHostLabel(tab.hostId)} 连接已断开` : agentStateLabel(agentState);
-        const showHostBadge = actions.shouldShowHostBadge(tab.hostId);
-        const hostLabel = showHostBadge ? actions.getHostLabel(tab.hostId) : "";
-        const compactHostLabel = showHostBadge ? actions.getCompactHostLabel(tab.hostId) : "";
-        const hostBadgeTitle = showHostBadge ? actions.getHostBadgeTitle(tab.hostId) : "";
-        if (showHostBadge) {
+        const hostEligible = actions.shouldShowHostBadge(tab.hostId);
+        const showSlotHostBadge = distinctOccupiedHostIds.size > 1 && hostEligible || Boolean(tab.hostDisconnected);
+        const hostLabel = hostEligible || tab.hostDisconnected ? actions.getHostLabel(tab.hostId) : "";
+        const compactHostLabel = showSlotHostBadge ? actions.getCompactHostLabel(tab.hostId) : "";
+        const hostBadgeTitle = showSlotHostBadge ? actions.getHostBadgeTitle(tab.hostId) : "";
+        if (showSlotHostBadge) {
           node.hostBadgeEl.hidden = false;
           node.hostBadgeEl.dataset.hostKind = tab.hostId === LOCAL_HOST_ID ? "local" : "ssh";
           if (node.hostBadgeEl.textContent !== compactHostLabel) {
@@ -13308,24 +13836,33 @@
           node.hostBadgeEl.title = "";
           delete node.hostBadgeEl.dataset.hostKind;
         }
-        const toolName = toolBadgeText(s.tool_kind);
-        const dirName = pathBasename(s.cwd);
-        const titleKey = `${toolName}\0${dirName}`;
+        const resolved = actions.resolveSessionDisplayTitle(tab.id, duplicateOrdinals);
+        const titleKey = `${resolved.source}\0${resolved.primary}\0${resolved.secondary}\0${resolved.ordinal}`;
+        node.titleEl.dataset.titleSource = resolved.source;
         if (node.titleEl.dataset.titleKey !== titleKey) {
           node.titleEl.dataset.titleKey = titleKey;
-          const toolEl = document.createElement("span");
-          toolEl.className = "term-slot-tool";
-          toolEl.textContent = toolName;
-          if (dirName) {
-            const dirEl = document.createElement("span");
-            dirEl.className = "term-slot-dir";
-            dirEl.textContent = dirName;
-            node.titleEl.replaceChildren(toolEl, dirEl);
-          } else {
-            node.titleEl.replaceChildren(toolEl);
+          const primaryEl = document.createElement("span");
+          primaryEl.className = "term-slot-tool";
+          primaryEl.textContent = resolved.primary;
+          const children = [primaryEl];
+          if (resolved.secondary) {
+            const secEl = document.createElement("span");
+            secEl.className = "term-slot-dir";
+            secEl.textContent = resolved.secondary;
+            children.push(secEl);
           }
+          if (resolved.ordinal) {
+            const ordEl = document.createElement("span");
+            ordEl.className = "term-title-ordinal";
+            ordEl.textContent = resolved.ordinal;
+            children.push(ordEl);
+          }
+          node.titleEl.replaceChildren(...children);
         }
-        const pillText = agentStatePillText(agentState);
+        if (node.titleEl.title !== "双击重命名会话") {
+          node.titleEl.title = "双击重命名会话";
+        }
+        const pillText = agentState === "working" ? "" : agentStatePillText(agentState);
         if (pillText) {
           node.statePillEl.hidden = false;
           node.statePillEl.dataset.agentState = agentState;
@@ -13337,25 +13874,60 @@
           node.statePillEl.hidden = true;
           delete node.statePillEl.dataset.agentState;
         }
-        const hostPrefix = showHostBadge ? `[${hostLabel}] ` : "";
-        const tooltipLines = [`${hostPrefix}${s.title || toolName} (${agentStateLabel(agentState)})`];
-        if (s.cwd) tooltipLines.push(s.cwd);
+        const hostPrefix = hostLabel ? `[${hostLabel}] ` : "";
+        const tooltipLines = [`${hostPrefix}${resolved.fullText} (${agentStateLabel(agentState)})`];
+        if (s.cwd && !resolved.fullText.includes(s.cwd)) tooltipLines.push(s.cwd);
         if (s.last_line) tooltipLines.push(s.last_line);
+        tooltipLines.push("双击标题可重命名会话");
         const tooltip = tooltipLines.join("\n");
         if (node.metaEl.title !== tooltip) node.metaEl.title = tooltip;
-        const badge = formatProxyBadge(s, true, { isRemoteHost: tab.hostId !== LOCAL_HOST_ID });
+        const isRemoteHost = tab.hostId !== LOCAL_HOST_ID;
+        const badge = formatProxyBadge(s, true, { isRemoteHost });
         node.proxyEl.hidden = false;
-        if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
         node.proxyEl.dataset.mode = badge.mode;
-        if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
         node.proxyEl.disabled = state.remoteMode;
+        if (badge.mode === "proxy") {
+          if (node.proxyEl.parentElement !== node.metaEl) {
+            node.metaEl.append(node.proxyEl);
+          }
+          if (node.proxyEl.className !== "term-slot-proxy") {
+            node.proxyEl.className = "term-slot-proxy";
+          }
+          if (node.proxyEl.dataset.renderKind !== "pill" || node.proxyEl.textContent !== badge.text) {
+            node.proxyEl.dataset.renderKind = "pill";
+            node.proxyEl.textContent = badge.text;
+          }
+          if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
+          const ariaLabel = `网络模式：${badge.text}`;
+          if (node.proxyEl.getAttribute("aria-label") !== ariaLabel) {
+            node.proxyEl.setAttribute("aria-label", ariaLabel);
+          }
+        } else {
+          if (node.proxyEl.parentElement !== node.actionsEl) {
+            node.actionsEl.insertBefore(node.proxyEl, node.collapseBtn);
+          }
+          if (node.proxyEl.className !== "quiet-button term-slot-btn term-slot-proxy") {
+            node.proxyEl.className = "quiet-button term-slot-btn term-slot-proxy";
+          }
+          if (node.proxyEl.dataset.renderKind !== "icon") {
+            node.proxyEl.dataset.renderKind = "icon";
+            node.proxyEl.innerHTML = SLOT_ICONS.globe;
+          }
+          const directLabel = isRemoteHost ? "远端直连" : "本机直连";
+          const directTitle = `${directLabel}（点击切换为固定出口）`;
+          const directAria = `网络模式：${directLabel}`;
+          if (node.proxyEl.title !== directTitle) node.proxyEl.title = directTitle;
+          if (node.proxyEl.getAttribute("aria-label") !== directAria) {
+            node.proxyEl.setAttribute("aria-label", directAria);
+          }
+        }
         node.restartBtn.hidden = false;
         node.clearBtn.hidden = false;
         node.closeBtn.hidden = false;
         node.closeBtn.title = "关闭会话 (⌘W)";
         node.closeBtn.setAttribute("aria-label", "关闭会话");
         node.emptyEl.hidden = true;
-        const railLabel = dirName ? `${toolName} ${dirName}` : s.title || toolName;
+        const railLabel = resolved.source === "default" ? resolved.fullText : resolved.primary;
         if (node.railTitleEl.textContent !== railLabel) {
           node.railTitleEl.textContent = railLabel;
         }
@@ -13373,6 +13945,8 @@
         delete node.hostBadgeEl.dataset.hostKind;
         node.statePillEl.hidden = true;
         delete node.statePillEl.dataset.agentState;
+        delete node.titleEl.dataset.titleSource;
+        node.titleEl.title = "";
         if (node.titleEl.dataset.titleKey !== "__empty__") {
           node.titleEl.dataset.titleKey = "__empty__";
           const emptyTitleEl = document.createElement("span");
@@ -13460,6 +14034,7 @@
   function collapseSlot(ctx, slotIdx) {
     const { state, actions } = ctx;
     if (!actions.canCollapseSlot(slotIdx)) return;
+    actions.cancelInlineRename(false);
     actions.captureDisplayedBottomState(false);
     state.collapsedSlots.add(slotIdx);
     if (state.focusedSlotIndex === slotIdx) {
@@ -13564,6 +14139,7 @@
     if (indexA < 0 || indexB < 0 || indexA >= state.slotSessionIds.length || indexB >= state.slotSessionIds.length) {
       return;
     }
+    actions.cancelInlineRename(false);
     actions.captureDisplayedBottomState(false);
     const temp = state.slotSessionIds[indexA];
     state.slotSessionIds[indexA] = state.slotSessionIds[indexB];
@@ -13591,6 +14167,7 @@
       state.zoomedSlotIndex = null;
       return;
     }
+    actions.cancelInlineRename(false);
     actions.captureDisplayedBottomState(false);
     if (slotIdx === null) {
       state.zoomedSlotIndex = null;
@@ -13665,6 +14242,9 @@
         finalizedSlots.push(node);
       }
       for (const removedNode of unclaimed) {
+        if (actions.isInlineRenameInside?.(removedNode.slotEl)) {
+          actions.cancelInlineRename(false);
+        }
         for (const child of Array.from(removedNode.bodyEl.children)) {
           if (child instanceof HTMLElement && child.classList.contains("term-pane")) {
             const sid = child.dataset.sessionId;
@@ -13710,6 +14290,9 @@
           }
         }
         if (singleNode) {
+          if (actions.isInlineRenameInside?.(singleNode.headEl)) {
+            actions.cancelInlineRename(false);
+          }
           singleNode.slotEl.hidden = false;
           singleNode.slotEl.style.gridColumn = "1";
           singleNode.slotEl.style.gridRow = "1";
@@ -13914,6 +14497,7 @@
       return false;
     }
     function switchLayoutPreset(nextPreset, _opts = {}) {
+      actions.cancelInlineRename(false);
       actions.closeProxyPopover(false);
       actions.closeNewShellMenu?.(false);
       if (nextPreset === state.layoutPreset) {
@@ -13998,6 +14582,7 @@
       const targetWs = state.workspaces.find((w) => w.id === workspaceId);
       if (!targetWs) return;
       const focus = opts.focus !== false;
+      actions.cancelInlineRename(false);
       actions.closeProxyPopover(false);
       actions.closeLayoutMenu(false);
       actions.closeNewShellMenu?.(false);
@@ -14358,11 +14943,15 @@
       const validWsIds = new Set(state.workspaces.map((w) => w.id));
       for (const [wid, el] of existingByWsId.entries()) {
         if (!validWsIds.has(wid)) {
+          if (actions.isInlineRenameInside?.(el)) {
+            actions.cancelInlineRename(false);
+          }
           el.remove();
           existingByWsId.delete(wid);
         }
       }
       let prevNode = null;
+      const duplicateOrdinals = actions.computeLiveDuplicateOrdinals();
       for (const ws of state.workspaces) {
         const wsId = ws.id;
         const def = LAYOUT_PRESET_MAP[ws.layoutPreset] || LAYOUT_PRESET_MAP["1x1"];
@@ -14421,13 +15010,78 @@
             }
           }
         }
-        let titleTool = "新工作区";
-        let titleDir = "";
-        if (focusedEntry) {
-          titleTool = toolBadgeText(focusedEntry.tab.session.tool_kind);
-          titleDir = pathBasename(focusedEntry.tab.session.cwd);
+        let tabTitle;
+        if (!isWsMulti) {
+          if (focusedEntry) {
+            const resolved = actions.resolveSessionDisplayTitle(focusedEntry.sid, duplicateOrdinals);
+            tabTitle = {
+              kind: "single",
+              source: resolved.source,
+              primary: resolved.primary,
+              secondary: resolved.secondary,
+              ordinal: resolved.ordinal,
+              key: `single\0${resolved.source}\0${resolved.primary}\0${resolved.secondary}\0${resolved.ordinal}`,
+              plain: resolved.fullText
+            };
+          } else {
+            tabTitle = {
+              kind: "single",
+              source: "default",
+              primary: "新工作区",
+              secondary: "",
+              ordinal: "",
+              key: "single\0default\0新工作区\0\0",
+              plain: "新工作区"
+            };
+          }
+        } else if (ws.customName) {
+          tabTitle = {
+            kind: "single",
+            source: "custom",
+            primary: ws.customName,
+            secondary: "",
+            ordinal: "",
+            key: `ws-custom\0${ws.customName}`,
+            plain: ws.customName
+          };
+        } else {
+          const resolvedByEntry = occupied.map((e) => ({
+            entry: e,
+            resolved: actions.resolveSessionDisplayTitle(e.sid, duplicateOrdinals)
+          }));
+          if (resolvedByEntry.length === 2 && resolvedByEntry[0].resolved.compact && resolvedByEntry[1].resolved.compact && resolvedByEntry[0].resolved.compact !== resolvedByEntry[1].resolved.compact) {
+            const left = resolvedByEntry[0].resolved.compact;
+            const right = resolvedByEntry[1].resolved.compact;
+            tabTitle = {
+              kind: "pair",
+              left,
+              right,
+              key: `pair\0${left}\0${right}`,
+              plain: `${left} / ${right}`
+            };
+          } else if (focusedEntry) {
+            const resolved = actions.resolveSessionDisplayTitle(focusedEntry.sid, duplicateOrdinals);
+            tabTitle = {
+              kind: "single",
+              source: resolved.source,
+              primary: resolved.primary,
+              secondary: resolved.secondary,
+              ordinal: "",
+              key: `multi-focus\0${resolved.source}\0${resolved.primary}\0${resolved.secondary}`,
+              plain: resolved.secondary ? `${resolved.primary} ${resolved.secondary}` : resolved.primary
+            };
+          } else {
+            tabTitle = {
+              kind: "single",
+              source: "default",
+              primary: "新工作区",
+              secondary: "",
+              ordinal: "",
+              key: "single\0default\0新工作区\0\0",
+              plain: "新工作区"
+            };
+          }
         }
-        const titleKey = titleDir ? `${titleTool}\0${titleDir}` : titleTool;
         const distinctHostIds = /* @__PURE__ */ new Set();
         for (const entry of occupied) {
           distinctHostIds.add(entry.tab.hostId);
@@ -14451,19 +15105,21 @@
         const tooltipParts = [];
         if (!isWsMulti && focusedEntry) {
           const s = focusedEntry.tab.session;
+          const resolved = actions.resolveSessionDisplayTitle(focusedEntry.sid, duplicateOrdinals);
           const hostPrefix = showHostBadge ? `[${actions.getHostLabel(focusedEntry.tab.hostId)}] ` : "";
-          tooltipParts.push(`${hostPrefix}${s.title || titleTool} (${agentStateLabel(bestAgentState)})`);
-          if (s.cwd) tooltipParts.push(s.cwd);
+          tooltipParts.push(`${hostPrefix}${resolved.fullText} (${agentStateLabel(bestAgentState)})`);
+          if (s.cwd && !resolved.fullText.includes(s.cwd)) tooltipParts.push(s.cwd);
           if (s.last_line) tooltipParts.push(s.last_line);
+          tooltipParts.push("双击标题可重命名会话");
         } else if (isWsMulti) {
-          tooltipParts.push(`${wsSlotCount} 栏工作区 (${occupied.length}/${wsSlotCount})`);
+          const wsHeader = ws.customName ? `${ws.customName} — ${wsSlotCount} 栏工作区 (${occupied.length}/${wsSlotCount})` : `${wsSlotCount} 栏工作区 (${occupied.length}/${wsSlotCount})`;
+          tooltipParts.push(wsHeader);
           for (const entry of occupied) {
-            const s = entry.tab.session;
-            const tName = toolBadgeText(s.tool_kind);
-            const dName = pathBasename(s.cwd);
+            const resolved = actions.resolveSessionDisplayTitle(entry.sid, duplicateOrdinals);
             const hostPrefix = showHostBadge ? `[${actions.getHostLabel(entry.tab.hostId)}] ` : "";
-            tooltipParts.push(`${hostPrefix}${tName} ${dName} (${agentStateLabel(entry.agentState)})`);
+            tooltipParts.push(`${hostPrefix}${resolved.fullText} (${agentStateLabel(entry.agentState)})`);
           }
+          tooltipParts.push("双击标题可重命名工作区");
         } else {
           tooltipParts.push("新工作区");
         }
@@ -14487,6 +15143,53 @@
           hostBadge.hidden = true;
           const titleSpan2 = document.createElement("span");
           titleSpan2.className = "term-tab-title";
+          titleSpan2.addEventListener("dblclick", (ev) => {
+            ev.stopPropagation();
+            ev.preventDefault();
+            const liveWs = state.workspaces.find((w) => w.id === wsId);
+            if (!liveWs) return;
+            const liveDef = LAYOUT_PRESET_MAP[liveWs.layoutPreset] || LAYOUT_PRESET_MAP["1x1"];
+            const liveMulti = liveDef.cols * liveDef.rows > 1;
+            const liveCloseBtn = item.querySelector(".term-tab-close");
+            if (!liveMulti) {
+              const sid = liveWs.slotSessionIds[0] ?? null;
+              if (!sid || !state.tabs.has(sid)) return;
+              const resolved = actions.resolveSessionDisplayTitle(sid);
+              actions.beginInlineRename({
+                hiddenTargetEl: mainBtn2,
+                draggableAncestorEl: item,
+                mountParentEl: item,
+                insertBeforeEl: liveCloseBtn,
+                wrapClassName: "term-tab-rename-wrap",
+                withLeadingDot: true,
+                targetSessionId: sid,
+                targetWorkspaceId: wsId,
+                initialValue: actions.getSessionCustomName(sid) ?? "",
+                placeholder: resolved.primary,
+                ariaLabel: "重命名会话",
+                onCommit: (nextName) => {
+                  actions.setSessionCustomName(sid, nextName);
+                }
+              });
+            } else {
+              const currentTitle = titleSpan2.textContent?.trim() || `${liveDef.cols * liveDef.rows} 栏工作区`;
+              actions.beginInlineRename({
+                hiddenTargetEl: mainBtn2,
+                draggableAncestorEl: item,
+                mountParentEl: item,
+                insertBeforeEl: liveCloseBtn,
+                wrapClassName: "term-tab-rename-wrap",
+                withLeadingDot: true,
+                targetWorkspaceId: wsId,
+                initialValue: liveWs.customName ?? "",
+                placeholder: currentTitle,
+                ariaLabel: "重命名工作区",
+                onCommit: (nextName) => {
+                  actions.setWorkspaceCustomName(wsId, nextName);
+                }
+              });
+            }
+          });
           const splitBadge2 = document.createElement("span");
           splitBadge2.className = "term-tab-split-badge";
           splitBadge2.hidden = true;
@@ -14494,8 +15197,9 @@
           tabStatePill2.className = "term-state-pill term-tab-state";
           tabStatePill2.hidden = true;
           mainBtn2.append(dot, hostBadge, titleSpan2, splitBadge2, tabStatePill2);
-          mainBtn2.addEventListener("click", () => {
-            actions.activateWorkspace(wsId, { focus: true });
+          mainBtn2.addEventListener("click", (ev) => {
+            const suppressFocus = ev.detail >= 2 || state.inlineRenameActive;
+            actions.activateWorkspace(wsId, { focus: !suppressFocus });
             if (state.activeSessionId) {
               actions.acknowledgeSession(state.activeSessionId);
             }
@@ -14653,23 +15357,44 @@
           mainBtn.tabIndex = isActive ? 0 : -1;
           if (mainBtn.title !== tooltip) mainBtn.title = tooltip;
         }
-        if (titleSpan && titleSpan.dataset.titleKey !== titleKey) {
-          titleSpan.dataset.titleKey = titleKey;
-          const toolEl = document.createElement("span");
-          toolEl.className = "term-tab-tool";
-          toolEl.textContent = titleTool;
-          if (titleDir) {
-            const dirEl = document.createElement("span");
-            dirEl.className = "term-tab-dir";
-            dirEl.textContent = titleDir;
-            titleSpan.replaceChildren(toolEl, dirEl);
+        if (titleSpan && titleSpan.dataset.titleKey !== tabTitle.key) {
+          titleSpan.dataset.titleKey = tabTitle.key;
+          if (tabTitle.kind === "pair") {
+            titleSpan.dataset.titleSource = "pair";
+            const leftEl = document.createElement("span");
+            leftEl.className = "term-tab-pair-item";
+            leftEl.textContent = tabTitle.left;
+            const sepEl = document.createElement("span");
+            sepEl.className = "term-tab-pair-sep";
+            sepEl.textContent = " / ";
+            const rightEl = document.createElement("span");
+            rightEl.className = "term-tab-pair-item";
+            rightEl.textContent = tabTitle.right;
+            titleSpan.replaceChildren(leftEl, sepEl, rightEl);
           } else {
-            titleSpan.replaceChildren(toolEl);
+            titleSpan.dataset.titleSource = tabTitle.source;
+            const primaryEl = document.createElement("span");
+            primaryEl.className = "term-tab-tool";
+            primaryEl.textContent = tabTitle.primary;
+            const children = [primaryEl];
+            if (tabTitle.secondary) {
+              const secEl = document.createElement("span");
+              secEl.className = "term-tab-dir";
+              secEl.textContent = tabTitle.secondary;
+              children.push(secEl);
+            }
+            if (tabTitle.ordinal) {
+              const ordEl = document.createElement("span");
+              ordEl.className = "term-title-ordinal";
+              ordEl.textContent = tabTitle.ordinal;
+              children.push(ordEl);
+            }
+            titleSpan.replaceChildren(...children);
           }
         }
         if (closeTabBtn) {
           const closeTitle = isWsMulti ? "关闭工作区" : "关闭会话";
-          const closeLabel = isWsMulti ? `关闭工作区（${wsSlotCount} 栏）` : `关闭 ${focusedEntry?.tab.session.title || titleTool}`;
+          const closeLabel = isWsMulti ? `关闭工作区（${wsSlotCount} 栏）` : `关闭 ${tabTitle.plain}`;
           if (closeTabBtn.title !== closeTitle) closeTabBtn.title = closeTitle;
           if (closeTabBtn.getAttribute("aria-label") !== closeLabel) {
             closeTabBtn.setAttribute("aria-label", closeLabel);
@@ -14877,11 +15602,12 @@
     function openLayoutMenu() {
       if (!dom.layoutMenuEl || !dom.layoutBtn) return;
       closeNewShellMenu(false);
+      actions.closeProxyPopover?.(false);
       state.layoutMenuOpen = true;
-      actions.scheduleNativeLayoutSync({ immediate: true });
       renderLayoutMenuState();
       dom.layoutMenuEl.hidden = false;
       dom.layoutBtn.setAttribute("aria-expanded", "true");
+      actions.scheduleNativeLayoutSync({ immediate: true });
     }
     function closeLayoutMenu(restoreFocus = false) {
       if (!state.layoutMenuOpen) return;
@@ -14973,16 +15699,19 @@
       });
       frag.append(qlBtn);
       dom.newShellMenuEl.replaceChildren(frag);
+      if (state.newShellMenuOpen && !dom.newShellMenuEl.hidden) {
+        actions.scheduleNativeLayoutSync({ immediate: true });
+      }
     }
     function openNewShellMenu() {
       if (!dom.newShellMenuEl || !dom.newShellBtn || !actions.isMultiHostAvailable()) return;
       closeLayoutMenu(false);
       actions.closeProxyPopover?.(false);
       state.newShellMenuOpen = true;
-      actions.scheduleNativeLayoutSync({ immediate: true });
       renderNewShellMenu();
       dom.newShellMenuEl.hidden = false;
       dom.newShellBtn.setAttribute("aria-expanded", "true");
+      actions.scheduleNativeLayoutSync({ immediate: true });
     }
     function closeNewShellMenu(restoreFocus = false) {
       if (!state.newShellMenuOpen) return;
@@ -17546,9 +18275,12 @@
       });
     }
     function showAttentionToast(session, kind) {
+      const resolvedTitle = actions.resolveSessionDisplayTitle(session.id);
+      const toastPrimary = resolvedTitle.ordinal ? `${resolvedTitle.primary} ${resolvedTitle.ordinal}` : resolvedTitle.primary;
+      const toastSecondary = resolvedTitle.secondary || pathBasename(session.cwd);
       if (!actions.isWindowVisible() && typeof Notification === "function" && Notification.permission === "granted") {
         try {
-          const title = `${toolBadgeText(session.tool_kind)} ${agentStateLabel(kind)} (${pathBasename(session.cwd)})`;
+          const title = `${toastPrimary} ${agentStateLabel(kind)} (${pathBasename(session.cwd)})`;
           const body = (session.last_line || "").trim() || shortenHomePath(session.cwd);
           const nativeNotice = new Notification(title, {
             body,
@@ -17597,10 +18329,10 @@
       }
       const toolSpan = document.createElement("span");
       toolSpan.className = "term-toast-tool";
-      toolSpan.textContent = toolBadgeText(session.tool_kind);
+      toolSpan.textContent = toastPrimary;
       const dirSpan = document.createElement("span");
       dirSpan.className = "term-toast-dir";
-      dirSpan.textContent = pathBasename(session.cwd);
+      dirSpan.textContent = toastSecondary;
       const pillSpan = document.createElement("span");
       pillSpan.className = "term-state-pill";
       pillSpan.dataset.agentState = kind;
@@ -17726,6 +18458,7 @@
       }
       const rawQuery = (dom.jumpInputEl?.value || "").trim().toLowerCase();
       const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+      const duplicateOrdinals = actions.computeLiveDuplicateOrdinals();
       const matchedSessions = allSessions.filter(({ id, session, state: st }) => {
         if (state.jumpFilter !== "all" && st !== state.jumpFilter) {
           return false;
@@ -17733,11 +18466,17 @@
         if (tokens.length === 0) return true;
         const hostId = normalizeHostId(session.host_id ?? state.tabs.get(id)?.hostId);
         const proxy = formatProxyBadge(session, true, { isRemoteHost: hostId !== LOCAL_HOST_ID }).text;
+        const resolved = actions.resolveSessionDisplayTitle(id, duplicateOrdinals);
         const haystack = [
           actions.getHostLabel(hostId),
           actions.getCompactHostLabel(hostId),
           actions.getHostById(hostId)?.sshTarget || "",
           hostId,
+          actions.getSessionCustomName(id) || "",
+          session.osc_title || "",
+          resolved.primary,
+          resolved.secondary,
+          resolved.ordinal,
           toolBadgeText(session.tool_kind),
           session.tool_kind || "",
           session.title || "",
@@ -17846,12 +18585,14 @@
             hostBadge.textContent = actions.getCompactHostLabel(hostId);
             hostBadge.title = actions.getHostBadgeTitle(hostId);
           }
+          const resolved = actions.resolveSessionDisplayTitle(entry.id, duplicateOrdinals);
           const toolEl = document.createElement("span");
           toolEl.className = "term-jp-tool";
-          toolEl.textContent = toolBadgeText(s.tool_kind);
+          toolEl.textContent = resolved.ordinal ? `${resolved.primary} ${resolved.ordinal}` : resolved.primary;
           const dirEl = document.createElement("span");
           dirEl.className = "term-jp-dir";
-          dirEl.textContent = shortenHomePath(s.cwd);
+          const shortCwd = shortenHomePath(s.cwd);
+          dirEl.textContent = resolved.source === "default" ? shortCwd : `${resolved.secondary} ${shortCwd}`;
           const badgesWrap = document.createElement("span");
           badgesWrap.className = "term-jp-badges";
           const pillText = agentStatePillText(entry.state);
@@ -18518,6 +19259,12 @@
     }
     function closeTransientOverlay() {
       const now = performance.now();
+      if (state.inlineRenameActive) {
+        if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+        state.lastCloseShortcutAt = now;
+        actions.cancelInlineRename(true);
+        return true;
+      }
       if (state.previewController?.isFullscreenOpen?.()) {
         if (now - state.lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
         state.lastCloseShortcutAt = now;
@@ -18625,6 +19372,7 @@
       const ownerWs = actions.findWorkspaceBySessionId(id);
       const ownerWsIdx = ownerWs ? state.workspaces.indexOf(ownerWs) : -1;
       actions.disposeTab(id);
+      actions.pruneSessionCustomName(id);
       state.sessionsOrder = state.sessionsOrder.filter((sid) => sid !== id);
       for (let wIdx = state.workspaces.length - 1; wIdx >= 0; wIdx--) {
         const ws = state.workspaces[wIdx];
@@ -18791,6 +19539,7 @@
         state.sessionListSeq++;
         for (const sid of deletedIds) {
           actions.disposeTab(sid);
+          actions.pruneSessionCustomName(sid);
         }
         if (deletedIds.size > 0) {
           state.sessionsOrder = state.sessionsOrder.filter((sid) => !deletedIds.has(sid));
@@ -18936,6 +19685,7 @@
           }
         );
         const created = normalizeSessionForHost(rawCreated, targetHostId);
+        actions.migrateSessionCustomName(oldId, created.id);
         let oldDeleted = true;
         try {
           await state.api.delete(
@@ -19200,7 +19950,9 @@
       proxyPopoverSeq: 0,
       proxyPopoverLoading: false,
       cachedProxyStatus: null,
-      lastAppliedDark: null
+      lastAppliedDark: null,
+      sessionCustomNames: loadSessionCustomNames(),
+      inlineRenameActive: false
     };
     const actions = {};
     const ctx = { dom, state, actions };
@@ -19273,6 +20025,9 @@
     }, true);
     window.addEventListener("blur", () => {
       finishStuckTerminalSelection();
+      actions.closeLayoutMenu?.(false);
+      actions.closeNewShellMenu?.(false);
+      actions.closeProxyPopover?.(false);
     });
     window.addEventListener("pointercancel", () => {
       finishStuckTerminalSelection();
@@ -19405,7 +20160,7 @@
       return ok;
     }
     function focusTerminalEntry(tab) {
-      if (!tab || tab.disposed || !state.isPageVisible) return;
+      if (!tab || tab.disposed || !state.isPageVisible || state.inlineRenameActive) return;
       if (actions.isNativeRendererActive?.()) {
         const slotIdx = state.slotSessionIds.indexOf(tab.id);
         if (slotIdx >= 0) {
@@ -19656,6 +20411,7 @@
     actions.switchToTabByNumber = switchToTabByNumber;
     actions.cycleTerminalTab = cycleTerminalTab;
     registerHostsController(ctx);
+    registerTitlesController(ctx);
     registerNativeBridge(ctx);
     registerFpsHud(ctx);
     registerGeometry(ctx);
@@ -20025,6 +20781,36 @@
           }
           return false;
         },
+        pasteTextToFocused: (data) => {
+          if (!data) return false;
+          const targetId = actions.getFocusedSessionIdForPreview();
+          const tab = targetId ? state.tabs.get(targetId) : null;
+          if (!tab || tab.disposed || tab.session.status !== "running") return false;
+          if (actions.isNativeRendererActive()) {
+            const slotIdx = state.slotSessionIds.indexOf(tab.id);
+            return actions.sendNativeTerminalAction({
+              slotId: slotIdx >= 0 ? `slot-${slotIdx}` : actions.getFocusedNativeSlotId() ?? void 0,
+              sessionId: tab.id,
+              action: "paste_text",
+              data
+            });
+          }
+          if (tab.term && typeof tab.term.paste === "function") {
+            tab.term.paste(data);
+            return true;
+          }
+          if (actions.flushPendingInput(tab) && actions.sendWsJson(tab, { type: "input", data })) {
+            return true;
+          }
+          if (tab.pendingInputOverflow) return false;
+          const byteLen = utf8ByteLength(data);
+          if (tab.pendingInput.length < 64 && tab.pendingInputBytes + byteLen <= 16384) {
+            tab.pendingInput.push(data);
+            tab.pendingInputBytes += byteLen;
+            return true;
+          }
+          return false;
+        },
         focusActiveTerminal: () => {
           const targetId = actions.getFocusedSessionIdForPreview();
           const tab = targetId ? state.tabs.get(targetId) : null;
@@ -20090,6 +20876,7 @@
       }
       state.previewController?.syncRemoteMode(state.remoteMode);
       if (state.remoteMode) {
+        actions.cancelInlineRename(false);
         actions.closeQuickLaunch(false);
         actions.closeJumpPalette(false);
         actions.closeProxyPopover(false);
@@ -20206,6 +20993,7 @@
         actions.closeProxyPopover(false);
         actions.closeNewShellMenu(false);
         actions.closeLayoutMenu(false);
+        actions.cancelInlineRename(false);
         const activeTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
         const activeEl = document.activeElement;
         if (activeEl instanceof HTMLElement && root.contains(activeEl)) {

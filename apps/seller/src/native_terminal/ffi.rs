@@ -96,6 +96,16 @@ pub struct NativeShortcutBindingFfi {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NativeCutoutRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub radius: f64,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NativeTerminalCallbacks {
     pub on_text_input: Option<extern "C" fn(ctx: *mut c_void, utf8: *const u8, len: usize)>,
@@ -242,6 +252,12 @@ extern "C" {
     pub fn modelcat_metal_view_set_shortcuts(
         view_ptr: *mut c_void,
         bindings: *const NativeShortcutBindingFfi,
+        count: usize,
+    );
+
+    pub fn modelcat_metal_view_set_cutouts(
+        view_ptr: *mut c_void,
+        rects: *const NativeCutoutRect,
         count: usize,
     );
 

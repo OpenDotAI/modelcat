@@ -84,11 +84,14 @@ impl EmbeddedTerminalManager {
     }
 
     pub fn list_sessions(&self) -> Vec<TerminalSessionSummary> {
-        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        reg.order
-            .iter()
-            .filter_map(|id| reg.sessions.get(id).map(|s| s.summary()))
-            .collect()
+        let sessions: Vec<Arc<TerminalSession>> = {
+            let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.order
+                .iter()
+                .filter_map(|id| reg.sessions.get(id).cloned())
+                .collect()
+        };
+        sessions.iter().map(|s| s.summary()).collect()
     }
 
     pub fn get_session(&self, id: &str) -> Option<Arc<TerminalSession>> {
@@ -260,6 +263,8 @@ impl EmbeddedTerminalManager {
 
         let now = Utc::now();
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let vt_screen = VtScreen::new(cols, rows);
+        let osc_title = vt_screen.osc_title_handle();
         let session = Arc::new(TerminalSession {
             id: id.clone(),
             title,
@@ -318,7 +323,8 @@ impl EmbeddedTerminalManager {
                 unread_since: None,
                 active_subscribers: 0,
             }),
-            vt_screen: Mutex::new(VtScreen::new(cols, rows)),
+            osc_title,
+            vt_screen: Mutex::new(vt_screen),
             cols: AtomicU16::new(cols),
             rows: AtomicU16::new(rows),
             kitty_keyboard_active: AtomicBool::new(false),

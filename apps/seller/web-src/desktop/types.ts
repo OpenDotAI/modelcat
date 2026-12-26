@@ -489,3 +489,11 @@ export interface CachedCatSummaryEntry {
     summary: HostCatAccountSummary;
     syncedAt: number;
 }
+
+export interface NativeTerminalCutoutRect {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    radius?: number;
+}

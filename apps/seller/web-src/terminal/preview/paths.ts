@@ -127,6 +127,7 @@ export interface TerminalPreviewHost {
     apiPathForHost?: (hostId: string, path: string) => string;
     focusSlotElement: (target: EventTarget | null) => void;
     insertInputToFocused: (data: string) => boolean;
+    pasteTextToFocused?: (data: string) => boolean;
     focusActiveTerminal: () => void;
     scrollFocusedToBottom: () => void;
     onDrawerGeometryStart: (pinBottom?: boolean) => void;

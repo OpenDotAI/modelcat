@@ -14,13 +14,17 @@ use super::host_commands::resolve_local_workspace_endpoint;
 use crate::vm;
 use base64::Engine as _;
 use channel_node::local_host::LocalHostState;
+use channel_node::native_terminal::ffi::NativeCutoutRect;
 use channel_node::native_terminal::grid::TerminalGrid;
+#[cfg(target_os = "macos")]
+use channel_node::native_terminal::input::encode_paste;
 use channel_node::native_terminal::palette::{rgb_to_rgba, TerminalPalette, ThemeKind};
 use channel_node::native_terminal::ws_client::{
     spawn_terminal_ws_client, WsClientConfig, WsOutbound,
 };
 use channel_node::native_terminal::{
-    css_rect_to_appkit_frame, validate_loopback_control_url, MAX_CLIPBOARD_IMAGE_BYTES,
+    css_rect_to_appkit_frame, validate_loopback_control_url, AppKitRect,
+    MAX_CLIPBOARD_IMAGE_BYTES,
 };
 use channel_node::ssh_tunnel::SshTunnelManager;
 use serde::Deserialize;
@@ -35,18 +39,19 @@ use tauri::Manager;
 use channel_node::native_terminal::ffi::{
     modelcat_metal_view_create, modelcat_metal_view_destroy,
     modelcat_metal_view_dismiss_paste_peek, modelcat_metal_view_focus,
-    modelcat_metal_view_get_grid_size, modelcat_metal_view_set_font_size,
-    modelcat_metal_view_set_frame, modelcat_metal_view_set_search_open,
-    modelcat_metal_view_set_shortcuts, modelcat_metal_view_set_show_fps,
-    modelcat_metal_view_set_theme, modelcat_metal_view_show_paste_peek,
-    modelcat_metal_view_trigger_paste, modelcat_metal_view_unfocus,
-    modelcat_metal_window_content_height, NativeShortcutBindingFfi,
+    modelcat_metal_view_get_grid_size, modelcat_metal_view_set_cutouts,
+    modelcat_metal_view_set_font_size, modelcat_metal_view_set_frame,
+    modelcat_metal_view_set_search_open, modelcat_metal_view_set_shortcuts,
+    modelcat_metal_view_set_show_fps, modelcat_metal_view_set_theme,
+    modelcat_metal_view_show_paste_peek, modelcat_metal_view_trigger_paste,
+    modelcat_metal_view_unfocus, modelcat_metal_window_content_height, NativeShortcutBindingFfi,
 };
 #[cfg(target_os = "macos")]
 use slot::SlotCleanupGuard;
 
 pub(super) const ACTIVITY_EMIT_MIN_INTERVAL_MS: u64 = 250;
 pub(super) const MAX_WARM_NATIVE_SESSIONS: usize = 16;
+pub(super) const MAX_NATIVE_OVERLAY_CUTOUTS: usize = 16;
 pub(super) const RESIZE_BLANK_DETECT_WINDOW: Duration = Duration::from_millis(800);
 pub(super) const RESIZE_HOLD_MAX_DURATION: Duration = Duration::from_millis(450);
 pub(super) const RESIZE_HOLD_SPARSE_MAX_DURATION: Duration = Duration::from_millis(1200);
@@ -296,11 +301,129 @@ unsafe fn apply_shortcuts_to_metal_view(
     modelcat_metal_view_set_shortcuts(view_ptr, ffi_bindings.as_ptr(), ffi_bindings.len());
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTerminalCutoutRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub radius: f64,
+}
+
+pub(super) fn sanitize_overlay_cutouts(
+    raw: &[NativeTerminalCutoutRect],
+) -> Vec<NativeTerminalCutoutRect> {
+    let mut out = Vec::with_capacity(raw.len().min(MAX_NATIVE_OVERLAY_CUTOUTS));
+    for c in raw {
+        if out.len() >= MAX_NATIVE_OVERLAY_CUTOUTS {
+            break;
+        }
+        if !c.x.is_finite()
+            || !c.y.is_finite()
+            || !c.width.is_finite()
+            || !c.height.is_finite()
+            || c.x < 0.0
+            || c.y < 0.0
+            || c.width <= 0.5
+            || c.height <= 0.5
+        {
+            continue;
+        }
+        let radius = if c.radius.is_finite() {
+            c.radius.clamp(0.0, 24.0)
+        } else {
+            0.0
+        };
+        out.push(NativeTerminalCutoutRect {
+            x: c.x,
+            y: c.y,
+            width: c.width,
+            height: c.height,
+            radius,
+        });
+    }
+    out
+}
+
+pub(super) fn compute_slot_local_cutouts(
+    content_h: f64,
+    slot_appkit_rect: AppKitRect,
+    css_cutouts: &[NativeTerminalCutoutRect],
+) -> Vec<NativeCutoutRect> {
+    if !content_h.is_finite()
+        || content_h <= 0.0
+        || !slot_appkit_rect.x.is_finite()
+        || !slot_appkit_rect.y.is_finite()
+        || !slot_appkit_rect.width.is_finite()
+        || !slot_appkit_rect.height.is_finite()
+        || slot_appkit_rect.width <= 0.5
+        || slot_appkit_rect.height <= 0.5
+        || css_cutouts.is_empty()
+    {
+        return Vec::new();
+    }
+
+    let slot_min_x = slot_appkit_rect.x;
+    let slot_min_y = slot_appkit_rect.y;
+    let slot_max_x = slot_appkit_rect.x + slot_appkit_rect.width;
+    let slot_max_y = slot_appkit_rect.y + slot_appkit_rect.height;
+
+    let mut out = Vec::with_capacity(css_cutouts.len().min(MAX_NATIVE_OVERLAY_CUTOUTS));
+    for c in css_cutouts {
+        if out.len() >= MAX_NATIVE_OVERLAY_CUTOUTS {
+            break;
+        }
+        if !c.x.is_finite()
+            || !c.y.is_finite()
+            || !c.width.is_finite()
+            || !c.height.is_finite()
+            || c.x < 0.0
+            || c.y < 0.0
+            || c.width <= 0.5
+            || c.height <= 0.5
+            || c.y >= content_h
+        {
+            continue;
+        }
+        // Preserve unclipped AppKit rect (cutout_ak_y may be negative if shadow padding extends
+        // below content_h) so edges crossing the slot boundary clip straight via masksToBounds
+        // while real outer menu corners keep their smooth border-radius.
+        let cutout_ak_y = content_h - c.y - c.height;
+        let inter_min_x = c.x.max(slot_min_x);
+        let inter_min_y = cutout_ak_y.max(slot_min_y);
+        let inter_max_x = (c.x + c.width).min(slot_max_x);
+        let inter_max_y = (cutout_ak_y + c.height).min(slot_max_y);
+        let inter_w = inter_max_x - inter_min_x;
+        let inter_h = inter_max_y - inter_min_y;
+        if inter_w > 0.5 && inter_h > 0.5 {
+            let radius = if c.radius.is_finite() {
+                c.radius.clamp(0.0, 24.0)
+            } else {
+                0.0
+            };
+            out.push(NativeCutoutRect {
+                x: c.x - slot_min_x,
+                y: cutout_ak_y - slot_min_y,
+                width: c.width,
+                height: c.height,
+                radius,
+            });
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTerminalLayoutSync {
     pub enabled: bool,
     pub overlay_blocked: bool,
+    #[serde(default)]
+    pub suspend_focus: bool,
+    #[serde(default)]
+    pub overlay_cutouts: Vec<NativeTerminalCutoutRect>,
     #[serde(default)]
     pub control_base_url: Option<String>,
     #[serde(default)]
@@ -361,12 +484,24 @@ pub struct NativeTerminalManager {
     slots: Mutex<HashMap<SlotPoolKey, Arc<NativeSlot>>>,
     /// Latest user-customized keyboard shortcuts synced from WebUI (`ShortcutsConfig`).
     shortcuts: Mutex<Option<Vec<NativeShortcutBinding>>>,
+    /// True whenever native terminal First Responder focus must be suppressed (e.g. inline
+    /// rename `<input>`, floating cutout menus, or modal overlays) so in-flight
+    /// `host_native_terminal_focus` calls cannot race `unfocus` / `suspendFocus`.
+    focus_suspended: AtomicBool,
     activity_seq: AtomicU64,
     last_sync_seq: AtomicU64,
     sync_lock: tokio::sync::Mutex<()>,
 }
 
 impl NativeTerminalManager {
+    pub(super) fn set_focus_suspended(&self, suspended: bool) {
+        self.focus_suspended.store(suspended, Ordering::Release);
+    }
+
+    pub(super) fn is_focus_suspended(&self) -> bool {
+        self.focus_suspended.load(Ordering::Acquire)
+    }
+
     fn next_activity_seq(&self) -> u64 {
         self.activity_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -410,6 +545,7 @@ impl NativeTerminalManager {
 
     pub fn detach_all(&self) {
         self.last_sync_seq.store(0, Ordering::Release);
+        self.focus_suspended.store(false, Ordering::Release);
         let drained: Vec<Arc<NativeSlot>> = {
             let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, v)| v).collect()
@@ -420,6 +556,7 @@ impl NativeTerminalManager {
     }
 
     pub fn hide_all(&self, app: &tauri::AppHandle) {
+        self.focus_suspended.store(false, Ordering::Release);
         #[cfg(target_os = "macos")]
         {
             // Capture `Arc<NativeSlot>` rather than raw `view_ptr` so concurrent `teardown()`
@@ -447,6 +584,11 @@ impl NativeTerminalManager {
                         };
                         if vp != 0 {
                             unsafe {
+                                modelcat_metal_view_set_cutouts(
+                                    vp as *mut std::ffi::c_void,
+                                    std::ptr::null(),
+                                    0,
+                                );
                                 modelcat_metal_view_dismiss_paste_peek(
                                     vp as *mut std::ffi::c_void,
                                 );
@@ -552,6 +694,8 @@ async fn create_slot_on_macos(
     activity_seq: u64,
     show_fps_hud: bool,
     shortcuts: Option<Vec<NativeShortcutBinding>>,
+    overlay_cutouts: Vec<NativeTerminalCutoutRect>,
+    has_floating_overlay: bool,
 ) -> Result<Arc<NativeSlot>, String> {
     let grid = TerminalGrid::new(80, 24, theme);
     let (ws_tx_placeholder, mut pending_rx) =
@@ -570,7 +714,7 @@ async fn create_slot_on_macos(
             viewport_cols: 80,
             viewport_rows: 24,
             visible: effective_visible,
-            focused: rect.focused && effective_visible,
+            focused: rect.focused && effective_visible && !has_floating_overlay,
             replaying: true,
             expects_replay_done: false,
             exit_notice_shown: false,
@@ -609,7 +753,7 @@ async fn create_slot_on_macos(
     let y = rect.y;
     let w = rect.width;
     let h = rect.height;
-    let want_focus = rect.focused && effective_visible;
+    let want_focus = rect.focused && effective_visible && !has_floating_overlay;
 
     app.run_on_main_thread(move || {
         // Bail before creating any NSView/Arc cycle if the caller was cancelled mid-await.
@@ -650,6 +794,11 @@ async fn create_slot_on_macos(
             return;
         }
 
+        let local_cutouts = if effective_visible && !overlay_cutouts.is_empty() {
+            compute_slot_local_cutouts(content_h, appkit_rect, &overlay_cutouts)
+        } else {
+            Vec::new()
+        };
         let mut cols: u32 = 80;
         let mut rows: u32 = 24;
         unsafe {
@@ -662,6 +811,15 @@ async fn create_slot_on_macos(
                 effective_visible,
                 false,
             );
+            if local_cutouts.is_empty() {
+                modelcat_metal_view_set_cutouts(view_ptr, std::ptr::null(), 0);
+            } else {
+                modelcat_metal_view_set_cutouts(
+                    view_ptr,
+                    local_cutouts.as_ptr(),
+                    local_cutouts.len(),
+                );
+            }
             modelcat_metal_view_set_show_fps(view_ptr, show_fps_hud);
             if let Some(ref bindings) = shortcuts {
                 apply_shortcuts_to_metal_view(view_ptr, bindings);
@@ -967,6 +1125,21 @@ pub(super) async fn host_native_terminal_sync_layout(
             }
         }
 
+        let sanitized_cutouts = if payload.overlay_blocked {
+            Vec::new()
+        } else {
+            sanitize_overlay_cutouts(&payload.overlay_cutouts)
+        };
+        let suspend_focus = payload.suspend_focus;
+        let has_floating_overlay = !sanitized_cutouts.is_empty();
+        let block_focus = has_floating_overlay || suspend_focus;
+        let next_focus_suspended = payload.overlay_blocked || block_focus;
+        // Engage suspension immediately under sync_lock so concurrent focus calls bail out
+        // before any slot creation/update finishes.
+        if next_focus_suspended {
+            manager.set_focus_suspended(true);
+        }
+
         for rect in plan.create_slots {
             let key = rect.pool_key();
             let Some((slot_base_url, slot_token)) = resolved_endpoints.get(&key).cloned() else {
@@ -987,6 +1160,8 @@ pub(super) async fn host_native_terminal_sync_layout(
                 seq,
                 payload.show_fps_hud,
                 active_shortcuts.clone(),
+                sanitized_cutouts.clone(),
+                block_focus,
             )
             .await?;
             let mut map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
@@ -1033,8 +1208,10 @@ pub(super) async fn host_native_terminal_sync_layout(
                 None
             };
             let app_for_main = app.clone();
+            let manager_for_main = Arc::clone(manager.inner());
             let (tx_done, rx_done) = tokio::sync::oneshot::channel::<()>();
             app.run_on_main_thread(move || {
+                manager_for_main.set_focus_suspended(next_focus_suspended);
                 let content_h = app_for_main
                     .get_webview_window("main")
                     .and_then(|w| w.ns_window().ok())
@@ -1072,6 +1249,11 @@ pub(super) async fn host_native_terminal_sync_layout(
                     };
                     if view_ptr != 0 {
                         unsafe {
+                            modelcat_metal_view_set_cutouts(
+                                view_ptr as *mut std::ffi::c_void,
+                                std::ptr::null(),
+                                0,
+                            );
                             modelcat_metal_view_dismiss_paste_peek(
                                 view_ptr as *mut std::ffi::c_void,
                             );
@@ -1102,8 +1284,10 @@ pub(super) async fn host_native_terminal_sync_layout(
                         guard.font_size = font_size;
                         guard.visible = item.effective_visible;
                         guard.live_resizing = live_resizing && item.effective_visible;
-                        guard.focused =
-                            item.rect.focused && item.effective_visible && !overlay_blocked;
+                        guard.focused = item.rect.focused
+                            && item.effective_visible
+                            && !overlay_blocked
+                            && !block_focus;
                         guard.show_fps_hud = show_fps_hud;
                         if tc {
                             guard.grid.set_theme(theme);
@@ -1135,6 +1319,11 @@ pub(super) async fn host_native_terminal_sync_layout(
                             );
                         }
                     }
+                    let local_cutouts = if item.effective_visible && !sanitized_cutouts.is_empty() {
+                        compute_slot_local_cutouts(content_h, appkit_rect, &sanitized_cutouts)
+                    } else {
+                        Vec::new()
+                    };
                     // Snapshot render_seq AFTER font/theme mutations (which may run while a warm
                     // view is still hidden, where ObjC `renderCurrentFrame` is a no-op) and right
                     // BEFORE `set_frame` unhides & potentially triggers `on_resize`!
@@ -1149,18 +1338,32 @@ pub(super) async fn host_native_terminal_sync_layout(
                             item.effective_visible,
                             live_resizing,
                         );
+                        if local_cutouts.is_empty() {
+                            modelcat_metal_view_set_cutouts(
+                                view_ptr as *mut std::ffi::c_void,
+                                std::ptr::null(),
+                                0,
+                            );
+                        } else {
+                            modelcat_metal_view_set_cutouts(
+                                view_ptr as *mut std::ffi::c_void,
+                                local_cutouts.as_ptr(),
+                                local_cutouts.len(),
+                            );
+                        }
                         if fps_changed {
                             modelcat_metal_view_set_show_fps(
                                 view_ptr as *mut std::ffi::c_void,
                                 show_fps_hud,
                             );
                         }
-                        if overlay_blocked || !item.effective_visible {
+                        if overlay_blocked || !item.effective_visible || block_focus {
                             modelcat_metal_view_unfocus(view_ptr as *mut std::ffi::c_void);
                         } else if !live_resizing && item.rect.focused {
                             // Never steal First Responder from WKWebView during live splitter/drawer
-                            // drag: making the Metal NSView first responder fires `window.blur` in
-                            // WKWebView and aborts the active pointer drag mid-flight.
+                            // drag, inline rename, or while a floating popover/menu is open: making
+                            // the Metal NSView first responder fires `window.blur` in WKWebView and
+                            // steals keyboard control from open menus/inputs or aborts pointer drags.
                             modelcat_metal_view_focus(view_ptr as *mut std::ffi::c_void);
                         }
                     }
@@ -1188,6 +1391,8 @@ pub(super) async fn host_native_terminal_sync_layout(
             })
             .map_err(|e| format!("无法同步原生终端布局：{e}"))?;
             let _ = rx_done.await;
+        } else {
+            manager.set_focus_suspended(next_focus_suspended);
         }
     }
 
@@ -1204,6 +1409,9 @@ pub(super) async fn host_native_terminal_focus(
     #[cfg(target_os = "macos")]
     {
         let manager = app.state::<Arc<NativeTerminalManager>>();
+        if manager.is_focus_suspended() {
+            return Ok(());
+        }
         let slot = {
             let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
             session_id
@@ -1232,7 +1440,11 @@ pub(super) async fn host_native_terminal_focus(
         let Some(slot) = slot else {
             return Ok(());
         };
+        let manager_for_main = Arc::clone(manager.inner());
         let _ = app.run_on_main_thread(move || {
+            if manager_for_main.is_focus_suspended() || slot.destroyed.load(Ordering::Acquire) {
+                return;
+            }
             let (view_ptr, visible) = {
                 let guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
                 (guard.view_ptr, guard.visible)
@@ -1258,6 +1470,38 @@ pub(super) async fn host_native_terminal_action(
     {
         let manager = app.state::<Arc<NativeTerminalManager>>();
         let action = payload.action.trim().to_ascii_lowercase();
+
+        // Unfocusing resigns First Responder on all pooled views WITHOUT hiding them so
+        // inline HTML inputs (e.g. tab/pane rename) receive keyboard focus with zero flash.
+        if action == "unfocus" {
+            manager.set_focus_suspended(true);
+            let all_slots: Vec<Arc<NativeSlot>> = {
+                let map = manager.slots.lock().unwrap_or_else(|e| e.into_inner());
+                map.values()
+                    .map(|slot| {
+                        let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.focused = false;
+                        Arc::clone(slot)
+                    })
+                    .collect()
+            };
+            if !all_slots.is_empty() {
+                let _ = app.run_on_main_thread(move || {
+                    for slot in all_slots {
+                        if slot.destroyed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let vp = slot.inner.lock().unwrap_or_else(|e| e.into_inner()).view_ptr;
+                        if vp != 0 {
+                            unsafe {
+                                modelcat_metal_view_unfocus(vp as *mut std::ffi::c_void);
+                            }
+                        }
+                    }
+                });
+            }
+            return Ok(());
+        }
 
         // Dismissing paste-peek clears all pooled views unconditionally so no stale card lingers.
         if action == "dismiss_paste_peek" {
@@ -1417,12 +1661,37 @@ pub(super) async fn host_native_terminal_action(
                         slot.render_now_on_main_thread();
                     }
                 }
-                "scroll_to_bottom" => {
-                    {
-                        let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.grid.scroll_to_bottom();
+                "paste_text" => {
+                    if let Some(text) = input_data.filter(|s| !s.is_empty()) {
+                        let (encoded, needs_immediate_render) = {
+                            let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            let cancelled_hold = guard.cancel_resize_hold();
+                            let was_scrolled_up = guard.grid.display_offset() > 0;
+                            let had_selection = guard.grid.has_selection();
+                            let mode = guard.grid.mode();
+                            guard.grid.scroll_to_bottom();
+                            guard.grid.clear_selection();
+                            (
+                                encode_paste(&text, mode),
+                                was_scrolled_up || had_selection || cancelled_hold,
+                            )
+                        };
+                        slot.send_input(encoded);
+                        if needs_immediate_render {
+                            slot.render_now_on_main_thread();
+                        }
                     }
-                    slot.render_now_on_main_thread();
+                }
+                "scroll_to_bottom" => {
+                    let was_scrolled_up = {
+                        let mut guard = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let scrolled = guard.grid.display_offset() > 0;
+                        guard.grid.scroll_to_bottom();
+                        scrolled
+                    };
+                    if was_scrolled_up {
+                        slot.render_now_on_main_thread();
+                    }
                 }
                 "clear" => {
                     {

@@ -6799,6 +6799,9 @@
       openSshHostDialog();
     });
     menu.append(addBtn);
+    if (desktopState.sshMenuOpen && !menu.hidden) {
+      syncHostNativeTerminalOverlayState();
+    }
   }
   function openSshHostMenu() {
     const menu = byId("sidebar-host-menu");
@@ -6809,7 +6812,7 @@
     renderSshHostMenu();
     menu.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
-    syncHostNativeTerminalOverlayState(true);
+    syncHostNativeTerminalOverlayState();
     void refreshSshHosts();
   }
   function setSshDialogError(message) {
@@ -9666,12 +9669,68 @@
       showFpsHud: hostShowFpsHud
     });
   }
+  var MAX_OVERLAY_CUTOUTS = 16;
+  function collectHostOverlayCutouts() {
+    if (!desktopState.sshMenuOpen) return [];
+    const menu = byId("sidebar-host-menu");
+    if (!menu || menu.hidden) return [];
+    const rect = menu.getBoundingClientRect();
+    if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width < 4 || rect.height < 4) {
+      return [];
+    }
+    const padLeft = 10;
+    const padRight = 14;
+    const padTop = 6;
+    const padBottom = 18;
+    const x = roundCoord(Math.max(0, rect.left - padLeft));
+    const y = roundCoord(Math.max(0, rect.top - padTop));
+    const width = roundCoord(Math.max(0, rect.right + padRight - x));
+    const height = roundCoord(Math.max(0, rect.bottom + padBottom - y));
+    if (width < 4 || height < 4) return [];
+    return [{ x, y, width, height, radius: 12 }];
+  }
+  function translateAndMergeOverlayCutouts(guestCutouts) {
+    const merged = [];
+    for (const hostCutout of collectHostOverlayCutouts()) {
+      if (merged.length >= MAX_OVERLAY_CUTOUTS) break;
+      merged.push(hostCutout);
+    }
+    if (guestCutouts && guestCutouts.length > 0 && merged.length < MAX_OVERLAY_CUTOUTS) {
+      const guestRect = guest?.getBoundingClientRect();
+      const offsetX = guestRect && Number.isFinite(guestRect.left) ? guestRect.left : 0;
+      const offsetY = guestRect && Number.isFinite(guestRect.top) ? guestRect.top : 0;
+      for (const item of guestCutouts) {
+        if (merged.length >= MAX_OVERLAY_CUTOUTS) break;
+        const rawX = Number(item.x);
+        const rawY = Number(item.y);
+        const rawW = Number(item.width);
+        const rawH = Number(item.height);
+        if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || !Number.isFinite(rawW) || !Number.isFinite(rawH)) {
+          continue;
+        }
+        const width = roundCoord(Math.max(0, rawW));
+        const height = roundCoord(Math.max(0, rawH));
+        if (width < 4 || height < 4) continue;
+        const rawRadius = Number(item.radius);
+        const radius = Number.isFinite(rawRadius) ? roundCoord(Math.max(0, Math.min(24, rawRadius))) : 0;
+        merged.push({
+          x: roundCoord(Math.max(0, rawX + offsetX)),
+          y: roundCoord(Math.max(0, rawY + offsetY)),
+          width,
+          height,
+          ...radius > 0 ? { radius } : {}
+        });
+      }
+    }
+    return merged;
+  }
   function computeHostOverlayBlocked(guestBlocked = false) {
     const activeSshDisconnectedAndHostingGuest = Boolean(
       desktopState.activeSshHost?.disconnected && desktopState.guestOrigin === desktopState.activeSshHost.origin
     );
+    const unmeasuredSshMenu = desktopState.sshMenuOpen && collectHostOverlayCutouts().length === 0;
     return Boolean(
-      guestBlocked || !desktopState.guestReady || getCurrentPage() !== "terminal" || !usesGuest(getCurrentPage()) || !isHostVisible() || desktopState.sshMenuOpen || Boolean(document.querySelector("dialog[open]")) || getDockingState() !== "idle" || Boolean(desktopState.workspaceArrival) || desktopState.sshBusy || desktopState.stopping || activeSshDisconnectedAndHostingGuest
+      guestBlocked || !desktopState.guestReady || getCurrentPage() !== "terminal" || !usesGuest(getCurrentPage()) || !isHostVisible() || unmeasuredSshMenu || Boolean(document.querySelector("dialog[open]")) || getDockingState() !== "idle" || Boolean(desktopState.workspaceArrival) || desktopState.sshBusy || desktopState.stopping || activeSshDisconnectedAndHostingGuest
     );
   }
   function resolveActiveControlTarget() {
@@ -9777,9 +9836,37 @@
         });
       }
     }
+    let overlayCutouts;
+    if (Array.isArray(rec.overlayCutouts)) {
+      overlayCutouts = [];
+      for (const item of rec.overlayCutouts) {
+        if (overlayCutouts.length >= MAX_OVERLAY_CUTOUTS) break;
+        if (!item || typeof item !== "object") continue;
+        const c = item;
+        const x = Number(c.x);
+        const y = Number(c.y);
+        const width = Number(c.width);
+        const height = Number(c.height);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(width) || !Number.isFinite(height)) {
+          continue;
+        }
+        if (x < 0 || y < 0 || width < 4 || height < 4) continue;
+        const rawRadius = Number(c.radius);
+        const radius = Number.isFinite(rawRadius) ? Math.max(0, Math.min(24, rawRadius)) : 0;
+        overlayCutouts.push({
+          x: roundCoord(x),
+          y: roundCoord(y),
+          width: roundCoord(width),
+          height: roundCoord(height),
+          ...radius > 0 ? { radius: roundCoord(radius) } : {}
+        });
+      }
+    }
     return {
       enabled: rec.enabled !== false,
       overlayBlocked: Boolean(rec.overlayBlocked),
+      suspendFocus: Boolean(rec.suspendFocus),
+      ...overlayCutouts !== void 0 ? { overlayCutouts } : {},
       theme,
       fontSize,
       liveResizing: Boolean(rec.liveResizing),
@@ -9832,9 +9919,12 @@
     if (!nativeTerminalSupported) return;
     const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
     const overlayBlocked = computeHostOverlayBlocked(parsed.overlayBlocked);
+    const overlayCutouts = overlayBlocked ? [] : translateAndMergeOverlayCutouts(parsed.overlayCutouts);
     const payload = {
       enabled: parsed.enabled && hostRendererPref === "native",
       overlayBlocked,
+      suspendFocus: Boolean(parsed.suspendFocus),
+      overlayCutouts,
       controlBaseUrl,
       controlToken,
       theme: parsed.theme,
@@ -9857,6 +9947,7 @@
       dispatchSyncPayload({
         enabled: hostRendererPref === "native",
         overlayBlocked: true,
+        overlayCutouts: [],
         controlBaseUrl: controlBaseUrl2,
         controlToken: controlToken2,
         theme: resolveAppearanceTheme(desktopState.savedAppearance),
@@ -9868,9 +9959,12 @@
       return;
     }
     const { controlBaseUrl, controlToken } = resolveActiveControlTarget();
+    const overlayCutouts = overlayBlocked ? [] : translateAndMergeOverlayCutouts(lastGuestSync.overlayCutouts);
     dispatchSyncPayload({
       enabled: lastGuestSync.enabled && hostRendererPref === "native",
       overlayBlocked,
+      suspendFocus: Boolean(lastGuestSync.suspendFocus),
+      overlayCutouts,
       controlBaseUrl,
       controlToken,
       theme: lastGuestSync.theme,
@@ -9881,11 +9975,13 @@
       ...lastGuestSync.activeSessionIds !== void 0 ? { activeSessionIds: lastGuestSync.activeSessionIds } : {},
       ...lastGuestSync.activeSessions !== void 0 ? { activeSessions: lastGuestSync.activeSessions } : {},
       ...lastGuestSync.shortcuts !== void 0 ? { shortcuts: lastGuestSync.shortcuts } : {}
-    }, !overlayBlocked);
+    }, !overlayBlocked && overlayCutouts.length === 0 && !lastGuestSync.suspendFocus);
   }
   function handleGuestNativeTerminalFocus(slotId, opts = {}) {
     if (!nativeTerminalSupported || !slotId) return;
     if (computeHostOverlayBlocked(false)) return;
+    if (lastGuestSync?.suspendFocus) return;
+    if (translateAndMergeOverlayCutouts(lastGuestSync?.overlayCutouts).length > 0) return;
     void invoke("host_native_terminal_focus", {
       slotId,
       ...opts.hostId ? { hostId: opts.hostId } : {},
@@ -10004,6 +10100,8 @@
         }
       });
       hostGuestResizeObserver.observe(guest);
+      const hostMenu = byId("sidebar-host-menu");
+      if (hostMenu) hostGuestResizeObserver.observe(hostMenu);
     }
     window.addEventListener("resize", () => {
       if (nativeTerminalSupported && lastGuestSync) {
@@ -11368,7 +11466,15 @@
       const listeners = tauriEvent ? Promise.all([
         tauriEvent.listen("tauri://blur", skipWorkspaceArrival),
         tauriEvent.listen("native-terminal-event", (event) => {
-          forwardNativeTerminalEventToGuest(event.payload);
+          const payload = event.payload;
+          if (payload && typeof payload === "object") {
+            const rec = payload;
+            const kind = String(rec.kind ?? rec.type ?? "").trim();
+            if (kind === "slot_focused" && desktopState.sshMenuOpen) {
+              closeSshHostMenu(false);
+            }
+          }
+          forwardNativeTerminalEventToGuest(payload);
         }),
         tauriEvent.listen(
           "desktop-window-visibility",

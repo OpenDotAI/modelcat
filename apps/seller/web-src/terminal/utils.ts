@@ -343,6 +343,7 @@ export function sessionPollSignature(s: TerminalSession): string {
         s.last_line ?? '',
         s.exit_code ?? '',
         s.title ?? '',
+        s.osc_title ?? '',
         s.unread_since ?? '',
         s.last_output_at ?? '',
         s.kitty_keyboard_active ? '1' : '0',

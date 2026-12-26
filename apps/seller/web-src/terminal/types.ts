@@ -48,6 +48,7 @@ export interface TerminalRuntimeCallbacks extends TerminalCallbacks {
 export interface TerminalSession extends TerminalSessionSummary {
     host_id?: string;
     remote_session_id?: string;
+    osc_title?: string | null;
     tool_kind?: string;
     model_id?: string | null;
     cross_pool_auto?: boolean;
@@ -127,9 +128,19 @@ export interface NativeShortcutBinding {
     shift: boolean;
 }
 
+export interface NativeTerminalCutoutRect {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    radius?: number;
+}
+
 export interface NativeTerminalSyncPayload {
     enabled: boolean;
     overlayBlocked: boolean;
+    suspendFocus?: boolean;
+    overlayCutouts?: NativeTerminalCutoutRect[];
     theme: 'dark' | 'light';
     fontSize: number;
     liveResizing?: boolean;
@@ -155,8 +166,10 @@ export type NativeTerminalActionKind =
     | 'find'
     | 'scroll_to_bottom'
     | 'input'
+    | 'paste_text'
     | 'show_paste_peek'
-    | 'dismiss_paste_peek';
+    | 'dismiss_paste_peek'
+    | 'unfocus';
 
 export interface NativeTerminalActionPayload {
     slotId?: string;
@@ -287,6 +300,7 @@ export interface LayoutPresetDef {
 
 export interface WorkspaceTab {
     id: string;
+    customName?: string;
     layoutPreset: LayoutPresetId;
     slotSessionIds: Array<string | null>;
     focusedSlotIndex: number;
@@ -309,6 +323,7 @@ export interface SlotNode {
     slotEl: HTMLDivElement;
     headEl: HTMLDivElement;
     metaEl: HTMLDivElement;
+    actionsEl: HTMLDivElement;
     dotEl: HTMLSpanElement;
     hostBadgeEl: HTMLSpanElement;
     titleEl: HTMLSpanElement;
@@ -410,12 +425,45 @@ export const SLOT_ICONS = {
         '<svg class="term-layout-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
         '<path d="m5 12 4 4L19 6"/>' +
         '</svg>',
+    globe:
+        '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+        '<circle cx="12" cy="12" r="9"/>' +
+        '<path d="M3.6 9h16.8M3.6 15h16.8M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/>' +
+        '</svg>',
 } as const;
 
 export const STORAGE_TERMINAL_DEFAULT_PROXY_KEY = 'modelcat.terminal.defaultProxy';
 export const LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = 'modelcat.launcher.useFixedEgress';
 export const LEGACY_STORAGE_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
 export const STORAGE_LAYOUT_KEY = 'modelcat.terminal.layout.v1';
+export const STORAGE_SESSION_NAMES_KEY = 'modelcat.terminal.sessionNames.v1';
+export const MAX_SESSION_CUSTOM_NAME_LEN = 48;
+export const MAX_STORED_SESSION_NAMES = 200;
+
+export interface ResolvedSessionDisplayTitle {
+    primary: string;
+    secondary: string;
+    ordinal: string;
+    source: 'custom' | 'osc' | 'default';
+    compact: string;
+    fullText: string;
+}
+
+export interface InlineRenameOptions {
+    hiddenTargetEl: HTMLElement;
+    draggableAncestorEl: HTMLElement | null;
+    mountParentEl: HTMLElement;
+    insertBeforeEl: Node | null;
+    wrapClassName?: string;
+    withLeadingDot?: boolean;
+    targetSessionId?: string;
+    targetWorkspaceId?: string;
+    slotIndex?: number;
+    initialValue: string;
+    placeholder: string;
+    ariaLabel: string;
+    onCommit: (nextName: string | null) => void;
+}
 export const TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
 export const TERM_LINE_HEIGHT = 1.28;
 export const TERM_PANE_PAD_X = 32;
@@ -596,6 +644,8 @@ export interface TerminalState {
     proxyPopoverLoading: boolean;
     cachedProxyStatus: TerminalProxyStatus | null;
     lastAppliedDark: boolean | null;
+    sessionCustomNames: Map<string, string>;
+    inlineRenameActive: boolean;
 }
 
 export interface TerminalActions {
@@ -812,6 +862,27 @@ export interface TerminalActions {
     toggleTerminalFpsHud: (opts?: { notifyHost?: boolean }) => void;
     syncWebFpsHud: () => void;
     detachTabWebFpsHud: (sessionId: string) => void;
+
+    // Session & Workspace titles + inline rename
+    getSessionCustomName: (tabKey: string) => string | null;
+    setSessionCustomName: (tabKey: string, name: string | null) => void;
+    migrateSessionCustomName: (oldTabKey: string, newTabKey: string) => void;
+    pruneSessionCustomName: (tabKey: string) => void;
+    setWorkspaceCustomName: (workspaceId: string, name: string | null) => void;
+    computeLiveDuplicateOrdinals: () => Map<string, number>;
+    resolveSessionDisplayTitle: (
+        tabKey: string,
+        duplicateOrdinals?: ReadonlyMap<string, number>
+    ) => ResolvedSessionDisplayTitle;
+    beginInlineRename: (opts: InlineRenameOptions) => void;
+    cancelInlineRename: (restoreFocus?: boolean) => boolean;
+    ensureInlineRenameAlive: () => boolean;
+    isInlineRenameInside: (container: Node | null | undefined) => boolean;
+    getActiveInlineRenameTarget: () => {
+        targetSessionId?: string;
+        targetWorkspaceId?: string;
+        slotIndex?: number;
+    } | null;
 }
 
 export interface TerminalContext {

@@ -1298,3 +1298,184 @@ fn subscribe_and_resync_mid_osc52_and_active_sync_never_leak_base64() {
     mgr.shutdown_all();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vt_screen_captures_osc_0_2_titles_and_resets_cleanly() {
+    use super::vt_screen::{sanitize_meaningful_osc_title, VtScreen};
+
+    let mut vt = VtScreen::new(80, 24);
+    assert_eq!(vt.osc_title(), None);
+
+    // OSC 0 terminated by BEL
+    vt.feed_bytes("\x1b]0;✳ Fix auth middleware\x07".as_bytes());
+    assert_eq!(vt.osc_title().as_deref(), Some("✳ Fix auth middleware"));
+    assert_eq!(
+        sanitize_meaningful_osc_title(
+            vt.osc_title().as_deref().unwrap(),
+            TerminalToolKind::Claude,
+            "/Users/creek/modelcat",
+        ),
+        Some("Fix auth middleware".to_owned())
+    );
+
+    // OSC 2 terminated by ST (`ESC \`)
+    vt.feed_bytes("\x1b]2;⠐ Refactor tab bar\x1b\\".as_bytes());
+    assert_eq!(vt.osc_title().as_deref(), Some("⠐ Refactor tab bar"));
+    assert_eq!(
+        sanitize_meaningful_osc_title(
+            vt.osc_title().as_deref().unwrap(),
+            TerminalToolKind::Claude,
+            "/Users/creek/modelcat",
+        ),
+        Some("Refactor tab bar".to_owned())
+    );
+
+    // Empty OSC 0 title resets cleanly to None
+    vt.feed_bytes(b"\x1b]0;\x07");
+    assert_eq!(vt.osc_title(), None);
+
+    // Non-empty then empty OSC 2 ST resets cleanly to None
+    vt.feed_bytes(b"\x1b]2;Deploy staging\x1b\\");
+    assert_eq!(vt.osc_title().as_deref(), Some("Deploy staging"));
+    vt.feed_bytes(b"\x1b]2;\x1b\\");
+    assert_eq!(vt.osc_title(), None);
+}
+
+#[test]
+fn sanitize_meaningful_osc_title_filters_boilerplate_and_caps_length() {
+    use super::vt_screen::sanitize_meaningful_osc_title;
+
+    let cwd = "/Users/creek";
+
+    // Strips Claude Code / TUI spinner prefixes cleanly
+    assert_eq!(
+        sanitize_meaningful_osc_title("✳ Fix auth middleware", TerminalToolKind::Claude, cwd),
+        Some("Fix auth middleware".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("⠐ Refactor tab bar", TerminalToolKind::Claude, cwd),
+        Some("Refactor tab bar".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("⠋⠙⠹ Building release bundle", TerminalToolKind::Codex, cwd),
+        Some("Building release bundle".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("  ●  焕搭 留存分析  ", TerminalToolKind::Agy, cwd),
+        Some("焕搭 留存分析".to_owned())
+    );
+
+    // Filters user@host, generic tool/shell names, cwd, ~, ~/..., and basename(cwd)
+    for noise in [
+        "",
+        " ",
+        "a",
+        "✳",
+        "creek@MacBook: ~",
+        "creek@MacBook:/Users/creek",
+        "creek@MacBook",
+        "zsh",
+        "-zsh",
+        "BASH",
+        "fish",
+        "pwsh",
+        "Antigravity",
+        "agy",
+        "Claude",
+        "Claude Code",
+        "Codex",
+        "Terminal",
+        "ModelCat",
+        "/Users/creek",
+        "/Users/creek/",
+        "~",
+        "creek",
+        "CREEK",
+    ] {
+        assert_eq!(
+            sanitize_meaningful_osc_title(noise, TerminalToolKind::Agy, cwd),
+            None,
+            "expected boilerplate title {noise:?} to be filtered out"
+        );
+    }
+
+    // Also filters ~/subpath matching cwd
+    let sub_cwd = "/Users/creek/work/modelcat";
+    assert_eq!(
+        sanitize_meaningful_osc_title("~/work/modelcat", TerminalToolKind::Shell, sub_cwd),
+        None
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("modelcat", TerminalToolKind::Shell, sub_cwd),
+        None
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("/Users/creek/work/modelcat", TerminalToolKind::Shell, sub_cwd),
+        None
+    );
+
+    // Preserves legitimate titles mentioning @ inside a sentence
+    assert_eq!(
+        sanitize_meaningful_osc_title("Fix @auth/core login", TerminalToolKind::Claude, sub_cwd),
+        Some("Fix @auth/core login".to_owned())
+    );
+
+    // Preserves package@version strings (not user@host boilerplate)
+    assert_eq!(
+        sanitize_meaningful_osc_title("codex@0.2", TerminalToolKind::Codex, sub_cwd),
+        Some("codex@0.2".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("react@19", TerminalToolKind::Claude, sub_cwd),
+        Some("react@19".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("vite@v6.1.2", TerminalToolKind::Agy, sub_cwd),
+        Some("vite@v6.1.2".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("codex@0.2 release notes", TerminalToolKind::Codex, sub_cwd),
+        Some("codex@0.2 release notes".to_owned())
+    );
+
+    // Rejects space-separated user@host ~/path and user@host /path shell titles
+    for host_path_title in [
+        "creek@MacBook ~/work/modelcat",
+        "creek@MacBook /var/log",
+        "creek@MacBook ~",
+        "mini@10.0.0.8 ~/backend",
+    ] {
+        assert_eq!(
+            sanitize_meaningful_osc_title(host_path_title, TerminalToolKind::Shell, sub_cwd),
+            None,
+            "expected shell user@host path title {host_path_title:?} to be filtered"
+        );
+    }
+
+    // Strips BiDi override & invisible zero-width format chars and preserves whitespace separators
+    assert_eq!(
+        sanitize_meaningful_osc_title("\u{202E}txt.exe", TerminalToolKind::Shell, sub_cwd),
+        Some("txt.exe".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("\u{200B}\u{200B}", TerminalToolKind::Shell, sub_cwd),
+        None
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("zsh\u{200B}", TerminalToolKind::Shell, sub_cwd),
+        None
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("foo\tbar", TerminalToolKind::Claude, sub_cwd),
+        Some("foo bar".to_owned())
+    );
+    assert_eq!(
+        sanitize_meaningful_osc_title("build\n\rstep\u{FEFF} 2", TerminalToolKind::Codex, sub_cwd),
+        Some("build step 2".to_owned())
+    );
+
+    // Caps cleanly at 64 Unicode chars
+    let long_title = "测".repeat(80);
+    let capped = sanitize_meaningful_osc_title(&long_title, TerminalToolKind::Agy, sub_cwd).unwrap();
+    assert_eq!(capped.chars().count(), 64);
+}

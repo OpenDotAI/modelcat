@@ -7,16 +7,20 @@ use super::slot::{
     RENDER_MIN_INTERVAL,
 };
 use super::{
-    normalize_host_id, normalize_native_shortcut_bindings, normalize_native_shortcut_key,
-    parse_active_session_key, resolve_endpoint_for_host_with_lookup, NativeShortcutBinding,
-    NativeTerminalLayoutSync, NativeTerminalManager, NativeTerminalSlotRect, SlotPoolKey,
-    MAX_WARM_NATIVE_SESSIONS, RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SPARSE_MAX_DURATION,
-    RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
+    compute_slot_local_cutouts, normalize_host_id, normalize_native_shortcut_bindings,
+    normalize_native_shortcut_key, parse_active_session_key,
+    resolve_endpoint_for_host_with_lookup, sanitize_overlay_cutouts, NativeShortcutBinding,
+    NativeTerminalCutoutRect, NativeTerminalLayoutSync, NativeTerminalManager,
+    NativeTerminalSlotRect, SlotPoolKey, MAX_NATIVE_OVERLAY_CUTOUTS, MAX_WARM_NATIVE_SESSIONS,
+    RESIZE_HOLD_MAX_DURATION, RESIZE_HOLD_SPARSE_MAX_DURATION, RESIZE_HOLD_SUBSEQUENT_SETTLE_MS,
 };
+use channel_node::native_terminal::ffi::NativeCutoutRect;
 use channel_node::native_terminal::grid::TerminalGrid;
 use channel_node::native_terminal::palette::ThemeKind;
 use channel_node::native_terminal::ws_client::WsInbound;
-use channel_node::native_terminal::{classify_smart_paste, SmartPasteAction};
+use channel_node::native_terminal::{
+    classify_smart_paste, css_rect_to_appkit_frame, SmartPasteAction,
+};
 use serde_json::json;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -1148,4 +1152,183 @@ fn native_shortcut_bindings_deserialize_normalize_and_filter_unsafe_combos() {
     let (omitted, changed_omitted) = mgr.update_shortcuts(None);
     assert!(!changed_omitted);
     assert_eq!(omitted, first);
+}
+
+#[test]
+fn compute_slot_local_cutouts_handles_y_flip_partial_overlap_cap_and_invalid_rects() {
+    // Window content height = 800pt.
+    // Terminal slot in CSS coords: x=220, y=64, w=980, h=736 -> AppKit rect: x=220, y=0, w=980, h=736.
+    let content_h = 800.0;
+    let slot_ak = css_rect_to_appkit_frame(content_h, 220.0, 64.0, 980.0, 736.0);
+    assert_eq!(slot_ak.x, 220.0);
+    assert_eq!(slot_ak.y, 0.0);
+    assert_eq!(slot_ak.width, 980.0);
+    assert_eq!(slot_ak.height, 736.0);
+
+    // 1) Sidebar #sidebar-host-menu starts at CSS x=8, y=56, w=280, h=220 (extends 68pt into slot x=220..288,
+    //    and overlaps slot vertically across CSS y=64..276 => AppKit y=524..744).
+    //    Must preserve unclipped slot-relative coordinates (x < 0, top > slot_h) so edges crossing the
+    //    terminal slot boundary stay flush/straight via masksToBounds while real outer corners stay rounded!
+    let host_menu = NativeTerminalCutoutRect {
+        x: 8.0,
+        y: 56.0,
+        width: 280.0,
+        height: 220.0,
+        radius: 12.0,
+    };
+    let local = compute_slot_local_cutouts(content_h, slot_ak, &[host_menu]);
+    assert_eq!(
+        local,
+        vec![NativeCutoutRect {
+            x: -212.0,
+            y: 524.0,
+            width: 280.0,
+            height: 220.0,
+            radius: 12.0,
+        }]
+    );
+    assert!(local[0].x < 0.0, "crossing left edge must preserve negative slot-local x");
+
+    // 2) Fully interior floating menu (#term-layout-menu) at CSS x=960, y=100, w=200, h=180
+    //    -> AppKit y = 800 - 100 - 180 = 520; slot-local x = 960 - 220 = 740, y = 520 - 0 = 520.
+    let layout_menu = NativeTerminalCutoutRect {
+        x: 960.0,
+        y: 100.0,
+        width: 200.0,
+        height: 180.0,
+        radius: 30.0, // clamped to 24.0
+    };
+    let local_interior = compute_slot_local_cutouts(content_h, slot_ak, &[layout_menu]);
+    assert_eq!(
+        local_interior,
+        vec![NativeCutoutRect {
+            x: 740.0,
+            y: 520.0,
+            width: 200.0,
+            height: 180.0,
+            radius: 24.0,
+        }]
+    );
+
+    // 3) Non-overlapping cutout completely inside sidebar (CSS x=8..200) is ignored.
+    let sidebar_only = NativeTerminalCutoutRect {
+        x: 8.0,
+        y: 100.0,
+        width: 192.0,
+        height: 120.0,
+        radius: 12.0,
+    };
+    assert!(compute_slot_local_cutouts(content_h, slot_ak, &[sidebar_only]).is_empty());
+
+    // 4) Bottom-edge shadow padding extending past content_h preserves unclipped AppKit y < 0
+    //    and full height so top corners stay aligned at y=20 while bottom edge clips straight at y=0.
+    let bottom_clipped = NativeTerminalCutoutRect {
+        x: 300.0,
+        y: 780.0,
+        width: 100.0,
+        height: 40.0,
+        radius: 12.0,
+    };
+    assert_eq!(
+        compute_slot_local_cutouts(content_h, slot_ak, &[bottom_clipped]),
+        vec![NativeCutoutRect {
+            x: 80.0,
+            y: -20.0,
+            width: 100.0,
+            height: 40.0,
+            radius: 12.0,
+        }]
+    );
+
+    // 5) Invalid / NaN / Inf / negative / zero-size cutouts are rejected cleanly.
+    let invalid = vec![
+        NativeTerminalCutoutRect { x: f64::NAN, y: 100.0, width: 50.0, height: 50.0, radius: 8.0 },
+        NativeTerminalCutoutRect { x: 300.0, y: f64::INFINITY, width: 50.0, height: 50.0, radius: 8.0 },
+        NativeTerminalCutoutRect { x: -5.0, y: 100.0, width: 50.0, height: 50.0, radius: 8.0 },
+        NativeTerminalCutoutRect { x: 300.0, y: -1.0, width: 50.0, height: 50.0, radius: 8.0 },
+        NativeTerminalCutoutRect { x: 300.0, y: 100.0, width: 0.0, height: 50.0, radius: 8.0 },
+        NativeTerminalCutoutRect { x: 300.0, y: 100.0, width: 50.0, height: -10.0, radius: 8.0 },
+    ];
+    assert!(sanitize_overlay_cutouts(&invalid).is_empty());
+    assert!(compute_slot_local_cutouts(content_h, slot_ak, &invalid).is_empty());
+
+    // 6) Multiple overlapping cutouts are capped strictly at MAX_NATIVE_OVERLAY_CUTOUTS (16).
+    let many: Vec<NativeTerminalCutoutRect> = (0..24)
+        .map(|i| NativeTerminalCutoutRect {
+            x: 240.0 + (i as f64) * 10.0,
+            y: 100.0,
+            width: 40.0,
+            height: 40.0,
+            radius: 8.0,
+        })
+        .collect();
+    assert_eq!(sanitize_overlay_cutouts(&many).len(), MAX_NATIVE_OVERLAY_CUTOUTS);
+    assert_eq!(
+        compute_slot_local_cutouts(content_h, slot_ak, &many).len(),
+        MAX_NATIVE_OVERLAY_CUTOUTS
+    );
+}
+
+#[test]
+fn layout_sync_deserializes_overlay_cutouts_with_defaults() {
+    let omitted: NativeTerminalLayoutSync = serde_json::from_value(json!({
+        "enabled": true,
+        "overlayBlocked": false,
+        "theme": "dark",
+        "fontSize": 13.0,
+        "slots": []
+    }))
+    .expect("deserialize layout sync without overlayCutouts");
+    assert!(omitted.overlay_cutouts.is_empty());
+    assert!(!omitted.suspend_focus);
+
+    let explicit: NativeTerminalLayoutSync = serde_json::from_value(json!({
+        "enabled": true,
+        "overlayBlocked": false,
+        "suspendFocus": true,
+        "overlayCutouts": [
+            { "x": 12.5, "y": 48.0, "width": 260.0, "height": 180.0, "radius": 12.0 },
+            { "x": 400.0, "y": 60.0, "width": 180.0, "height": 90.0 }
+        ],
+        "theme": "light",
+        "fontSize": 14.0,
+        "slots": []
+    }))
+    .expect("deserialize layout sync with overlayCutouts");
+    assert!(explicit.suspend_focus);
+    assert_eq!(
+        explicit.overlay_cutouts,
+        vec![
+            NativeTerminalCutoutRect {
+                x: 12.5,
+                y: 48.0,
+                width: 260.0,
+                height: 180.0,
+                radius: 12.0,
+            },
+            NativeTerminalCutoutRect {
+                x: 400.0,
+                y: 60.0,
+                width: 180.0,
+                height: 90.0,
+                radius: 0.0,
+            },
+        ]
+    );
+}
+
+#[test]
+fn focus_suspended_flag_tracks_unfocus_and_resets_on_detach() {
+    let mgr = NativeTerminalManager::default();
+    assert!(!mgr.is_focus_suspended());
+    mgr.set_focus_suspended(true);
+    assert!(mgr.is_focus_suspended());
+    mgr.set_focus_suspended(false);
+    assert!(!mgr.is_focus_suspended());
+    mgr.set_focus_suspended(true);
+    mgr.detach_all();
+    assert!(
+        !mgr.is_focus_suspended(),
+        "detach_all must clear focus_suspended so fresh views can receive focus"
+    );
 }

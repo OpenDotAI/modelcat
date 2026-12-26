@@ -29,7 +29,7 @@ import {
 import { handleRetiredHostHash, initNavigation } from './navigation';
 import { initRemoteAccess, resetRemoteAccessCache } from './remote-access';
 import { initShortcuts } from './shortcuts';
-import { initSshHosts, refreshSshHosts } from './ssh-hosts';
+import { closeSshHostMenu, initSshHosts, refreshSshHosts } from './ssh-hosts';
 import { desktopState } from './state';
 import { initVmTools } from './tools';
 import {
@@ -83,7 +83,15 @@ export function initDesktop(): void {
             ? Promise.all([
                   tauriEvent.listen('tauri://blur', skipWorkspaceArrival),
                   tauriEvent.listen<unknown>('native-terminal-event', event => {
-                      forwardNativeTerminalEventToGuest(event.payload);
+                      const payload = event.payload;
+                      if (payload && typeof payload === 'object') {
+                          const rec = payload as Record<string, unknown>;
+                          const kind = String(rec.kind ?? rec.type ?? '').trim();
+                          if (kind === 'slot_focused' && desktopState.sshMenuOpen) {
+                              closeSshHostMenu(false);
+                          }
+                      }
+                      forwardNativeTerminalEventToGuest(payload);
                   }),
                   tauriEvent.listen<boolean | { visible?: boolean; focused?: boolean }>(
                       'desktop-window-visibility',

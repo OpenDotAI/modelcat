@@ -90,29 +90,51 @@
 
 .term-tab[data-agent-state="working"] .term-tab-dot,
 .term-slot[data-agent-state="working"] .term-slot-dot,
+.term-slot[data-agent-state="working"] .term-slot-rail-dot,
 .term-jp-dot[data-agent-state="working"] {
     background: var(--signal);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--signal) 22%, transparent);
     animation: term-breathe-green 1.75s ease-in-out infinite;
     will-change: opacity;
 }
 
 .term-tab[data-agent-state="done"] .term-tab-dot,
 .term-slot[data-agent-state="done"] .term-slot-dot,
+.term-slot[data-agent-state="done"] .term-slot-rail-dot,
 .term-jp-dot[data-agent-state="done"],
 .term-toast-dot[data-agent-state="done"] {
     background: var(--focus);
+    box-shadow: none;
 }
 
 .term-tab[data-agent-state="idle"] .term-tab-dot,
 .term-slot[data-agent-state="idle"] .term-slot-dot,
+.term-slot[data-agent-state="idle"] .term-slot-rail-dot,
 .term-jp-dot[data-agent-state="idle"] {
-    background: var(--signal);
+    background: transparent;
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--signal) 68%, var(--muted));
 }
 
 .term-tab[data-agent-state="exited"] .term-tab-dot,
 .term-slot[data-agent-state="exited"] .term-slot-dot,
+.term-slot[data-agent-state="exited"] .term-slot-rail-dot,
 .term-jp-dot[data-agent-state="exited"] {
     background: var(--ink-tertiary);
+    box-shadow: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .term-tab[data-agent-state="blocked"] .term-tab-dot,
+    .term-slot[data-agent-state="blocked"] .term-slot-dot,
+    .term-jp-dot[data-agent-state="blocked"],
+    .term-toast-dot[data-agent-state="blocked"],
+    .term-tab[data-agent-state="working"] .term-tab-dot,
+    .term-slot[data-agent-state="working"] .term-slot-dot,
+    .term-slot[data-agent-state="working"] .term-slot-rail-dot,
+    .term-jp-dot[data-agent-state="working"] {
+        animation: none;
+        will-change: auto;
+    }
 }
 
 .term-slot[data-agent-state="blocked"] .term-slot-head {
@@ -128,12 +150,6 @@
 
 .term-slot[data-agent-state="done"]:not([data-focused="true"]) .term-slot-head {
     box-shadow: inset 2px 0 0 color-mix(in srgb, var(--focus) 65%, transparent);
-}
-
-@container (max-width: 280px) {
-    .term-slot-state[data-agent-state="working"] {
-        display: none;
-    }
 }
 
 .workspace-main .terminal-workspace .term-jump-btn[aria-expanded="true"] {

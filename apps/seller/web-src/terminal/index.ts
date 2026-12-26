@@ -58,6 +58,7 @@ import { registerTabBar } from './tabbar';
 import { registerQuickLaunch } from './quick-launch';
 import { registerJumpPalette } from './jump-palette';
 import { registerSessions } from './sessions';
+import { loadSessionCustomNames, registerTitlesController } from './titles';
 
 export function initTerminal(): void {
     const byId = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
@@ -250,6 +251,8 @@ export function initTerminal(): void {
         proxyPopoverLoading: false,
         cachedProxyStatus: null,
         lastAppliedDark: null,
+        sessionCustomNames: loadSessionCustomNames(),
+        inlineRenameActive: false,
     };
 
     const actions = {} as TerminalActions;
@@ -335,6 +338,9 @@ export function initTerminal(): void {
 
     window.addEventListener('blur', () => {
         finishStuckTerminalSelection();
+        actions.closeLayoutMenu?.(false);
+        actions.closeNewShellMenu?.(false);
+        actions.closeProxyPopover?.(false);
     });
 
     window.addEventListener('pointercancel', () => {
@@ -479,7 +485,7 @@ export function initTerminal(): void {
     }
 
     function focusTerminalEntry(tab: TabEntry | null | undefined): void {
-        if (!tab || tab.disposed || !state.isPageVisible) return;
+        if (!tab || tab.disposed || !state.isPageVisible || state.inlineRenameActive) return;
         if (actions.isNativeRendererActive?.()) {
             const slotIdx = state.slotSessionIds.indexOf(tab.id);
             if (slotIdx >= 0) {
@@ -769,6 +775,7 @@ export function initTerminal(): void {
 
     // --- Register all domain controllers ---
     registerHostsController(ctx);
+    registerTitlesController(ctx);
     registerNativeBridge(ctx);
     registerFpsHud(ctx);
     registerGeometry(ctx);
@@ -1226,6 +1233,36 @@ export function initTerminal(): void {
                 }
                 return false;
             },
+            pasteTextToFocused: (data: string): boolean => {
+                if (!data) return false;
+                const targetId = actions.getFocusedSessionIdForPreview();
+                const tab = targetId ? state.tabs.get(targetId) : null;
+                if (!tab || tab.disposed || tab.session.status !== 'running') return false;
+                if (actions.isNativeRendererActive()) {
+                    const slotIdx = state.slotSessionIds.indexOf(tab.id);
+                    return actions.sendNativeTerminalAction({
+                        slotId: slotIdx >= 0 ? `slot-${slotIdx}` : (actions.getFocusedNativeSlotId() ?? undefined),
+                        sessionId: tab.id,
+                        action: 'paste_text',
+                        data,
+                    });
+                }
+                if (tab.term && typeof tab.term.paste === 'function') {
+                    tab.term.paste(data);
+                    return true;
+                }
+                if (actions.flushPendingInput(tab) && actions.sendWsJson(tab, { type: 'input', data })) {
+                    return true;
+                }
+                if (tab.pendingInputOverflow) return false;
+                const byteLen = utf8ByteLength(data);
+                if (tab.pendingInput.length < 64 && tab.pendingInputBytes + byteLen <= 16384) {
+                    tab.pendingInput.push(data);
+                    tab.pendingInputBytes += byteLen;
+                    return true;
+                }
+                return false;
+            },
             focusActiveTerminal: () => {
                 const targetId = actions.getFocusedSessionIdForPreview();
                 const tab = targetId ? state.tabs.get(targetId) : null;
@@ -1296,6 +1333,7 @@ export function initTerminal(): void {
         }
         state.previewController?.syncRemoteMode(state.remoteMode);
         if (state.remoteMode) {
+            actions.cancelInlineRename(false);
             actions.closeQuickLaunch(false);
             actions.closeJumpPalette(false);
             actions.closeProxyPopover(false);
@@ -1420,6 +1458,7 @@ export function initTerminal(): void {
             actions.closeProxyPopover(false);
             actions.closeNewShellMenu(false);
             actions.closeLayoutMenu(false);
+            actions.cancelInlineRename(false);
             const activeTab = state.activeSessionId ? state.tabs.get(state.activeSessionId) : null;
             const activeEl = document.activeElement;
             if (activeEl instanceof HTMLElement && root.contains(activeEl)) {

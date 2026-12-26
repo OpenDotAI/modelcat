@@ -8505,6 +8505,10 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     flex-shrink: 0;
 }
 
+.term-tab[data-multipane="true"] {
+    max-width: 320px;
+}
+
 .term-tab:hover {
     background: var(--hover);
     color: var(--ink);
@@ -8592,10 +8596,43 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     min-width: 0;
     max-width: 168px;
     overflow: hidden;
+    border-radius: 3px;
+}
+
+.term-tab[data-multipane="true"] .term-tab-title {
+    max-width: 210px;
+}
+
+.term-tab-title[data-title-source="pair"] {
+    gap: 0;
+}
+
+.term-tab-pair-item {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.term-tab-pair-sep {
+    flex: 0 0 auto;
+    color: var(--ink-tertiary);
+    font-weight: 400;
+    white-space: pre;
 }
 
 .term-tab-tool {
     flex: 0 0 auto;
+}
+
+.term-tab-title[data-title-source="custom"] .term-tab-tool,
+.term-tab-title[data-title-source="osc"] .term-tab-tool {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .term-tab-tool:only-child {
@@ -8612,6 +8649,57 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    color: var(--ink-tertiary);
+    font-weight: 450;
+}
+
+.term-tab-title[data-title-source="custom"] .term-tab-dir,
+.term-tab-title[data-title-source="osc"] .term-tab-dir {
+    flex: 0 10 auto;
+    font-size: 11.5px;
+}
+
+.term-title-ordinal {
+    flex: 0 0 auto;
+    font-size: 10.5px;
+    font-weight: 560;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-tertiary);
+}
+
+.term-tab-rename-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 100%;
+    padding: 0 4px 0 10px;
+}
+
+.workspace-main .terminal-workspace input.term-inline-rename,
+.term-inline-rename {
+    width: 128px;
+    min-width: 68px;
+    max-width: 184px;
+    height: 20px;
+    min-height: 20px;
+    padding: 0 5px;
+    border-radius: 4px;
+    border: 1px solid var(--focus);
+    background: var(--surface);
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 560;
+    line-height: 18px;
+    outline: none;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 20%, transparent);
+    user-select: text;
+    -webkit-user-select: text;
+}
+
+.term-inline-rename::placeholder {
     color: var(--ink-tertiary);
     font-weight: 450;
 }
@@ -8772,6 +8860,12 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     line-height: 1;
     cursor: pointer;
     transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.workspace-main .terminal-workspace button.term-info-proxy[data-mode="direct"] {
+    border-color: color-mix(in srgb, var(--divider) 85%, transparent);
+    background: transparent;
+    color: var(--ink-tertiary);
 }
 
 .workspace-main .terminal-workspace button.term-info-proxy:hover:not(:disabled),
@@ -9827,6 +9921,10 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     opacity: .65;
 }
 
+.term-slot-head[data-renaming="true"] {
+    cursor: default;
+}
+
 .term-slot-title {
     display: inline-flex;
     align-items: baseline;
@@ -9835,12 +9933,33 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     overflow: hidden;
     font-size: 11.5px;
     line-height: 1.2;
+    padding: 1px 4px;
+    margin: 0 -4px;
+    border-radius: 4px;
+    transition: background-color 110ms ease;
+}
+
+.term-slot[data-empty="false"] .term-slot-title {
+    cursor: text;
+}
+
+.term-slot[data-empty="false"] .term-slot-head:hover .term-slot-title:hover {
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
 }
 
 .term-slot-tool {
     flex: none;
     font-weight: 580;
     color: var(--ink);
+}
+
+.term-slot-title[data-title-source="custom"] .term-slot-tool,
+.term-slot-title[data-title-source="osc"] .term-slot-tool {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .term-slot[data-focused="false"] .term-slot-tool {
@@ -9856,8 +9975,32 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     font-weight: 450;
 }
 
-.workspace-main .terminal-workspace button.term-slot-proxy,
-.term-slot-proxy {
+.term-slot-title[data-title-source="custom"] .term-slot-dir,
+.term-slot-title[data-title-source="osc"] .term-slot-dir {
+    flex: 0 100 auto;
+    font-size: 11px;
+}
+
+@container (max-width: 240px) {
+    .term-slot-title[data-title-source="custom"] .term-slot-dir,
+    .term-slot-title[data-title-source="osc"] .term-slot-dir {
+        display: none;
+    }
+}
+
+.workspace-main .terminal-workspace .term-slot-meta input.term-inline-rename {
+    flex: 1 1 100px;
+    width: auto;
+    min-width: 60px;
+    max-width: 200px;
+    height: 19px;
+    min-height: 19px;
+    font-size: 11.5px;
+    line-height: 17px;
+}
+
+.workspace-main .terminal-workspace button.term-slot-proxy[data-mode="proxy"],
+.term-slot-proxy[data-mode="proxy"] {
     display: inline-flex;
     align-items: center;
     flex: none;
@@ -9868,26 +10011,12 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     font-size: 10.5px;
     font-weight: 540;
     line-height: 1;
-    border: 1px solid var(--divider);
-    background: var(--surface);
-    color: var(--muted);
+    border: 1px solid color-mix(in srgb, var(--signal) 36%, var(--border));
+    background: color-mix(in srgb, var(--signal) 9%, var(--surface));
+    color: var(--signal);
     white-space: nowrap;
     cursor: pointer;
     transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.workspace-main .terminal-workspace button.term-slot-proxy:hover:not(:disabled),
-.workspace-main .terminal-workspace button.term-slot-proxy[aria-expanded="true"] {
-    border-color: var(--border);
-    background: var(--hover);
-    color: var(--ink);
-}
-
-.workspace-main .terminal-workspace button.term-slot-proxy[data-mode="proxy"],
-.term-slot-proxy[data-mode="proxy"] {
-    color: var(--signal);
-    border-color: color-mix(in srgb, var(--signal) 36%, var(--border));
-    background: color-mix(in srgb, var(--signal) 9%, var(--surface));
 }
 
 .workspace-main .terminal-workspace button.term-slot-proxy[data-mode="proxy"]:hover:not(:disabled),
@@ -9897,10 +10026,27 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     color: var(--signal);
 }
 
-@container (max-width: 240px) {
-    .term-slot-proxy {
-        display: none;
-    }
+.workspace-main .terminal-workspace button.term-slot-proxy[data-mode="direct"],
+.term-slot-proxy[data-mode="direct"] {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 20px;
+    height: 20px;
+    min-height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--ink-tertiary);
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+
+.workspace-main .terminal-workspace button.term-slot-proxy[data-mode="direct"]:hover:not(:disabled),
+.workspace-main .terminal-workspace button.term-slot-proxy[data-mode="direct"][aria-expanded="true"] {
+    color: var(--ink);
+    background: var(--hover);
 }
 
 .term-slot-actions {
@@ -10036,7 +10182,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     background: var(--brand);
 }
 
-.term-slot[data-agent-state="idle"] .term-slot-rail-dot,
 .term-slot[data-status="exited"] .term-slot-rail-dot {
     background: var(--ink-tertiary);
 }
@@ -10941,29 +11086,51 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 
 .term-tab[data-agent-state="working"] .term-tab-dot,
 .term-slot[data-agent-state="working"] .term-slot-dot,
+.term-slot[data-agent-state="working"] .term-slot-rail-dot,
 .term-jp-dot[data-agent-state="working"] {
     background: var(--signal);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--signal) 22%, transparent);
     animation: term-breathe-green 1.75s ease-in-out infinite;
     will-change: opacity;
 }
 
 .term-tab[data-agent-state="done"] .term-tab-dot,
 .term-slot[data-agent-state="done"] .term-slot-dot,
+.term-slot[data-agent-state="done"] .term-slot-rail-dot,
 .term-jp-dot[data-agent-state="done"],
 .term-toast-dot[data-agent-state="done"] {
     background: var(--focus);
+    box-shadow: none;
 }
 
 .term-tab[data-agent-state="idle"] .term-tab-dot,
 .term-slot[data-agent-state="idle"] .term-slot-dot,
+.term-slot[data-agent-state="idle"] .term-slot-rail-dot,
 .term-jp-dot[data-agent-state="idle"] {
-    background: var(--signal);
+    background: transparent;
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--signal) 68%, var(--muted));
 }
 
 .term-tab[data-agent-state="exited"] .term-tab-dot,
 .term-slot[data-agent-state="exited"] .term-slot-dot,
+.term-slot[data-agent-state="exited"] .term-slot-rail-dot,
 .term-jp-dot[data-agent-state="exited"] {
     background: var(--ink-tertiary);
+    box-shadow: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .term-tab[data-agent-state="blocked"] .term-tab-dot,
+    .term-slot[data-agent-state="blocked"] .term-slot-dot,
+    .term-jp-dot[data-agent-state="blocked"],
+    .term-toast-dot[data-agent-state="blocked"],
+    .term-tab[data-agent-state="working"] .term-tab-dot,
+    .term-slot[data-agent-state="working"] .term-slot-dot,
+    .term-slot[data-agent-state="working"] .term-slot-rail-dot,
+    .term-jp-dot[data-agent-state="working"] {
+        animation: none;
+        will-change: auto;
+    }
 }
 
 .term-slot[data-agent-state="blocked"] .term-slot-head {
@@ -10979,12 +11146,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 
 .term-slot[data-agent-state="done"]:not([data-focused="true"]) .term-slot-head {
     box-shadow: inset 2px 0 0 color-mix(in srgb, var(--focus) 65%, transparent);
-}
-
-@container (max-width: 280px) {
-    .term-slot-state[data-agent-state="working"] {
-        display: none;
-    }
 }
 
 .workspace-main .terminal-workspace .term-jump-btn[aria-expanded="true"] {

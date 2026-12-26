@@ -790,7 +790,8 @@ describe('unified multi-host terminal: mixed tabs, cross-host split panes & host
       assert.equal(sshInfoBarDark.hostBg, 'rgba(0, 0, 0, 0)', 'dark mode info bar host prefix must stay transparent');
       assert.equal(sshInfoBarDark.hostBorder, '0px');
 
-      // Switch to 1x2 split and verify SSH slot proxy badge also shows 远端直连
+      // Switch to 1x2 split: single-host SSH split deduplicates per-slot host badge (shown once on Tab)
+      // and renders direct-mode egress as a crisp icon button inside .term-slot-actions with 远端直连 tooltip/aria-label!
       await guestFrame.click('#term-layout-btn');
       await guestFrame.click('[data-layout-preset="1x2"]');
       await guestFrame.waitForFunction(
@@ -802,15 +803,26 @@ describe('unified multi-host terminal: mixed tabs, cross-host split panes & host
         const slot0 = document.querySelector('.term-slot[data-slot-index="0"]');
         const badge = slot0?.querySelector('.term-slot-host-badge') as HTMLElement | null;
         const proxy = slot0?.querySelector('.term-slot-proxy') as HTMLElement | null;
+        const actions = slot0?.querySelector('.term-slot-actions') as HTMLElement | null;
+        const activeTabBadge = document.querySelector('.term-tab[data-active="true"] .term-tab-host-badge') as HTMLElement | null;
         return {
-          hostText: badge?.textContent?.trim(),
-          hostTitle: badge?.title,
-          proxyText: proxy?.textContent?.trim(),
+          hostBadgeHidden: badge?.hidden ?? null,
+          tabHostText: activeTabBadge?.textContent?.trim(),
+          tabHostHidden: activeTabBadge?.hidden ?? null,
+          proxyMode: proxy?.dataset.mode,
+          proxyTitle: proxy?.title,
+          proxyAriaLabel: proxy?.getAttribute('aria-label'),
+          proxyInActions: Boolean(proxy && actions?.contains(proxy)),
         };
       });
-      assert.equal(slot0Info.hostText, 'creek');
-      assert.equal(slot0Info.hostTitle, 'creek@creek.taild7b423.ts.net');
-      assert.equal(slot0Info.proxyText, '远端直连');
+      assert.equal(slot0Info.hostBadgeHidden, true);
+      assert.equal(slot0Info.tabHostText, 'creek');
+      assert.equal(slot0Info.tabHostHidden, false);
+      assert.equal(slot0Info.proxyMode, 'direct');
+      assert.ok(slot0Info.proxyTitle?.includes('远端直连'));
+      assert.ok(!slot0Info.proxyTitle?.includes('本机直连'));
+      assert.ok(slot0Info.proxyAriaLabel?.includes('远端直连'));
+      assert.equal(slot0Info.proxyInActions, true);
 
       assert.deepEqual(errors, []);
     } finally {
